@@ -61,6 +61,19 @@ export default defineConfig(async () => ({
   // Prevent vite from obscuring Rust errors
   clearScreen: false,
   build: {
+    /*
+     * Runtime baseline of the shipped WebView: WebView2 (evergreen Chromium) on
+     * Windows, WebKitGTK from the Ubuntu 22.04 build baseline on Linux, and WKWebView
+     * on macOS. Declaring it is a contract, not a tuning knob.
+     *
+     * The default `modules` target silently downlevels to es2020, and that minifier
+     * path once compiled xterm's DECRQM handler into an undeclared identifier: every
+     * terminal that received `CSI Ps $ p` (vim, less) threw inside xterm's write loop
+     * and froze for the rest of the session while the PTY kept running. The build-end
+     * artifact gate is what proves the result, so change this target or the toolchain
+     * only with `npm run check:terminal-bundle` green.
+     */
+    target: ["chrome110", "safari16"],
     rollupOptions: {
       output: {
         // Split dependency families while keeping the strongly-connected application UI

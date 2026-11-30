@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.12] — 2026-11-30
+
+### Fixed
+- **Terminals froze permanently after a program sent DECRQM (vim, less)** — the real cause of the v0.6.11 “frozen vim” report was not the cursor. Vite's minifier (esbuild 0.25, implicit `modules` → es2020 target) compiled xterm 6.0.0's `requestMode` handler into an assignment to an undeclared identifier (`(S => …)(void 0 || (i = {}))`), so the first `CSI Ps $ p` a full-screen program sends — vim and less probe terminal capabilities at startup — threw `ReferenceError: i is not defined` inside xterm's write loop. That loop is only rescheduled while its queue is empty, so the queue stays stuck and the terminal never parses another byte: the screen froze at the vim frame while the PTY kept receiving input, and the artifact survived resizes, `Ctrl+L` and renderer switches because none of them restart the parser. `build.target` now states the actual WebView baseline (`chrome110`, `safari16`) instead of letting Vite downlevel silently, and `npm run build` ends with `check:terminal-bundle`, which loads the real `dist` xterm chunk and proves it still answers DECRQM, tolerates DECSCUSR and keeps rendering output — the source-level checks and the package build could not see this class of defect.
+- **Cursor blinking is back on** — v0.6.11's cursor diagnosis was wrong and its fix masked nothing: blinking is unrelated to the freeze. `cursorBlink: true` is restored and the cursor contract now records that DECSCUSR belongs to the application: vim leaves the cursor steady after `:q`, only that application (`CSI 0 SP q`) or a terminal reset restores the default.
+- **A dead terminal can no longer pass for a live one** — the surface tracks bytes delivered to xterm that never came back parsed; after 5s without parse progress it stops feeding the stalled parser, reports `terminal.pipeline` to the System Log and shows a failure notice with the only recovery that works (“Rebuild terminal”). Clear and Reset cannot recover a stalled parser because they keep writing into it.
+
+### Changed
+- **Shortcut bindings must include Ctrl or Alt** — the terminal is a full keyboard surface, so a modifier-less binding (`:`, `Up`, `F5`) silently swallowed the running program's input, which is indistinguishable from a broken terminal. Binding and matching rules moved to `src/shortcuts/shortcut-keys.ts`; the settings panel renders the registry's rejection reason instead of re-implementing the rules, persisted invalid bindings fall back to their defaults, and matching fails closed for reserved and modifier-less chords. Locked by the new `check:shortcuts` gate.
+
 ## [0.6.11] — 2026-11-25
 
 ### Fixed

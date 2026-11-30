@@ -18,7 +18,9 @@ import { copyToClipboard, readClipboardText } from "../../utils/clipboard";
 import { analyzeTerminalPaste } from "../../utils/terminalClipboard";
 import ContextMenu from "../common/ContextMenu";
 import type { ContextMenuItem } from "../common/ContextMenu";
+import GlassButton from "../common/GlassButton";
 import type { ContextMenuState } from "../../hooks/useContextMenu";
+import { reportFrontendError } from "../../utils/runtimeDiagnostics";
 import ScrollToBottomButton from "./ScrollToBottomButton";
 import SearchBar from "./SearchBar";
 import PasteSafetyDialog from "./PasteSafetyDialog";
@@ -54,6 +56,18 @@ import styles from "./terminalSurface.module.css";
 
 /** 视口底部容差行数：视口底边与缓冲区底部的间距小于此值即视为"在底部" */
 const SCROLL_BOTTOM_TOLERANCE = 5;
+
+/**
+ * 终端写管线的健康判据：字节已经交给 xterm，但解析在这么久内没有任何进展。
+ *
+ * xterm 的 WriteBuffer 只有一个消费者：`_innerWrite()` 同步抛异常后不会重排，
+ * 之后的 `write()` 因为队列非空也不会再调度——解析循环就此永久停摆，屏幕定格，
+ * 而 PTY 仍在运行（v0.6.11 的 vim 冻结就是这个形态）。这个阈值必须显著高于
+ * 大块输出时的正常解析间隔，否则会把 `cat 大文件` 误判成故障。
+ */
+const PIPELINE_STALL_MS = 5_000;
+/** 判定间隔：只在有未解析字节时才会被安排，空闲终端不产生轮询。 */
+const PIPELINE_STALL_CHECK_MS = 500;
 
 /**
  * 数据源适配器：终端 surface 只负责呈现，字节从哪来、往哪去由调用方提供。
@@ -239,6 +253,14 @@ const TerminalSurface = ({
     const [pendingPaste, setPendingPaste] = useState<string | null>(null);
     const [contextMenu, setContextMenu] = useState<ContextMenuState>({ x: 0, y: 0, visible: false, session: null });
     const [searchOpen, setSearchOpen] = useState(false);
+    /**
+     * xterm 实例代次。解析管线死掉后唯一有效的恢复手段是重建实例本身：RIS/清屏
+     * 只是往一个已经不再消费字节的解析器里再塞字节。
+     */
+    const [surfaceEpoch, setSurfaceEpoch] = useState(0);
+    const [pipelineFailed, setPipelineFailed] = useState(false);
+    const pipelineFailedRef = useRef(false);
+    const focusAfterRebuildRef = useRef(false);
 
     const sourceRef = useRef(source);
     sourceRef.current = source;
@@ -254,8 +276,8 @@ const TerminalSurface = ({
     onFitRef.current = onFit;
     const sessionIdRef = useRef(sessionId);
     sessionIdRef.current = sessionId;
-    // Surface construction happens once; these refs make the first open use the
-    // settings that are current at open time even if they changed during mount.
+    // 实例只在挂载/重建时构造；这些 ref 让每次 open（含重建）都使用当时最新的
+    // 设置，即使设置在该次构造之前刚刚变化。
     const themeRef = useRef(theme);
     themeRef.current = theme;
     const fontSizeRef = useRef(fontSize);
@@ -366,6 +388,21 @@ const TerminalSurface = ({
     }, [refreshPresentation]);
 
     /**
+     * 重建终端实例——唯一能把死掉的解析管线救回来的操作。
+     *
+     * 清屏/重置（RIS）都只是继续向一个不再消费字节的解析器投喂数据；只有销毁并
+     * 重新构造 xterm 才能恢复。重建同样丢弃可回放历史，这样"重建后画面为空"
+     * 对所有数据源都成立（RTT 否则会在 attach 时把旧屏幕整段回放回来）。
+     */
+    const rebuildSurface = useCallback(() => {
+      pipelineFailedRef.current = false;
+      setPipelineFailed(false);
+      focusAfterRebuildRef.current = true;
+      sourceRef.current.clearReplayHistory?.();
+      setSurfaceEpoch(epoch => epoch + 1);
+    }, []);
+
+    /**
      * The single target object for the globally registered terminal actions.
      * It delegates to refs so shortcuts always act on the live surface even when
      * the surrounding React tree re-renders without touching this instance.
@@ -402,6 +439,58 @@ const TerminalSurface = ({
       let scrollDisposable: { dispose(): void } | null = null;
       let presentationDisposable: { dispose(): void } | null = null;
       let detachSource: (() => void) | null = null;
+
+      // 写管线健康状态：只属于当前 xterm 实例，重建后从零开始。
+      // 两个时钟缺一不可：`oldestQueuedAt` 是当前积压开始交付的时刻（空闲终端
+      // 收到第一块输出时必须重新给足 5s 宽限），`lastProgressAt` 是最近一次解析
+      // 完成的时刻（大块输出连续排空时靠它证明"还在推进"）。
+      let queuedChunks = 0;
+      let oldestQueuedAt = 0;
+      let lastProgressAt = performance.now();
+      let stallTimer: number | null = null;
+
+      const clearStallTimer = () => {
+        if (stallTimer !== null) {
+          window.clearTimeout(stallTimer);
+          stallTimer = null;
+        }
+      };
+
+      /**
+       * 判定"字节已交付、但解析不再推进"。
+       *
+       * 这是 xterm 写管线停摆的唯一外部可观测证据：WriteBuffer 只有一个消费者，
+       * 解析异常逸出后不会重排，屏幕定格而 PTY 继续运行。失败后停止继续投喂
+       * （否则只会堆到 xterm 的丢弃阈值后抛错），把恢复交给用户可见的重建入口。
+       */
+      const failPipeline = (reason: string) => {
+        clearStallTimer();
+        pipelineFailedRef.current = true;
+        setPipelineFailed(true);
+        reportFrontendError("terminal.pipeline", new Error(reason), sessionIdRef.current);
+      };
+
+      const checkStall = () => {
+        stallTimer = null;
+        if (pipelineFailedRef.current || queuedChunks === 0) return;
+        const now = performance.now();
+        if (
+          now - oldestQueuedAt >= PIPELINE_STALL_MS &&
+          now - lastProgressAt >= PIPELINE_STALL_MS
+        ) {
+          failPipeline(
+            `terminal output pipeline stalled for ${Math.round(now - oldestQueuedAt)}ms with ${queuedChunks} chunk(s) queued`,
+          );
+          return;
+        }
+        stallTimer = window.setTimeout(checkStall, PIPELINE_STALL_CHECK_MS);
+      };
+
+      /** 只在有未解析字节时安排判定；空闲终端不产生轮询。 */
+      const armStallCheck = () => {
+        if (stallTimer !== null || pipelineFailedRef.current) return;
+        stallTimer = window.setTimeout(checkStall, PIPELINE_STALL_CHECK_MS);
+      };
 
       const lifecycle = mountXtermHost(host, {
         create: () => {
@@ -451,6 +540,17 @@ const TerminalSurface = ({
               xtermRef.current = terminal;
               setSurfaceTerminal(terminal);
 
+              // 新实例从健康状态开始：失败态不跨重建保留。
+              pipelineFailedRef.current = false;
+              setPipelineFailed(false);
+              queuedChunks = 0;
+              oldestQueuedAt = 0;
+              lastProgressAt = performance.now();
+              if (focusAfterRebuildRef.current) {
+                focusAfterRebuildRef.current = false;
+                focusTerminalOnActivation(() => xtermRef.current);
+              }
+
               // Prefer the WebGL renderer for displayed terminals: it draws
               // block/box glyphs as exact quads (see `customGlyphs`), which keeps
               // pixel-art logos, TUI frames and character scrollbars free of DOM
@@ -498,11 +598,27 @@ const TerminalSurface = ({
                 });
               });
 
+              // 每个交付给 xterm 的 chunk 都在解析完成回调里销账：销账不再发生，
+              // 就是"管线已死"的证据（WriteBuffer 不会自愈，也不会重新调度）。
               detachSource = sourceRef.current.attach((data) => {
-                if (xtermRef.current === terminal) terminal.write(data);
+                if (xtermRef.current !== terminal) return;
+                if (pipelineFailedRef.current) return;
+                if (queuedChunks === 0) oldestQueuedAt = performance.now();
+                queuedChunks += 1;
+                armStallCheck();
+                try {
+                  terminal.write(data, () => {
+                    lastProgressAt = performance.now();
+                    if (queuedChunks > 0) queuedChunks -= 1;
+                  });
+                } catch (error) {
+                  queuedChunks = 0;
+                  failPipeline(`terminal.write threw: ${String(error)}`);
+                }
               });
             },
             onDispose: () => {
+              clearStallTimer();
               detachSource?.();
               detachSource = null;
               inputDisposable?.dispose();
@@ -530,9 +646,9 @@ const TerminalSurface = ({
         }
         lifecycle.dispose();
       };
-      // Surface construction happens once per mount: theme/font/visibility are
-      // live-updated by the effects below, and `convertEol` is a per-plugin constant.
-    }, []);
+      // xterm 实例只在挂载与用户显式重建时构造（`surfaceEpoch`）：主题/字号/可见性
+      // 由下方 effect 热更新，`convertEol` 是每个插件的常量。
+    }, [surfaceEpoch]);
 
     // 主题变化时动态更新终端配色，无需销毁重建
     useEffect(() => {
@@ -748,7 +864,25 @@ const TerminalSurface = ({
 
     return (
       <div className={styles.wrapper} ref={wrapperRef}>
+        {/* 失活的解析管线是一条"假终端"：必须明确告知并给出唯一可行的恢复动作。
+            提示条在终端上方占一行，不覆盖仍然可读的故障画面。 */}
+        {pipelineFailed && (
+          <div className={`liquid-glass ${styles.pipelineFailure}`} role="alert">
+            <div className={styles.pipelineFailureText}>
+              <span className={styles.pipelineFailureTitle}>
+                {t("terminal.pipelineFailedTitle")}
+              </span>
+              <span className={styles.pipelineFailureDetail}>
+                {t("terminal.pipelineFailedDetail")}
+              </span>
+            </div>
+            <GlassButton variant="secondary" size="sm" onClick={rebuildSurface}>
+              {t("terminal.pipelineRebuild")}
+            </GlassButton>
+          </div>
+        )}
         <div
+          key={surfaceEpoch}
           ref={hostRef}
           className={styles.host}
           onPasteCapture={handlePasteCapture}

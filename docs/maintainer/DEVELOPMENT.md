@@ -47,6 +47,8 @@
 | `npm run check:terminal-screen` | 检查终端「字节 → 单元格」契约：用与宿主一致的 xterm 选项回放抓取到的半块像素画输出，锁定字符、行首缩进与逐格 24 位前景/背景色；并锁定 ED2 保留回滚、ED3/宿主 `clear()` 删除回滚的清屏语义 |
 | `npm run check:terminal-commands` | 检查终端宿主命令单一来源与 RTT 清屏回放：action 只在 `useTerminalActions` 注册一次（其他文件再注册即失败）、清屏焦点归还、RTT 水位按 `generation:channel` 隔离且生成自 runtime snapshot、清屏不删除记录数据、旧 per-view 终端目标保持删除 |
 | `npm run check:terminal-surface` | 检查终端呈现单一来源：只有 `TerminalSurface` 可以构造 xterm 与主题，禁止第二套终端皮肤和非法 `transparent` 背景关键字 |
+| `npm run check:terminal-bundle` | 检查终端构建产物：加载真实的 `dist/assets/xterm-*.js`，验证 DECRQM 有 DECRPM 应答、DECSCUSR 不中断解析、后续文本仍能进入屏幕（`npm run build` 自动执行；源码级检查看不到压缩器误编译） |
+| `npm run check:shortcuts` | 检查快捷键绑定契约：无修饰键、终端保留键与冲突绑定被拒绝，匹配层对无修饰键 fail closed（持久化过滤与页面接线由 `check:terminal-clipboard` 锁定） |
 | `npm run test:terminal-theme` | 单元测试终端主题构造器：三主题背景恒为 `rgba(0, 0, 0, 0)`、16 色 ANSI 完整、缺失四色 token 必须抛错 |
 | `npm run check:i18n-usage` | 检查核心 UI 静态 i18n key 是否同时存在于 en-US / zh-CN（插件与运行时合并命名空间除外） |
 | `npm run check:engineering-tools` | 检查 CRC 标准向量、严格数值/位运算转换以及 Modbus/AT 协议解析合同 |

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { shortcutRegistry, buildKeyString, isTerminalReservedShortcut } from "../../../shortcuts/registry";
+import { shortcutRegistry } from "../../../shortcuts/registry";
+import { buildKeyString } from "../../../shortcuts/shortcut-keys";
 import type { ShortcutActionId } from "../../../shortcuts/actionIds";
 import { isInputFocused } from "../../../utils/dom";
 import styles from "./ShortcutSettings.module.css";
@@ -18,32 +19,44 @@ export default function ShortcutSettings() {
   // 版本计数器：更新/重置后 +1 以触发重新渲染（getByCategory 从 registry 实时读取）
   const [version, setVersion] = useState(0);
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
-  const [conflictId, setConflictId] = useState<ShortcutActionId | null>(null);
-  const [conflictMsg, setConflictMsg] = useState("");
-  const conflictTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [rejectedId, setRejectedId] = useState<ShortcutActionId | null>(null);
+  const [rejectedMsg, setRejectedMsg] = useState("");
+  const rejectionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 标记版本已刷新（用于触发 useMemo 重新计算 grouped）
   const refreshShortcuts = useCallback(() => {
     setVersion(v => v + 1);
   }, []);
 
-  // 冲突提示定时器清理
+  // 拒绝提示定时器清理
   useEffect(() => {
     return () => {
-      if (conflictTimerRef.current) clearTimeout(conflictTimerRef.current);
+      if (rejectionTimerRef.current) clearTimeout(rejectionTimerRef.current);
     };
   }, []);
 
+  /** 一次拒绝只属于一个动作：显示原因、结束录制，并让它自动消失。 */
+  const rejectBinding = useCallback((id: ShortcutActionId, message: string) => {
+    if (rejectionTimerRef.current) clearTimeout(rejectionTimerRef.current);
+    setRejectedId(id);
+    setRejectedMsg(message);
+    setRecordingId(null);
+    rejectionTimerRef.current = setTimeout(() => {
+      setRejectedId(null);
+      setRejectedMsg("");
+    }, 1800);
+  }, []);
+
   const handleRowClick = useCallback((id: ShortcutActionId) => {
-    if (recordingId !== null || conflictId !== null) return;
+    if (recordingId !== null || rejectedId !== null) return;
     if (isInputFocused()) return;
-    // 清除残留的冲突定时器，防止旧 timer 在新的录制中触发导致状态异常
-    if (conflictTimerRef.current) {
-      clearTimeout(conflictTimerRef.current);
-      conflictTimerRef.current = null;
+    // 清除残留的拒绝定时器，防止旧 timer 在新的录制中触发导致状态异常
+    if (rejectionTimerRef.current) {
+      clearTimeout(rejectionTimerRef.current);
+      rejectionTimerRef.current = null;
     }
     setRecordingId(id);
-  }, [recordingId, conflictId]);
+  }, [recordingId, rejectedId]);
 
   // 录制：监听 keydown
   useEffect(() => {
@@ -68,42 +81,29 @@ export default function ShortcutSettings() {
       e.preventDefault();
       e.stopPropagation();
 
-      if (isTerminalReservedShortcut(newKeys)) {
-        if (conflictTimerRef.current) clearTimeout(conflictTimerRef.current);
-        setConflictId(recordingId);
-        setConflictMsg(t("settings.shortcutsReservedTerminal"));
-        setRecordingId(null);
-        conflictTimerRef.current = setTimeout(() => {
-          setConflictId(null);
-          setConflictMsg("");
-        }, 1800);
+      // 绑定规则（保留键、必须含 Ctrl/Alt、冲突）只在 registry 判定一次。
+      const failure = shortcutRegistry.update(recordingId, newKeys);
+      if (failure) {
+        if (failure.reason === "no-modifier") {
+          rejectBinding(recordingId, t("settings.shortcutsRequireModifier"));
+        } else if (failure.reason === "reserved") {
+          rejectBinding(recordingId, t("settings.shortcutsReservedTerminal"));
+        } else {
+          const occupiedBy = failure.action.descriptionKey
+            ? t(failure.action.descriptionKey)
+            : failure.action.description;
+          rejectBinding(recordingId, t("settings.shortcutsConflict", { name: occupiedBy }));
+        }
         return;
       }
 
-      // 执行更新（含冲突检测）
-      const conflict = shortcutRegistry.update(recordingId, newKeys);
-      if (conflict) {
-        // 冲突：显示提示
-        // 先清除旧的冲突定时器，防止多个冲突提示相互覆盖
-        if (conflictTimerRef.current) clearTimeout(conflictTimerRef.current);
-        setConflictId(recordingId);
-        setConflictMsg(t("settings.shortcutsConflict", { name: conflict }));
-        setRecordingId(null);
-
-        conflictTimerRef.current = setTimeout(() => {
-          setConflictId(null);
-          setConflictMsg("");
-        }, 1500);
-      } else {
-        // 成功
-        setRecordingId(null);
-        refreshShortcuts();
-      }
+      setRecordingId(null);
+      refreshShortcuts();
     };
 
     document.addEventListener("keydown", handleKeyDown, true);
     return () => document.removeEventListener("keydown", handleKeyDown, true);
-  }, [recordingId, refreshShortcuts, t]);
+  }, [recordingId, refreshShortcuts, rejectBinding, t]);
 
   const handleResetAll = useCallback(() => {
     shortcutRegistry.resetAll();
@@ -135,25 +135,25 @@ export default function ShortcutSettings() {
             <h4 className={styles.categoryTitle}>{categoryLabelMap[cat] || cat}</h4>
             {items.map(s => {
               const isRecording = recordingId === s.id;
-              const isConflict = conflictId === s.id;
+              const isRejected = rejectedId === s.id;
               return (
                 <div
                   key={s.id}
                   className={`${styles.shortcutRow} ${
                     isRecording ? styles.shortcutRowRecording : ""
-                  } ${isConflict ? styles.shortcutRowConflict : ""}`}
+                  } ${isRejected ? styles.shortcutRowConflict : ""}`}
                   onClick={() => handleRowClick(s.id as ShortcutActionId)}
                 >
                   <span className={styles.shortcutLabel}>{s.descriptionKey ? t(s.descriptionKey) : s.description}</span>
                   <span
                     className={`${styles.shortcutKeys} ${
                       isRecording ? styles.shortcutKeysRecording : ""
-                    } ${isConflict ? styles.shortcutKeysConflict : ""}`}
+                    } ${isRejected ? styles.shortcutKeysConflict : ""}`}
                   >
                     {isRecording
                       ? t("settings.shortcutsRecording")
-                      : isConflict
-                        ? conflictMsg
+                      : isRejected
+                        ? rejectedMsg
                         : s.keys
                           ? formatKeys(s.keys)
                           : t("settings.shortcutsUnbound")}

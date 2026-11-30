@@ -23,6 +23,8 @@ The normal CI workflow remains the fast correctness gate. In addition to build/t
 - Tauri commands that perform potentially blocking filesystem/process/credential/driver work are not synchronous command handlers;
 - frontend ErrorBoundary/unhandled errors use the shared diagnostic path and localized public copy;
 - terminal clipboard contracts verify configurable copy/paste shortcuts, terminal-reserved key invariants, capture-phase paste routing, xterm `paste()` ownership, Bracketed Paste Mode awareness, newline auto-submit protection and the 5 KiB large-paste threshold;
+- shortcut bindings must include Ctrl or Alt, and the matcher must refuse reserved and modifier-less chords even when persisted data was edited by hand (`check:shortcuts`);
+- the production frontend build ends with the terminal artifact gate (`check:terminal-bundle`): it loads the real minified `dist` xterm chunk and proves it still answers DECRQM, tolerates DECSCUSR and keeps rendering output. Source-level checks cannot see a miscompiled dependency; the root cause and correction are recorded in [CHANGELOG](../../CHANGELOG.md) under 0.6.12;
 - reusable protocol fixture scripts remain executable and the Telnet fixture passes an actual loopback login/command exchange;
 - existing split-layout, product-integrity, security and persistence contracts.
 
