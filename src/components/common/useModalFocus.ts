@@ -43,7 +43,9 @@ export function useModalFocus(
         if (!current.current.busy) current.current.onDismiss();
         return;
       }
-      if (event.key !== "Tab") return;
+      // WebKitGTK can preserve Tab's physical code when Shift+Tab has no logical key.
+      const isTab = event.key === "Tab" || (event.key === "Unidentified" && event.code === "Tab");
+      if (!isTab) return;
       const controls = [...modal.querySelectorAll<HTMLElement>(focusableSelector)].filter(
         element => element.tabIndex >= 0 && !element.matches(":disabled")
           && element.getClientRects().length > 0

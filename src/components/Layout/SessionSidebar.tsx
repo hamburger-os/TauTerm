@@ -350,9 +350,13 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
       <div className={styles.header}>
         <span className={styles.title}>{t("session.sessions")}</span>
         <button
+          type="button"
           data-testid="new-session-button"
           className={`${styles.addBtn} liquid-glass-button`}
-          onClick={() => onNewSession?.()}
+          onClick={(event) => {
+            event.currentTarget.focus();
+            onNewSession?.();
+          }}
           title={t("session.newSession") + " (Ctrl+Shift+N)"}
         >
           <Icon name="plus" size="md" />
