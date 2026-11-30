@@ -58,14 +58,29 @@ assert.match(confirmDialogSource, /data-action="confirm"/);
 assert.match(confirmDialogSource, /variant="ghost"/);
 assert.match(confirmDialogSource, /variant=\{intent\}/);
 assert.match(confirmDialogSource, /size="md"/);
-assert.match(confirmDialogSource, /querySelectorAll<HTMLElement>/);
-assert.match(confirmDialogSource, /dialog\?\.contains\(active\)/);
-assert.match(confirmDialogSource, /onCancelRef\.current\(\)/);
-assert.match(confirmDialogSource, /busyRef\.current/);
+assert.match(confirmDialogSource, /useModalFocus\(dialogRef, \{ open, busy, onDismiss: onCancel \}\)/);
+assert.match(confirmDialogSource, /data-action="cancel"\s+data-modal-focus/);
 assert.match(confirmDialogSource, /document\.activeElement === confirmAction/);
 assert.match(confirmDialogSource, /\[busy, message, open, title\]/);
 assert.match(confirmDialogSource, /t\("common\.cancel"\)/);
 assert.match(confirmDialogSource, /t\("common\.confirm"\)/);
+
+const modalFocusSource = await readFile(
+  path.join(ROOT, "src", "components", "common", "useModalFocus.ts"),
+  "utf8",
+);
+assert.match(modalFocusSource, /if \(topModal\(\) !== modal\) return;/);
+assert.match(
+  modalFocusSource,
+  /event\.key === "Escape"[\s\S]*?if \(!current\.current\.busy\) current\.current\.onDismiss\(\)/,
+  "Escape must dismiss only the active dialog and respect a pending action",
+);
+assert.match(modalFocusSource, /modal\.querySelectorAll<HTMLElement>\(focusableSelector\)/);
+assert.match(
+  modalFocusSource,
+  /event\.shiftKey \? controls\[controls\.length - 1\] : controls\[0\]/,
+  "Tab must wrap inside the active dialog",
+);
 
 const confirmDialogCss = await readFile(
   path.join(ROOT, "src", "components", "common", "ConfirmDialog.module.css"),
