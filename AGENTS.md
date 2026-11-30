@@ -128,9 +128,12 @@ Choose checks that match the change. The normal baseline is:
 npm run check:agents
 npm run docs:check
 npx tsc --noEmit
+npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 cargo clippy --locked --all-targets --no-deps --manifest-path src-tauri/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
+
+`npm run build` is part of the baseline because it ends with the production-artifact gates (currently `check:terminal-bundle`): some defects only exist after minification and downleveling, so source-level checks alone cannot see them.
 
 Use `npm run tauri dev` for end-to-end desktop smoke testing when behavior requires it. Package and release commands are defined in `package.json` and documented in `docs/community/`; do not copy them into new rule files.

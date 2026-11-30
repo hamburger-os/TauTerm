@@ -212,11 +212,24 @@ const registrySource = await readFile(
   path.join(ROOT, "src", "shortcuts", "registry.ts"),
   "utf8",
 );
+const shortcutKeysSource = await readFile(
+  path.join(ROOT, "src", "shortcuts", "shortcut-keys.ts"),
+  "utf8",
+);
 assert.match(registrySource, /TERMINAL_COPY[\s\S]*Ctrl\+Shift\+C/);
 assert.match(registrySource, /TERMINAL_PASTE[\s\S]*Ctrl\+Shift\+V/);
-assert.match(registrySource, /TERMINAL_RESERVED_KEYS[\s\S]*"Ctrl\+C"[\s\S]*"Ctrl\+V"[\s\S]*"Ctrl\+Insert"[\s\S]*"Shift\+Insert"/);
-assert.match(registrySource, /if \(isTerminalReservedShortcut\(pressed\)\) return null/);
-assert.match(registrySource, /validIds\.has\(s\.id\) && !isTerminalReservedShortcut\(s\.keys\)/);
+assert.match(shortcutKeysSource, /TERMINAL_RESERVED_KEYS[\s\S]*"Ctrl\+C"[\s\S]*"Ctrl\+V"[\s\S]*"Ctrl\+Insert"[\s\S]*"Shift\+Insert"/);
+assert.match(registrySource, /isBindableShortcut\(s\.keys\) && !isTerminalReservedShortcut\(s\.keys\)/);
+assert.match(
+  registrySource,
+  /match\(event: KeyboardEvent\): ShortcutAction \| null \{\s*return findShortcut\(this\.shortcuts\.values\(\), event\);/,
+  "registry.match must delegate to the pure matcher so its fail-closed guards cannot be bypassed",
+);
+assert.match(
+  registrySource,
+  /const failure = validateBinding\(this\.shortcuts\.values\(\), id, newKeys\);/,
+  "registry.update must delegate the binding rules instead of re-implementing them",
+);
 assert.doesNotMatch(registrySource, /TERMINAL_COPY, keys: "Ctrl\+C"/);
 assert.doesNotMatch(registrySource, /TERMINAL_PASTE, keys: "Ctrl\+V"/);
 
@@ -224,6 +237,11 @@ const shortcutSettingsSource = await readFile(
   path.join(ROOT, "src", "components", "Settings", "panels", "ShortcutSettings.tsx"),
   "utf8",
 );
-assert.match(shortcutSettingsSource, /isTerminalReservedShortcut\(newKeys\)/);
+assert.match(shortcutSettingsSource, /const failure = shortcutRegistry\.update\(recordingId, newKeys\)/);
+assert.doesNotMatch(
+  shortcutSettingsSource,
+  /isTerminalReservedShortcut|isBindableShortcut/,
+  "the settings panel must render the registry's rejection reason instead of re-implementing the rules",
+);
 
 console.log("terminal-clipboard: shortcuts, paste routing, shared confirmation, focus, safety, and explicit protocol-inspection handoff verified");

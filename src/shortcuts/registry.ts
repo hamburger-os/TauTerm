@@ -1,60 +1,14 @@
 import { ACTION_IDS, type ShortcutActionId } from "./actionIds";
+import {
+  findShortcut,
+  isBindableShortcut,
+  isTerminalReservedShortcut,
+  validateBinding,
+  type ShortcutAction,
+  type ShortcutBindingFailure,
+} from "./shortcut-keys";
 
-/** 从 KeyboardEvent 构建按键字符串（如 "Ctrl+Shift+N"），供 ShortcutRegistry 和 ShortcutSettings 共用 */
-export function buildKeyString(event: KeyboardEvent): string {
-  const parts: string[] = [];
-  if (event.ctrlKey || event.metaKey) parts.push("Ctrl");
-  if (event.shiftKey) parts.push("Shift");
-  if (event.altKey) parts.push("Alt");
-
-  const key = event.key;
-  if (key === "Control" || key === "Shift" || key === "Alt" || key === "Meta") {
-    return "";
-  }
-
-  let normalizedKey = key;
-  if (/^Digit[0-9]$/.test(event.code)) {
-    // Shift+digit reports the shifted glyph through `event.key` ("%" for shift+5),
-    // so match digits by their physical key. Letters keep `event.key`: forcing the
-    // physical code would break copy/paste on AZERTY, Dvorak and other layouts.
-    normalizedKey = event.code.slice(5);
-  }
-
-  const keyMap: Record<string, string> = {
-    ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
-    " ": "Space", Escape: "Esc",
-  };
-  parts.push(
-    keyMap[normalizedKey]
-      || (normalizedKey.length === 1 ? normalizedKey.toUpperCase() : normalizedKey),
-  );
-
-  return parts.join("+");
-}
-
-export interface ShortcutAction {
-  id: ShortcutActionId;
-  keys: string; // e.g., "Ctrl+Shift+N"
-  descriptionKey?: string; // i18n key for the description (preferred for display)
-  description: string;     // fallback display text
-  category: string;
-}
-
-const TERMINAL_RESERVED_KEYS = new Set([
-  "Ctrl+C",
-  "Ctrl+V",
-  "Ctrl+Insert",
-  "Shift+Insert",
-]);
-
-/**
- * These chords have fixed terminal semantics and must not be rebound through
- * the generic shortcut editor. Meta+C / Meta+V normalize to Ctrl+C / Ctrl+V
- * in buildKeyString and are therefore covered by the same guard.
- */
-export function isTerminalReservedShortcut(keys: string): boolean {
-  return TERMINAL_RESERVED_KEYS.has(keys);
-}
+export type { ShortcutAction, ShortcutBindingFailure } from "./shortcut-keys";
 
 /**
  * 默认快捷键配置（不可变，用于"重置为默认值"）。
@@ -111,53 +65,24 @@ class ShortcutRegistry {
 
   /**
    * 更新已有快捷键的按键绑定。
-   * 返回冲突的动作描述，若无冲突返回 null。
+   *
+   * 规则由 `shortcut-keys.ts` 判定，本类只负责持久化；返回拒绝原因或 null。
    */
-  update(id: ShortcutActionId, newKeys: string): string | null {
+  update(id: ShortcutActionId, newKeys: string): ShortcutBindingFailure | null {
     const target = this.shortcuts.get(id);
     if (!target) return null;
 
-    // 终端保留键属于输入语义不变量；即使绕过设置页直接调用 registry 也必须 fail closed。
-    if (isTerminalReservedShortcut(newKeys)) {
-      return target.description;
-    }
+    const failure = validateBinding(this.shortcuts.values(), id, newKeys);
+    if (failure) return failure;
 
-    // 冲突检测：检查 newKeys 是否已被其他动作占用（未绑定的动作不参与冲突）
-    for (const [existingId, existing] of this.shortcuts) {
-      if (existingId !== id && newKeys && existing.keys === newKeys) {
-        return existing.description;
-      }
-    }
-
-    // 无冲突，更新
     target.keys = newKeys;
     this.saveToStorage();
     return null;
   }
 
-  /**
-   * 匹配键盘事件到注册的快捷键
-   */
+  /** 匹配键盘事件到注册的快捷键（守卫在 `findShortcut` 内，无法被绕过）。 */
   match(event: KeyboardEvent): ShortcutAction | null {
-    const pressed = buildKeyString(event);
-    if (!pressed) return null;
-    // 无论持久化状态如何，Ctrl+C / Ctrl+V 等终端保留键绝不能被全局动作截获。
-    if (isTerminalReservedShortcut(pressed)) return null;
-
-    for (const shortcut of this.shortcuts.values()) {
-      if (!shortcut.keys) continue;
-      if (this.keysMatch(pressed, shortcut.keys)) {
-        return shortcut;
-      }
-    }
-    return null;
-  }
-
-  private keysMatch(pressed: string, registered: string): boolean {
-    const pressedParts = pressed.split("+").sort();
-    const registeredParts = registered.split("+").sort();
-    if (pressedParts.length !== registeredParts.length) return false;
-    return pressedParts.every((p, i) => p === registeredParts[i]);
+    return findShortcut(this.shortcuts.values(), event);
   }
 
   getAll(): ShortcutAction[] {
@@ -196,7 +121,7 @@ class ShortcutRegistry {
         const data: ShortcutAction[] = JSON.parse(raw);
         let hasInvalid = false;
         for (const s of data) {
-          if (validIds.has(s.id) && !isTerminalReservedShortcut(s.keys)) {
+          if (validIds.has(s.id) && isBindableShortcut(s.keys) && !isTerminalReservedShortcut(s.keys)) {
             this.shortcuts.set(s.id, s);
           } else {
             hasInvalid = true;
