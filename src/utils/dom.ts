@@ -2,6 +2,8 @@
  * 共享 DOM 工具函数
  */
 
+export const modalDialogSelector = '[aria-modal="true"]';
+
 /** 检测当前焦点是否在输入框内（INPUT / TEXTAREA / contentEditable） */
 export function isInputFocused(): boolean {
   const el = document.activeElement;

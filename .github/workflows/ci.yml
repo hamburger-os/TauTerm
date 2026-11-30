@@ -186,6 +186,9 @@ jobs:
       - name: Product integrity contracts
         run: npm run check:product-integrity
 
+      - name: Check registered icon assets
+        run: npm run check:icons -- --strict
+
       - name: Tauri blocking-command contract
         run: npm run check:tauri-blocking
 

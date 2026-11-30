@@ -1,12 +1,15 @@
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
 import { useSession } from "../../context/SessionContext";
 import {
   pluginRegistry,
+  sessionTypeGroups,
   type SessionConnectOptions,
 } from "../../core/plugin-registry";
 import Icon from "../common/Icon";
+import GlassButton from "../common/GlassButton";
+import { useModalFocus } from "../common/useModalFocus";
 import styles from "./ConnectDialog.module.css";
 
 interface ConnectDialogProps {
@@ -29,6 +32,10 @@ const EMPTY_SESSION_OPTIONS: SessionConnectOptions = {
 export default function ConnectDialog({ isOpen, onClose, editSessionId }: ConnectDialogProps) {
   const { t } = useTranslation();
   const { state, refreshEndpoints, switchTab, createOfflineSession, reconfigureSession } = useSession();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const nameId = useId();
+  const reducedMotion = useReducedMotion();
   const [step, setStep] = useState<"mode" | "config">("mode");
   const [selectedMode, setSelectedMode] = useState("");
   const [pluginParams, setPluginParams] = useState<Record<string, unknown>>({});
@@ -54,11 +61,14 @@ export default function ConnectDialog({ isOpen, onClose, editSessionId }: Connec
   const endpointRefreshRequestRef = useRef(0);
   const defaultNameRequestRef = useRef(0);
 
-  const availableModes = pluginRegistry.getByCapability("connection").map(plugin => ({
-    id: plugin.manifest.id,
-    icon: plugin.manifest.icon,
-    label: plugin.manifest.name,
-  }));
+  const availableModes = pluginRegistry.getByCapability("connection");
+  const modeGroups = sessionTypeGroups.map(group => ({
+    group,
+    modes: availableModes.filter(({ manifest }) => manifest.session_group === group),
+  })).filter(({ modes }) => modes.length > 0);
+  const focusedMode = selectedMode || modeGroups[0]?.modes[0].manifest.id;
+  const typeLabel = (id: string) => t("connectionType.names." + id);
+  useModalFocus(dialogRef, { open: isOpen, busy: connecting, onDismiss: onClose, focusKey: step });
 
   const refreshModeEndpoints = useCallback(async (modeId: string, force = false) => {
     const requestId = ++endpointRefreshRequestRef.current;
@@ -244,19 +254,6 @@ export default function ConnectDialog({ isOpen, onClose, editSessionId }: Connec
     t,
   ]);
 
-  const handleOverlayClick = useCallback((event: React.MouseEvent) => {
-    if (event.target === event.currentTarget) onClose();
-  }, [onClose]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
-
   return (
     <AnimatePresence>
       {isOpen && (
@@ -266,109 +263,122 @@ export default function ConnectDialog({ isOpen, onClose, editSessionId }: Connec
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.18, ease: [0.4, 0, 0.2, 1] }}
-          onClick={handleOverlayClick}
+          transition={{ duration: reducedMotion ? 0 : 0.18 }}
+          onClick={(event) => {
+            if (!connecting && event.target === event.currentTarget) onClose();
+          }}
         >
           <motion.div
-            initial={{ y: 20, scale: 0.95, opacity: 0 }}
-            animate={{ y: 0, scale: 1, opacity: 1 }}
-            exit={{ y: 20, scale: 0.95, opacity: 0 }}
-            transition={{ duration: 0.15, delay: 0.05, ease: [0.4, 0, 0.2, 1] }}
+            ref={dialogRef}
+            className={`${styles.dialog} liquid-glass`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={titleId}
+            aria-busy={connecting || undefined}
+            tabIndex={-1}
+            initial={reducedMotion ? false : { y: 8, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            transition={{ duration: reducedMotion ? 0 : 0.15 }}
           >
-            <div className={`${styles.dialog} liquid-glass`} role="dialog" aria-modal="true">
-              {step === "mode" ? (
-                <>
-                  <h2 className={styles.title}>{t("session.newSession")}</h2>
-                  <p className={styles.subtitle}>{t("connectionType.label")}</p>
-                  <div className={styles.modeGrid}>
-                    {availableModes.map(mode => (
-                      <motion.button
-                        key={mode.id}
-                        data-testid={`connection-type-${mode.id}`}
-                        className={`${styles.modeCard} liquid-glass-card`}
-                        whileHover={{ scale: 1.03, borderColor: "var(--accent-primary)" }}
-                        whileTap={{ scale: 0.97 }}
-                        onClick={() => handleModeSelect(mode.id)}
-                      >
-                        <Icon name={mode.icon} size="lg" className={styles.modeIcon} />
-                        <span className={styles.modeLabel}>{mode.label}</span>
-                      </motion.button>
-                    ))}
-                  </div>
-                  <div className={styles.actions}>
-                    <button className={`${styles.cancelBtn} liquid-glass-button`} onClick={onClose}>
-                      {t("common.cancel")}
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className={styles.configHeader}>
-                    {!editSessionId && (
-                      <button className={`${styles.backBtn} liquid-glass-button`} onClick={handleBack} disabled={connecting}>
-                        <Icon name="arrow-left" size="sm" /> {t("common.back")}
-                      </button>
-                    )}
-                    <h2 className={styles.title}>
-                      {selectedPlugin && <><Icon name={selectedPlugin.manifest.icon} size="md" />{" "}{selectedPlugin.manifest.name}</>}
-                    </h2>
-                  </div>
-
-                  <div className={styles.field}>
-                    <label className={styles.label}>{t("session.renameSession")} ({t("session.newSession")})</label>
-                    <input
-                      data-testid="session-name"
-                      className={`${styles.input} liquid-glass-input`}
-                      type="text"
-                      placeholder={sessionNamePlaceholder}
-                      value={sessionName}
-                      onChange={event => setSessionName(event.target.value)}
-                      disabled={connecting}
-                    />
-                  </div>
-
-                  {PluginConnectForm ? (
-                    <PluginConnectForm
-                      params={pluginParams}
-                      onChange={setPluginParams}
-                      endpoints={modeEndpoints}
-                      endpoint={endpoint}
-                      onEndpointChange={setEndpoint}
-                      onRefreshEndpoints={selectedPlugin?.manifest.capabilities.includes("endpoint_discovery")
-                        ? () => void refreshModeEndpoints(selectedMode, true)
-                        : undefined}
-                      refreshingEndpoints={refreshingEndpoints}
-                      disabled={connecting}
-                      sessionOptions={sessionOptions}
-                      onSessionOptionsChange={setSessionOptions}
-                    />
-                  ) : (
-                    <div className={styles.comingSoonBanner} style={{ marginTop: 16 }}>
-                      <Icon name="construction" size="lg" />{" "}
-                      {t("connectionType.formNotImplemented", { pluginName: selectedPlugin?.manifest.name ?? selectedMode })}
-                    </div>
+            {step === "mode" ? (
+              <>
+                <h2 id={titleId} className={styles.title}>{t("session.newSession")}</h2>
+                <div className={styles.typeGroups}>
+                  {modeGroups.map(({ group, modes }) => (
+                    <section key={group} aria-labelledby={`${titleId}-${group}`}>
+                      <h3 id={`${titleId}-${group}`} className={styles.groupTitle}>{t("connectionType.groups." + group)}</h3>
+                      <div className={styles.typeGrid}>
+                        {modes.map(({ manifest }) => (
+                          <GlassButton
+                            key={manifest.id}
+                            type="button"
+                            data-testid={`connection-type-${manifest.id}`}
+                            data-modal-focus={manifest.id === focusedMode ? "" : undefined}
+                            className={styles.typeButton}
+                            fullWidth
+                            onClick={() => handleModeSelect(manifest.id)}
+                          >
+                            <span className={styles.typeContent}>
+                              <Icon name={manifest.icon} size="lg" />
+                              <span>{typeLabel(manifest.id)}</span>
+                            </span>
+                          </GlassButton>
+                        ))}
+                        </div>
+                      </section>
+                  ))}
+                </div>
+                <div className={styles.actions}>
+                  <GlassButton type="button" variant="ghost" onClick={onClose}>
+                    {t("common.cancel")}
+                  </GlassButton>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className={styles.configHeader}>
+                  {!editSessionId && (
+                    <GlassButton type="button" onClick={handleBack} disabled={connecting}>
+                      <Icon name="arrow-left" size="sm" /> {t("common.back")}
+                    </GlassButton>
                   )}
+                  <h2 id={titleId} className={styles.title}>
+                    {selectedPlugin && <><Icon name={selectedPlugin.manifest.icon} size="md" />{typeLabel(selectedPlugin.manifest.id)}</>}
+                  </h2>
+                </div>
 
-                  {error && <div className={styles.error}>{error}</div>}
+                <div className={styles.field}>
+                  <label className={styles.label} htmlFor={nameId}>{t("session.name")}</label>
+                  <input
+                    id={nameId}
+                    data-testid="session-name"
+                    data-modal-focus
+                    className={`${styles.input} liquid-glass-input`}
+                    type="text"
+                    placeholder={sessionNamePlaceholder}
+                    value={sessionName}
+                    onChange={event => setSessionName(event.target.value)}
+                    disabled={connecting}
+                  />
+                </div>
 
-                  <div className={styles.actions}>
-                    <button className={`${styles.cancelBtn} liquid-glass-button`} onClick={onClose} disabled={connecting}>
-                      {t("common.cancel")}
-                    </button>
-                    <button
-                      className={`${styles.connectBtn} liquid-primary-button`}
-                      data-testid="save-session"
-                      onClick={() => void handleCreate()}
-                      disabled={!canSubmit}
-                    >
-                      {connecting
-                        ? t("common.confirming", { defaultValue: "Saving..." })
-                        : t("common.confirm")}
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
+                {PluginConnectForm && (
+                  <PluginConnectForm
+                    params={pluginParams}
+                    onChange={setPluginParams}
+                    endpoints={modeEndpoints}
+                    endpoint={endpoint}
+                    onEndpointChange={setEndpoint}
+                    onRefreshEndpoints={selectedPlugin?.manifest.capabilities.includes("endpoint_discovery")
+                      ? () => void refreshModeEndpoints(selectedMode, true)
+                      : undefined}
+                    refreshingEndpoints={refreshingEndpoints}
+                    disabled={connecting}
+                    sessionOptions={sessionOptions}
+                    onSessionOptionsChange={setSessionOptions}
+                  />
+                )}
+
+                {error && <div className={styles.error} role="alert">{error}</div>}
+
+                <div className={styles.actions}>
+                  <GlassButton type="button" variant="ghost" onClick={onClose} disabled={connecting}>
+                    {t("common.cancel")}
+                  </GlassButton>
+                  <GlassButton
+                    type="button"
+                    variant="primary"
+                    data-testid="save-session"
+                    onClick={() => void handleCreate()}
+                    disabled={!canSubmit}
+                  >
+                    {connecting
+                      ? t("common.confirming", { defaultValue: "Saving..." })
+                      : t("common.confirm")}
+                  </GlassButton>
+                </div>
+              </>
+            )}
           </motion.div>
         </motion.div>
       )}

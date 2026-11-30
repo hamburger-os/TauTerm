@@ -22,16 +22,25 @@ export function formatBits(bps: number): string {
   return String(Math.round(bps));
 }
 
+const throughputUnits = [
+  { scale: 1e9, key: "gbps", label: "iperf.unitGbps" },
+  { scale: 1e6, key: "mbps", label: "iperf.unitMbps" },
+  { scale: 1e3, key: "kbps", label: "iperf.unitKbps" },
+  { scale: 1, key: "bps", label: "iperf.unitBps" },
+] as const;
+
+export function throughputUnit(bps: number) {
+  return throughputUnits.find(unit => bps >= unit.scale) ?? throughputUnits[3];
+}
+
 /** bps → 人类可读速率（"98.12 Mbps"；单位走 i18n） */
 export function formatMbps(
   bps: number,
   units: { gbps: string; mbps: string; kbps: string; bps: string }
 ): string {
-  if (!isFinite(bps) || bps < 0) return "—";
-  if (bps >= 1e9) return (bps / 1e9).toFixed(2) + " " + units.gbps;
-  if (bps >= 1e6) return (bps / 1e6).toFixed(2) + " " + units.mbps;
-  if (bps >= 1e3) return (bps / 1e3).toFixed(2) + " " + units.kbps;
-  return bps.toFixed(0) + " " + units.bps;
+  if (!Number.isFinite(bps) || bps < 0) return "—";
+  const { scale, key } = throughputUnit(bps);
+  return (bps / scale).toFixed(scale === 1 ? 0 : 2) + " " + units[key];
 }
 
 /**

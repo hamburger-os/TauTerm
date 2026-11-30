@@ -4,6 +4,7 @@ import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { useTranslation } from "react-i18next";
 import GlassButton from "./GlassButton";
 import Icon from "./Icon";
+import { useModalFocus } from "./useModalFocus";
 import styles from "./ConfirmDialog.module.css";
 
 export type ConfirmDialogIntent = "primary" | "danger";
@@ -41,97 +42,12 @@ export default function ConfirmDialog({
 }: ConfirmDialogProps) {
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
-  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
-  const onCancelRef = useRef(onCancel);
-  const busyRef = useRef(busy);
   const reducedMotion = useReducedMotion();
   const id = useId().replace(/:/g, "");
   const titleId = `confirm-dialog-title-${id}`;
   const messageId = `confirm-dialog-message-${id}`;
 
-  useEffect(() => {
-    onCancelRef.current = onCancel;
-  }, [onCancel]);
-
-  useEffect(() => {
-    busyRef.current = busy;
-  }, [busy]);
-
-  useEffect(() => {
-    if (!open) return;
-
-    previouslyFocusedRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-    const frame = requestAnimationFrame(() => {
-      dialogRef.current
-        ?.querySelector<HTMLButtonElement>('[data-action="cancel"]:not(:disabled)')
-        ?.focus();
-    });
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busyRef.current) {
-        event.preventDefault();
-        event.stopPropagation();
-        onCancelRef.current();
-        return;
-      }
-      if (event.key !== "Tab") return;
-
-      const dialog = dialogRef.current;
-      const focusable = Array.from(
-        dialog?.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])',
-        ) ?? [],
-      );
-      if (focusable.length === 0) {
-        event.preventDefault();
-        dialog?.focus();
-        return;
-      }
-
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      const active = document.activeElement;
-      if (!dialog?.contains(active)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (event.shiftKey && active === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-
-    document.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      cancelAnimationFrame(frame);
-      document.removeEventListener("keydown", onKeyDown, true);
-      const previous = previouslyFocusedRef.current;
-      previouslyFocusedRef.current = null;
-      requestAnimationFrame(() => {
-        if (previous?.isConnected) previous.focus();
-      });
-    };
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const frame = requestAnimationFrame(() => {
-      if (busy) {
-        dialogRef.current?.focus();
-        return;
-      }
-      if (document.activeElement === dialogRef.current) {
-        dialogRef.current
-          ?.querySelector<HTMLButtonElement>('[data-action="cancel"]:not(:disabled)')
-          ?.focus();
-      }
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [busy, open]);
+  useModalFocus(dialogRef, { open, busy, onDismiss: onCancel });
 
   // 队列型确认（例如多个 SSH 主机密钥请求）可能在保持 open=true 的同时
   // 替换标题/正文。若上一项通过“确认”按钮完成，焦点会留在同一按钮 DOM 上；
@@ -196,6 +112,7 @@ export default function ConfirmDialog({
                 size="md"
                 className={styles.actionButton}
                 data-action="cancel"
+                data-modal-focus
                 disabled={busy}
                 onClick={onCancel}
               >

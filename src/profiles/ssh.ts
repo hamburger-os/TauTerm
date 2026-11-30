@@ -18,7 +18,7 @@ export const sshProfile: ProfileResolver = (tab: TabInfo): SessionProfile => {
   return {
     identity: [
       { label: "session.renameSession", value: tab.name, icon: "tag" },
-      { label: "connectionType.label", value: "connectionType.ssh", icon: "connection" },
+      { label: "connectionType.label", value: "connectionType.names.ssh", icon: "connection" },
       { label: "ssh.host", value: tab.endpoint, icon: "endpoint" },
       {
         label: "session.status",

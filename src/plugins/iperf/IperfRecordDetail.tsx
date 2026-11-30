@@ -1,10 +1,14 @@
 /**
  * iperf 记录详情：实时日志 + 汇总表 + 带宽-时间图表
  */
+import { useId, useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import Icon from "../../components/common/Icon";
 import IperfLogBox from "./IperfLogBox";
 import IperfSummaryTable from "./IperfSummaryTable";
 import IperfBandwidthChart from "./IperfBandwidthChart";
+import IperfIntervalTable from "./IperfIntervalTable";
+import { isChartInterval } from "./iperf-chart";
 import type { IperfRecord } from "./iperf-events";
 import styles from "./IperfSessionView.module.css";
 
@@ -14,6 +18,9 @@ interface Props {
 
 export default function IperfRecordDetail({ record }: Props) {
   const { t } = useTranslation();
+  const chartTitleId = useId();
+  const sourceIntervals = record?.intervals;
+  const intervals = useMemo(() => sourceIntervals?.filter(isChartInterval) ?? [], [sourceIntervals]);
 
   if (!record) {
     return (
@@ -23,11 +30,6 @@ export default function IperfRecordDetail({ record }: Props) {
       </div>
     );
   }
-
-  const chartData = record.intervals.map((i) => ({
-    time: i.endSecs,
-    bandwidthMbps: i.bandwidthBps / 1e6,
-  }));
 
   return (
     <div className={`${styles.panel} liquid-glass-card`}>
@@ -47,16 +49,21 @@ export default function IperfRecordDetail({ record }: Props) {
         )}
       </div>
 
-      <IperfLogBox lines={record.logLines} />
       <IperfSummaryTable record={record} />
       <div className={styles.chartSection}>
-        <h4>{t("iperf.bandwidthChart")}</h4>
-        {chartData.length > 0 ? (
-          <IperfBandwidthChart dataPoints={chartData} height={160} />
+        <h4 className={styles.chartHeading} id={chartTitleId}>
+          <Icon name="chart" size="sm" /> {t("iperf.bandwidthChart")}
+        </h4>
+        {intervals.length > 0 ? (
+          <>
+            <IperfBandwidthChart intervals={intervals} labelId={chartTitleId} />
+            <IperfIntervalTable key={record.id} intervals={intervals} />
+          </>
         ) : (
           <div className={styles.noData}>{t("iperf.noData")}</div>
         )}
       </div>
+      <IperfLogBox key={record.id} record={record} />
     </div>
   );
 }

@@ -3,8 +3,9 @@
   "name": "Modbus 调试助手",
   "version": "1.0.0",
   "category": "industrial_protocol",
+  "session_group": "debug",
   "description": "Modbus 调试助手",
-  "icon": "connection",
+  "icon": "modbus-registers",
   "content_type": "custom",
   "send_bar": false,
   "capabilities": [

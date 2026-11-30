@@ -3,8 +3,9 @@
   "name": "Telnet 终端",
   "version": "1.0.0",
   "category": "terminal",
+  "session_group": "terminal",
   "description": "Telnet 终端",
-  "icon": "globe",
+  "icon": "telnet-terminal",
   "content_type": "terminal",
   "send_bar": true,
   "capabilities": [

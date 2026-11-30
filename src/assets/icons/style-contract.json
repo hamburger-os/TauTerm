@@ -1,35 +1,366 @@
 {
-  "version": 4,
-  "functionalReferences": ["settings", "plus", "lock"],
-  "microControlReferences": ["window-maximize", "chevron-down", "sidebar-left"],
-  "microControlKeys": [
-    "arrow-down",
-    "arrow-left",
-    "arrow-right",
-    "arrow-up",
-    "caret-down",
-    "check",
-    "chevron-down",
-    "chevron-right",
-    "chevron-up",
-    "close",
-    "play",
-    "sidebar-left",
-    "sidebar-right",
-    "stop",
-    "view-grid",
-    "view-list",
-    "window-close",
-    "window-maximize",
-    "window-minimize",
-    "window-restore"
-  ],
-  "brandExceptions": ["logo"],
+  "version": 5,
+  "references": {
+    "functional": [
+      "settings",
+      "plus",
+      "lock"
+    ],
+    "micro-control": [
+      "window-maximize",
+      "chevron-down",
+      "sidebar-left"
+    ]
+  },
   "palette": {
     "minMeanRed": 115,
     "minMeanGreen": 190,
     "minMeanBlue": 235,
     "maxVioletCoreRatio": 0.005,
     "maxDarkCoreRatio": 0.01
+  },
+  "basePrompt": "One isolated TauTerm UI glyph, exact 256 by 256 RGBA PNG with a fully transparent background. [SEMANTIC SHAPE]. Center the single readable silhouette inside a 192px optical frame with 32px transparent safe margins. Pale cyan ice-blue translucent glass body, bright sky-blue outer rim, soft white highlight, restrained refraction, thick rounded caps and joins, minimal 3D depth, crisp anti-aliased edges, consistent optical weight with the attached TauTerm reference icons, legible at 12px. No text.",
+  "negativePrompt": "no background, no tile, no black matte, no frame, no external drop shadow, no green or teal cast, no dark navy body, no purple or indigo, no silver metal, no split two-tone halves, no central seam, no rainbow, no neon, no high-contrast mirror-metal sheen, no wireframe-only outline, no sharp knife-like edge, no letters, no numbers, no tiny interior decoration, no duplicated glyph, no cropped edge, no opaque canvas fringe.",
+  "icons": {
+    "appearance": {
+      "family": "functional",
+      "role": "设置 → 外观",
+      "shape": "中空半圆调色盘与三颗大圆点；不是画笔。"
+    },
+    "arrow-down": {
+      "family": "micro-control",
+      "role": "回到底部、文件降序、RX、更新下载进度",
+      "shape": "粗短下向箭头；不是 V 折角或托盘下载。"
+    },
+    "arrow-left": {
+      "family": "micro-control",
+      "role": "返回上一层或翻到上一页",
+      "shape": "粗短左向箭头；不用于折叠。"
+    },
+    "arrow-right": {
+      "family": "micro-control",
+      "role": "翻到下一页或指向新版本",
+      "shape": "粗短右向箭头；不用于树状展开。"
+    },
+    "arrow-up": {
+      "family": "micro-control",
+      "role": "文件升序、TX",
+      "shape": "粗短上向箭头；不是上传托盘。"
+    },
+    "caret-down": {
+      "family": "micro-control",
+      "role": "下拉控件与发送历史",
+      "shape": "紧凑实心向下三角；只表示下拉，不使用 V 形折角。"
+    },
+    "chart": {
+      "family": "functional",
+      "role": "iperf 测速会话与吞吐图",
+      "shape": "三根高度明确柱加一条上升线；不画仪表盘。"
+    },
+    "check": {
+      "family": "micro-control",
+      "role": "选项已选、普通确认",
+      "shape": "单一粗圆角勾；没有圆环。"
+    },
+    "check-circle": {
+      "family": "functional",
+      "role": "传输完成、成功结果",
+      "shape": "中空圆环内实体勾。"
+    },
+    "chevron-down": {
+      "family": "micro-control",
+      "role": "定位下一条匹配和展开状态",
+      "shape": "对称短臂下折角；不作滚动或下载。"
+    },
+    "chevron-right": {
+      "family": "micro-control",
+      "role": "树状列表和输出面板的收起状态",
+      "shape": "对称短臂右折角；不作版本前进。"
+    },
+    "chevron-up": {
+      "family": "micro-control",
+      "role": "仅用于 Terminal SearchBar 上一匹配",
+      "shape": "对称短臂上折角；不作通用折叠。"
+    },
+    "clipboard": {
+      "family": "functional",
+      "role": "终端复制、复制动作",
+      "shape": "中空剪贴板、实体夹子、两条短内容线；外轮廓和夹子要足够大，12px 仍像剪贴板；不做实心纸块或密集文档。"
+    },
+    "close": {
+      "family": "micro-control",
+      "role": "普通弹窗、Toast、可关闭提示",
+      "shape": "紧凑圆角 X；不是错误状态和窗口关闭。"
+    },
+    "code": {
+      "family": "functional",
+      "role": "脚本编辑模式、代码操作",
+      "shape": "一对大圆角尖括号；无小字。"
+    },
+    "commands": {
+      "family": "functional",
+      "role": "SendBar 的「指令」模式入口",
+      "shape": "三条疏朗命令行与一个简单提示符，整体是命令面板语义；不画细节密集终端窗口、浏览器窗口或键盘。"
+    },
+    "connection": {
+      "family": "functional",
+      "role": "串口会话、SSH 已连接时新建通道",
+      "shape": "两端圆角接头与短线缆；不能画无线电波。"
+    },
+    "construction": {
+      "family": "functional",
+      "role": "开发中／工具入口",
+      "shape": "中空扳手与小齿轮，二者保持大轮廓。"
+    },
+    "download": {
+      "family": "functional",
+      "role": "文件下载、TFTP 接收",
+      "shape": "竖直下箭头明确落入托盘；箭头杆、箭头头和整体笔画宽度与 `upload` 对齐，不得用过宽箭头头或厚重托盘；区别 `arrow-down`。"
+    },
+    "drag-handle": {
+      "family": "functional",
+      "role": "命令/规则真实拖拽排序",
+      "shape": "两列各三枚大圆点；不得用于视图切换。"
+    },
+    "edit": {
+      "family": "functional",
+      "role": "重命名、编辑文件/规则",
+      "shape": "粗圆角铅笔横跨短基线。"
+    },
+    "endpoint": {
+      "family": "functional",
+      "role": "地址、主机或端口",
+      "shape": "中空定位针与中心大圆点。"
+    },
+    "file": {
+      "family": "functional",
+      "role": "普通文件",
+      "shape": "中空单页、清晰折角；无多行细字。"
+    },
+    "folder": {
+      "family": "functional",
+      "role": "目录",
+      "shape": "中空文件夹与明显开口。"
+    },
+    "globe": {
+      "family": "functional",
+      "role": "通用网络主机、远程网络和组播",
+      "shape": "地球外环和极少经纬线；不塞大陆。"
+    },
+    "hourglass": {
+      "family": "functional",
+      "role": "等待传输",
+      "shape": "两个清晰腔体的沙漏。"
+    },
+    "info": {
+      "family": "functional",
+      "role": "设置 → 关于",
+      "shape": "中空圆环内大写意 i。"
+    },
+    "keyboard": {
+      "family": "functional",
+      "role": "设置 → 快捷键",
+      "shape": "中空键盘外形、仅 5–6 枚大键位与空格键；禁止密集键阵。"
+    },
+    "local-shell": {
+      "family": "functional",
+      "role": "本地 Shell 会话",
+      "shape": "正面的圆角显示器和短宽底座，中央只有一枚醒目的命令短线；剪影明显呈本地桌面显示器，区别无底座的 SSH 终端框。"
+    },
+    "lock": {
+      "family": "functional",
+      "role": "设置 → 安全",
+      "shape": "中空 U 锁梁、实体简洁锁身；不放钥匙孔。"
+    },
+    "log": {
+      "family": "functional",
+      "role": "会话开始/停止日志、日志页",
+      "shape": "参考 `edit` 的厚实单页构图和折角节奏：中空记录页、左侧时间点和两条疏朗记录线；页面轮廓要占主要面积但保持透明内腔，不画成实心文档、剪贴板或自动回复步骤，也不加入铅笔。"
+    },
+    "logo": {
+      "family": "brand",
+      "role": "工具栏与空状态的 TauTerm 品牌标识",
+      "shape": "保留四色品牌流光；不套用功能图标蓝色规则。"
+    },
+    "loop": {
+      "family": "functional",
+      "role": "循环发送",
+      "shape": "两条闭环箭头，和刷新方向差异明显。"
+    },
+    "modbus-registers": {
+      "family": "functional",
+      "role": "Modbus 调试会话",
+      "shape": "三枚圆角寄存器块纵向等距排列，左侧由一根粗短总线串接，整体近方形；区别四宫格与普通文档。"
+    },
+    "network-packets": {
+      "family": "functional",
+      "role": "TCP/UDP 网络调试会话",
+      "shape": "两个宽大圆角数据包由一条中部链路相接，数据包内各有一枚相背方向的短箭头；区别循环箭头和上传下载。"
+    },
+    "package": {
+      "family": "functional",
+      "role": "Y/X/ZMODEM、TFTP 文件传输协议",
+      "shape": "中空或半透明的简洁包裹，使用清晰的大十字封箱带和顶部折线；轮廓要占满光学框，不能用模糊高光、密集折射、实心蓝方块或无线天线。"
+    },
+    "paste": {
+      "family": "functional",
+      "role": "终端粘贴",
+      "shape": "与 `clipboard` 使用同宽、同视觉重量的中空剪贴板骨架，加一枚占主要面积的向内下箭头；主体可以比旧稿略宽，箭头和夹子要分离，不能与复制同形、不能塞入一张小纸。"
+    },
+    "play": {
+      "family": "micro-control",
+      "role": "启动、连接、执行",
+      "shape": "实心圆角右三角，留白足够。"
+    },
+    "plus": {
+      "family": "functional",
+      "role": "新建会话、添加规则",
+      "shape": "等宽短臂圆角加号；SSH 新通道改用 `connection`。"
+    },
+    "refresh": {
+      "family": "functional",
+      "role": "刷新目录、刷新端口",
+      "shape": "单一顺时针回转箭头；不与 `loop` 相同。"
+    },
+    "robot": {
+      "family": "functional",
+      "role": "自动回复",
+      "shape": "简洁中空机器人头、两枚大眼；无密集天线。"
+    },
+    "rtt-probe": {
+      "family": "functional",
+      "role": "RTT 调试会话与 SystemView 时间线",
+      "shape": "近方形的简化调试探针主体，明显的三枚厚触点和短尖端相接，使用倾斜的单一强剪影；区别串口线缆及代码括号。"
+    },
+    "search": {
+      "family": "functional",
+      "role": "全局/会话搜索",
+      "shape": "单一放大镜环和短柄。"
+    },
+    "send": {
+      "family": "functional",
+      "role": "发送栏 → 基础发送模式",
+      "shape": "一个紧凑、近方形的中空终端数据框，带一至两条短文本线，右侧接粗短“送出”箭头或数据尾迹；必须同时读出“数据框 + 发送”，不能拉成长条，不能只剩孤立右箭头、纸飞机或上传托盘。"
+    },
+    "settings": {
+      "family": "functional",
+      "role": "设置入口",
+      "shape": "六齿大齿轮与中心孔。"
+    },
+    "shield": {
+      "family": "functional",
+      "role": "Local Shell 管理员子会话与“以管理员身份新建”动作",
+      "shape": "对称单体盾牌；严格跟随 `settings`、`plus`、`lock` 的淡青色半透明玻璃主体、亮天蓝描边与白色柔光；肩部、底尖和厚边框都必须圆润，12px 时仍清晰。禁止银色金属、深蓝/紫色、左右双色、中央分割线、锐角、锁、钥匙、星章或文字。"
+    },
+    "sidebar-left": {
+      "family": "micro-control",
+      "role": "工具栏左上角会话栏开关",
+      "shape": "与 `sidebar-right` 使用完全相同的近方形主窗格比例（约 1.2:1）、线宽和留白；中空主窗格、左侧独立窄栏、清晰竖分隔，窄栏可用实体冰蓝填充，仅左右镜像；不得画成汉堡菜单、超长条或整块实心面板。"
+    },
+    "sidebar-right": {
+      "family": "micro-control",
+      "role": "工具栏右侧栏开关",
+      "shape": "与 `sidebar-left` 使用完全相同的近方形主窗格比例（约 1.2:1）、线宽和留白；中空主窗格、右侧独立窄栏、清晰竖分隔，窄栏可用实体冰蓝填充，仅左右镜像；不得画成超长条或整块实心面板。"
+    },
+    "ssh-shell": {
+      "family": "functional",
+      "role": "新建会话 → SSH",
+      "shape": "放大的简化终端框和粗 `>_` 图形线，终端框占主要面积；不画锁、网络地球、密集窗口控件或缩小的蓝色方块。"
+    },
+    "status-cancelled": {
+      "family": "functional",
+      "role": "TFTP/文件传输已取消",
+      "shape": "占满光学框的粗圆环内斜杠，斜杠与圆环保持清晰负空间；区别失败 `x-circle` 与普通 close，不做显小的细线符号。"
+    },
+    "status-skipped": {
+      "family": "functional",
+      "role": "跳过状态",
+      "shape": "前行短箭头越过短横；不是双快进细线。"
+    },
+    "steps": {
+      "family": "functional",
+      "role": "自动回复规则动作数量",
+      "shape": "三个大顺序节点以短线连接，节点和连接线占主要面积；不是日志记录、菜单或密集流程图。"
+    },
+    "stop": {
+      "family": "micro-control",
+      "role": "停止、断开",
+      "shape": "实心圆角方块；不加叉。"
+    },
+    "stopwatch": {
+      "family": "functional",
+      "role": "定时发送",
+      "shape": "中空秒表和顶部按钮，表盘细节极少。"
+    },
+    "tag": {
+      "family": "functional",
+      "role": "会话名称与标签",
+      "shape": "中空标签和单一大孔。"
+    },
+    "telnet-terminal": {
+      "family": "functional",
+      "role": "Telnet 终端会话",
+      "shape": "一枚清晰的粗短箭头进入中空方形终端，箭头从左侧伸入并占主要面积；保留明显留白，区别地球和终端提示符。"
+    },
+    "transfer-active": {
+      "family": "functional",
+      "role": "传输中行、终端传输横幅",
+      "shape": "两条占满横向光学框的清晰水平反向传输箭头，中间留出可辨间隙；不能看成 `loop`、刷新或一枚小右箭头。"
+    },
+    "trash": {
+      "family": "functional",
+      "role": "删除",
+      "shape": "中空桶身、桶盖和两条粗竖槽。"
+    },
+    "trdp-cycle": {
+      "family": "functional",
+      "role": "TRDP 调试会话",
+      "shape": "一个占主要面积的圆角周期环，环上布置三枚等间距厚短的报文刻块，保留一处清晰开口和单一方向端点；区别秒表和刷新。"
+    },
+    "upload": {
+      "family": "functional",
+      "role": "文件上传、文件传输发送",
+      "shape": "上箭头明确离开托盘；不用于基础数据发送。"
+    },
+    "view-grid": {
+      "family": "micro-control",
+      "role": "文件管理器当前列表视图的目标切换",
+      "shape": "2×2 四块大方格；只表示“切换到网格”。"
+    },
+    "view-list": {
+      "family": "micro-control",
+      "role": "文件管理器当前网格视图的目标切换",
+      "shape": "三条粗记录线和左侧点；只表示“切换到列表”。"
+    },
+    "warning": {
+      "family": "functional",
+      "role": "警告 Toast/提示",
+      "shape": "中空圆角三角和大感叹号。"
+    },
+    "window-close": {
+      "family": "micro-control",
+      "role": "标题栏关闭窗口",
+      "shape": "极简 X，必须与 `window-minimize`、`window-maximize`、`window-restore` 使用同一笔画厚度、圆角端点、核心尺寸和视觉重量；不复用普通 `close`，不加圆环。"
+    },
+    "window-maximize": {
+      "family": "micro-control",
+      "role": "标题栏最大化",
+      "shape": "极简中空方框，外框尺寸、线宽和视觉重量与 `window-minimize`、`window-restore` 同族一致；不画实心方块。"
+    },
+    "window-minimize": {
+      "family": "micro-control",
+      "role": "标题栏最小化",
+      "shape": "单一短横线。"
+    },
+    "window-restore": {
+      "family": "micro-control",
+      "role": "标题栏还原",
+      "shape": "两个错位中空方框，后框与前框保持清晰间隙；线宽、端点和视觉重量与最大化/最小化同族一致，不画成细小双框。"
+    },
+    "x-circle": {
+      "family": "functional",
+      "role": "失败、正则错误/不匹配",
+      "shape": "中空圆环内粗 X；不作普通关闭。"
+    }
   }
 }

@@ -18,7 +18,7 @@ export const serialProfile: ProfileResolver = (tab: TabInfo): SessionProfile => 
   return {
     identity: [
       { label: "session.renameSession", value: tab.name, icon: "tag" },
-      { label: "connectionType.label", value: "connectionType.serial", icon: "connection" },
+      { label: "connectionType.label", value: "connectionType.names.serial", icon: "connection" },
       { label: "serial.port", value: tab.endpoint, icon: "endpoint" },
       {
         label: "session.status",

@@ -27,6 +27,12 @@
   min-width: 0;
 }
 
+.sectionTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+}
+
 .actions {
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -292,5 +298,20 @@
   .eventName {
     grid-column: 1 / -1;
     grid-row: 2;
+  }
+}
+
+@container session-pane (max-height: 560px) {
+  .root {
+    overflow: auto;
+  }
+
+  .traceBody {
+    flex: none;
+    grid-template-rows: minmax(170px, 45cqh) minmax(150px, 38cqh);
+  }
+
+  .eventList {
+    min-height: 160px;
   }
 }

@@ -339,7 +339,6 @@
 
 /* ── 记录详情 ── */
 
-.logSection h4,
 .summarySection h4,
 .chartSection h4 {
   margin: 0 0 4px 0;
@@ -348,13 +347,13 @@
   font-weight: 600;
 }
 
-.logSection,
 .summarySection,
 .chartSection {
   margin-top: 8px;
 }
 
 .logBox {
+  margin: var(--spacing-xs) 0 0;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   background: var(--glass-fill);
@@ -367,11 +366,8 @@
   overflow-y: auto;
   color: var(--text-primary);
   line-height: 1.6;
-}
-
-.logLine {
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .summaryTable {
@@ -380,9 +376,19 @@
   font-size: var(--text-xs);
 }
 
+.summaryTable th,
 .summaryTable td {
   padding: 3px 6px;
   border-bottom: 1px solid var(--glass-border-default);
+}
+
+.summaryTable th {
+  text-align: start;
+  color: var(--text-secondary);
+}
+
+.summaryTable .intervalRate {
+  text-align: end;
 }
 
 .summaryKey {
@@ -398,6 +404,53 @@
 
 .chartContainer {
   width: 100%;
+  min-width: 0;
+}
+
+.chartHeading {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+}
+
+.chart {
+  display: block;
+  font-size: var(--text-xs);
+  fill: var(--text-secondary);
+}
+
+.chartGrid {
+  stroke: var(--content-divider);
+  stroke-dasharray: 4 4;
+}
+
+.chartAxis,
+.chartLine {
+  fill: none;
+  stroke: var(--text-muted);
+}
+
+.chartLine {
+  stroke: var(--color-info);
+  stroke-width: 2;
+}
+
+.chartDetails {
+  margin-block: var(--spacing-xs);
+  font-size: var(--text-xs);
+}
+
+.chartDetails summary {
+  cursor: pointer;
+  padding: var(--spacing-xs) 0;
+}
+
+.intervalPager {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  gap: var(--spacing-sm);
+  margin-top: var(--spacing-xs);
 }
 
 .noData {

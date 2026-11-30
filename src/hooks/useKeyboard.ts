@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { shortcutRegistry } from "../shortcuts/registry";
 import type { ShortcutActionId } from "../shortcuts/actionIds";
-import { isInputFocused } from "../utils/dom";
+import { modalDialogSelector, isInputFocused } from "../utils/dom";
 
 type RegisteredAction = {
   owner: symbol;
@@ -19,7 +19,7 @@ function executeRegisteredAction(actionId: ShortcutActionId): boolean {
 }
 
 function handleGlobalKeyDown(event: KeyboardEvent): void {
-  if (isInputFocused()) return;
+  if (isInputFocused() || document.querySelector(modalDialogSelector)) return;
 
   const matched = shortcutRegistry.match(event);
   if (!matched || !executeRegisteredAction(matched.id)) return;

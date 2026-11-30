@@ -161,6 +161,8 @@ Saved Session 遵循统一两行 presentation：第一行默认名称只在创�
 
 ## SystemView / RTOS Trace
 
+时间线由插件绘制。事件、主题和画布尺寸变更共享按帧调度的重绘路径；短 Pane 可以滚动访问时间线下方的任务统计。
+
 SystemView 是 RTT 上层语义观察器，不属于 RTT backend。Runtime 根据 Channel metadata 中的 `SysView` / `SystemView` 名称自动挂载，也提供显式 attach 命令用于 metadata 不完整或自定义命名场景。挂载 observer 本身是被动行为，不自动向目标发送 START；开始/停止 Trace 必须由用户显式操作。开始采集后 Runtime 自动请求 System Description / Task List / System Time。之后若 decoder 已经观察到 Task ID、但名称或优先级仍缺失，**Rust SystemView Runtime** 按未知任务集合维护自己的元数据恢复状态并发送仅包含 GET_TASKLIST 的有界退避重试：当前策略最多 10 轮，覆盖约数分钟的慢响应窗口；未知任务集合一旦取得部分进展会重新开始一轮退避，全部识别后立即停止。该恢复过程属于语义 observer 生命周期，不依赖 React 组件是否挂载、Pane 是否切走，也不会永久高频轮询；前端只镜像“同步中 / 已耗尽 / 无控制通道”的真实状态。每个 SystemView observer：
 
 - 只订阅指定 RTT Up Channel 的 canonical `StoredRttChunk`，不存在第二个 probe/RTT reader；

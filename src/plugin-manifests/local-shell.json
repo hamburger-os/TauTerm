@@ -3,8 +3,9 @@
   "name": "Local Shell",
   "version": "1.0.0",
   "category": "terminal",
+  "session_group": "terminal",
   "description": "Local Shell",
-  "icon": "ssh-shell",
+  "icon": "local-shell",
   "content_type": "terminal",
   "send_bar": false,
   "capabilities": [

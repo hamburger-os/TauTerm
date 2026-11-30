@@ -4,14 +4,23 @@
   },
   "connectionType": {
     "label": "Connection Type",
-    "serial": "Serial",
-    "ssh": "SSH",
-    "telnet": "Telnet",
-    "tftp": "TFTP",
-    "trdp": "TRDP Debug Assistant",
-    "localShell": "Local Shell",
-    "comingSoon": "(Coming Soon)",
-    "formNotImplemented": "The configuration form for the \"{{pluginName}}\" plugin is not yet implemented and will be provided in a future release."
+    "groups": {
+      "terminal": "Terminals",
+      "transfer": "Transfer & performance",
+      "debug": "Protocol & device debugging"
+    },
+    "names": {
+      "serial": "Serial Terminal",
+      "ssh": "SSH Terminal",
+      "telnet": "Telnet Terminal",
+      "local-shell": "Local Shell",
+      "tftp": "TFTP File Transfer",
+      "iperf": "iperf Network Test",
+      "network": "TCP/UDP Network Debugger",
+      "trdp": "TRDP Debugger",
+      "modbus": "Modbus Debugger",
+      "rtt": "RTT Debugger"
+    }
   },
   "trdpSidebar": {
     "capture": "Capture",
@@ -109,6 +118,7 @@
     "scanning": "Scanning..."
   },
   "session": {
+    "name": "Session name",
     "sessions": "Sessions",
     "connected": "Connected",
     "disconnected": "Disconnected",
@@ -643,6 +653,8 @@
     }
   },
   "sidebar": {
+    "expandSession": "Expand {{name}}",
+    "collapseSession": "Collapse {{name}}",
     "settings": "Settings"
   },
   "rightSidebar": {
@@ -1369,7 +1381,13 @@
     "jitter": "Jitter",
     "packetLoss": "Packet Loss",
     "lostPackets": "Lost / Total",
-    "bandwidthChart": "Bandwidth-Time Chart",
+    "bandwidthChart": "Throughput over time",
+    "intervalData": "Interval data",
+    "intervalTime": "Time range",
+    "intervalThroughput": "Throughput",
+    "previousIntervals": "Previous intervals",
+    "nextIntervals": "Next intervals",
+    "intervalPage": "{{page}} of {{total}}",
     "ms": "ms",
     "seconds": "s",
     "windowSizeHelp": "e.g. 64K, 1M (empty = system default)",

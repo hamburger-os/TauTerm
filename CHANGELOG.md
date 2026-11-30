@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Group new session types and show localized names and distinct protocol icons across the workspace.
+- Correct iperf throughput axes and add interval data sourced from the same samples as the chart and log.
+- Keep RTT timeline colors in sync with the theme and expose task statistics in short panes.
+
 ## [0.6.12] — 2026-11-30
 
 ### Fixed

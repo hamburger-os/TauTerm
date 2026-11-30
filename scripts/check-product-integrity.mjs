@@ -44,6 +44,12 @@ const requiredStringFields = [
   "content_type",
 ];
 const ids = new Set();
+const sessionIcons = new Set();
+const iconCatalog = JSON.parse(await readFile(path.join(ROOT, "src/assets/icons/style-contract.json"), "utf8")).icons;
+const locales = await Promise.all(["en-US", "zh-CN"].map(async language => ({
+  language,
+  connectionType: JSON.parse(await readFile(path.join(ROOT, "src/i18n/locales", language + ".json"), "utf8")).connectionType,
+})));
 const frontendCatalog = await readFile(path.join(ROOT, "src", "plugins", "catalog.ts"), "utf8");
 const backendCatalog = await readFile(
   path.join(ROOT, "src-tauri", "src", "plugins", "catalog.rs"),
@@ -62,6 +68,15 @@ for (const file of manifestFiles) {
   );
   assert.equal(typeof manifest.send_bar, "boolean", `${file}: send_bar must be boolean`);
   assert.ok(Array.isArray(manifest.capabilities), `${file}: capabilities must be an array`);
+  assert.ok(Object.hasOwn(iconCatalog, manifest.icon), `${file}: unknown icon ${manifest.icon}`);
+  if (manifest.capabilities.includes("connection")) {
+    assert.ok(!sessionIcons.has(manifest.icon), `${file}: session icon ${manifest.icon} is already in use`);
+    sessionIcons.add(manifest.icon);
+    for (const { language, connectionType } of locales) {
+      assert.ok(connectionType.names[manifest.id]?.trim(), `${file}: missing ${language} session type name`);
+      assert.ok(connectionType.groups[manifest.session_group]?.trim(), `${file}: missing ${language} session group name`);
+    }
+  }
   assert.ok(Array.isArray(manifest.transfer_protocols), `${file}: transfer_protocols must be an array`);
   assert.equal(path.basename(file, ".json"), manifest.id, `${file}: filename and id must match`);
   assert.ok(!ids.has(manifest.id), `${file}: duplicate plugin id ${manifest.id}`);

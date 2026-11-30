@@ -168,8 +168,8 @@ for (const contribution of ["defaultConnectionParams", "prepareConnectionParams"
 }
 assert.match(
   connectDialog,
-  /label:\s*plugin\.manifest\.name/,
-  "New Session cards and configuration headers must share the canonical plugin name",
+  /typeLabel\(manifest\.id\)[\s\S]*typeLabel\(selectedPlugin\.manifest\.id\)/,
+  "New Session entries and configuration headers must resolve the same localized type name by plugin ID",
 );
 assert.match(
   connectDialog,
@@ -214,7 +214,7 @@ assert.match(
 assert.equal(
   trdpManifest.name,
   "TRDP 调试助手",
-  "TRDP canonical Session type name must remain aligned with the new-session card and configuration header",
+  "TRDP diagnostic manifest name must remain stable",
 );
 assert.match(sidebar, /canCreateElevatedSession/, "SessionSidebar must delegate elevated-session policy to the plugin contribution");
 assert.match(disconnectedSessionMenu, /canCreateElevatedSession/, "Disconnected Pane menu must delegate elevated-session policy to the plugin contribution");

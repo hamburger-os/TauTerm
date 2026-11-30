@@ -8,7 +8,7 @@ import ConfirmDialog from "../common/ConfirmDialog";
 import ContextMenu from "../common/ContextMenu";
 import Icon from "../common/Icon";
 import PaneMiniMap from "./PaneMiniMap";
-import { getSessionSubtitle } from "./sessionPresentation";
+import { getSessionSubtitle, getSessionTypeIcon } from "./sessionPresentation";
 import type { ContextMenuItem } from "../common/ContextMenu";
 import type { TabInfo } from "../../context/SessionContext";
 import { pluginRegistry, type PluginSessionTreeChild } from "../../core/plugin-registry";
@@ -381,6 +381,7 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
               .get(node.tab.pluginId)?.manifest.capabilities.includes("multi_session") ?? false;
             const canExpand = (node.children.length > 0 && supportsMultiple) || node.extensionChildren.length > 0;
             const parentEndpoint = getSessionSubtitle(node.tab);
+            const typeIcon = getSessionTypeIcon(node.tab);
             const parentPaneId = sessionToPane[node.tab.id];
 
             return (
@@ -398,15 +399,19 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
                   <div className={styles.itemLeft}>
                     {/* 展开/折叠箭头 */}
                     {canExpand ? (
-                      <span
-                        className={`${styles.expandArrow} ${isExpanded ? styles.open : ""}`}
+                      <button
+                        type="button"
+                        className={styles.expandArrow}
+                        aria-expanded={isExpanded}
+                        aria-label={t(isExpanded ? "sidebar.collapseSession" : "sidebar.expandSession", { name: node.tab.name })}
                         onClick={(e) => toggleExpand(node.tab.id, e)}
                       >
-                        ▶
-                      </span>
+                        <Icon name={isExpanded ? "chevron-down" : "chevron-right"} size="xs" />
+                      </button>
                     ) : (
                       <span className={styles.noChildren} />
                     )}
+                    {typeIcon && <Icon name={typeIcon} size="sm" />}
                     <Icon
                       name={
                         node.tab.state === "connected" ? "status-connected" :
@@ -414,6 +419,7 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
                         "status-idle"
                       }
                       size={10}
+                      label={t("session." + node.tab.state)}
                     />
                     <div className={styles.itemText}>
                       <div className={styles.itemName} title={node.tab.name}>{node.tab.name}</div>
@@ -448,6 +454,7 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
                     {/* SSH 子 channel（标签页） */}
                     {node.children.map(child => {
                       const childPaneId = sessionToPane[child.id];
+                      const childTypeIcon = getSessionTypeIcon(child);
                       return (
                       <motion.div
                         key={child.id}
@@ -458,6 +465,7 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
                         onContextMenu={(e) => handleContextMenu(e, child)}
                       >
                         <div className={styles.itemLeft}>
+                          {childTypeIcon && <Icon name={childTypeIcon} size="xs" />}
                           <Icon
                             name={
                               child.state === "connected" ? "status-connected" :
@@ -465,6 +473,7 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
                               "status-idle"
                             }
                             size={8}
+                            label={t("session." + child.state)}
                           />
                           <div className={styles.itemText}>
                             <div className={styles.childNameRow}>
@@ -508,6 +517,7 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
                           <Icon
                             name={child.state === "connected" ? "status-connected" : child.state === "connecting" ? "status-connecting" : "status-disconnected"}
                             size={8}
+                            label={t("session." + child.state)}
                           />
                           <div className={styles.itemText}>
                             <div className={styles.itemName} title={child.name}>{child.name}</div>

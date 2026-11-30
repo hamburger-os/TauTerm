@@ -222,8 +222,19 @@ describe("TauTerm runtime smoke", () => {
     await $('[data-testid="new-session-button"]').click();
     const dialog = await $('[data-testid="connect-dialog-overlay"]');
     await dialog.waitForDisplayed();
+    const focusedTestId = () => browser.execute(() => document.activeElement?.getAttribute("data-testid"));
+    await browser.waitUntil(async () => await focusedTestId() === "connection-type-serial");
+    await browser.keys(["Control", "Shift", "p"]);
+    await expect($('[data-testid="command-palette-overlay"]')).not.toBeDisplayed();
+    expect(await focusedTestId()).toBe("connection-type-serial");
+    await browser.keys(["Shift", "Tab"]);
+    expect(await browser.execute(() => document.activeElement ===
+      Array.from(document.querySelectorAll('[aria-modal="true"] button')).pop())).toBe(true);
+    await browser.keys(["Tab"]);
+    expect(await focusedTestId()).toBe("connection-type-serial");
     await browser.keys(["Escape"]);
     await dialog.waitForDisplayed({ reverse: true });
+    await browser.waitUntil(async () => await focusedTestId() === "new-session-button");
   });
 
   it("renders Modbus configuration with RTU client defaults", async () => {

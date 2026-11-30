@@ -3,8 +3,9 @@
   "name": "TRDP 调试助手",
   "version": "1.0.0",
   "category": "network_tool",
+  "session_group": "debug",
   "description": "TRDP · Train Real Time Data Protocol",
-  "icon": "globe",
+  "icon": "trdp-cycle",
   "content_type": "custom",
   "send_bar": false,
   "capabilities": [
