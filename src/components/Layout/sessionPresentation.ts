@@ -2,6 +2,10 @@ import type { TabInfo } from "../../context/SessionContext";
 import { resolveSessionSubtitle } from "../../core/plugin-contracts";
 import { pluginRegistry } from "../../core/plugin-registry";
 
+export function getSessionTypeIcon(tab: TabInfo) {
+  return pluginRegistry.get(tab.pluginId)?.manifest.icon;
+}
+
 /** Canonical second-line identity used by Session cards and Pane headers. */
 export function getSessionSubtitle(tab: TabInfo): string {
   return resolveSessionSubtitle(

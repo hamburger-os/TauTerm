@@ -20,7 +20,7 @@ Tauri command 按阻塞风险分类：纯内存/短锁读取可以同步；文�
 
 前端每个插件模块只导出惰性的 `PluginDefinition`，导入插件模块不得修改全局状态。`src/plugins/catalog.ts` 是唯一了解完整内建前端插件集合的 composition 模块；`main.tsx` 只调用 `installBuiltinPlugins()`。`PluginRegistry.install()` 在写入 registry 前整批校验插件 ID、能力与 contribution 基本不变量，并拒绝重复注册。应用运行期间不支持动态卸载内建插件，因此不存在与后端生命周期不对称的 `unregisterPlugin()` 假接口。
 
-`plugin-contracts.ts` 只提供不依赖 React、i18n 或 SessionContext 的稳定类型合同，不建立第二套 registry。`PluginManifest.name` 是 Session 类型在新建卡片和配置标题中的 canonical 显示身份，`description` 只描述能力。连接表单可以通过 `PluginRegistration.isConnectionConfigValid(params)` 声明“允许创建/保存 Session”的最低条件；默认参数、提交前参数投影和 endpoint 解析分别由 `defaultConnectionParams`、`prepareConnectionParams` 与 `resolveEndpoint` 贡献。Session 选项默认值只通过 `PluginRegistry.getDefaultSessionOptions/resolveSessionOptions` 解析，公共页面不得再维护第二套 transfer/send-bar 默认策略。插件还可以通过 `persistedConnectionParams`、`reconnectGuard`、`formatSessionError`、`sessionPresentation`、`workspace.availability` 与运行态 UI presentation contribution 分别拥有持久化参数投影、重连前置策略、协议错误展示、会话展示格式、断连工作台可见性和已声明共享 surface 的上下文可见性。统一 Session/UI 层只消费这些通用 contribution，不按 SSH、TFTP、TRDP、RTT 等具体插件 ID 复制同一业务规则。
+`plugin-contracts.ts` 只提供不依赖 React、i18n 或 SessionContext 的稳定类型合同，不建立第二套 registry。Session 类型的稳定身份来自 manifest ID，供前端索引类型的双语名称。连接表单可以通过 `PluginRegistration.isConnectionConfigValid(params)` 声明“允许创建/保存 Session”的最低条件；默认参数、提交前参数投影和 endpoint 解析分别由 `defaultConnectionParams`、`prepareConnectionParams` 与 `resolveEndpoint` 贡献。Session 选项默认值只通过 `PluginRegistry.getDefaultSessionOptions/resolveSessionOptions` 解析，公共页面不得再维护第二套 transfer/send-bar 默认策略。插件还可以通过 `persistedConnectionParams`、`reconnectGuard`、`formatSessionError`、`sessionPresentation`、`workspace.availability` 与运行态 UI presentation contribution 分别拥有持久化参数投影、重连前置策略、协议错误展示、会话展示格式、断连工作台可见性和已声明共享 surface 的上下文可见性。统一 Session/UI 层只消费这些通用 contribution，不按 SSH、TFTP、TRDP、RTT 等具体插件 ID 复制同一业务规则。
 
 前端全局动作使用 `ShortcutActionId` 作为 canonical identity。`useKeyboard` 维护唯一的运行时 action registry 与共享 document 键盘监听器；键盘快捷键、命令面板和 Toolbar 只负责选择 Action ID，并通过同一 dispatcher 执行。具体行为只在 action owner 注册一次，不允许各入口再维护平行 `switch`、魔术字符串或“显示了命令但没有执行实现”的占位分支。
 
@@ -91,7 +91,7 @@ SessionStore 为每次根连接签发进程内单调递增的 `runtime_id`，chi
 
 ## 单一来源约束
 
-内建插件静态元数据位于 `src/plugin-manifests/*.json`，TypeScript `PluginDefinition` 与 Rust `PluginRuntime` 都消费这组 canonical manifest。manifest 的 `name`、`description`、`icon`、`content_type`、capabilities 与 transfer protocol 声明不得由公共层二次拼装或用其它字段代替；`ProtocolAdapter` 不再维护第二份 `content_type`。前端 catalog 只叠加 UI/application contribution，重复插件 ID 在批量安装前直接失败；不存在独立的 Session presentation registry。后端 runtime 将 manifest、可选 `ProtocolAdapter` 与类型化 contribution 收敛为单一注册记录，并在启动时校验 Adapter 自声明 ID 与 manifest ID 一致。Session 运行时生命周期仍只由 `SessionStore` 负责。
+内建插件静态元数据位于 `src/plugin-manifests/*.json`，TypeScript `PluginDefinition` 与 Rust `PluginRuntime` 都消费这组 canonical manifest。manifest 统一拥有诊断元数据、会话类型图标与分组，以及内容类型、capabilities 和传输协议声明；`ProtocolAdapter` 不再维护第二份 `content_type`。前端 catalog 只叠加 UI/application contribution，重复插件 ID 在批量安装前直接失败；不存在独立的 Session presentation registry。后端 runtime 将 manifest、可选 `ProtocolAdapter` 与类型化 contribution 收敛为单一注册记录，并在启动时校验 Adapter 自声明 ID 与 manifest ID 一致。Session 运行时生命周期仍只由 `SessionStore` 负责。
 
 全局动作的 identity 只来自 `src/shortcuts/actionIds.ts`，运行时行为只来自共享 action registry；快捷键配置、命令面板和 Toolbar 都消费这些 Action ID，不建立第二份行为映射。
 

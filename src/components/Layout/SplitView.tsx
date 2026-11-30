@@ -17,10 +17,9 @@ import TerminalView from "../Terminal/TerminalView";
 import ContextMenu, { type ContextMenuItem } from "../common/ContextMenu";
 import Icon from "../common/Icon";
 import FileBrowserRenderer from "../../renderers/FileBrowserRenderer";
-import StatsDashboardRenderer from "../../renderers/StatsDashboardRenderer";
 import CustomRenderer from "../../renderers/CustomRenderer";
 import DisconnectedSessionContextMenu from "./DisconnectedSessionContextMenu";
-import { getPaneDisplayLabel } from "./sessionPresentation";
+import { getPaneDisplayLabel, getSessionTypeIcon } from "./sessionPresentation";
 import styles from "./SplitView.module.css";
 
 const MIN_PANE_PX = 160;
@@ -106,8 +105,6 @@ function renderNonTerminalContent(tab: TabInfo) {
   switch (contentType) {
     case "file_browser":
       return <FileBrowserRenderer tab={tab} />;
-    case "stats_dashboard":
-      return <StatsDashboardRenderer tab={tab} />;
     case "custom":
       return <CustomRenderer tab={tab} />;
     default:
@@ -678,6 +675,7 @@ export default function SplitView({
         const stateLabel = tab
           ? t(`session.${tab.state}`, getConnectionStateFallback(tab.state))
           : "";
+        const typeIcon = tab && getSessionTypeIcon(tab);
         const lifecycleClass = tab?.state === "connected"
           ? styles.lifecycleConnected
           : tab?.state === "connecting"
@@ -696,6 +694,7 @@ export default function SplitView({
                 }}
                 onContextMenu={(e) => openPaneMenu(e, paneId)}
               >
+                {typeIcon && <Icon name={typeIcon} size="sm" />}
                 <span className={`${styles.paneHeaderTitle} ${tab ? "" : styles.emptyPaneTitle}`} title={paneTitleTooltip}>
                   {paneTitle}
                 </span>

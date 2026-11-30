@@ -157,7 +157,6 @@ flowchart TB
 - `src-tauri/src/security/log_sanitizer.rs`
 - `src-tauri/src/ipc_transport.rs`
 - `src/components/Tools/`
-- `src/renderers/StatsDashboardRenderer.tsx`
 - `src/components/Settings/panels/LoggingSettings.tsx`
 
 ## 何时更新本文

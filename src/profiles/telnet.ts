@@ -15,7 +15,7 @@ export const telnetProfile: ProfileResolver = (tab: TabInfo): SessionProfile => 
   return {
     identity: [
       { label: "session.renameSession", value: tab.name, icon: "tag" },
-      { label: "connectionType.label", value: "connectionType.telnet", icon: "connection" },
+      { label: "connectionType.label", value: "connectionType.names.telnet", icon: "connection" },
       { label: "telnet.host", value: tab.endpoint, icon: "endpoint" },
       {
         label: "session.status",

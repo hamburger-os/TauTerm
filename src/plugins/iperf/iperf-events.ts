@@ -50,7 +50,6 @@ export interface IperfSummary {
   durationSecs: number;
   totalBytes: number;
   avgBandwidthBps: number;
-  intervals: IperfInterval[];
   jitterMs: number | null;
   lostPackets: number | null;
   totalPackets: number | null;
@@ -71,7 +70,7 @@ export interface IperfRecord {
   warning?: string;
   summary: IperfSummary | null;
   intervals: IperfInterval[];
-  logLines: string[];
+  parallelStreams: number;
   /** 并发配对键（UDP 服务端多路复用：started/done/interval 按 seq 归位） */
   seq?: number;
 }
@@ -205,23 +204,21 @@ export function intervalFromPayload(raw: IperfIntervalBackend): IperfInterval {
 }
 
 /** done 事件 summary：后端 snake_case → 前端 camelCase */
-export function summaryFromPayload(
-  raw: IperfSummaryBackend | null
-): IperfSummary | null {
+export function summaryFromPayload(raw: IperfSummaryBackend | null) {
   if (!raw) return null;
-  return {
+  const summary: IperfSummary = {
     version: raw.version,
     role: raw.role,
     protocol: raw.protocol,
     durationSecs: raw.duration_secs,
     totalBytes: raw.total_bytes,
     avgBandwidthBps: raw.avg_bandwidth_bps,
-    intervals: raw.intervals.map(intervalFromPayload),
     jitterMs: raw.jitter_ms ?? null,
     lostPackets: raw.lost_packets ?? null,
     totalPackets: raw.total_packets ?? null,
     lostPercent: raw.lost_percent ?? null,
   };
+  return { summary, intervals: raw.intervals.map(intervalFromPayload) };
 }
 
 /** 后端 IperfDynamicParams JSON → 前端参数（缺省回落默认值） */

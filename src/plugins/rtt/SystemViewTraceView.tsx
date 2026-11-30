@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import GlassButton from "../../components/common/GlassButton";
+import Icon from "../../components/common/Icon";
+import { useTheme } from "../../context/ThemeContext";
 import { formatBytes } from "../../utils/format";
 import type { SystemViewEvent, SystemViewSnapshot } from "./model";
 import type { RttSystemViewChannelState } from "./runtime-store";
@@ -9,6 +11,7 @@ import styles from "./SystemViewTraceView.module.css";
 const MAX_RENDER_EVENTS = 4000;
 const MAX_EVENT_ROWS = 800;
 const MAX_TASK_LANES = 32;
+const EMPTY_EVENTS: readonly SystemViewEvent[] = [];
 
 interface Props {
   state: RttSystemViewChannelState | undefined;
@@ -484,9 +487,10 @@ export default function SystemViewTraceView({
   onClear,
 }: Props) {
   const { t } = useTranslation();
+  const { theme, performanceMode } = useTheme();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const snapshot = state?.snapshot ?? null;
-  const events = state?.events ?? [];
+  const events = state?.events ?? EMPTY_EVENTS;
   const metadataSync = state?.metadataSync;
   const presentationRecovery = state?.presentationRecovery;
   const presentationUnresolved = presentationRecovery?.unresolved_events ?? 0;
@@ -532,15 +536,23 @@ export default function SystemViewTraceView({
     });
   }, [metadataSync, systemDescription, t]);
 
+  const drawState = useRef({ events, snapshot, t });
+  const requestDraw = useRef<(() => void) | null>(null);
+
   useEffect(() => {
     if (mode !== "trace" || !canvasRef.current) return;
     const canvas = canvasRef.current;
     const scroller = canvas.parentElement;
     if (!scroller) return;
 
+    let frame: number | null = null;
     const render = () => {
+      frame = null;
+      const { events, snapshot, t } = drawState.current;
+      const availableWidth = scroller.clientWidth;
+      if (availableWidth === 0) return;
       const laneCount = Math.min(snapshot?.tasks.length ?? 0, MAX_TASK_LANES) + 2;
-      const cssWidth = Math.max(760, scroller.clientWidth);
+      const cssWidth = Math.max(760, availableWidth);
       const cssHeight = Math.max(220, 68 + laneCount * 26);
       const dpr = Math.max(1, window.devicePixelRatio || 1);
       const pixelWidth = Math.round(cssWidth * dpr);
@@ -558,11 +570,23 @@ export default function SystemViewTraceView({
       }, cssWidth, cssHeight, dpr);
     };
 
-    render();
-    const observer = new ResizeObserver(render);
+    const schedule = () => {
+      if (frame === null) frame = requestAnimationFrame(render);
+    };
+    requestDraw.current = schedule;
+    const observer = new ResizeObserver(schedule);
     observer.observe(scroller);
-    return () => observer.disconnect();
-  }, [events, mode, snapshot, t]);
+    return () => {
+      requestDraw.current = null;
+      if (frame !== null) cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, [mode]);
+
+  useEffect(() => {
+    drawState.current = { events, snapshot, t };
+    requestDraw.current?.();
+  }, [events, mode, snapshot, t, theme, performanceMode]);
 
   const visibleEvents = useMemo(() => events.slice(-MAX_EVENT_ROWS).reverse(), [events]);
   const eventTimeOrigin = events[0]?.target_cycles ?? 0;
@@ -590,14 +614,16 @@ export default function SystemViewTraceView({
         <div className={styles.actions}>
           {snapshot?.phase === "recording" ? (
             <GlassButton size="sm" disabled={!controlAvailable} onClick={onStop}>
-              {t("rtt.traceStop")}
+              <Icon name="stop" size="xs" /> {t("rtt.traceStop")}
             </GlassButton>
           ) : (
             <GlassButton size="sm" disabled={!controlAvailable} onClick={onStart}>
-              {t("rtt.traceStart")}
+              <Icon name="play" size="xs" /> {t("rtt.traceStart")}
             </GlassButton>
           )}
-          <GlassButton size="sm" onClick={onClear}>{t("rtt.traceClear")}</GlassButton>
+          <GlassButton size="sm" onClick={onClear}>
+            <Icon name="trash" size="xs" /> {t("rtt.traceClear")}
+          </GlassButton>
         </div>
       </div>
 
@@ -660,7 +686,9 @@ export default function SystemViewTraceView({
         <div className={styles.traceBody}>
           <section className={styles.timelineSection}>
             <div className={styles.sectionHeader}>
-              <strong>{t("rtt.traceTimeline")}</strong>
+              <strong className={styles.sectionTitle}>
+                <Icon name="rtt-probe" size="sm" /> {t("rtt.traceTimeline")}
+              </strong>
               <span>
                 {(snapshot?.task_count ?? 0) > MAX_TASK_LANES
                   ? t("rtt.traceLaneLimit", { visible: MAX_TASK_LANES, total: snapshot?.task_count ?? 0 })
@@ -668,7 +696,7 @@ export default function SystemViewTraceView({
               </span>
             </div>
             <div className={styles.canvasScroller}>
-              <canvas ref={canvasRef} className={styles.timeline} />
+              <canvas ref={canvasRef} className={styles.timeline} role="img" aria-label={t("rtt.traceTimeline")} />
             </div>
           </section>
 

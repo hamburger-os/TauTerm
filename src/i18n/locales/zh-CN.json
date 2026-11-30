@@ -4,14 +4,23 @@
   },
   "connectionType": {
     "label": "连接类型",
-    "serial": "串口 (Serial)",
-    "ssh": "SSH",
-    "telnet": "Telnet",
-    "tftp": "TFTP",
-    "trdp": "TRDP 调试助手",
-    "localShell": "本地 Shell",
-    "comingSoon": "(即将推出)",
-    "formNotImplemented": "插件 \"{{pluginName}}\" 的前端配置表单尚未实现，将在后续版本中提供。"
+    "groups": {
+      "terminal": "终端",
+      "transfer": "传输与测速",
+      "debug": "协议与设备调试"
+    },
+    "names": {
+      "serial": "串口终端",
+      "ssh": "SSH 远程终端",
+      "telnet": "Telnet 终端",
+      "local-shell": "本地 Shell",
+      "tftp": "TFTP 文件传输",
+      "iperf": "iperf 网络测速",
+      "network": "TCP/UDP 网络调试助手",
+      "trdp": "TRDP 调试助手",
+      "modbus": "Modbus 调试助手",
+      "rtt": "RTT 调试助手"
+    }
   },
   "trdpSidebar": {
     "capture": "抓包",
@@ -109,6 +118,7 @@
     "scanning": "正在扫描..."
   },
   "session": {
+    "name": "会话名称",
     "sessions": "会话",
     "connected": "已连接",
     "disconnected": "未连接",
@@ -643,6 +653,8 @@
     }
   },
   "sidebar": {
+    "expandSession": "展开 {{name}}",
+    "collapseSession": "折叠 {{name}}",
     "settings": "设置"
   },
   "rightSidebar": {
@@ -1369,7 +1381,13 @@
     "jitter": "抖动",
     "packetLoss": "丢包率",
     "lostPackets": "丢包 / 总包",
-    "bandwidthChart": "带宽-时间曲线",
+    "bandwidthChart": "吞吐随时间变化",
+    "intervalData": "区间明细",
+    "intervalTime": "时间范围",
+    "intervalThroughput": "吞吐",
+    "previousIntervals": "上一组区间",
+    "nextIntervals": "下一组区间",
+    "intervalPage": "第 {{page}} / {{total}} 页",
     "ms": "ms",
     "seconds": "秒",
     "windowSizeHelp": "例: 64K, 1M（空 = 系统默认）",

@@ -22,8 +22,8 @@ React 应用由全局上下文和通用组件组成：
 
 - `App.tsx` 负责桌面应用壳与顶层组合；
 - `TabContentDispatcher` / Workspace 将 Session 映射到 Pane；
-- renderer 层统一承载 Terminal、Custom、文件浏览和统计类内容；Pane 是显示槽位而不是 Session 实例身份，`CustomRenderer` 以 `pluginId + sessionId` 给插件视图建立 React identity，同一 Pane 被重新分配到另一个 custom Session 时必须重建插件视图，不能把组件本地状态泄漏给新的 Session；
-- Session 列表与 Pane Header 采用统一的双层身份模型：第一行 `Session.name` 是稳定、可显式重命名的会话身份，默认名称仅在创建时计算一次；第二行是当前配置摘要，允许随 host/port/串口/角色等参数变化。协议默认名与摘要由 `PluginRegistration.sessionPresentation` 声明；需要宿主能力计算默认名时使用 `resolveDefaultSessionName`，应用壳不维护 built-in 协议格式。新建会话配置页的名称输入在用户留空时保持“使用自动默认名”的语义，并以 placeholder 实时预览当前参数会生成的默认名称；异步默认名与最终保存必须复用同一 Registry resolver，参数变化后的过期解析结果不能覆盖当前预览。新建会话卡片与配置窗口标题仍统一使用 `PluginManifest.name` 作为 Session 类型显示名；`description` 只描述能力，不承担类型身份；
+- renderer 层统一承载 Terminal、Custom 和文件浏览内容；Pane 是显示槽位而不是 Session 实例身份，`CustomRenderer` 以 `pluginId + sessionId` 给插件视图建立 React identity，同一 Pane 被重新分配到另一个 custom Session 时必须重建插件视图，不能把组件本地状态泄漏给新的 Session；
+- Session 列表与 Pane Header 采用统一的双层身份模型：第一行 `Session.name` 是稳定、可显式重命名的会话身份，默认名称仅在创建时计算一次；第二行是当前配置摘要，允许随 host/port/串口/角色等参数变化。协议默认名与摘要由 `PluginRegistration.sessionPresentation` 声明；需要宿主能力计算默认名时使用 `resolveDefaultSessionName`，应用壳不维护 built-in 协议格式。新建会话配置页的名称输入在用户留空时保持“使用自动默认名”的语义，并以 placeholder 实时预览当前参数会生成的默认名称；异步默认名与最终保存必须复用同一 Registry resolver，参数变化后的过期解析结果不能覆盖当前预览。新建会话按插件声明分组，宽窗双列、窄窗单列。入口与配置标题根据插件 ID 读取同一双语类型名；类型图标与侧栏、分屏标题共用插件清单，连接状态单独表达。两步共用模态焦点管理，返回选择时聚焦之前的条目，关闭后恢复到打开弹窗的位置；
 - 前端只有一个运行时 `PluginRegistry`。协议的 presentation、运行态、发送目标、共享 surface 的运行态可见性、应用覆盖层和右侧栏面板都由 registration contribution 声明；`App.tsx` / `SessionRightSidebar` 只挂载这些 contribution，不识别 SSH、Network、RTT、Local Shell 等具体插件 ID；
 - Settings 集中管理外观、语言、日志、安全、快捷键和版本信息；
 - i18next 维护 `en-US` / `zh-CN` 两套公共资源；协议插件可通过 `PluginRegistration.locales` 注册自己的双语资源，Plugin Registry 在注册时把资源注入同一个 i18n 实例，协议专属文案因此不需要堆进全局 locale；
@@ -50,7 +50,7 @@ React 应用由全局上下文和通用组件组成：
 - 所有二元确认流程统一使用 `src/components/common/ConfirmDialog.tsx`：Portal、主题外壳、动画、ARIA、焦点陷阱、焦点恢复与动作布局只维护一份，动作文案固定消费 `common.cancel` / `common.confirm`（中文“取消 / 确认”）；文件删除、会话删除、清空日志、终端安全粘贴与 SSH 首次主机密钥均不得自行创建另一套二元确认弹窗；
 - 可理解且可撤销的专业配置风险优先使用就地非阻塞提示与就地确认；例如 TFTP 的“非回环监听 + 允许写入 + 允许覆盖”显示行内 warning，并要求在同一配置表单中显式确认风险后才允许提交，不占用 `ConfirmDialog`；
 - 多项互斥业务决策（例如文件冲突 Replace / Keep Both / Skip Existing）仍使用自己的业务选项标签与独立 Cancel，不伪装成二元确认；
-- 通用组件与图标系统供协议模块复用；互斥 Tab / 模式 / 筛选器只消费主题 SSOT 定义的共享 selector 类，业务组件不再各自维护按钮高度、padding 与切换位移动画。连接配置中的普通 text / number / select 控件统一消费共享 `--select-height` / `--select-padding` 几何，协议表单不得依赖浏览器原生控件高度形成偶然对齐；
+- 通用组件与图标系统供协议模块复用。图标语义、家族与键以 [图标清单](../../src/assets/icons/style-contract.json) 为准，运行时加载同名 PNG，素材生成与校验也读取该清单；互斥 Tab / 模式 / 筛选器只消费主题 SSOT 定义的共享 selector 类，业务组件不再各自维护按钮高度、padding 与切换位移动画。连接配置中的普通 text / number / select 控件统一消费共享 `--select-height` / `--select-padding` 几何，协议表单不得依赖浏览器原生控件高度形成偶然对齐；
 - 原生 checkbox / radio 的可视几何由 `src/styles/selection-controls.css` 全局统一，避免被表格或表单的通用 `input` 尺寸规则放大；协议页面只负责其布局位置，开关型布尔值继续复用全局 `.liquid-glass-toggle`，不在业务 CSS 中再造另一套选择控件；
 - 右侧可折叠工具面板使用 CSS 布局状态完成展开/收起，不为装饰性高度动画持续挂载 ResizeObserver；
 - ErrorBoundary、`window.error` 与 `unhandledrejection` 通过统一诊断桥进入 Rust System Log，并进行重复错误节流；公共错误页只消费 i18n key；
@@ -115,10 +115,10 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 
 - 连接/子通道失败的协议专属错误格式化由插件 registration 贡献；公共 SessionContext 只负责调用 formatter 和维护通用连接状态，不解析 UAC、SSH、TFTP 等错误文本。
 - 所有声明 `connection` capability 的插件必须同时注册 `sessionPresentation.defaultName`，使新建配置页能在不依赖协议分支的情况下立即预览创建时默认名称；`resolveDefaultSessionName` 只能用于需要宿主/系统解析的进一步细化，不能成为唯一的默认名来源。
-- 协议模块声明内容与能力，不直接拥有整个应用导航。Session 创建/编辑也遵循同一边界：`ConnectDialog` 只承载 `connectForm`，默认参数、SessionOptions、校验、提交前准备和 endpoint 解析由 `PluginRegistration` contribution 所有；Session 类型身份只读取 `PluginManifest.name`，不得再把 `description` 当作卡片名称。共享 UI 可以消费稳定的跨插件 capability，但 capability 的配置适用性必须由插件判定，例如 `elevated_session` 的可用性由 `canCreateElevatedSession` 决定，Workspace 不读取 `shell_kind` 等协议私有参数。
+- 协议模块声明内容与能力，不直接拥有整个应用导航。Session 创建/编辑也遵循同一边界：`ConnectDialog` 只承载 `connectForm`，默认参数、SessionOptions、校验、提交前准备和 endpoint 解析由 `PluginRegistration` contribution 所有；共享 UI 可以消费稳定的跨插件 capability，但 capability 的配置适用性必须由插件判定，例如 `elevated_session` 的可用性由 `canCreateElevatedSession` 决定，Workspace 不读取 `shell_kind` 等协议私有参数。
 - Pane 的布局/显示身份与 Session 的业务身份必须分离：Pane 可以切换 Session，但 custom renderer 不得复用前一个 Session 的 React 本地状态；需要跨切换保留的状态必须由明确的 Session-scoped store 持有，而不是依赖组件实例偶然存活。
 - 会话配置更新、连接/重连事件只能刷新动态参数与运行态，不得重新生成已存在根会话的 `Session.name`；名称变化必须来自显式重命名或编辑名称字段。协议若需要不同的默认身份或第二行摘要，应扩展自己的 `sessionPresentation`，而不是在 `SessionSidebar` 中增加协议分支。
-- 用户语言、快捷键和设置项必须通过公共 registry/context 管理。
+- 用户语言、快捷键和设置项必须通过公共 registry/context 管理。模态对话框打开时暂停分发应用级快捷键，键盘由当前对话框及其控件处理。
 - 插件专属翻译资源由 `PluginRegistration.locales` 与插件代码共同所有；`en-US` / `zh-CN` 必须同时提供同一组 key。全局公共文案继续只属于 `src/i18n/locales/`，不得把协议专属大块文案反向塞回公共资源。
 - 二元确认框的组件所有权属于 `components/common/ConfirmDialog`；调用方只声明 title / message / children / intent，不允许覆盖“取消 / 确认”按钮文案，也不允许回退到浏览器原生 `alert()/confirm()/prompt()`。非阻塞结果反馈统一使用全局 Toast。
 - Terminal 的控制键语义与应用快捷键必须显式分层：普通 `Ctrl+C / Ctrl+V` 不应被通用 WebView 剪贴板逻辑隐式劫持；应用级复制/粘贴必须由 TauTerm 宿主明确路由。设置页不得把 `Ctrl+C`、`Ctrl+V`、`Ctrl+Insert`、`Shift+Insert` 重新绑定给其它动作。所有快捷键绑定必须含 `Ctrl` 或 `Alt`：终端是全键盘输入面，无修饰键的绑定（`:`、`Up`、`F5`）会整段截走终端程序的输入。可绑定判定与事件匹配由 `src/shortcuts/shortcut-keys.ts` 单点实现（`isBindableShortcut` / `findShortcut` / `validateBinding`），设置页只呈现拒绝原因，持久化读取时丢弃非法绑定并回落到默认值，匹配层对保留键与无修饰键一律 fail closed；由 `npm run check:shortcuts` 锁定。

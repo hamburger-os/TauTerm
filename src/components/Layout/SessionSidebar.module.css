@@ -201,22 +201,22 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 10px;
-  height: 10px;
+  width: 20px;
+  height: 20px;
   flex-shrink: 0;
-  color: var(--text-secondary);
-  font-size: 10px;
-  transition: transform var(--transition-fast);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  padding: 0;
   cursor: pointer;
 }
 
-.expandArrow.open {
-  transform: rotate(90deg);
+.expandArrow:focus-visible {
+  outline-offset: -2px;
 }
 
 /* 无子项的会话组占位 — 与 .expandArrow 等宽 */
 .noChildren {
-  width: 10px;
-  height: 10px;
+  width: 20px;
   flex-shrink: 0;
 }

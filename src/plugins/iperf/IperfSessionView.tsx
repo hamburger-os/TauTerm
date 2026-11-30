@@ -26,11 +26,6 @@ import IperfClientPanel from "./IperfClientPanel";
 import IperfRecordList from "./IperfRecordList";
 import IperfRecordDetail from "./IperfRecordDetail";
 import {
-  formatIntervalLine,
-  IPERF_HEADER_TCP,
-  IPERF_HEADER_UDP,
-} from "./iperf-utils";
-import {
   intervalFromPayload,
   paramsFromBackend,
   summaryFromPayload,
@@ -172,10 +167,6 @@ function newRecordId(): string {
   return `${Date.now()}-${++recordSeq}`;
 }
 
-function headerLine(protocol: IperfProtocolStr): string {
-  return protocol === "udp" ? IPERF_HEADER_UDP : IPERF_HEADER_TCP;
-}
-
 // ═══════════════════════════════════════════════════════════════════
 // 事件监听（会话注册一次；断连时由 hook 注销，重连重注册）
 // ═══════════════════════════════════════════════════════════════════
@@ -227,8 +218,7 @@ async function initListeners(
           intervals: [],
           // 并发记录配对键（UDP 服务端多路复用：started/done/interval 按 seq 归位）
           seq: typeof e.seq === "number" ? e.seq : undefined,
-          // 标准 iperf2 表头（UDP 追加抖动/丢包列）
-          logLines: [headerLine(protocol)],
+          parallelStreams: role === "client" ? s.clientParams.parallelStreams : 1,
         };
         const durationSecs =
           typeof e.duration_secs === "number" ? e.duration_secs : null;
@@ -290,10 +280,6 @@ async function initListeners(
       // 上报必须落到服务端记录
       const role: IperfRoleStr = e.role;
       const direction: IperfDirection = e.direction === "rev" ? "rev" : "fwd";
-      // 流标签：-P>1 时区间为跨流聚合，对齐标准 iperf2 用 [SUM]；服务端记录
-      // 对外部客户端的 -P 未知，按单流 [  1]
-      const label =
-        role === "client" && s.clientParams.parallelStreams > 1 ? "SUM" : "1";
       const proto: IperfProtocolStr = e.protocol === "udp" ? "udp" : "tcp";
       let target = matchRecord(s, role, direction, e.seq, proto);
       // 服务端实时流：iperf3 pending 不建记录，首个区间 = 客户端已接入并开跑
@@ -313,7 +299,7 @@ async function initListeners(
           status: "running",
           summary: null,
           intervals: [],
-          logLines: [headerLine(protocol)],
+          parallelStreams: 1,
         };
         target = newRecord;
         // 惰性记录同样设看门狗（done 兜底；rev 相晚于 fwd 结束）
@@ -340,7 +326,6 @@ async function initListeners(
           ? {
               ...r,
               intervals: [...r.intervals, interval],
-              logLines: [...r.logLines, formatIntervalLine(interval, label)],
             }
           : r
       );
@@ -359,10 +344,8 @@ async function initListeners(
         const s = api.getState();
         const role: IperfRoleStr = e.role;
         const direction: IperfDirection = e.direction === "rev" ? "rev" : "fwd";
-        // 累计行流标签（对齐标准 iperf2：-P>1 为 [SUM]，否则 [  1]）
-        const doneLabel =
-          role === "client" && s.clientParams.parallelStreams > 1 ? "SUM" : "1";
-        const summary = summaryFromPayload(e.summary);
+        const report = summaryFromPayload(e.summary);
+        const summary = report?.summary ?? null;
         const proto: IperfProtocolStr = e.protocol === "udp" ? "udp" : "tcp";
         let target = matchRecord(s, role, direction, e.seq, proto);
         // 无运行记录时按 summary 直接新建完成/失败记录：
@@ -390,21 +373,6 @@ async function initListeners(
           const protocol: IperfProtocolStr =
             summary?.protocol ?? (e.protocol === "udp" ? "udp" : "tcp");
           const id = newRecordId();
-          const doneLine = summary
-            ? formatIntervalLine(
-                {
-                  startSecs: 0,
-                  endSecs: summary.durationSecs,
-                  transferredBytes: summary.totalBytes,
-                  bandwidthBps: summary.avgBandwidthBps,
-                  jitterMs: summary.jitterMs,
-                  lostPackets: summary.lostPackets,
-                  totalPackets: summary.totalPackets,
-                  lostPercent: summary.lostPercent,
-                },
-                doneLabel
-              )
-            : null;
           const record: IperfRecord = {
             id,
             role,
@@ -418,14 +386,8 @@ async function initListeners(
             error: e.error ?? undefined,
             warning: e.warning ?? undefined,
             summary,
-            intervals: summary?.intervals ?? [],
-            // 表头 + 逐区间行 + 累计行（与客户端记录内容一致）
-            logLines: [
-              headerLine(protocol),
-              ...(summary?.intervals.map((i) => formatIntervalLine(i, doneLabel)) ??
-                []),
-              ...(doneLine ? [doneLine] : []),
-            ],
+            intervals: report?.intervals ?? [],
+            parallelStreams: role === "client" ? s.clientParams.parallelStreams : 1,
           };
           api.setState({
             records: [record, ...s.records].slice(0, 50),
@@ -444,28 +406,7 @@ async function initListeners(
               error: e.error ?? undefined,
               warning: e.warning ?? undefined,
               summary,
-              // 汇总补全：summary 里的 intervals 与运行中收集的一致（以后端为准）
-              intervals:
-                summary?.intervals?.length ? summary.intervals : r.intervals,
-              // 标准累计行（对齐 iperf2 末行）：`[  1] 0.00-10.00 sec  29.3 GBytes  25.2 Gbits/sec`
-              logLines: summary
-                ? [
-                    ...r.logLines,
-                    formatIntervalLine(
-                      {
-                        startSecs: 0,
-                        endSecs: summary.durationSecs,
-                        transferredBytes: summary.totalBytes,
-                        bandwidthBps: summary.avgBandwidthBps,
-                        jitterMs: summary.jitterMs,
-                        lostPackets: summary.lostPackets,
-                        totalPackets: summary.totalPackets,
-                        lostPercent: summary.lostPercent,
-                      },
-                      doneLabel
-                    ),
-                  ]
-                : r.logLines,
+              intervals: report?.intervals.length ? report.intervals : r.intervals,
             };
           }),
           clientTestRunning: role === "client" ? false : s.clientTestRunning,

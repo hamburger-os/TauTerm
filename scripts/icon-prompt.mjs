@@ -2,8 +2,7 @@
 
 /**
  * Builds the exact generation prompt and mandatory style-reference list for
- * one TauTerm icon. Semantic content stays in prompts.md; machine-readable
- * family anchors and palette limits stay in style-contract.json.
+ * one TauTerm icon, from the canonical machine-readable icon catalog.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -11,19 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ICON_DIR = resolve(ROOT, "src/assets/icons");
-const promptSource = readFileSync(resolve(ICON_DIR, "prompts.md"), "utf8");
 const contract = JSON.parse(readFileSync(resolve(ICON_DIR, "style-contract.json"), "utf8"));
-const rows = new Map(
-  [...promptSource.matchAll(/^\|\s*`([^`]+)`\s*\|\s*([^|\n]+?)\s*\|\s*([^|\n]+?)\s*\|\s*$/gm)]
-    .map((match) => [match[1], { role: match[2].trim(), shape: match[3].trim() }]),
-);
-
-function fencedValue(label) {
-  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const match = promptSource.match(new RegExp(`\\*\\*${escaped}：\\*\\*\\s*\\n\\s*\`([^\`]+)\``));
-  if (!match) throw new Error(`prompts.md is missing ${label}`);
-  return match[1].trim();
-}
 
 const key = process.argv.slice(2).find((arg) => !arg.startsWith("-"));
 const asJson = process.argv.includes("--json");
@@ -31,27 +18,25 @@ if (!key) {
   console.error("Usage: npm run prompt:icon -- <icon-key> [--json]");
   process.exit(2);
 }
-const semantic = rows.get(key);
+const semantic = contract.icons[key];
 if (!semantic) {
-  console.error(`Unknown icon key: ${key}. Add its semantic row to src/assets/icons/prompts.md first.`);
+  console.error(`Unknown icon key: ${key}. Register it in src/assets/icons/style-contract.json first.`);
   process.exit(2);
 }
-if (contract.brandExceptions.includes(key)) {
+if (semantic.family === "brand") {
   console.error(`${key} is a brand exception and must not use the functional-icon generator.`);
   process.exit(2);
 }
 
-const family = contract.microControlKeys.includes(key) ? "micro-control" : "functional";
-const referenceNames = family === "micro-control"
-  ? contract.microControlReferences
-  : contract.functionalReferences;
+const { family } = semantic;
+const referenceNames = contract.references[family];
 const references = referenceNames.map((name) => resolve(ICON_DIR, `${name}.png`));
 for (const reference of references) {
   if (!existsSync(reference)) throw new Error(`Missing mandatory style reference: ${reference}`);
 }
 
-const base = fencedValue("基础正向提示词").replace("[SEMANTIC SHAPE]", semantic.shape);
-const negative = fencedValue("负向提示词");
+const base = contract.basePrompt.replace("[SEMANTIC SHAPE]", semantic.shape);
+const negative = contract.negativePrompt;
 const prompt = [
   "Use case: precise-object-edit.",
   "Asset type: TauTerm 256x256 transparent PNG functional UI icon.",

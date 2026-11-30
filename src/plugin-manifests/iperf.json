@@ -3,8 +3,9 @@
   "name": "iperf 网络测速",
   "version": "1.0.0",
   "category": "network_tool",
+  "session_group": "transfer",
   "description": "iperf 网络测速",
-  "icon": "stopwatch",
+  "icon": "chart",
   "content_type": "custom",
   "send_bar": false,
   "capabilities": [

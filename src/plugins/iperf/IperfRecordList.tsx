@@ -57,9 +57,9 @@ export default function IperfRecordList({ records, selectedId, onSelect }: Props
               <span className={styles.recordVersion}>{r.version}</span>
               <span className={styles.recordProtocol}>{r.protocol.toUpperCase()}</span>
               <span className={styles.recordStatus}>
-                {r.status === "running" && <Icon name="hourglass" size="xs" />}
-                {r.status === "completed" && <Icon name="check-circle" size="xs" />}
-                {r.status === "failed" && <Icon name="x-circle" size="xs" />}
+                {r.status === "running" && <Icon name="hourglass" size="xs" label={t("iperf.testRunning")} />}
+                {r.status === "completed" && <Icon name="check-circle" size="xs" label={t("iperf.testComplete")} />}
+                {r.status === "failed" && <Icon name="x-circle" size="xs" label={t("iperf.testFailed")} />}
               </span>
             </div>
             <div className={styles.recordRow2}>

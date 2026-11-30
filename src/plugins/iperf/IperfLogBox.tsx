@@ -1,36 +1,42 @@
-/**
- * iperf 实时流日志（iperf 风格区间行，mono 字体自动滚动）
- */
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import Icon from "../../components/common/Icon";
+import type { IperfRecord } from "./iperf-events";
+import { formatIntervalLine, IPERF_HEADER_TCP, IPERF_HEADER_UDP } from "./iperf-utils";
 import styles from "./IperfSessionView.module.css";
 
-interface Props {
-  lines: string[];
-}
-
-export default function IperfLogBox({ lines }: Props) {
+export default function IperfLogBox({ record }: { record: IperfRecord }) {
   const { t } = useTranslation();
-  const boxRef = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const boxRef = useRef<HTMLPreElement>(null);
+  const { intervals, protocol, parallelStreams, summary } = record;
 
-  // 新行到达时自动滚动到底部
   useEffect(() => {
-    const el = boxRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [lines.length]);
+    const box = boxRef.current;
+    if (open && box) box.scrollTop = box.scrollHeight;
+  }, [intervals, open, summary]);
+
+  let log = "";
+  if (open) {
+    const streamLabel = parallelStreams > 1 ? "SUM" : "1";
+    const lines = [protocol === "udp" ? IPERF_HEADER_UDP : IPERF_HEADER_TCP];
+    for (const interval of intervals) lines.push(formatIntervalLine(interval, streamLabel));
+    if (summary) {
+      lines.push(formatIntervalLine({
+        ...summary,
+        startSecs: 0,
+        endSecs: summary.durationSecs,
+        transferredBytes: summary.totalBytes,
+        bandwidthBps: summary.avgBandwidthBps,
+      }, streamLabel));
+    }
+    log = lines.join("\n");
+  }
 
   return (
-    <div className={styles.logSection}>
-      <h4>{t("iperf.resultLog")}</h4>
-      <div ref={boxRef} className={styles.logBox}>
-        {lines.length === 0 ? (
-          <span className={styles.noData}>{t("iperf.noData")}</span>
-        ) : (
-          lines.map((line, i) => (
-            <div key={i} className={styles.logLine}>{line}</div>
-          ))
-        )}
-      </div>
-    </div>
+    <details className={styles.chartDetails} onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary><Icon name="log" size="xs" /> {t("iperf.resultLog")}</summary>
+      {open && <pre ref={boxRef} className={styles.logBox}>{log}</pre>}
+    </details>
   );
 }

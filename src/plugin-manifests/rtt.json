@@ -3,8 +3,9 @@
   "name": "RTT 调试助手",
   "version": "1.0.0",
   "category": "embedded_debug",
+  "session_group": "debug",
   "description": "RTT · Real Time Transfer",
-  "icon": "code",
+  "icon": "rtt-probe",
   "content_type": "custom",
   "send_bar": true,
   "capabilities": [

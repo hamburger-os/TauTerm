@@ -3,6 +3,7 @@
   "name": "TFTP 文件传输",
   "version": "1.0.0",
   "category": "file_transfer",
+  "session_group": "transfer",
   "description": "TFTP 文件传输",
   "icon": "package",
   "content_type": "custom",

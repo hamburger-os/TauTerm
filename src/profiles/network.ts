@@ -36,7 +36,7 @@ export const networkProfile: ProfileResolver = (tab: TabInfo): SessionProfile =>
   return {
     identity: [
       { label: "session.renameSession", value: tab.name, icon: "tag" },
-      { label: "connectionType.label", value: "network.name", icon: "connection" },
+      { label: "connectionType.label", value: "connectionType.names.network", icon: "connection" },
       { label: "network.peer", value: tab.endpoint, icon: "endpoint" },
       {
         label: "session.status",

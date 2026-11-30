@@ -1,5 +1,5 @@
 import type { Terminal } from "@xterm/xterm";
-import { isInputFocused } from "../../utils/dom";
+import { modalDialogSelector, isInputFocused } from "../../utils/dom";
 
 /**
  * 终端键盘焦点的单一所有者。
@@ -19,7 +19,7 @@ function hasOpenModal(): boolean {
   // 普通 dialog 语义，以及打开中的右键菜单。只要其中任一存在，激活终端
   // 也不能把焦点抢走。
   return document.querySelector(
-    '[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"]',
+    `${modalDialogSelector}, [role="dialog"], [role="alertdialog"], [role="menu"]`,
   ) !== null;
 }
 

@@ -3,6 +3,7 @@
   "name": "串口终端",
   "version": "1.0.0",
   "category": "terminal",
+  "session_group": "terminal",
   "description": "串口终端",
   "icon": "connection",
   "content_type": "terminal",

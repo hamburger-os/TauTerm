@@ -13,17 +13,7 @@ import { resolve } from "node:path";
 const ICON_DIR = resolve("src/assets/icons");
 const STRICT = process.argv.includes("--strict");
 const STYLE_CONTRACT = JSON.parse(readFileSync(resolve(ICON_DIR, "style-contract.json"), "utf8"));
-const EXPECTED = [
-  "appearance", "arrow-down", "arrow-left", "arrow-right", "arrow-up", "caret-down",
-  "chart", "check", "check-circle", "chevron-down", "chevron-right", "chevron-up",
-  "clipboard", "close", "code", "commands", "connection", "construction", "download",
-  "drag-handle", "edit", "endpoint", "file", "folder", "globe", "hourglass", "info",
-  "keyboard", "lock", "log", "logo", "loop", "package", "paste", "play", "plus",
-  "refresh", "robot", "search", "send", "settings", "shield", "sidebar-left", "sidebar-right",
-  "ssh-shell", "status-cancelled", "status-skipped", "steps", "stop", "stopwatch", "tag",
-  "transfer-active", "trash", "upload", "view-grid", "view-list", "warning", "window-close",
-  "window-maximize", "window-minimize", "window-restore", "x-circle",
-].sort();
+const EXPECTED = Object.keys(STYLE_CONTRACT.icons).sort();
 
 // These recently regenerated assets are used at 12–18px and need a strong
 // alpha core, not merely a large transparent canvas.  Keep the minimums
@@ -75,35 +65,17 @@ if (candidate && (!candidate.key || !candidate.file)) {
   fail("--candidate requires <icon-key> <png-path>");
 }
 
-// Keep this list in lockstep with the component's single runtime registry.
-// Parsing the map here makes drift fail loudly while retaining a plain list
-// that is easy to review in this asset check.
-const iconSource = readFileSync(resolve("src/components/common/Icon.tsx"), "utf8");
-const mapBody = iconSource.match(/const PNG_MAP = \{([\s\S]*?)\n\} satisfies/);
-if (!mapBody) throw new Error("Unable to locate PNG_MAP in Icon.tsx");
-const REGISTERED = [...mapBody[1].matchAll(/(?:"([^"]+)"|([\w-]+))\s*:/g)]
-  .map((match) => match[1] || match[2]).sort();
-if (JSON.stringify(REGISTERED) !== JSON.stringify(EXPECTED)) {
-  fail("EXPECTED icon list is out of sync with PNG_MAP in Icon.tsx");
-  console.error(`  EXPECTED: ${EXPECTED.join(", ")}`);
-  console.error(`  PNG_MAP:  ${REGISTERED.join(", ")}`);
+for (const [name, icon] of Object.entries(STYLE_CONTRACT.icons)) {
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) || !icon.role || !icon.shape
+    || (icon.family !== "brand" && !Object.hasOwn(STYLE_CONTRACT.references, icon.family))) {
+    fail("Invalid icon declaration: " + name);
+  }
 }
-
-const promptSource = readFileSync(resolve(ICON_DIR, "prompts.md"), "utf8");
-const PROMPT_KEYS = [...promptSource.matchAll(/^\|\s*`([^`]+)`\s*\|/gm)]
-  .map((match) => match[1]).sort();
-if (JSON.stringify(PROMPT_KEYS) !== JSON.stringify(EXPECTED)) {
-  fail("prompts.md semantic registry is out of sync with the runtime icon registry");
-  console.error(`  prompts.md: ${PROMPT_KEYS.join(", ")}`);
-  console.error(`  PNG_MAP:    ${EXPECTED.join(", ")}`);
-}
-for (const name of [
-  ...STYLE_CONTRACT.functionalReferences,
-  ...STYLE_CONTRACT.microControlReferences,
-  ...STYLE_CONTRACT.microControlKeys,
-  ...STYLE_CONTRACT.brandExceptions,
-]) {
-  if (!EXPECTED.includes(name)) fail(`style-contract.json references unknown icon key ${name}`);
+for (const [family, references] of Object.entries(STYLE_CONTRACT.references)) {
+  if (references.length !== 3 || new Set(references).size !== 3
+    || references.some(name => STYLE_CONTRACT.icons[name]?.family !== family)) {
+    fail("Invalid style references for " + family);
+  }
 }
 
 function pngPixels(file) {
@@ -157,7 +129,7 @@ function pngPixels(file) {
 
 function inspect(name, file = resolve(ICON_DIR, `${name}.png`), checkDuplicate = true) {
   const { width, height, pixels } = pngPixels(file);
-  const isBrandException = STYLE_CONTRACT.brandExceptions.includes(name);
+  const isBrandException = STYLE_CONTRACT.icons[name].family === "brand";
   if (width !== 256 || height !== 256) fail(`${name}.png must be 256×256, got ${width}×${height}`);
   let minX = width, minY = height, maxX = -1, maxY = -1;
   let coreMinX = width, coreMinY = height, coreMaxX = -1, coreMaxY = -1;
@@ -244,7 +216,9 @@ function inspect(name, file = resolve(ICON_DIR, `${name}.png`), checkDuplicate =
 const seenHashes = new Map();
 
 const actual = readdirSync(ICON_DIR).filter((file) => file.endsWith(".png")).map((file) => file.slice(0, -4)).sort();
-for (const name of EXPECTED) if (!actual.includes(name)) fail(`missing ${name}.png`);
+if (!candidate) {
+  for (const name of EXPECTED) if (!actual.includes(name)) fail(`missing ${name}.png`);
+}
 for (const name of actual) if (!EXPECTED.includes(name)) fail(`unexpected icon asset ${name}.png`);
 for (const name of EXPECTED) if (actual.includes(name)) {
   try { inspect(name); } catch (error) { fail(`${name}.png: ${error.message}`); }

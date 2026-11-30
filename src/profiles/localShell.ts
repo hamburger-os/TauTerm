@@ -24,7 +24,7 @@ export const localShellProfile: ProfileResolver = (tab: TabInfo): SessionProfile
   return {
     identity: [
       { label: "session.renameSession", value: tab.name, icon: "tag" },
-      { label: "connectionType.label", value: "connectionType.localShell", icon: "ssh-shell" },
+      { label: "connectionType.label", value: "connectionType.names.local-shell", icon: "ssh-shell" },
       { label: "localShell.shell", value: shellLabel, icon: "endpoint" },
       { label: "session.status", value: statusValue(tab.state), icon: statusIconName(tab.state) },
     ],

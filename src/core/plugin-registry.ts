@@ -6,7 +6,7 @@
  */
 
 import type { ComponentType, ReactNode } from "react";
-import type { IconName } from "../components/common/Icon";
+import type { IconName, PngIconName } from "../components/common/Icon";
 import i18n from "../i18n";
 import type {
   SessionPresentation,
@@ -20,15 +20,19 @@ export type {
   SessionReconnectGuardResult,
 } from "./plugin-contracts";
 
-export type ContentType = "terminal" | "file_browser" | "stats_dashboard" | "custom";
+export type ContentType = "terminal" | "file_browser" | "custom";
+
+export const sessionTypeGroups = ["terminal", "transfer", "debug"] as const;
+export type SessionTypeGroup = typeof sessionTypeGroups[number];
 
 export interface PluginManifest {
   id: string;
   name: string;
   version: string;
   category: string;
+  session_group: SessionTypeGroup;
   description: string;
-  icon: IconName;
+  icon: PngIconName;
   content_type: ContentType;
   /** 是否提供 TauTerm 全局 SendBar；协议自带发送/发布工作流时应为 false。 */
   send_bar: boolean;
@@ -248,6 +252,9 @@ function validatePlugin(registration: PluginDefinition): void {
     throw new Error(`[PluginRegistry] 插件 ID 必须是非空、trim 后的小写值: "${id}"`);
   }
   if (registration.manifest.capabilities.includes("connection")) {
+    if (!sessionTypeGroups.includes(registration.manifest.session_group)) {
+      throw new Error(`[PluginRegistry] 连接插件 "${id}" 必须声明有效的会话分组`);
+    }
     if (!registration.connectForm) {
       throw new Error(`[PluginRegistry] 连接插件 "${id}" 必须注册 connectForm`);
     }

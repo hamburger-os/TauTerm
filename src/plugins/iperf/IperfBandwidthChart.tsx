@@ -1,134 +1,65 @@
-/**
- * 带宽-时间曲线（零依赖 SVG 折线图）
- *
- * 全部颜色使用主题 CSS 变量（零硬编码），ResizeObserver 自适应宽度。
- * 数据点 = (time 秒, bandwidthMbps)。
- */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { bandwidthPath, bandwidthPlotExtents, chartAxis } from "./iperf-chart";
+import type { IperfInterval } from "./iperf-events";
+import { throughputUnit } from "./iperf-utils";
 import styles from "./IperfSessionView.module.css";
 
-export interface ChartDataPoint {
-  time: number;
-  bandwidthMbps: number;
-}
-
 interface Props {
-  dataPoints: ChartDataPoint[];
-  height?: number;
+  intervals: readonly IperfInterval[];
+  labelId: string;
 }
 
-/** Y 轴取整（向上取整到 1/2/5 序列） */
-function niceMax(v: number): number {
-  if (v <= 0) return 10;
-  const exp = Math.floor(Math.log10(v));
-  const base = Math.pow(10, exp);
-  const frac = v / base;
-  const nice = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 5 ? 5 : 10;
-  return nice * base;
-}
-
-export default function IperfBandwidthChart({ dataPoints, height = 160 }: Props) {
+export default function IperfBandwidthChart({ intervals, labelId }: Props) {
+  const { t, i18n } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
+  const { duration, peak } = useMemo(() => bandwidthPlotExtents(intervals), [intervals]);
 
   useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const update = () => setWidth(el.clientWidth);
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(el);
+    const element = containerRef.current;
+    if (!element) return;
+    const measure = () => setWidth(element.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
     return () => observer.disconnect();
   }, []);
 
-  const padding = { top: 12, right: 16, bottom: 24, left: 56 };
-  const plotW = Math.max(width - padding.left - padding.right, 10);
-  const plotH = Math.max(height - padding.top - padding.bottom, 10);
-
-  const yMax = niceMax(Math.max(...dataPoints.map((d) => d.bandwidthMbps), 1));
-  const xMax = Math.max(...dataPoints.map((d) => d.time), 1);
-
-  const xScale = (t: number) => padding.left + (t / xMax) * plotW;
-  const yScale = (m: number) => padding.top + (1 - m / yMax) * plotH;
-
-  const points = dataPoints
-    .map((d) => `${xScale(d.time).toFixed(1)},${yScale(d.bandwidthMbps).toFixed(1)}`)
-    .join(" ");
-
-  // 网格刻度（Y: 0/25/50/75/100%）
-  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => yMax * f);
-  // X 刻度（最多 6 个）
-  const xTickCount = Math.min(6, Math.max(2, Math.floor(xMax)));
-  const xTicks = Array.from({ length: xTickCount + 1 }, (_, i) => (xMax * i) / xTickCount);
+  const unit = throughputUnit(peak);
+  const compact = width < 360;
+  const height = compact ? 132 : 160;
+  const left = compact ? 44 : 54;
+  const right = Math.max(left + 1, width - 22);
+  const top = 22;
+  const bottom = height - 24;
+  const timeAxis = chartAxis(duration, compact ? 3 : 5);
+  const rateAxis = chartAxis(peak / unit.scale || 1, compact ? 3 : 4);
+  const x = (value: number) => left + value / timeAxis.max * (right - left);
+  const y = (value: number) => bottom - value / rateAxis.max * (bottom - top);
+  const language = i18n.resolvedLanguage;
+  const timeLabel = new Intl.NumberFormat(language, { maximumFractionDigits: timeAxis.precision });
+  const rateLabel = new Intl.NumberFormat(language, { maximumFractionDigits: rateAxis.precision });
 
   return (
     <div ref={containerRef} className={styles.chartContainer}>
-      {width > 0 && (
-        <svg width={width} height={height} style={{ display: "block" }}>
-          {/* 网格线 */}
-          {yTicks.map((y, i) => (
-            <g key={`y${i}`}>
-              <line
-                x1={padding.left}
-                y1={yScale(y)}
-                x2={padding.left + plotW}
-                y2={yScale(y)}
-                stroke="var(--glass-border-default)"
-                strokeDasharray="4 4"
-                strokeWidth={1}
-              />
-              <text
-                x={padding.left - 6}
-                y={yScale(y) + 3}
-                fill="var(--text-muted)"
-                fontSize={10}
-                textAnchor="end"
-              >
-                {y >= 1000 ? `${(y / 1000).toFixed(1)}G` : y.toFixed(0)}
-              </text>
+      {width > left + 24 && (
+        <svg className={styles.chart} width={width} height={height} role="img" aria-labelledby={labelId}>
+          <text x={left - 6} y={12} textAnchor="end">{t(unit.label)}</text>
+          {rateAxis.ticks.map(rate => (
+            <g key={rate}>
+              <line x1={left} x2={right} y1={y(rate)} y2={y(rate)} className={styles.chartGrid} />
+              <text x={left - 6} y={y(rate) + 4} textAnchor="end">{rateLabel.format(rate)}</text>
             </g>
           ))}
-          {/* X 轴刻度 */}
-          {xTicks.map((x, i) => (
-            <text
-              key={`x${i}`}
-              x={xScale(x)}
-              y={height - 6}
-              fill="var(--text-muted)"
-              fontSize={10}
-              textAnchor="middle"
-            >
-              {x.toFixed(0)}s
+          {timeAxis.ticks.map(time => (
+            <text key={time} x={x(time)} y={height - 6} textAnchor="middle">
+              {timeLabel.format(time)}
             </text>
           ))}
-          {/* 坐标轴 */}
-          <line
-            x1={padding.left}
-            y1={padding.top}
-            x2={padding.left}
-            y2={padding.top + plotH}
-            stroke="var(--text-muted)"
-            strokeWidth={1}
-          />
-          <line
-            x1={padding.left}
-            y1={padding.top + plotH}
-            x2={padding.left + plotW}
-            y2={padding.top + plotH}
-            stroke="var(--text-muted)"
-            strokeWidth={1}
-          />
-          {/* 带宽折线 */}
-          {points && (
-            <polyline
-              points={points}
-              fill="none"
-              stroke="var(--color-info)"
-              strokeWidth={2}
-              strokeLinejoin="round"
-              strokeLinecap="round"
-            />
-          )}
+          <text x={right} y={12} textAnchor="end">{t("iperf.seconds")}</text>
+          <path className={styles.chartAxis} d={`M${left},${top}V${bottom}H${right}`} />
+          <path className={styles.chartLine} d={bandwidthPath(intervals, x, value => y(value / unit.scale))} />
         </svg>
       )}
     </div>
