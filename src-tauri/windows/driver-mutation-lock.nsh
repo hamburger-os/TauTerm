@@ -1,6 +1,6 @@
 !include "LogicLib.nsh"
-!searchparse /file "${__FILEDIR__}\..\src\virtual_port\manager.rs" 'const MUTATION_LOCK_NAME: &str = r"' TAUTERM_MUTEX_NAME '";'
-!searchparse /file "${__FILEDIR__}\..\src\virtual_port\manager.rs" 'const MUTATION_LOCK_SDDL: &str = "' TAUTERM_MUTEX_SDDL '";'
+!searchparse /file "${__FILEDIR__}\..\src\virtual_port\driver_mutation_lock.rs" 'const MUTATION_LOCK_NAME: &str = r"' TAUTERM_MUTEX_NAME '";'
+!searchparse /file "${__FILEDIR__}\..\src\virtual_port\driver_mutation_lock.rs" 'const MUTATION_LOCK_SDDL: &str = "' TAUTERM_MUTEX_SDDL '";'
 !define /math TAUTERM_SA_SIZE 3 * ${NSIS_PTR_SIZE}
 
 ; Perform a complete driver transaction only while the service/helper mutex is
