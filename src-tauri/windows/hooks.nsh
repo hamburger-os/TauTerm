@@ -14,31 +14,95 @@
 ; CNCA0/CNCB0 是驱动内部名称，用户不会在设备管理器中看到 COM99 编号。
 
 !include "LogicLib.nsh"
+!include "${__FILEDIR__}\driver-mutation-lock.nsh"
 
-; ── 私有工具宏 ──────────────────────────────────────────
-;
-; 递归删除目录；若因短时文件锁失败则等待重试，确保 Geek 等工具
-; 在卸载器退出后立刻扫描时目录已被真正删除，而非被 /REBOOTOK
-; 标记成"重启后删除"而残留空目录。
-; 注意：RMDir /r 对正在运行的 uninstall.exe 会失败并重试，重试耗尽后
-; 由 NSIS 卸载器的"临时副本自删除"机制在退出前补删。
-!macro RMDIR_Retry _dir _maxsec
-  ; 用 LogicLib 的 Do/LoopWhile 而非 Goto+固定标签，确保宏被多次展开时
-  ; 不会重复定义标签导致编译失败。
-  ; 注意：`_dir` 传入时已带引号，先存入寄存器 $R8；直接把它塞进
-  ; ${FileExists} 会因 $COMMONAPPDATA 之类的变量被当成常量而告警。
-  StrCpy $R9 0
-  StrCpy $R8 ${_dir}
-  ${Do}
-    ClearErrors
-    RMDir /r "$R8"
-    ; RMDir 成功后目录已不存在，结束；否则说明仍有锁，等待后重试
-    ${IfNot} ${FileExists} "$R8"
-      ${Break}
+!pragma warning error 6000 ; Unknown variables/constants in privileged hooks must fail packaging.
+!define COM0COM_SERVICE_KEY "SYSTEM\CurrentControlSet\Services\com0com"
+!define DRIVER_OWNER_VALUE "TauTermInstalled"
+
+; Only ERROR_SERVICE_DOES_NOT_EXIST (1060) establishes absence. On upgrade or
+; with a third-party installation, leave both the shared bus and ownership alone.
+!macro InstallCom0com
+  ClearErrors
+  ExecWait '"$SYSDIR\sc.exe" query com0com' $R6
+  ${If} ${Errors}
+    DetailPrint "TauTerm: Could not query the driver; skipping driver installation."
+  ${ElseIf} $R6 == 1060
+    ExecWait '"$INSTDIR\setupc.exe" --silent install 0 - -' $0
+    ${If} ${Errors}
+      DetailPrint "TauTerm: Could not start driver installation."
+    ${ElseIf} $0 == 0
+      ; Bind proof to this service registration. Open the existing key with
+      ; KEY_SET_VALUE; a concurrent removal must never recreate the key.
+      System::Call 'advapi32::RegOpenKeyExW(p 0x80000002, w "${COM0COM_SERVICE_KEY}", i 0, i 2, *p .r4) i.r3'
+      ${If} $3 == 0
+        System::Call 'advapi32::RegSetValueExW(p r4, w "${DRIVER_OWNER_VALUE}", i 0, i 4, *i 1, i 4) i.r3'
+        System::Call 'advapi32::RegCloseKey(p r4)'
+      ${EndIf}
+      ${If} $3 != 0
+        DetailPrint "TauTerm: Driver ownership could not be saved."
+      ${EndIf}
+      ClearErrors
+      ExecWait '"$INSTDIR\setupc.exe" --silent remove 0' $1
+      ${If} ${Errors}
+      ${OrIf} $1 != 0
+        MessageBox MB_ICONEXCLAMATION "The temporary com0com installation pair could not be removed." /SD IDOK
+      ${EndIf}
+    ${Else}
+      MessageBox MB_ICONEXCLAMATION "com0com installation returned code $0." /SD IDOK
     ${EndIf}
-    Sleep 1000
-    IntOp $R9 $R9 + 1
-    ${LoopWhile} $R9 < ${_maxsec}
+  ${ElseIf} $R6 == 0
+    DetailPrint "TauTerm: Reusing installed com0com driver."
+  ${Else}
+    DetailPrint "TauTerm: Unknown com0com service status ($R6); leaving driver untouched."
+  ${EndIf}
+!macroend
+
+!macro UninstallOwnedCom0com
+  ClearErrors
+  ReadRegDWORD $R5 HKLM "${COM0COM_SERVICE_KEY}" "${DRIVER_OWNER_VALUE}"
+  ${IfNot} ${Errors}
+  ${AndIf} $R5 == 1
+  ${AndIf} ${FileExists} "$INSTDIR\setupc.exe"
+    SetOutPath "$INSTDIR"
+    ; Any output (including an unfamiliar diagnostic) or process failure keeps
+    ; the shared driver installed. No shared temporary file or shell pipeline.
+    nsExec::ExecToStack '"$INSTDIR\setupc.exe" --silent list'
+    Pop $R6
+    Pop $R5
+    ${If} $R6 == "0"
+    ${AndIf} $R5 == ""
+      ClearErrors
+      ExecWait '"$INSTDIR\setupc.exe" --silent uninstall' $0
+      ${If} ${Errors}
+      ${OrIf} $0 != 0
+        DetailPrint "TauTerm: Driver removal did not complete."
+      ${EndIf}
+    ${Else}
+      DetailPrint "TauTerm: Empty port list not confirmed; keeping shared driver."
+    ${EndIf}
+    SetOutPath "$TEMP"
+  ${EndIf}
+  DeleteRegValue HKLM "${COM0COM_SERVICE_KEY}" "${DRIVER_OWNER_VALUE}"
+!macroend
+
+; Only remove the ledger and its own backups. Unknown files keep the directory
+; alive. Never traverse a junction at either TauTerm-owned path component.
+!macro RemoveEndpointLedger ROOT
+  StrCpy $R8 "${ROOT}\TauTerm"
+  System::Call 'kernel32::GetFileAttributesW(w R8) i.r1'
+  IntOp $1 $1 & 0x410 ; DIRECTORY | REPARSE_POINT
+  ${If} $1 = 0x10
+    StrCpy $R9 "$R8\virtual-port"
+    System::Call 'kernel32::GetFileAttributesW(w R9) i.r1'
+    IntOp $1 $1 & 0x410
+    ${If} $1 = 0x10
+      Delete "$R9\com0com_state.json"
+      Delete "$R9\com0com_state.json.*.bak"
+      RMDir "$R9"
+    ${EndIf}
+    RMDir "$R8"
+  ${EndIf}
 !macroend
 
 ; Tauri updater 以 /UPDATE 启动同一个 NSIS 安装器，并在更新模式下原地覆盖
@@ -75,38 +139,7 @@
   ${AndIf} ${FileExists} "$INSTDIR\com0com.sys"
     SetOutPath "$INSTDIR"
 
-    ; com0com 是系统级共享驱动。先记录安装前是否已经存在，只有从“未安装”
-    ; 状态由 TauTerm 成功装入时才写 ownership marker。这样卸载 TauTerm 不会
-    ; 把用户/其它软件原本已有的 com0com 驱动当成自己的资源。
-    ExecWait 'sc.exe query com0com' $R6
-
-    ; 在总线 0 上创建临时端口对以触发驱动安装
-    ExecWait '"$INSTDIR\setupc.exe" --silent install 0 - -' $0
-
-    ${If} $0 == 0
-      DetailPrint "TauTerm: com0com driver installed."
-      ${If} $R6 <> 0
-        CreateDirectory "$COMMONAPPDATA\TauTerm\service"
-        FileOpen $R5 "$COMMONAPPDATA\TauTerm\service\driver-owned.marker" w
-        FileWrite $R5 "installed-by-tauterm$\r$\n"
-        FileClose $R5
-      ${EndIf}
-
-      ; 删除临时端口对（用总线号 0 而非端口名 CNCA0），只保留驱动程序；
-      ; 若删除失败会在设备管理器遗留一个可见的 COM 端口对，需提示用户。
-      ExecWait '"$INSTDIR\setupc.exe" --silent remove 0' $1
-      ${If} $1 <> 0
-        MessageBox MB_ICONEXCLAMATION \
-          "com0com 临时端口对移除失败 (code $1).$\n\
-           设备管理器中可能遗留 CNCA0/CNCB0 端口对，但不影响使用。"
-      ${EndIf}
-    ${ElseIf} $0 == 1
-      DetailPrint "TauTerm: com0com driver already installed."
-    ${Else}
-      MessageBox MB_ICONEXCLAMATION \
-        "com0com driver installation returned code $0.$\n\
-         Virtual serial port feature may not work."
-    ${EndIf}
+    !insertmacro WithDriverMutationLock InstallCom0com
   ${Else}
     MessageBox MB_ICONEXCLAMATION \
       "com0com driver files not found in $INSTDIR.$\n\
@@ -179,57 +212,19 @@
   ${LoopWhile} $R7 < 3
   ExecWait 'sc.exe delete TauTermService' $0
 
-  ; ── 安全处理 com0com 系统级共享驱动 ──
-  ; 只有“TauTerm 最初安装了驱动”且驱动中已经没有任何端口对时才卸载驱动。
-  ; 若仍有任意端口对，它可能属于第三方，也可能是未能安全回收的资源；此时
-  ; 宁可保留共享驱动，也绝不通过全局 uninstall 删除无法证明属于 TauTerm 的资源。
-  ${If} ${FileExists} "$INSTDIR\setupc.exe"
-    ${If} ${FileExists} "$COMMONAPPDATA\TauTerm\service\driver-owned.marker"
-      SetOutPath "$INSTDIR"
-
-      ; 先单独执行 list 并保留它自己的退出码。不能直接 `list | findstr`，否则
-      ; pipeline 只返回 findstr 的状态，setupc list 失败也可能被误判成“没有端口”。
-      ; 状态无法确认时必须 fail closed：保留共享驱动。
-      Delete "$TEMP\tauterm-com0com-list.txt"
-      ExecWait '"$SYSDIR\cmd.exe" /D /S /C ""$INSTDIR\setupc.exe" --silent list > "$TEMP\tauterm-com0com-list.txt" 2>&1"' $R6
-      ${If} $R6 == 0
-        ExecWait '"$SYSDIR\findstr.exe" /R /C:"CNCA[0-9]" /C:"CNCB[0-9]" "$TEMP\tauterm-com0com-list.txt"' $R5
-        ${If} $R5 == 1
-          DetailPrint "TauTerm: Removing TauTerm-owned com0com driver..."
-          ExecWait '"$INSTDIR\setupc.exe" --silent uninstall' $0
-          ${If} $0 <> 0
-            Sleep 500
-            ExecWait '"$INSTDIR\setupc.exe" --silent uninstall' $0
-          ${EndIf}
-          DetailPrint "TauTerm: com0com driver removal completed with code $0."
-        ${ElseIf} $R5 == 0
-          DetailPrint "TauTerm: com0com port pairs still exist; shared driver left installed for safety."
-        ${Else}
-          DetailPrint "TauTerm: unable to parse com0com port state; shared driver left installed for safety."
-        ${EndIf}
-      ${Else}
-        DetailPrint "TauTerm: unable to query com0com port state; shared driver left installed for safety."
-      ${EndIf}
-      Delete "$TEMP\tauterm-com0com-list.txt"
-      SetOutPath "$TEMP"
-    ${Else}
-      DetailPrint "TauTerm: com0com was not installed by TauTerm; shared driver left untouched."
-    ${EndIf}
+  ${If} $UpdateMode <> 1
+    !insertmacro WithDriverMutationLock RemoveCom0comState
   ${EndIf}
+  ; The generated Tauri uninstaller removes its files and empty directories.
+!macroend
 
-  ; ── 清理特权服务的机器级 ownership 状态 ──
-  ; 在线升级必须保留该状态，供新服务恢复异常中断资源；只有真正卸载时删除。
-  DetailPrint "TauTerm: Removing privileged virtual-port state..."
-  !insertmacro RMDIR_Retry "$COMMONAPPDATA\TauTerm\service" 3
-  !insertmacro RMDIR_Retry "$COMMONAPPDATA\TauTerm\virtual-port" 3
-  ; 若 TauTerm 下没有其它机器级数据，顺带删除空父目录；非空时 RMDir 会安全失败。
-  RMDir "$COMMONAPPDATA\TauTerm"
-
-  ; ── 同步清理安装目录 ──
-  ; 标准卸载流程（Uninstall 段）会在最后 RMDir "$INSTDIR"，并由 NSIS 的
-  ; "临时副本自删除"机制在退出前补删 uninstall.exe 与目录。此处结束所有进程
-  ; 且 CWD 已移出 $INSTDIR，再做一次同步清理（不带 /REBOOTOK、不派生子进程），
-  ; 保证 Geek 等工具在卸载器退出后立刻扫描时目录已被删除。
-  DetailPrint "TauTerm: Removing install directory ($INSTDIR)..."
-  !insertmacro RMDIR_Retry "$INSTDIR" 5
+!macro RemoveCom0comState
+  !insertmacro UninstallOwnedCom0com
+  ; CSIDL_COMMON_APPDATA explicitly resolves the machine folder regardless
+  ; of the shell context. On failure, leave the ledger in place.
+  System::Call 'shell32::SHGetFolderPathW(p 0, i 0x23, p 0, i 0, w .r0) i.r1'
+  ${If} $1 == 0
+  ${AndIf} $0 != ""
+    !insertmacro RemoveEndpointLedger "$0"
+  ${EndIf}
 !macroend

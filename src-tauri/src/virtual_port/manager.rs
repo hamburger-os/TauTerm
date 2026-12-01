@@ -33,6 +33,9 @@ const WAIT_OBJECT_0: u32 = 0;
 const WAIT_ABANDONED: u32 = 0x0000_0080;
 const WAIT_TIMEOUT: u32 = 258;
 const MUTATION_LOCK_TIMEOUT_MS: u32 = 120_000;
+// The Windows installer reads these constants when compiling its mutex guard.
+const MUTATION_LOCK_NAME: &str = r"Global\TauTermCom0comMutation";
+const MUTATION_LOCK_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
 const SETUPC_TIMEOUT_SECS: u64 = 30;
 const COM_PORT_SCAN_START: u32 = 20;
@@ -176,8 +179,8 @@ struct DriverMutationGuard {
 
 impl DriverMutationGuard {
     fn acquire() -> Result<Self, String> {
-        let name = wide(r"Global\TauTermCom0comMutation");
-        let sddl = wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        let name = wide(MUTATION_LOCK_NAME);
+        let sddl = wide(MUTATION_LOCK_SDDL);
         let mut descriptor: *mut core::ffi::c_void = std::ptr::null_mut();
         let mut descriptor_size = 0u32;
         let converted = unsafe {

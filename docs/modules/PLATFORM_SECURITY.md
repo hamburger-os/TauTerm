@@ -28,6 +28,8 @@ SSH 主机身份另由版本化 `known_hosts.json` 保存公开的 host/port/fin
 
 Windows 虚拟串口的 endpoint ownership 统一存放在受保护的机器级目录 `%ProgramData%\TauTerm\virtual-port`。该目录的 DACL 禁止普通 Authenticated Users 写入，只允许读取；SYSTEM/Administrators 才能修改。TauTermService 与 direct-UAC helper 共用这一本 ledger，普通 GUI 只能读取，因而用户态状态文件不能被篡改成“删除第三方 bus”的特权授权。ledger 同时记录 owner PID；另一个仍在运行的 TauTerm 实例拥有的 endpoint 不能被服务/helper 当作 orphan 回收。服务重启后的 v2 握手会按已验证的 GUI PID 重新接管仍存在且驱动映射一致的 endpoint。任何删除动作都必须在执行 `remove` 前再次确认当前 bus 的 CNCA/CNCB→COM identity 与 protected ledger 完全一致；仅凭旧 bus 号绝不能授权删除。
 
+Windows 安装器将共享驱动的归属记录在当前 com0com 服务的注册表键上。驱动服务被移除并重新注册后，新实例需要独立的归属证明。安装器与服务、direct-UAC helper 共用驱动变更互斥锁，检查端口、卸载驱动和清理账本在同一事务内完成。只有 SCM 明确报告驱动不存在，且本次安装成功，安装器才登记归属。已有驱动直接复用。在线升级保留归属值和端口账本。正式卸载只在归属值有效、端口查询成功且输出为空时移除驱动。清理账本时从 Windows 获取机器级数据目录，跳过重解析目录，只删除账本、它的备份和空目录。
+
 Release 构建无法连接服务时进入 `direct-uac-on-demand` 并记录真实服务故障；只有受保护的 Program Files 安装目录允许真正进入 helper 提权事务，portable/user-writable release 会在 helper 边界 fail closed。Debug 构建从启动时就处于该后端。普通启动阶段只读取 protected ownership 与 SCM 驱动状态，不运行 `setupc list`、不主动执行特权 cleanup，也不因为“只读探测”触发 UAC；创建、安装或手动清理等用户明确动作才允许进入特权流程。所有产品 `setupc` 调用必须使用 `--silent`，并由特权上下文在全局 mutation lock 内完成状态枚举、bus/COM 分配、install 和安装后实际映射核验，禁止普通 GUI 预分配 bus，也禁止接受 com0com 的交互式“换一个 CNCA/CNCB 标识符”作为成功结果。
 
 App ↔ TauTermService 的窄 IPC 握手携带显式协议版本，版本不匹配必须作为独立错误拒绝，而不是退化成模糊的 read failure；服务命名管道拒绝 remote clients，并在同目录可执行文件/PID 校验后为每个 GUI 连接建立独立处理线程，使多个 TauTerm 实例可以同时使用同一特权服务。每条连接必须先完成 hello，后续请求的 client_id 必须与该连接绑定值一致；com0com mutation 仍由共享 manager 与全局 mutex 串行化。管道断开本身不再等同于 GUI 退出：服务仅在已验证 GUI 进程实际退出后才清理该连接 endpoint，短暂 pipe 断开/重连保留 active ownership，避免旧连接线程与新连接 re-adoption 竞态误删仍在使用的端口。命名管道读写失败保留 Win32 错误/超时上下文用于正式构建诊断。`driver installed` 与 `privileged management backend available` 是两个独立状态，日志和 UI 不得混为“虚拟串口全部就绪”。

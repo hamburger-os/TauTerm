@@ -52,6 +52,7 @@
 /* 左侧导航 */
 .nav {
   width: 180px;
+  overflow-y: auto;
   padding: 12px 8px;
   border-right: 1px solid var(--glass-border-default);
   display: flex;

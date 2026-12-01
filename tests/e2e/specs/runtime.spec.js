@@ -209,6 +209,28 @@ describe("TauTerm runtime smoke", () => {
     await testId("settings-overlay").waitForExist({ reverse: true });
   });
 
+  it("keeps settings shortcuts and Escape scoped to the focused layer", async () => {
+    const trigger = testId("app-version");
+    await browser.execute(element => element.focus(), await trigger);
+    await browser.keys("Enter");
+    const dialog = $('[data-testid="settings-overlay"] [role="dialog"][aria-modal="true"]');
+    await dialog.waitForDisplayed();
+    await testId("settings-category-shortcuts").click();
+    const row = $('button[data-shortcut-id="session.new"]');
+    await browser.execute(element => element.focus(), await row);
+    await browser.keys("Enter");
+    await expect(row).toHaveAttribute("aria-pressed", "true");
+    await browser.keys("Escape");
+    await expect(row).toHaveAttribute("aria-pressed", "false");
+    await expect(dialog).toBeDisplayed();
+    await browser.keys(["Control", "Shift", "n"]);
+    await browser.releaseActions();
+    await expect(testId("connect-dialog-overlay")).not.toExist();
+    await browser.keys("Escape");
+    await testId("settings-overlay").waitForExist({ reverse: true });
+    await expect(trigger).toBeFocused();
+  });
+
   it("opens and closes the command palette", async () => {
     await $('[data-testid="command-palette-trigger"]').click();
     const palette = await $('[data-testid="command-palette-overlay"]');

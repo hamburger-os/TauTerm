@@ -21,6 +21,7 @@ export default function OptionButton({
 }: OptionButtonProps) {
   return (
     <button
+      aria-pressed={selected}
       className={`${styles.optionBtn} liquid-glass-button ${selected ? "active" : ""} ${className}`.trim()}
       {...buttonProps}
     >

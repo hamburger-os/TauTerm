@@ -13,6 +13,8 @@ import type { ContextMenuItem } from "../common/ContextMenu";
 import type { TabInfo } from "../../context/SessionContext";
 import { pluginRegistry, type PluginSessionTreeChild } from "../../core/plugin-registry";
 import { usePluginRuntimeRevision } from "../../core/usePluginRuntime";
+import { ACTION_IDS } from "../../shortcuts/actionIds";
+import { shortcutTitle, useShortcuts } from "../../shortcuts/useShortcuts";
 import styles from "./SessionSidebar.module.css";
 
 /** 树节点（扁平 TabInfo 渲染时推导；网络对端为 peerChildren，非标签页） */
@@ -40,6 +42,7 @@ interface SessionSidebarProps {
  */
 export default function SessionSidebar({ onSelectSession, onEditSession, onSettingsClick, onNewSession }: SessionSidebarProps) {
   const { t } = useTranslation();
+  const shortcuts = useShortcuts();
   const { state, switchTab, disconnect, deleteSession, reconnectSession, startSessionLog, stopSessionLog, loggingSessions, openChannel, closeChannel } = useSession();
   const { state: splitLayout, sessionToPane, paneCount, selectPane } = useSplitLayout();
   const [search, setSearch] = useState("");
@@ -357,7 +360,7 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
             event.currentTarget.focus();
             onNewSession?.();
           }}
-          title={t("session.newSession") + " (Ctrl+Shift+N)"}
+          title={shortcutTitle(t("session.newSession"), shortcuts, ACTION_IDS.SESSION_NEW)}
         >
           <Icon name="plus" size="md" />
         </button>

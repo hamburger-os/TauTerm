@@ -139,7 +139,7 @@ impl EndpointShared {
 
     fn reserve_bytes(&self, bytes: usize) -> bool {
         self.queued_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
                     .checked_add(bytes)
                     .filter(|next| *next <= self.backlog_limit_bytes)
@@ -150,7 +150,7 @@ impl EndpointShared {
     fn release_bytes(&self, bytes: usize) {
         let _ = self
             .queued_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 Some(current.saturating_sub(bytes))
             });
     }

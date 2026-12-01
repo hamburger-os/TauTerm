@@ -27,9 +27,9 @@ metadata:
 7. **第三方 com0com 端口对不可被 TauTerm 清理。** 手动“清理残留端口”只能处理 TauTerm 有 ownership 证据且当前无 active owner 的资源。
 8. **服务与 direct-UAC 共用受保护的机器级 endpoint ownership。** 唯一 ledger 位于 `%ProgramData%\TauTerm\virtual-port\com0com_state.json`；Authenticated Users 只读，SYSTEM/Administrators 可写。普通 GUI 不能修改该文件，删除授权只能由特权服务/helper 创建的记录产生。
 9. **ownership 记录带 owner PID。** 另一个仍在运行的 TauTerm 实例创建的 endpoint 不能被当前服务/helper 当作 orphan；服务崩溃、App 异常退出后才允许按 protected ledger 恢复。
-10. **在线升级保留 endpoint ownership；正式卸载删除 TauTerm 自己的机器级状态。** NSIS hook 负责服务生命周期以及 `%ProgramData%\TauTerm\virtual-port` 与 driver marker 目录清理。
+10. **在线升级保留 endpoint ownership；正式卸载删除 TauTerm 自己的机器级状态。** NSIS hook 负责服务生命周期以及 `%ProgramData%\TauTerm\virtual-port` 与 driver 归属值清理。
 11. **当前 endpoint ownership schema 唯一，不做旧 bus-only 兼容迁移。** 预稳定阶段遇到旧/损坏 schema，只允许特权边界做诊断备份并重置；普通 GUI 不修写机器级状态。
-12. **com0com 驱动是系统级共享资源，driver ownership 与 endpoint ownership 完全分离。** 只有安装前确认系统没有 com0com、且本次由 TauTerm 成功安装时，才写 `%ProgramData%\TauTerm\service\driver-owned.marker`。卸载时必须同时满足“driver-owned marker 存在”和“`setupc list` 已确认没有任何端口对”，才允许全局 `setupc uninstall`；否则保留共享驱动。
+12. **com0com 驱动是系统级共享资源，driver ownership 与 endpoint ownership 完全分离。** 只有安装前确认系统没有 com0com、且本次由 TauTerm 成功安装时，才写 `HKLM\SYSTEM\CurrentControlSet\Services\com0com\TauTermInstalled (DWORD 1)`。卸载时必须同时满足“driver 归属值为 1”和“`setupc list` 已确认没有任何端口对”，才允许全局 `setupc uninstall`；否则保留共享驱动。
 13. **DataPlane pump 不做 external COM 阻塞 I/O。** 物理 → 虚拟 fan-out 只向每个 endpoint 的独立有界 egress 入队；一个已打开但停止读取的 external peer 只能把自己的 endpoint 标记为 backpressured，不能堵塞 DataPlane 或其它 endpoint。Windows 发生数据完整性缺口后必须观察到 close → reopen 才以 fresh stream 恢复，不补发缺口期间的历史数据。
 14. **每个 bridge endpoint 只有一个 handle owner，并使用 event-driven overlapped I/O。** Windows bridge handle 必须以 `FILE_FLAG_OVERLAPPED` 打开；一个 Endpoint Actor 通过 `WaitCommEvent(EV_DSR | EV_ERR | EV_RXCHAR)`、独立的 overlapped `ReadFile` / `WriteFile` 串行拥有该 handle，禁止用 `SerialPort::try_clone` 建立并发 reader/writer worker，也禁止恢复固定周期 DSR 轮询。presence 查询失败只表示 health degraded，不能自行制造数据缺口；真实 gap 仍按 backpressure + close→reopen 恢复。shutdown 由 Actor 使用 `CancelIoEx` 收口未完成 I/O，再由 Bridge join handle owner，禁止 detach。
 
@@ -278,10 +278,10 @@ owned - active
 TauTerm 只有在“安装前 com0com 不存在、安装动作成功”时才创建：
 
 ```text
-%ProgramData%\TauTerm\service\driver-owned.marker
+HKLM\SYSTEM\CurrentControlSet\Services\com0com\TauTermInstalled (DWORD 1)
 ```
 
-marker 仅表示 **TauTerm 对系统级驱动安装拥有卸载资格的必要条件之一**，并不意味着可以无条件卸载。真正卸载前还必须确认 `setupc list` 中没有任何端口对。
+该注册表值仅表示 **TauTerm 对系统级驱动安装拥有卸载资格的必要条件之一**，并不意味着可以无条件卸载。真正卸载前还必须确认 `setupc list` 中没有任何端口对。
 
 ### 7.6 检查可见性
 
@@ -343,7 +343,7 @@ endpoint ∈ active
 这不一定是残留错误。若以下任一条件成立，TauTerm 应主动保留共享驱动：
 
 - 安装 TauTerm 前 com0com 已存在；
-- `driver-owned.marker` 不存在；
+- `TauTermInstalled` 缺失或不为 1；
 - `setupc list` 仍有任意端口对；
 - 无法可靠确认驱动当前端口状态。
 
@@ -355,9 +355,9 @@ endpoint ∈ active
 
 NSIS 规则：
 
-- **安装**：安装前先查询 `sc query com0com`。若驱动原本不存在且 TauTerm 成功通过临时端口对装入驱动，创建 `driver-owned.marker`；若驱动原本存在，不取得 driver ownership；
+- **安装**：安装前先查询 `sc query com0com`。若驱动原本不存在且 TauTerm 成功通过临时端口对装入驱动，写入机器级 driver 归属值；驱动已存在时直接复用，查询失败时跳过安装；
 - **在线升级**：先停止/结束旧 App 与服务以释放文件锁，保留 `%ProgramData%\TauTerm\virtual-port` endpoint ownership 和 driver marker，新服务启动后继续恢复；
-- **卸载**：先结束 GUI，让服务处理客户端管道断开；再优雅停止服务并以强杀兜底。只有 driver marker 存在且 `setupc list` 已确认没有任何端口对时，才卸载 com0com；否则保留共享驱动。随后删除 TauTerm 自己的 `%ProgramData%\TauTerm\virtual-port` ownership、`%ProgramData%\TauTerm\service` driver marker 状态和安装目录；
+- **卸载**：先结束 GUI，让服务处理客户端管道断开；再优雅停止服务并以强杀兜底。只有 driver marker 存在且 `setupc list` 已确认没有任何端口对时，才卸载 com0com；否则保留共享驱动。随后删除 TauTerm 自己的 `%ProgramData%\TauTerm\virtual-port` ownership、driver 归属值及安装清单列出的文件；
 - **禁止**：因为 TauTerm 曾使用 com0com 就无条件执行全局 `setupc uninstall`。全局驱动和 endpoint ownership 是两个不同资源层级；
 - 不用“重启后删除”掩盖安装目录锁问题。
 

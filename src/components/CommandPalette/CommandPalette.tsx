@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { motion, AnimatePresence } from "framer-motion";
-import { shortcutRegistry } from "../../shortcuts/registry";
+import { useShortcuts } from "../../shortcuts/useShortcuts";
 import type { ShortcutActionId } from "../../shortcuts/actionIds";
 import styles from "./CommandPalette.module.css";
 
@@ -28,17 +28,17 @@ export default function CommandPalette({ isOpen, onClose, onExecute }: CommandPa
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const shortcuts = useShortcuts();
 
   // 构建命令列表
   const allCommands: CommandItem[] = useMemo(() => {
-    const shortcuts = shortcutRegistry.getAll();
     return shortcuts.map(s => ({
       id: s.id,
       label: s.descriptionKey ? t(s.descriptionKey) : s.description,
       category: s.category,
       shortcut: s.keys,
     }));
-  }, [t]);
+  }, [shortcuts, t]);
 
   // 模糊搜索
   const filtered = useMemo(() => {

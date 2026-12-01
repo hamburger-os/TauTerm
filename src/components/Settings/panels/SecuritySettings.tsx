@@ -153,7 +153,7 @@ function TrustedHostManager() {
             onClick={() => void refreshHosts()}
           >
             <Icon name="refresh" size="sm" />
-            {t("settings.securityRefresh")}
+            {t("settings.securityRefreshHosts")}
           </GlassButton>
           <GlassButton
             variant="danger"
@@ -292,72 +292,38 @@ export default function SecuritySettings() {
     };
   }, [refresh]);
 
-  const unlock = async () => {
-    if (
-      operationLockRef.current ||
-      !securityStatus ||
-      securityStatus.native_available ||
-      viewState === "busy"
-    ) return;
+  const updateVault = async (action: "lock" | "unlock") => {
+    if (operationLockRef.current || viewState !== "ready" || !securityStatus ||
+        securityStatus.native_available || (action === "lock" && !securityStatus.fallback_unlocked)) return;
 
     operationLockRef.current = true;
     ++requestSequenceRef.current;
     setViewState("busy");
     setFeedback(null);
-    let refreshed = false;
-
     try {
-      await invoke("unlock_credential_vault", { masterPassword: password });
-      if (mountedRef.current) setPassword("");
-      refreshed = await refresh(true);
-      if (refreshed && mountedRef.current) {
-        setFeedback({ key: "settings.securityVaultUnlocked", tone: "success" });
+      if (action === "unlock") {
+        await invoke("unlock_credential_vault", { masterPassword: password });
+      } else {
+        await invoke("lock_credential_vault");
+      }
+      if (!mountedRef.current) return;
+      setPassword("");
+      const refreshed = await refresh(true);
+      if (!mountedRef.current) return;
+      setViewState(refreshed ? "ready" : "error");
+      if (refreshed) {
+        setFeedback({
+          key: action === "unlock" ? "settings.securityVaultUnlocked" : "settings.securityVaultLocked",
+          tone: "success",
+        });
       }
     } catch {
-      if (mountedRef.current) {
-        setFeedback({ key: "settings.securityOperationFailed", tone: "error" });
-      }
-      console.error("Security settings vault unlock failed");
+      if (!mountedRef.current) return;
+      // A rejected operation leaves the existing status usable for a retry.
+      setFeedback({ key: "settings.securityOperationFailed", tone: "error" });
+      setViewState("ready");
     } finally {
-      if (mountedRef.current && operationLockRef.current) {
-        setViewState(refreshed ? "ready" : "error");
-        operationLockRef.current = false;
-      }
-    }
-  };
-
-  const lock = async () => {
-    if (
-      operationLockRef.current ||
-      !securityStatus ||
-      securityStatus.native_available ||
-      !securityStatus.fallback_unlocked ||
-      viewState === "busy"
-    ) return;
-
-    operationLockRef.current = true;
-    ++requestSequenceRef.current;
-    setViewState("busy");
-    setFeedback(null);
-    let refreshed = false;
-
-    try {
-      await invoke("lock_credential_vault");
-      if (mountedRef.current) setPassword("");
-      refreshed = await refresh(true);
-      if (refreshed && mountedRef.current) {
-        setFeedback({ key: "settings.securityVaultLocked", tone: "success" });
-      }
-    } catch {
-      if (mountedRef.current) {
-        setFeedback({ key: "settings.securityOperationFailed", tone: "error" });
-      }
-      console.error("Security settings vault lock failed");
-    } finally {
-      if (mountedRef.current && operationLockRef.current) {
-        setViewState(refreshed ? "ready" : "error");
-        operationLockRef.current = false;
-      }
+      operationLockRef.current = false;
     }
   };
 
@@ -374,16 +340,7 @@ export default function SecuritySettings() {
     }
   })();
 
-  const feedbackMessage = feedback
-    ? feedback.key === "settings.securityVaultUnlocked"
-      ? t("settings.securityVaultUnlocked")
-      : feedback.key === "settings.securityVaultLocked"
-        ? t("settings.securityVaultLocked")
-        : feedback.key === "settings.securityOperationFailed"
-          ? t("settings.securityOperationFailed")
-          : t("settings.securityStatusUnavailable")
-    : null;
-  const statusText = feedbackMessage ?? statusMessage;
+  const statusText = feedback ? t(feedback.key) : statusMessage;
   const statusRole = feedback?.tone === "error" || viewState === "error" ? "alert" : "status";
   const canEditVault = securityStatus !== null && !securityStatus.native_available && viewState === "ready";
   const isBusy = viewState === "busy";
@@ -409,7 +366,7 @@ export default function SecuritySettings() {
           onClick={() => void refresh()}
         >
           <Icon name="refresh" size="sm" />
-          {t("settings.securityRefresh")}
+          {t("settings.securityRefreshCredentials")}
         </GlassButton>
       </div>
 
@@ -459,7 +416,7 @@ export default function SecuritySettings() {
               size="sm"
               type="button"
               disabled={isBusy || password.length < 10}
-              onClick={() => void unlock()}
+              onClick={() => void updateVault("unlock")}
             >
               <Icon name="lock" size="sm" />
               {t("settings.securityUnlock")}
@@ -469,7 +426,7 @@ export default function SecuritySettings() {
               size="sm"
               type="button"
               disabled={isBusy || !securityStatus.fallback_unlocked}
-              onClick={() => void lock()}
+              onClick={() => void updateVault("lock")}
             >
               <Icon name="lock" size="sm" />
               {t("settings.securityLock")}

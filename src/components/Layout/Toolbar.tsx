@@ -1,10 +1,10 @@
-import { useCallback, useMemo, useRef } from "react";
+import { useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useSession } from "../../context/SessionContext";
 import { pluginRegistry } from "../../core/plugin-registry";
 import type { ToolbarItem } from "../../core/plugin-registry";
-import { shortcutRegistry } from "../../shortcuts/registry";
+import { shortcutTitle, useShortcuts } from "../../shortcuts/useShortcuts";
 import { ACTION_IDS, type ShortcutActionId } from "../../shortcuts/actionIds";
 import Icon from "../common/Icon";
 import TitleBar, { needsCustomTitleBar } from "./TitleBar";
@@ -45,15 +45,7 @@ export default function Toolbar({ onAction, isMaximized }: ToolbarProps) {
     [onAction]
   );
 
-  // 缓存快捷键字符串，避免每次渲染都遍历查找
-  // 注意：依赖数组为空，快捷键提示仅在挂载时计算一次。
-  // 如未来支持运行时快捷键重绑定，需添加订阅机制以触发重新计算。
-  const sidebarShortcut = useMemo(() => {
-    return shortcutRegistry.getAll().find(s => s.id === ACTION_IDS.SIDEBAR_TOGGLE)?.keys;
-  }, []);
-  const rightSidebarShortcut = useMemo(() => {
-    return shortcutRegistry.getAll().find(s => s.id === ACTION_IDS.RIGHT_SIDEBAR_TOGGLE)?.keys;
-  }, []);
+  const shortcuts = useShortcuts();
 
   /** 工具栏非交互区域按下鼠标 → 触发窗口拖动 / 双击最大化 */
   const handleToolbarMouseDown = useCallback((e: React.MouseEvent) => {
@@ -91,7 +83,7 @@ export default function Toolbar({ onAction, isMaximized }: ToolbarProps) {
         <button
           className={`${styles.toolbarButton} liquid-glass-ghost-button`}
           onClick={() => handleClick(ACTION_IDS.SIDEBAR_TOGGLE)}
-          title={t("toolbar.sidebar") + (sidebarShortcut ? ` (${sidebarShortcut})` : "")}
+          title={shortcutTitle(t("toolbar.sidebar"), shortcuts, ACTION_IDS.SIDEBAR_TOGGLE)}
         >
           <Icon name="sidebar-left" size="sm" className={styles.icon} />
         </button>
@@ -124,7 +116,7 @@ export default function Toolbar({ onAction, isMaximized }: ToolbarProps) {
           onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") handleClick(ACTION_IDS.PALETTE_OPEN); }}
           data-testid="command-palette-trigger"
           aria-label={t("toolbar.commands")}
-          title={t("toolbar.commands") + " (Ctrl+Shift+P)"}
+          title={shortcutTitle(t("toolbar.commands"), shortcuts, ACTION_IDS.PALETTE_OPEN)}
         >
           <Icon name="search" size="sm" className={styles.searchIcon} />
           <span className={styles.searchPlaceholder}>
@@ -135,7 +127,7 @@ export default function Toolbar({ onAction, isMaximized }: ToolbarProps) {
         <button
           className={`${styles.toolbarButton} liquid-glass-ghost-button`}
           onClick={() => handleClick(ACTION_IDS.RIGHT_SIDEBAR_TOGGLE)}
-          title={t("toolbar.rightSidebar") + (rightSidebarShortcut ? ` (${rightSidebarShortcut})` : "")}
+          title={shortcutTitle(t("toolbar.rightSidebar"), shortcuts, ACTION_IDS.RIGHT_SIDEBAR_TOGGLE)}
         >
           <Icon name="sidebar-right" size="sm" className={styles.icon} />
         </button>

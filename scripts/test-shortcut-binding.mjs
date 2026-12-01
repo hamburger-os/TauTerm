@@ -67,4 +67,52 @@ assert.equal(duplicate?.action.id, "session.close");
 assert.equal(validateBinding(actions, "session.new", "Ctrl+Alt+F12"), null, "a legal binding must be accepted");
 assert.equal(validateBinding(actions, "session.new", ""), null, "unbinding stays legal");
 
-console.log("shortcut binding check passed: modifier-less, reserved and duplicate bindings are refused; stored poison is never captured.");
+// A mounted palette or tooltip must observe rebind and reset without being reopened.
+let stored = null;
+Object.defineProperty(globalThis, "localStorage", {
+  value: {
+    getItem: () => stored,
+    setItem: (_, value) => { stored = value; },
+    removeItem: () => { stored = null; },
+  },
+  configurable: true,
+});
+const { shortcutRegistry } = await import("../src/shortcuts/registry.ts");
+const before = shortcutRegistry.getSnapshot();
+const published = [];
+const unsubscribe = shortcutRegistry.subscribe(() => published.push(shortcutRegistry.getSnapshot()));
+const newSessionKeys = snapshot => snapshot.find(action => action.id === "session.new").keys;
+assert.equal(shortcutRegistry.update("session.new", "Ctrl+Alt+F12"), null);
+assert.deepEqual(JSON.parse(stored), { "session.new": "Ctrl+Alt+F12" });
+assert.equal(newSessionKeys(before), "Ctrl+Shift+N", "earlier snapshots must remain immutable");
+assert.equal(newSessionKeys(published[0]), "Ctrl+Alt+F12");
+assert.equal(shortcutRegistry.getSnapshot(), published[0], "unchanged reads must be stable");
+assert.equal(shortcutRegistry.update("session.new", "Ctrl+C").reason, "reserved");
+assert.equal(published.length, 1, "rejected bindings must not publish");
+shortcutRegistry.resetAll();
+assert.equal(stored, null, "factory defaults do not require storage");
+assert.equal(newSessionKeys(published[1]), "Ctrl+Shift+N");
+unsubscribe();
+shortcutRegistry.update("session.new", "Alt+F12");
+assert.equal(published.length, 2);
+
+// Each import represents a fresh window reading the current action catalog.
+async function reopen(caseName, preferences) {
+  stored = JSON.stringify(preferences);
+  const module = await import(`../src/shortcuts/registry.ts?case=${caseName}`);
+  return module.shortcutRegistry.getSnapshot();
+}
+const swapped = await reopen("swap", { "session.new": "Ctrl+Shift+W", "session.close": "Ctrl+Shift+N" });
+assert.equal(newSessionKeys(swapped), "Ctrl+Shift+W");
+assert.equal(swapped.find(action => action.id === "session.close").keys, "Ctrl+Shift+N");
+for (const [name, data] of Object.entries({
+  conflict: { "session.new": "Shift+Ctrl+W" },
+  reserved: { "session.new": "C+Ctrl" },
+  malformed: { "session.new": { category: "stale" } },
+  oldArray: [{ id: "session.new", keys: "Alt+F9", description: "stale" }],
+})) {
+  assert.deepEqual(await reopen(name, data), before, `${name} must leave the catalog defaults intact`);
+}
+assert.equal(newSessionKeys(await reopen("unbound", { "session.new": "" })), "");
+
+console.log("shortcut binding and snapshot checks passed.");

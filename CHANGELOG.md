@@ -7,9 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.13] — 2026-12-01
+
+### Changed
+
 - Group new session types and show localized names and distinct protocol icons across the workspace.
+- Store only custom key bindings. Existing pre-0.6.13 shortcut customizations reset to defaults and can be reassigned in Settings.
+
+### Fixed
+
+- On Windows, reuse existing com0com installations and preserve virtual-port ownership across updates. Uninstall removes the shared driver only after confirming TauTerm installed it and its port list is empty.
 - Correct iperf throughput axes and add interval data sourced from the same samples as the chart and log.
 - Keep RTT timeline colors in sync with the theme and expose task statistics in short panes.
+- Keep keyboard focus and application shortcuts inside Settings. Shortcut bindings can be recorded from the keyboard, and Escape cancels the recording before closing Settings.
+- Refresh command-palette bindings and workspace shortcut hints immediately after a binding is edited or reset.
+- Distinguish credential-store refresh from SSH trusted-host refresh and allow retry after a rejected vault operation.
+- Show the current directory when a long SFTP breadcrumb opens and use a document icon for files with unrecognized extensions.
 
 ## [0.6.12] — 2026-11-30
 

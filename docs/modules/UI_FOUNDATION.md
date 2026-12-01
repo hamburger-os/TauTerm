@@ -118,7 +118,8 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 - 协议模块声明内容与能力，不直接拥有整个应用导航。Session 创建/编辑也遵循同一边界：`ConnectDialog` 只承载 `connectForm`，默认参数、SessionOptions、校验、提交前准备和 endpoint 解析由 `PluginRegistration` contribution 所有；共享 UI 可以消费稳定的跨插件 capability，但 capability 的配置适用性必须由插件判定，例如 `elevated_session` 的可用性由 `canCreateElevatedSession` 决定，Workspace 不读取 `shell_kind` 等协议私有参数。
 - Pane 的布局/显示身份与 Session 的业务身份必须分离：Pane 可以切换 Session，但 custom renderer 不得复用前一个 Session 的 React 本地状态；需要跨切换保留的状态必须由明确的 Session-scoped store 持有，而不是依赖组件实例偶然存活。
 - 会话配置更新、连接/重连事件只能刷新动态参数与运行态，不得重新生成已存在根会话的 `Session.name`；名称变化必须来自显式重命名或编辑名称字段。协议若需要不同的默认身份或第二行摘要，应扩展自己的 `sessionPresentation`，而不是在 `SessionSidebar` 中增加协议分支。
-- 用户语言、快捷键和设置项必须通过公共 registry/context 管理。模态对话框打开时暂停分发应用级快捷键，键盘由当前对话框及其控件处理。
+- 设置窗口与连接、确认对话框共用焦点管理。Tab 留在顶层窗口，关闭后将焦点归还触发控件。快捷键录制期间，Esc 优先取消当前录制。应用级快捷键在模态窗口打开期间暂停分发。
+- 快捷键注册表拥有动作分类、文案和默认键位，本地只保存用户对键位的覆盖。设置、命令面板和操作提示订阅同一份绑定，修改或重置后立即反映当前按键。
 - 插件专属翻译资源由 `PluginRegistration.locales` 与插件代码共同所有；`en-US` / `zh-CN` 必须同时提供同一组 key。全局公共文案继续只属于 `src/i18n/locales/`，不得把协议专属大块文案反向塞回公共资源。
 - 二元确认框的组件所有权属于 `components/common/ConfirmDialog`；调用方只声明 title / message / children / intent，不允许覆盖“取消 / 确认”按钮文案，也不允许回退到浏览器原生 `alert()/confirm()/prompt()`。非阻塞结果反馈统一使用全局 Toast。
 - Terminal 的控制键语义与应用快捷键必须显式分层：普通 `Ctrl+C / Ctrl+V` 不应被通用 WebView 剪贴板逻辑隐式劫持；应用级复制/粘贴必须由 TauTerm 宿主明确路由。设置页不得把 `Ctrl+C`、`Ctrl+V`、`Ctrl+Insert`、`Shift+Insert` 重新绑定给其它动作。所有快捷键绑定必须含 `Ctrl` 或 `Alt`：终端是全键盘输入面，无修饰键的绑定（`:`、`Up`、`F5`）会整段截走终端程序的输入。可绑定判定与事件匹配由 `src/shortcuts/shortcut-keys.ts` 单点实现（`isBindableShortcut` / `findShortcut` / `validateBinding`），设置页只呈现拒绝原因，持久化读取时丢弃非法绑定并回落到默认值，匹配层对保留键与无修饰键一律 fail closed；由 `npm run check:shortcuts` 锁定。

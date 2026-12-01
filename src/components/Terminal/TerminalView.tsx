@@ -6,6 +6,8 @@ import { useTransfer } from "../../context/TransferContext";
 import { useTheme } from "../../context/ThemeContext";
 import { PendingSessionData } from "../../core/pending-session-data";
 import { pluginRegistry } from "../../core/plugin-registry";
+import { ACTION_IDS } from "../../shortcuts/actionIds";
+import { shortcutTitle, useShortcuts } from "../../shortcuts/useShortcuts";
 import type { PaneRect } from "../../core/split-layout";
 import Icon from "../common/Icon";
 import TerminalInstance from "./Terminal";
@@ -126,6 +128,7 @@ export default function TerminalView({
   onActivateSession,
 }: TerminalViewProps = {}) {
   const { t } = useTranslation();
+  const shortcuts = useShortcuts();
   const { state, sendData, disconnect, closeChannel, onSessionData, onDataSent } = useSession();
   const { getActiveTaskForSession } = useTransfer();
   const hasActiveTransfer = (tab: (typeof state.tabs)[number] | undefined) => {
@@ -657,7 +660,7 @@ export default function TerminalView({
               <Icon name="logo" size="2xl" className={styles.emptyIcon} />
               <div>{t("session.noSessions")}</div>
               <div className={styles.emptyHint}>
-                {t("session.emptyHint") || "Use Ctrl+Shift+N to create a new session"}
+                {shortcutTitle(t("session.emptyHint"), shortcuts, ACTION_IDS.SESSION_NEW)}
               </div>
             </div>
           )}
