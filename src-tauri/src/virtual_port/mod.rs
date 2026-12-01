@@ -12,6 +12,8 @@
 pub mod backend;
 pub mod bridge;
 #[cfg(target_os = "windows")]
+mod driver_mutation_lock;
+#[cfg(target_os = "windows")]
 pub mod elevated;
 #[cfg(target_os = "windows")]
 pub mod manager;

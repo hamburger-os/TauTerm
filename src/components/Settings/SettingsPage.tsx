@@ -1,6 +1,7 @@
-import { useState, useCallback, useEffect, useMemo } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef, useId } from "react";
 import { useTranslation } from "react-i18next";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
+import { useModalFocus } from "../common/useModalFocus";
 import Icon from "../common/Icon";
 import AppearanceSettings from "./panels/AppearanceSettings";
 import LanguageSettings from "./panels/LanguageSettings";
@@ -77,15 +78,10 @@ export default function SettingsPage({
     }
   }, [isOpen, initialCategory]);
 
-  // Esc 关闭
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", handleKey);
-    return () => document.removeEventListener("keydown", handleKey);
-  }, [isOpen, onClose]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const reducedMotion = useReducedMotion();
+  useModalFocus(dialogRef, { open: isOpen, busy: false, onDismiss: onClose });
 
   const handleOverlayClick = useCallback((e: React.MouseEvent) => {
     if (e.target === e.currentTarget) onClose();
@@ -120,23 +116,28 @@ export default function SettingsPage({
         <motion.div
           data-testid="settings-overlay"
           className={`${styles.overlay} glass-overlay`}
-          initial={{ opacity: 0 }}
+          initial={reducedMotion ? false : { opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.2, ease: [0.4, 0, 0.2, 1] }}
+          transition={{ duration: reducedMotion ? 0 : 0.2, ease: [0.4, 0, 0.2, 1] }}
           onClick={handleOverlayClick}
         >
           <motion.div
-            initial={{ scale: 0.95, opacity: 0 }}
+            ref={dialogRef}
+            className={`${styles.container} liquid-glass`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={titleId}
+            tabIndex={-1}
+            initial={reducedMotion ? false : { scale: 0.95, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
             exit={{ scale: 0.95, opacity: 0 }}
-            transition={{ duration: 0.15, delay: 0.05, ease: [0.4, 0, 0.2, 1] }}
+            transition={{ duration: reducedMotion ? 0 : 0.15, delay: reducedMotion ? 0 : 0.05, ease: [0.4, 0, 0.2, 1] }}
           >
-            <div className={`${styles.container} liquid-glass`}>
             {/* 标题栏 */}
             <div className={styles.header}>
-              <span className={styles.headerTitle}>{t("settings.title")}</span>
-              <button data-testid="settings-close" className={`${styles.closeBtn} liquid-glass-ghost-button`} onClick={onClose}><Icon name="close" size="md" /></button>
+              <span id={titleId} className={styles.headerTitle}>{t("settings.title")}</span>
+              <button aria-label={t("common.close")} data-testid="settings-close" className={`${styles.closeBtn} liquid-glass-ghost-button`} onClick={onClose}><Icon name="close" size="md" /></button>
             </div>
 
             <div className={styles.body}>
@@ -145,6 +146,9 @@ export default function SettingsPage({
                 {CATEGORIES.map(cat => (
                   <button
                     key={cat.id}
+                    data-testid={`settings-category-${cat.id}`}
+                    aria-current={activeCategory === cat.id ? "page" : undefined}
+                    data-modal-focus={activeCategory === cat.id || undefined}
                     className={`${styles.navBtn} liquid-glass-button ${activeCategory === cat.id ? "active" : ""}`}
                     onClick={() => setActiveCategory(cat.id)}
                   >
@@ -155,12 +159,11 @@ export default function SettingsPage({
               </nav>
 
               {/* 右侧内容 */}
-              <div className={styles.content}>
+              <div key={activeCategory} className={styles.content}>
                 <div className={styles.contentInner}>
                   {panelContent}
                 </div>
               </div>
-            </div>
             </div>
           </motion.div>
         </motion.div>

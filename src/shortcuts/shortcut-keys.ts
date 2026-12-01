@@ -128,8 +128,8 @@ export function validateBinding(
   newKeys: string,
 ): ShortcutBindingFailure | null {
   // 终端保留键属于输入语义不变量；即使绕过设置页直接调用也必须 fail closed。
-  if (isTerminalReservedShortcut(newKeys)) {
-    return { reason: "reserved" };
+  for (const reserved of TERMINAL_RESERVED_KEYS) {
+    if (keysMatch(newKeys, reserved)) return { reason: "reserved" };
   }
   if (!isBindableShortcut(newKeys)) {
     return { reason: "no-modifier" };
@@ -137,7 +137,7 @@ export function validateBinding(
 
   // 冲突检测：检查 newKeys 是否已被其他动作占用（未绑定的动作不参与冲突）
   for (const action of actions) {
-    if (action.id !== id && newKeys && action.keys === newKeys) {
+    if (action.id !== id && newKeys && keysMatch(action.keys, newKeys)) {
       return { reason: "duplicate", action };
     }
   }

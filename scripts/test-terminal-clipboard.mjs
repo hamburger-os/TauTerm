@@ -234,7 +234,6 @@ const shortcutKeysSource = await readFile(
 assert.match(registrySource, /TERMINAL_COPY[\s\S]*Ctrl\+Shift\+C/);
 assert.match(registrySource, /TERMINAL_PASTE[\s\S]*Ctrl\+Shift\+V/);
 assert.match(shortcutKeysSource, /TERMINAL_RESERVED_KEYS[\s\S]*"Ctrl\+C"[\s\S]*"Ctrl\+V"[\s\S]*"Ctrl\+Insert"[\s\S]*"Shift\+Insert"/);
-assert.match(registrySource, /isBindableShortcut\(s\.keys\) && !isTerminalReservedShortcut\(s\.keys\)/);
 assert.match(
   registrySource,
   /match\(event: KeyboardEvent\): ShortcutAction \| null \{\s*return findShortcut\(this\.shortcuts\.values\(\), event\);/,

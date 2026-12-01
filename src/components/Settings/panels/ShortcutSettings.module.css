@@ -7,18 +7,12 @@
   line-height: 1.5;
 }
 
-/* 分类标题 */
-.categoryTitle {
-  color: var(--text-primary);
-  font-size: var(--text-sm);
-  font-weight: 600;
-  margin: 16px 0 8px 0;
-  padding-bottom: 4px;
-  border-bottom: 1px solid var(--glass-border-default);
-}
-
 /* 快捷键行 */
 .shortcutRow {
+  width: 100%;
+  background: transparent;
+  font: inherit;
+  text-align: start;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -73,7 +67,7 @@
 
 /* 右侧按键标签 */
 .shortcutKeys {
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: var(--text-xs);
   font-family: var(--font-mono);
   background: var(--glass-button-bg);
@@ -117,12 +111,6 @@
   margin-top: 24px;
   padding-top: 16px;
   border-top: 1px solid var(--glass-border-default);
-}
-
-.resetBtn {
-  /* 仅保留尺寸间距，视觉样式由 liquid-glass-button 全局类提供 */
-  font-family: var(--font-ui);
-  padding: 6px 16px;
 }
 
 /* 录制模式：非录制行不显示 pointer 光标（点击无响应） */

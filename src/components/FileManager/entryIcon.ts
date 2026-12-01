@@ -54,7 +54,7 @@ const CATEGORY_EMOJI: Record<EntryCategory, string> = {
   image: "\u{1F5BC}\uFE0F", // 🖼️
   media: "\u{1F3B5}",       // 🎵
   binary: "\u2699\uFE0F",   // ⚙️
-  generic: "\u2753",        // ❓
+  generic: "\u{1F4C4}",     // 📄
 };
 
 /** 分类对应的 i18n 文案 key */

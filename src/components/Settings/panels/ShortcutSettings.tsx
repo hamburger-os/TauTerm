@@ -1,9 +1,9 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { useShortcuts } from "../../../shortcuts/useShortcuts";
 import { shortcutRegistry } from "../../../shortcuts/registry";
 import { buildKeyString } from "../../../shortcuts/shortcut-keys";
 import type { ShortcutActionId } from "../../../shortcuts/actionIds";
-import { isInputFocused } from "../../../utils/dom";
 import styles from "./ShortcutSettings.module.css";
 import settingsStyles from "../SettingsPage.module.css";
 import Icon from "../../common/Icon";
@@ -16,17 +16,11 @@ function formatKeys(keys: string): string {
 
 export default function ShortcutSettings() {
   const { t } = useTranslation();
-  // 版本计数器：更新/重置后 +1 以触发重新渲染（getByCategory 从 registry 实时读取）
-  const [version, setVersion] = useState(0);
+  const shortcuts = useShortcuts();
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
   const [rejectedId, setRejectedId] = useState<ShortcutActionId | null>(null);
   const [rejectedMsg, setRejectedMsg] = useState("");
   const rejectionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  // 标记版本已刷新（用于触发 useMemo 重新计算 grouped）
-  const refreshShortcuts = useCallback(() => {
-    setVersion(v => v + 1);
-  }, []);
 
   // 拒绝提示定时器清理
   useEffect(() => {
@@ -49,7 +43,6 @@ export default function ShortcutSettings() {
 
   const handleRowClick = useCallback((id: ShortcutActionId) => {
     if (recordingId !== null || rejectedId !== null) return;
-    if (isInputFocused()) return;
     // 清除残留的拒绝定时器，防止旧 timer 在新的录制中触发导致状态异常
     if (rejectionTimerRef.current) {
       clearTimeout(rejectionTimerRef.current);
@@ -63,6 +56,8 @@ export default function ShortcutSettings() {
     if (recordingId === null) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Capture only the focused recording control, before the modal's Escape/Tab handler.
+      if (!(e.target instanceof HTMLElement) || e.target.dataset.shortcutId !== recordingId) return;
       // Esc 取消录制（不关闭设置页面）
       if (e.key === "Escape") {
         e.preventDefault();
@@ -70,9 +65,6 @@ export default function ShortcutSettings() {
         setRecordingId(null);
         return;
       }
-
-      // 忽略输入框内的按键
-      if (isInputFocused()) return;
 
       // 构建按键字符串
       const newKeys = buildKeyString(e);
@@ -98,21 +90,13 @@ export default function ShortcutSettings() {
       }
 
       setRecordingId(null);
-      refreshShortcuts();
     };
 
-    document.addEventListener("keydown", handleKeyDown, true);
-    return () => document.removeEventListener("keydown", handleKeyDown, true);
-  }, [recordingId, refreshShortcuts, rejectBinding, t]);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [recordingId, rejectBinding, t]);
 
-  const handleResetAll = useCallback(() => {
-    shortcutRegistry.resetAll();
-    refreshShortcuts();
-  }, [refreshShortcuts]);
-
-  // 按分类分组（使用 registry 方法，version 变化时重新计算）
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const grouped = useMemo(() => shortcutRegistry.getByCategory(), [version]);
+  const grouped = useMemo(() => shortcutRegistry.getByCategory(shortcuts), [shortcuts]);
 
   const categoryOrder = ["Session", "Terminal", "Workspace", "Application"];
   const categoryLabelMap: Record<string, string> = {
@@ -132,17 +116,24 @@ export default function ShortcutSettings() {
         if (!items || items.length === 0) return null;
         return (
           <div key={cat}>
-            <h4 className={styles.categoryTitle}>{categoryLabelMap[cat] || cat}</h4>
+            <h4 className={settingsStyles.categoryTitle}>{categoryLabelMap[cat] || cat}</h4>
             {items.map(s => {
               const isRecording = recordingId === s.id;
               const isRejected = rejectedId === s.id;
               return (
-                <div
+                <button
+                  type="button"
+                  data-shortcut-id={s.id}
+                  aria-pressed={isRecording}
+                  onBlur={() => { if (isRecording) setRecordingId(null); }}
                   key={s.id}
                   className={`${styles.shortcutRow} ${
                     isRecording ? styles.shortcutRowRecording : ""
                   } ${isRejected ? styles.shortcutRowConflict : ""}`}
-                  onClick={() => handleRowClick(s.id as ShortcutActionId)}
+                  onClick={event => {
+                    event.currentTarget.focus();
+                    handleRowClick(s.id as ShortcutActionId);
+                  }}
                 >
                   <span className={styles.shortcutLabel}>{s.descriptionKey ? t(s.descriptionKey) : s.description}</span>
                   <span
@@ -158,7 +149,7 @@ export default function ShortcutSettings() {
                           ? formatKeys(s.keys)
                           : t("settings.shortcutsUnbound")}
                   </span>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -167,7 +158,7 @@ export default function ShortcutSettings() {
 
       {/* 重置按钮 */}
       <div className={styles.resetArea}>
-        <GlassButton variant="secondary" size="sm" onClick={handleResetAll}>
+        <GlassButton variant="secondary" size="sm" onClick={() => shortcutRegistry.resetAll()}>
           <Icon name="refresh" size="sm" />
           {t("settings.shortcutsReset")}
         </GlassButton>

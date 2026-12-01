@@ -178,11 +178,11 @@ export default function AboutSettings({
 
       <h4 className={styles.categoryTitle}>{t("diagnostics.title")}</h4>
       <div className={styles.updateSection}>
-        <p className={styles.updateResultMsg}>{t("diagnostics.description")}</p>
+        <p className={styles.settingDesc}>{t("diagnostics.description")}</p>
         <button className={`${styles.actionBtn} liquid-glass-button`} onClick={exportDiagnostics}>
           {t("diagnostics.export")}
         </button>
-        {diagnosticsMessage && <p className={styles.updateResultMsg}>{diagnosticsMessage}</p>}
+        {diagnosticsMessage && <p role="status" className={styles.updateResultMsg}>{diagnosticsMessage}</p>}
       </div>
 
       <h4 className={styles.categoryTitle}>{t("settings.buildInfo")}</h4>

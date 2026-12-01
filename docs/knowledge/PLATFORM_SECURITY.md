@@ -18,6 +18,8 @@ TauTerm 的 IPC 能力、CSP、资源打包、sidecar/updater 等设计必须与
 
 涉及以下能力时，应使用 Microsoft Learn 的对应 Win32/Service/Named Pipe 文档：
 
+- Windows 机器级数据目录：[CSIDL_COMMON_APPDATA](https://learn.microsoft.com/windows/win32/shell/csidl)
+- Windows 驱动服务注册：[Services registry tree](https://learn.microsoft.com/windows-hardware/drivers/install/hklm-system-currentcontrolset-services-registry-tree)，[打开已有键](https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regopenkeyexw)
 - Windows Services: https://learn.microsoft.com/windows/win32/services/services
 - Named Pipes: https://learn.microsoft.com/windows/win32/ipc/named-pipes
 - Process creation/elevation: https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw

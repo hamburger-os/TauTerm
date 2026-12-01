@@ -109,7 +109,7 @@ fn try_reserve(counter: &AtomicUsize, limit: usize) -> bool {
 }
 
 fn release_reservation(counter: &AtomicUsize) {
-    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
         Some(current.saturating_sub(1))
     });
 }
