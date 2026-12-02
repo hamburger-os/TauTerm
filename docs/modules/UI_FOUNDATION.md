@@ -23,7 +23,7 @@ React 应用由全局上下文和通用组件组成：
 - `App.tsx` 负责桌面应用壳与顶层组合；
 - `TabContentDispatcher` / Workspace 将 Session 映射到 Pane；
 - renderer 层统一承载 Terminal、Custom 和文件浏览内容；Pane 是显示槽位而不是 Session 实例身份，`CustomRenderer` 以 `pluginId + sessionId` 给插件视图建立 React identity，同一 Pane 被重新分配到另一个 custom Session 时必须重建插件视图，不能把组件本地状态泄漏给新的 Session；
-- Session 列表与 Pane Header 采用统一的双层身份模型：第一行 `Session.name` 是稳定、可显式重命名的会话身份，默认名称仅在创建时计算一次；第二行是当前配置摘要，允许随 host/port/串口/角色等参数变化。协议默认名与摘要由 `PluginRegistration.sessionPresentation` 声明；需要宿主能力计算默认名时使用 `resolveDefaultSessionName`，应用壳不维护 built-in 协议格式。新建会话配置页的名称输入在用户留空时保持“使用自动默认名”的语义，并以 placeholder 实时预览当前参数会生成的默认名称；异步默认名与最终保存必须复用同一 Registry resolver，参数变化后的过期解析结果不能覆盖当前预览。新建会话按插件声明分组，宽窗双列、窄窗单列。入口与配置标题根据插件 ID 读取同一双语类型名；类型图标与侧栏、分屏标题共用插件清单，连接状态单独表达。两步共用模态焦点管理，返回选择时聚焦之前的条目，关闭后恢复到打开弹窗的位置；
+- Session 列表与 Pane Header 采用统一的双层身份模型：第一行 `Session.name` 是稳定、可显式重命名的会话身份，默认名称仅在创建时计算一次；第二行是当前配置摘要，允许随 host/port/串口/角色等参数变化。协议默认名与摘要由 `PluginRegistration.sessionPresentation` 声明；需要宿主能力计算默认名时使用 `resolveDefaultSessionName`，应用壳不维护 built-in 协议格式。新建会话配置页的名称输入在用户留空时保持“使用自动默认名”的语义，并以 placeholder 实时预览当前参数会生成的默认名称；异步默认名与最终保存必须复用同一 Registry resolver，参数变化后的过期解析结果不能覆盖当前预览。新建会话按插件声明分组，宽窗双列、窄窗单列。入口与配置标题根据插件 ID 读取同一双语类型名。新建入口、配置标题与分屏标题的图标来自同一插件清单。两步共用模态焦点管理，返回选择时聚焦之前的条目，关闭后恢复到打开弹窗的位置；
 - 前端只有一个运行时 `PluginRegistry`。协议的 presentation、运行态、发送目标、共享 surface 的运行态可见性、应用覆盖层和右侧栏面板都由 registration contribution 声明；`App.tsx` / `SessionRightSidebar` 只挂载这些 contribution，不识别 SSH、Network、RTT、Local Shell 等具体插件 ID；
 - Settings 集中管理外观、语言、日志、安全、快捷键和版本信息；
 - i18next 维护 `en-US` / `zh-CN` 两套公共资源；协议插件可通过 `PluginRegistration.locales` 注册自己的双语资源，Plugin Registry 在注册时把资源注入同一个 i18n 实例，协议专属文案因此不需要堆进全局 locale；
@@ -118,6 +118,7 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 - 协议模块声明内容与能力，不直接拥有整个应用导航。Session 创建/编辑也遵循同一边界：`ConnectDialog` 只承载 `connectForm`，默认参数、SessionOptions、校验、提交前准备和 endpoint 解析由 `PluginRegistration` contribution 所有；共享 UI 可以消费稳定的跨插件 capability，但 capability 的配置适用性必须由插件判定，例如 `elevated_session` 的可用性由 `canCreateElevatedSession` 决定，Workspace 不读取 `shell_kind` 等协议私有参数。
 - Pane 的布局/显示身份与 Session 的业务身份必须分离：Pane 可以切换 Session，但 custom renderer 不得复用前一个 Session 的 React 本地状态；需要跨切换保留的状态必须由明确的 Session-scoped store 持有，而不是依赖组件实例偶然存活。
 - 会话配置更新、连接/重连事件只能刷新动态参数与运行态，不得重新生成已存在根会话的 `Session.name`；名称变化必须来自显式重命名或编辑名称字段。协议若需要不同的默认身份或第二行摘要，应扩展自己的 `sessionPresentation`，而不是在 `SessionSidebar` 中增加协议分支。
+- 左侧会话树以名称、摘要和连接状态识别会话。根会话通过提示提供与新建会话一致的连接类型文字，子项通过缩进表达归属，分屏位置在对应会话行末显示。行选择和展开各用独立按钮，Tab 聚焦，Enter 或空格激活，菜单键或 Shift+F10 打开该行的上下文菜单。
 - 设置窗口与连接、确认对话框共用焦点管理。Tab 留在顶层窗口，关闭后将焦点归还触发控件。快捷键录制期间，Esc 优先取消当前录制。应用级快捷键在模态窗口打开期间暂停分发。
 - 快捷键注册表拥有动作分类、文案和默认键位，本地只保存用户对键位的覆盖。设置、命令面板和操作提示订阅同一份绑定，修改或重置后立即反映当前按键。
 - 插件专属翻译资源由 `PluginRegistration.locales` 与插件代码共同所有；`en-US` / `zh-CN` 必须同时提供同一组 key。全局公共文案继续只属于 `src/i18n/locales/`，不得把协议专属大块文案反向塞回公共资源。

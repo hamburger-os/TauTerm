@@ -1,17 +1,17 @@
 import { useState, useCallback, useMemo, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { motion } from "framer-motion";
 import { useSession } from "../../context/SessionContext";
 import { useSplitLayout } from "../../context/SplitLayoutContext";
-import { useContextMenu } from "../../hooks/useContextMenu";
+import { useContextMenu, type ContextMenuPosition } from "../../hooks/useContextMenu";
 import ConfirmDialog from "../common/ConfirmDialog";
 import ContextMenu from "../common/ContextMenu";
 import Icon from "../common/Icon";
-import PaneMiniMap from "./PaneMiniMap";
-import { getSessionSubtitle, getSessionTypeIcon } from "./sessionPresentation";
+import SessionSidebarRow, { type SessionPaneLocation } from "./SessionSidebarRow";
+import { getSessionSubtitle } from "./sessionPresentation";
 import type { ContextMenuItem } from "../common/ContextMenu";
 import type { TabInfo } from "../../context/SessionContext";
 import { pluginRegistry, type PluginSessionTreeChild } from "../../core/plugin-registry";
+import type { PaneId } from "../../core/split-layout";
 import { usePluginRuntimeRevision } from "../../core/usePluginRuntime";
 import { ACTION_IDS } from "../../shortcuts/actionIds";
 import { shortcutTitle, useShortcuts } from "../../shortcuts/useShortcuts";
@@ -46,7 +46,7 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
   const { state, switchTab, disconnect, deleteSession, reconnectSession, startSessionLog, stopSessionLog, loggingSessions, openChannel, closeChannel } = useSession();
   const { state: splitLayout, sessionToPane, paneCount, selectPane } = useSplitLayout();
   const [search, setSearch] = useState("");
-  const { menu, openMenu, openExtensionMenu, closeMenu } = useContextMenu();
+  const { menu, openMenu, closeMenu } = useContextMenu();
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [pendingDeleteSessionId, setPendingDeleteSessionId] = useState<string | null>(null);
   /** 右键菜单打开前的 Pane。新建子终端时用它作为落点，避免右键导航抢走空 Pane。 */
@@ -152,8 +152,7 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
   }, [tree, search, searchLower]);
 
   // 展开/折叠切换
-  const toggleExpand = useCallback((id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const toggleExpand = useCallback((id: string) => {
     setExpandedIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -187,18 +186,11 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
     onSelectSession?.(container.id);
   }, [switchTab, onSelectSession]);
 
-  const handleExtensionContextMenu = useCallback((e: React.MouseEvent, container: TabInfo, childId: string) => {
-    openExtensionMenu(e, container, container.id, childId);
-  }, [openExtensionMenu]);
-
-  const handleContextMenu = useCallback((e: React.MouseEvent, tab: TabInfo) => {
-    e.preventDefault();
-    e.stopPropagation();
-    // 保留原有交互：右键同时进入该会话上下文。
-    // 先记住右键前的 Pane；若随后选择“新建终端”，新 Channel 仍应落到这个 Pane。
+  const handleContextMenu = useCallback((position: ContextMenuPosition, tab: TabInfo) => {
+    // 记住菜单打开前的 Pane，“新建终端”仍在这个 Pane 创建 Channel。
     contextMenuOriginPaneRef.current = splitLayout.selectedPaneId;
     switchTab(tab.id);
-    openMenu(e, tab);
+    openMenu(position, tab);
   }, [splitLayout.selectedPaneId, switchTab, openMenu]);
 
   // ── 右键菜单项 ──
@@ -347,6 +339,11 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
     if (sessionId) void deleteSession(sessionId);
   }, [deleteSession, pendingDeleteSessionId]);
 
+  const getPaneLocation = (paneId: PaneId | undefined): SessionPaneLocation | undefined => {
+    if (paneCount <= 1 || !paneId) return undefined;
+    return { layout: splitLayout.root, paneId, selected: paneId === splitLayout.selectedPaneId };
+  };
+
   return (
     <div className={styles.sidebar}>
       {/* 顶部：标题 + 新建按钮 */}
@@ -381,170 +378,62 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
             {search ? t("search.noResults") : t("session.noSessions")}
           </div>
         ) : (
-          filteredTree.map(node => {
-            const isExpanded = expandedIds.has(node.tab.id);
-            const hasChildren = node.children.length > 0 || node.extensionChildren.length > 0;
-            const supportsMultiple = pluginRegistry
-              .get(node.tab.pluginId)?.manifest.capabilities.includes("multi_session") ?? false;
-            const canExpand = (node.children.length > 0 && supportsMultiple) || node.extensionChildren.length > 0;
-            const parentEndpoint = getSessionSubtitle(node.tab);
-            const typeIcon = getSessionTypeIcon(node.tab);
-            const parentPaneId = sessionToPane[node.tab.id];
+          <ul className={styles.sessionList} aria-label={t("session.sessions")}>
+            {filteredTree.map(node => {
+              const { tab, children, extensionChildren } = node;
+              const isExpanded = expandedIds.has(tab.id);
+              const supportsMultiple = pluginRegistry
+                .get(tab.pluginId)?.manifest.capabilities.includes("multi_session") ?? false;
+              const canExpand = (children.length > 0 && supportsMultiple) || extensionChildren.length > 0;
 
-            return (
-              <div key={node.tab.id}>
-                {/* 父节点 */}
-                <motion.div
-                  data-testid="session-entry"
-                  data-session-name={node.tab.name}
-                  className={`${styles.item} ${state.activeTabId === node.tab.id ? styles.active : ""}`}
-                  whileHover={{ scale: 1.02 }}
-                  whileTap={{ scale: 0.98 }}
-                  onClick={() => handleParentSelect(node)}
-                  onContextMenu={(e) => handleContextMenu(e, node.tab)}
-                >
-                  <div className={styles.itemLeft}>
-                    {/* 展开/折叠箭头 */}
-                    {canExpand ? (
-                      <button
-                        type="button"
-                        className={styles.expandArrow}
-                        aria-expanded={isExpanded}
-                        aria-label={t(isExpanded ? "sidebar.collapseSession" : "sidebar.expandSession", { name: node.tab.name })}
-                        onClick={(e) => toggleExpand(node.tab.id, e)}
-                      >
-                        <Icon name={isExpanded ? "chevron-down" : "chevron-right"} size="xs" />
-                      </button>
-                    ) : (
-                      <span className={styles.noChildren} />
-                    )}
-                    {typeIcon && <Icon name={typeIcon} size="sm" />}
-                    <Icon
-                      name={
-                        node.tab.state === "connected" ? "status-connected" :
-                        node.tab.state === "connecting" || node.tab.state === "disconnecting" ? "status-connecting" :
-                        "status-idle"
-                      }
-                      size={10}
-                      label={t("session." + node.tab.state)}
-                    />
-                    <div className={styles.itemText}>
-                      <div className={styles.itemName} title={node.tab.name}>{node.tab.name}</div>
-                      <div
-                        className={styles.itemEndpoint}
-                        title={parentEndpoint}
-                      >
-                        {parentEndpoint}
-                      </div>
-                    </div>
-                  </div>
-                  {paneCount > 1 && parentPaneId && (
-                    <PaneMiniMap
-                      layout={splitLayout.root}
-                      paneId={parentPaneId}
-                      selected={parentPaneId === splitLayout.selectedPaneId}
-                      title={t("split.sessionLocation", { defaultValue: "已显示在分屏中" })}
-                    />
+              return (
+                <li key={tab.id}>
+                  <SessionSidebarRow
+                    name={tab.name}
+                    subtitle={getSessionSubtitle(tab)}
+                    state={tab.state}
+                    active={state.activeTabId === tab.id}
+                    rootPluginId={tab.pluginId}
+                    location={getPaneLocation(sessionToPane[tab.id])}
+                    disclosure={canExpand ? { expanded: isExpanded, onToggle: () => toggleExpand(tab.id) } : undefined}
+                    onSelect={() => handleParentSelect(node)}
+                    onOpenMenu={position => handleContextMenu(position, tab)}
+                  />
+                  {isExpanded && (children.length > 0 || extensionChildren.length > 0) && (
+                    <ul className={styles.children}>
+                      {children.map(child => (
+                        <li key={child.id}>
+                          <SessionSidebarRow
+                            name={child.name}
+                            subtitle={getSessionSubtitle(child)}
+                            state={child.state}
+                            active={state.activeTabId === child.id}
+                            elevated={child.elevated}
+                            location={getPaneLocation(sessionToPane[child.id])}
+                            onSelect={() => handleChildSelect(child)}
+                            onOpenMenu={position => handleContextMenu(position, child)}
+                          />
+                        </li>
+                      ))}
+                      {extensionChildren.map(child => (
+                        <li key={child.id}>
+                          <SessionSidebarRow
+                            name={child.name}
+                            subtitle={child.subtitle}
+                            state={child.state}
+                            active={child.selected}
+                            isPeer
+                            onSelect={() => handleExtensionChildSelect(tab, child)}
+                            onOpenMenu={child.menuItems?.length ? position => openMenu(position, tab, child.id) : undefined}
+                          />
+                        </li>
+                      ))}
+                    </ul>
                   )}
-                  {state.activeTabId === node.tab.id && (
-                    <motion.div
-                      className={styles.activeBar}
-                      layoutId="activeBar"
-                      transition={{ type: "spring", stiffness: 500, damping: 30 }}
-                    />
-                  )}
-                </motion.div>
-
-                {/* 子节点（展开时显示） */}
-                {isExpanded && hasChildren && (
-                  <div className={styles.children}>
-                    {/* SSH 子 channel（标签页） */}
-                    {node.children.map(child => {
-                      const childPaneId = sessionToPane[child.id];
-                      const childTypeIcon = getSessionTypeIcon(child);
-                      return (
-                      <motion.div
-                        key={child.id}
-                        className={`${styles.childItem} ${state.activeTabId === child.id ? styles.active : ""}`}
-                        whileHover={{ scale: 1.02 }}
-                        whileTap={{ scale: 0.98 }}
-                        onClick={() => handleChildSelect(child)}
-                        onContextMenu={(e) => handleContextMenu(e, child)}
-                      >
-                        <div className={styles.itemLeft}>
-                          {childTypeIcon && <Icon name={childTypeIcon} size="xs" />}
-                          <Icon
-                            name={
-                              child.state === "connected" ? "status-connected" :
-                              child.state === "connecting" ? "status-connecting" :
-                              "status-idle"
-                            }
-                            size={8}
-                            label={t("session." + child.state)}
-                          />
-                          <div className={styles.itemText}>
-                            <div className={styles.childNameRow}>
-                              <div className={styles.itemName} title={child.name}>{child.name}</div>
-                              {child.elevated && (
-                                <Icon name="shield" size="xs" label={t("localShell.administrator")} />
-                              )}
-                            </div>
-                            <div className={styles.itemEndpoint} title={child.endpoint}>{child.endpoint}</div>
-                          </div>
-                        </div>
-                        {paneCount > 1 && childPaneId && (
-                          <PaneMiniMap
-                            layout={splitLayout.root}
-                            paneId={childPaneId}
-                            selected={childPaneId === splitLayout.selectedPaneId}
-                            title={t("split.sessionLocation", { defaultValue: "已显示在分屏中" })}
-                          />
-                        )}
-                        {state.activeTabId === child.id && (
-                          <motion.div
-                            className={styles.activeBar}
-                            layoutId="activeBar"
-                            transition={{ type: "spring", stiffness: 500, damping: 30 }}
-                          />
-                        )}
-                      </motion.div>
-                      );
-                    })}
-                    {/* 插件后台实体（不是 Session tab） */}
-                    {node.extensionChildren.map(child => (
-                      <motion.div
-                        key={child.id}
-                        className={`${styles.childItem} ${child.selected ? styles.active : ""}`}
-                        whileHover={{ scale: 1.02 }}
-                        whileTap={{ scale: 0.98 }}
-                        onClick={() => handleExtensionChildSelect(node.tab, child)}
-                        onContextMenu={(e) => handleExtensionContextMenu(e, node.tab, child.id)}
-                      >
-                        <div className={styles.itemLeft}>
-                          <Icon
-                            name={child.state === "connected" ? "status-connected" : child.state === "connecting" ? "status-connecting" : "status-disconnected"}
-                            size={8}
-                            label={t("session." + child.state)}
-                          />
-                          <div className={styles.itemText}>
-                            <div className={styles.itemName} title={child.name}>{child.name}</div>
-                            <div className={styles.itemEndpoint} title={child.subtitle}>{child.subtitle}</div>
-                          </div>
-                        </div>
-                        {child.selected && (
-                          <motion.div
-                            className={styles.activeBar}
-                            layoutId={`extensionBar-${node.tab.id}`}
-                            transition={{ type: "spring", stiffness: 500, damping: 30 }}
-                          />
-                        )}
-                      </motion.div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })
+                </li>
+              );
+            })}
+          </ul>
         )}
       </div>
 

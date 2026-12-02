@@ -378,7 +378,7 @@ export default function SplitView({
     e.stopPropagation();
     setPaneMenu(null);
     onSelectPane(paneId);
-    openDisconnectedSessionMenu(e, tab);
+    openDisconnectedSessionMenu({ x: e.clientX, y: e.clientY }, tab);
   }, [onSelectPane, openDisconnectedSessionMenu]);
 
   const canOfferSplit = useCallback((rect: PaneRect, edge: SplitEdge): boolean => {
