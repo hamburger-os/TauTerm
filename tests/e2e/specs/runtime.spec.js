@@ -54,7 +54,7 @@ async function sessionAction(name, action) {
   await item.click();
   await $('[role="menu"]').waitForExist({ reverse: true });
 }
-async function createNetwork(name, transport, port, role = "client") {
+async function saveNetwork(name, transport, port, role) {
   await testId("new-session-button").click();
   await testId("connection-type-network").click();
   await fill(testId("session-name"), name);
@@ -64,6 +64,9 @@ async function createNetwork(name, transport, port, role = "client") {
   await fill(testId(`network-${role === "client" ? "remote" : "local"}-port`), String(port));
   await testId("save-session").click();
   await testId("connect-dialog-overlay").waitForExist({ reverse: true });
+}
+async function createNetwork(name, transport, port, role = "client") {
+  await saveNetwork(name, transport, port, role);
   await sessionAction(name, "connect");
   try { await (await visibleTestId("send-input")).waitForEnabled(); }
   catch (error) {
@@ -285,6 +288,43 @@ describe("TauTerm runtime smoke", () => {
     await dialog.waitForDisplayed({ reverse: true });
   });
 
+  it("activates a session and opens its context menu with the keyboard", async () => {
+    const stamp = Date.now();
+    const name = `e2e tcp ${stamp}`;
+    const other = `e2e udp ${stamp}`;
+    const port = await availableTcpPort();
+    const search = $('aside:has([data-testid="new-session-button"]) input');
+    await withCleanup(async () => {
+      await saveNetwork(name, "tcp", port, "client");
+      await saveNetwork(other, "udp", port, "client");
+      const entry = await sessionEntry(name);
+      await expect(entry).not.toHaveAttribute("aria-current", "true");
+      await expect(entry).toHaveAttribute("title", expect.stringContaining("TCP/UDP"));
+      await expect(entry.$("img")).not.toExist();
+
+      await fill(search, name);
+      await browser.keys("Tab");
+      await expect(entry).toBeFocused();
+      await browser.keys("Enter");
+      await expect(entry).toHaveAttribute("aria-current", "true");
+
+      await browser.keys(["Shift", "F10"]);
+      await browser.releaseActions();
+      const menu = $('[role="menu"]');
+      await expect(menu).toBeDisplayed();
+      await expect(testId("context-action-connect")).toBeFocused();
+      await browser.keys("Escape");
+      await menu.waitForExist({ reverse: true });
+      await expect(entry).toBeFocused();
+    }, async () => {
+      await search.click();
+      await browser.keys(["Control", "a"]);
+      await browser.releaseActions();
+      await browser.keys("Backspace");
+      try { await removeSession(other); } finally { await removeSession(name); }
+    });
+  });
+
   it("receives early TCP bytes, confirms TX, handles remote EOF and reconnects the same saved Session", async () => {
     const peer = await tcpFixture();
     const name = `e2e tcp ${Date.now()}`;
@@ -351,6 +391,20 @@ describe("TauTerm runtime smoke", () => {
       await createNetwork(name, "tcp", port, "server");
       peer = await tcpClient(port);
       await received("EARLY-PEER-DATA");
+      const entry = await sessionEntry(name);
+      const group = entry.parentElement().parentElement();
+      const disclosure = group.$('button[aria-expanded]');
+      const peerEntry = group.$(':scope > ul button');
+      await expect(disclosure).toHaveAttribute("aria-expanded", "true");
+      const rootLeft = await entry.getLocation("x");
+      expect(await peerEntry.getLocation("x")).toBeGreaterThan(rootLeft);
+      await browser.execute(element => element.focus(), await disclosure);
+      await browser.keys("Space");
+      await expect(disclosure).toHaveAttribute("aria-expanded", "false");
+      expect(await browser.execute(button => button.closest("li").querySelector(":scope > ul") === null, await entry)).toBe(true);
+      await browser.keys("Space");
+      await expect(disclosure).toHaveAttribute("aria-expanded", "true");
+      await expect(group.$(':scope > ul button')).toBeDisplayed();
       await send("server-reply");
       await browser.waitUntil(() => peer.received.includes("server-reply"));
       await sessionAction(name, "disconnect");

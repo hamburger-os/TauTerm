@@ -10,6 +10,7 @@ import {
 import Icon from "../common/Icon";
 import GlassButton from "../common/GlassButton";
 import { useModalFocus } from "../common/useModalFocus";
+import { getConnectionTypeLabel } from "./sessionPresentation";
 import styles from "./ConnectDialog.module.css";
 
 interface ConnectDialogProps {
@@ -67,7 +68,6 @@ export default function ConnectDialog({ isOpen, onClose, editSessionId }: Connec
     modes: availableModes.filter(({ manifest }) => manifest.session_group === group),
   })).filter(({ modes }) => modes.length > 0);
   const focusedMode = selectedMode || modeGroups[0]?.modes[0].manifest.id;
-  const typeLabel = (id: string) => t("connectionType.names." + id);
   useModalFocus(dialogRef, { open: isOpen, busy: connecting, onDismiss: onClose, focusKey: step });
 
   const refreshModeEndpoints = useCallback(async (modeId: string, force = false) => {
@@ -300,7 +300,7 @@ export default function ConnectDialog({ isOpen, onClose, editSessionId }: Connec
                           >
                             <span className={styles.typeContent}>
                               <Icon name={manifest.icon} size="lg" />
-                              <span>{typeLabel(manifest.id)}</span>
+                              <span>{getConnectionTypeLabel(manifest.id, t)}</span>
                             </span>
                           </GlassButton>
                         ))}
@@ -323,7 +323,7 @@ export default function ConnectDialog({ isOpen, onClose, editSessionId }: Connec
                     </GlassButton>
                   )}
                   <h2 id={titleId} className={styles.title}>
-                    {selectedPlugin && <><Icon name={selectedPlugin.manifest.icon} size="md" />{typeLabel(selectedPlugin.manifest.id)}</>}
+                    {selectedPlugin && <><Icon name={selectedPlugin.manifest.icon} size="md" />{getConnectionTypeLabel(selectedPlugin.manifest.id, t)}</>}
                   </h2>
                 </div>
 

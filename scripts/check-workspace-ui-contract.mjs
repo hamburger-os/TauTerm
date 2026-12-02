@@ -12,6 +12,10 @@ const sidebar = await readFile(
   path.join(ROOT, "src", "components", "Layout", "SessionSidebar.tsx"),
   "utf8",
 );
+const sidebarRow = await readFile(
+  path.join(ROOT, "src", "components", "Layout", "SessionSidebarRow.tsx"),
+  "utf8",
+);
 const customRenderer = await readFile(
   path.join(ROOT, "src", "renderers", "CustomRenderer.tsx"),
   "utf8",
@@ -151,6 +155,7 @@ assert.doesNotMatch(
 
 for (const [label, source] of [
   ["SessionSidebar", sidebar],
+  ["SessionSidebarRow", sidebarRow],
   ["SplitView", splitView],
   ["SessionContext", sessionContext],
   ["DisconnectedSessionContextMenu", disconnectedSessionMenu],
@@ -168,8 +173,13 @@ for (const contribution of ["defaultConnectionParams", "prepareConnectionParams"
 }
 assert.match(
   connectDialog,
-  /typeLabel\(manifest\.id\)[\s\S]*typeLabel\(selectedPlugin\.manifest\.id\)/,
+  /getConnectionTypeLabel\(manifest\.id, t\)[\s\S]*getConnectionTypeLabel\(selectedPlugin\.manifest\.id, t\)/,
   "New Session entries and configuration headers must resolve the same localized type name by plugin ID",
+);
+assert.match(
+  sidebarRow,
+  /getConnectionTypeLabel\(rootPluginId, t\)/,
+  "Session Sidebar tooltips must reuse the localized connection type name",
 );
 assert.match(
   connectDialog,

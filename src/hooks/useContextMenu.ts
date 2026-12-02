@@ -1,9 +1,12 @@
 import { useState, useCallback } from "react";
 import type { TabInfo } from "../context/SessionContext";
 
-export interface ContextMenuState {
+export interface ContextMenuPosition {
   x: number;
   y: number;
+}
+
+export interface ContextMenuState extends ContextMenuPosition {
   visible: boolean;
   session: TabInfo | null;
   /** 插件贡献的 Session 树后台实体；公共菜单层只保留不透明标识。 */
@@ -19,30 +22,18 @@ export function useContextMenu() {
     extension: null,
   });
 
-  const openMenu = useCallback((e: React.MouseEvent, session: TabInfo) => {
-    e.preventDefault();
-    setMenu({
-      x: e.clientX,
-      y: e.clientY,
-      visible: true,
-      session,
-      extension: null,
-    });
-  }, []);
-
-  const openExtensionMenu = useCallback((
-    e: React.MouseEvent,
+  const openMenu = useCallback((
+    position: ContextMenuPosition,
     session: TabInfo,
-    parentSessionId: string,
-    childId: string,
+    extensionChildId?: string,
   ) => {
-    e.preventDefault();
     setMenu({
-      x: e.clientX,
-      y: e.clientY,
+      ...position,
       visible: true,
       session,
-      extension: { parentSessionId, childId },
+      extension: extensionChildId === undefined
+        ? null
+        : { parentSessionId: session.id, childId: extensionChildId },
     });
   }, []);
 
@@ -50,5 +41,5 @@ export function useContextMenu() {
     setMenu(prev => ({ ...prev, visible: false }));
   }, []);
 
-  return { menu, openMenu, openExtensionMenu, closeMenu };
+  return { menu, openMenu, closeMenu };
 }

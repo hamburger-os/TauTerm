@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.14] — 2026-12-02
+
+### Changed
+
+- Simplify the session sidebar by removing repeated protocol icons and indenting child sessions. Hover over a root session to see its connection type.
+
+### Fixed
+
+- Make sidebar sessions and their expand controls keyboard accessible. Open a session menu with the Menu key or Shift+F10, and press Escape to return focus to the session.
+
 ## [0.6.13] — 2026-12-01
 
 ### Changed
