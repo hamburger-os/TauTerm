@@ -375,7 +375,10 @@ describe("TauTerm runtime smoke", () => {
         await selectLanguage(language);
         await testId("settings-category-appearance").click();
         for (const [index, id] of themeIds.entries()) {
-          await expect(themeOption(id).parentElement()).toHaveText(names[index]);
+          await browser.waitUntil(() => browser.execute((value, expected) => {
+            const input = document.querySelector(`[data-testid="settings-overlay"] input[data-segment-value="${value}"]`);
+            return input?.labels?.[0]?.textContent.trim() === expected;
+          }, id, names[index]), { timeoutMsg: `Theme radio ${id} should have label ${names[index]}` });
         }
       }
       const nextTheme = themeIds[(themeIds.indexOf(originalTheme) + 1) % themeIds.length];
