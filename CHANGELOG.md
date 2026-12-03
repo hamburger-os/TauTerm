@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.15] — 2026-12-03
+
 ### Changed
 
 - Rebuild the shared theme styles for workspace surfaces, dialogs, actions, fields, selectors, tables, interactive rows, badges, and progress. Use a floating selection lens over a flat, rounded track in Appearance, remote file preview, checksum, and bit operations. Follow system motion, transparency, and contrast preferences where supported.
@@ -15,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Pause decorative work while resizing split panes, sidebars, or the send bar. Remove duplicate pane backgrounds and restore missing tints in Modbus, TRDP, and the bit operations tool.
 - Show theme names in the selected application language.
+- End layout drags when their handles disappear, keep segmented controls at a stable height with native radio navigation, and restore the red close-button hover in production builds.
+- Keep keyboard focus inside the remote file preview while loading and preserve app shortcuts when a quick-tool option has focus.
 - Remove deprecation warnings from the vendored iperf3 sender and Windows build tooling.
 
 ## [0.6.14] — 2026-12-02

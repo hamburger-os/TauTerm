@@ -137,12 +137,13 @@ export default function SegmentedControl<Value extends string>({
   className,
 }: SegmentedControlProps<Value>) {
   const { performanceMode } = useTheme();
+  const name = useId();
   const selectedIndex = options.findIndex(option => option.value === value);
 
   return (
     <div
       className={[styles.track, styles[size], className].filter(Boolean).join(" ")}
-      role="group"
+      role="radiogroup"
       aria-label={label}
       style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
     >
@@ -150,17 +151,19 @@ export default function SegmentedControl<Value extends string>({
         <SelectionLens optionCount={options.length} selectedIndex={selectedIndex} />
       )}
       {options.map(option => (
-        <button
-          key={option.value}
-          type="button"
-          className={styles.option}
-          aria-pressed={option.value === value}
-          data-segment-value={option.value}
-          disabled={option.disabled}
-          onClick={() => onChange(option.value)}
-        >
-          {option.label}
-        </button>
+        <label key={option.value} className={styles.option} title={option.label}>
+          <input
+            className={styles.radio}
+            type="radio"
+            name={name}
+            value={option.value}
+            checked={option.value === value}
+            disabled={option.disabled}
+            data-segment-value={option.value}
+            onChange={() => onChange(option.value)}
+          />
+          <span className={styles.optionText}>{option.label}</span>
+        </label>
       ))}
     </div>
   );

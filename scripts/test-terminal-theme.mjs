@@ -18,6 +18,8 @@
  * Run with `node --experimental-strip-types scripts/test-terminal-theme.mjs`.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DEFAULT_THEME, THEMES } from "../src/core/themes.ts";
 import {
   TERMINAL_FONT_FAMILY,
   TERMINAL_SURFACE_BACKGROUND,
@@ -25,7 +27,26 @@ import {
   createTerminalTheme,
 } from "../src/components/Terminal/terminalTheme.ts";
 
-const MODES = ["spectrum-flow", "obsidian", "frosted"];
+const MODES = THEMES.map(({ id }) => id);
+const themeCss = readFileSync(new URL("../src/styles/tokens.css", import.meta.url), "utf8");
+const themeRules = [...themeCss.matchAll(/^\s*(:root,\s*)?\[data-theme="([^"]+)"\]\s*\{([^{}]*)\}/gm)];
+assert.deepEqual(
+  themeRules.map(([, , id]) => id).sort(),
+  [...MODES].sort(),
+  "CSS must define exactly one token block for every registered theme",
+);
+assert.deepEqual(
+  themeRules.filter(([, root]) => root).map(([, , id]) => id),
+  [DEFAULT_THEME],
+  "The CSS root must use the registered default theme before React mounts",
+);
+
+for (const [, , id, declarations] of themeRules) {
+  const tokens = new Set([...declarations.matchAll(/^\s*(--[\w-]+)\s*:\s*[^;\s]/gm)].map(([, token]) => token));
+  for (const token of ["--theme-scheme", "--bg-base", "--text-primary", "--theme-content-veil", "--performance-content-fill", "--select-option-bg"]) {
+    assert.ok(tokens.has(token), `${id}: missing required CSS token ${token}`);
+  }
+}
 
 /** Canonical anchors from `src/styles/tokens.css` (the four-colour spectrum). */
 const CANONICAL_TOKENS = {
@@ -171,7 +192,7 @@ assert.throws(
 // ---------------------------------------------------------------------------
 // Unknown modes must never silently resolve to an opaque background.
 // ---------------------------------------------------------------------------
-for (const unknownMode of ["solarized-dark", "", "FROSTED"]) {
+for (const unknownMode of ["solarized-dark", "", "FROSTED", "constructor"]) {
   // An unknown mode must never resolve to a theme value at all: `undefined` handed
   // to xterm becomes its opaque default, which is the black-block regression class.
   assert.throws(

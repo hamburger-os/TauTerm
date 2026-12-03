@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import type { SftpEntry } from "../FileManager/types";
 import ConfirmDialog from "../common/ConfirmDialog";
 import Icon from "../common/Icon";
+import { getTabStops, isTabKey } from "../../utils/dom";
 import { formatBytes } from "../../utils/format";
 import { REMOTE_DOCUMENT_ENCODINGS } from "./documentCodec";
 import { useRemoteDocument } from "./useRemoteDocument";
@@ -38,6 +39,7 @@ export default function RemoteDocumentDialog({
   const dialogRef = useRef<HTMLDivElement>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const [confirmClose, setConfirmClose] = useState(false);
+  const [focusEditorOnMount, setFocusEditorOnMount] = useState(true);
   const [cursorLine, setCursorLine] = useState(1);
   const [cursorColumn, setCursorColumn] = useState(1);
   // The document session pins the resolved target (snapshot.resolvedPath). Show it
@@ -103,24 +105,21 @@ export default function RemoteDocumentDialog({
         requestCloseRef.current();
         return;
       }
-      if (event.key !== "Tab") return;
+      if (!isTabKey(event)) return;
 
       const focusRoot = dialogRef.current;
-      const focusable = Array.from(
-        focusRoot?.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), select:not(:disabled), input:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])',
-        ) ?? [],
-      );
+      if (!focusRoot) return;
+      const focusable = getTabStops(focusRoot);
       if (focusable.length === 0) {
         event.preventDefault();
-        focusRoot?.focus();
+        focusRoot.focus();
         return;
       }
 
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
       const active = document.activeElement;
-      if (!focusRoot?.contains(active)) {
+      if (!focusRoot.contains(active)) {
         event.preventDefault();
         (event.shiftKey ? last : first).focus();
       } else if (event.shiftKey && active === first) {
@@ -196,7 +195,10 @@ export default function RemoteDocumentDialog({
               { value: "hex", label: "HEX" },
             ]}
             value={doc.mode}
-            onChange={doc.setMode}
+            onChange={mode => {
+              setFocusEditorOnMount(false);
+              doc.setMode(mode);
+            }}
           />
 
           <div className={styles.toolbarActions}>
@@ -352,7 +354,7 @@ export default function RemoteDocumentDialog({
             <TextEditor
               value={doc.text}
               readOnly={!doc.canEdit}
-              autoFocus
+              autoFocus={focusEditorOnMount}
               onChange={doc.setText}
               onSave={save}
               onCursorChange={(line, column) => {

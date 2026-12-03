@@ -11,7 +11,10 @@
 .comfortable { min-block-size: 46px; }
 
 .option {
+  position: relative;
   z-index: 1;
+  display: grid;
+  align-items: center;
   min-inline-size: 0;
   margin: 3px;
   padding: var(--spacing-xs) var(--spacing-sm);
@@ -22,32 +25,46 @@
   font: inherit;
   font-size: var(--text-sm);
   line-height: 1.15;
+  text-align: center;
   cursor: pointer;
-  overflow-wrap: anywhere;
 }
 
-.option:hover:not(:disabled),
-.option[aria-pressed="true"] {
+.option > .radio {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  opacity: 0;
+  cursor: inherit;
+}
+
+.optionText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.option:hover:not(:has(.radio:disabled)),
+.option:has(.radio:checked) {
   color: var(--text-primary);
 }
 
-.option[aria-pressed="true"] {
-  font-weight: 650;
+.option:has(.radio:disabled) {
+  color: var(--control-disabled-text);
+  cursor: not-allowed;
 }
 
-.option:disabled { color: var(--control-disabled-text); }
-
-.option:focus-visible {
+.option:has(.radio:focus-visible) {
   outline: 2px solid var(--glass-border-focus);
   outline-offset: -2px;
 }
 
-.track:not(:where(:has(.optics))) .option[aria-pressed="true"] {
+.track:not(:where(:has(.optics))) .option:has(.radio:checked) {
   background: var(--control-selected-bg);
 }
 
 @media (forced-colors: active) {
-  .option[aria-pressed="true"] { forced-color-adjust: none; }
+  .option:has(.radio:checked) { forced-color-adjust: none; }
 }
 
 .optics {
@@ -94,7 +111,7 @@
     color: var(--accessible-ink);
   }
 
-  .track .option[aria-pressed="true"] {
+  .track .option:has(.radio:checked) {
     background: var(--accessible-selected);
     border-color: var(--accessible-selected);
     color: var(--accessible-selected-ink);
