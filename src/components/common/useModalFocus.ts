@@ -1,9 +1,7 @@
 import { type RefObject, useEffect, useLayoutEffect, useRef } from "react";
+import { getTabStops, isTabKey } from "../../utils/dom";
 
 const modalStack: Array<{ modal: HTMLElement; layer: number }> = [];
-const focusableSelector = [
-  "button", "input", "select", "textarea", "a[href]", "summary", "[tabindex]",
-].join(",");
 
 function topModal() {
   let top: (typeof modalStack)[number] | undefined;
@@ -43,14 +41,8 @@ export function useModalFocus(
         if (!current.current.busy) current.current.onDismiss();
         return;
       }
-      // WebKitGTK can preserve Tab's physical code when Shift+Tab has no logical key.
-      const isTab = event.key === "Tab" || (event.key === "Unidentified" && event.code === "Tab");
-      if (!isTab) return;
-      const controls = [...modal.querySelectorAll<HTMLElement>(focusableSelector)].filter(
-        element => element.tabIndex >= 0 && !element.matches(":disabled")
-          && element.getClientRects().length > 0
-          && getComputedStyle(element).visibility === "visible",
-      );
+      if (!isTabKey(event)) return;
+      const controls = getTabStops(modal);
       const index = controls.indexOf(document.activeElement as HTMLElement);
       if (index >= 0 && (event.shiftKey ? index > 0 : index < controls.length - 1)) return;
 

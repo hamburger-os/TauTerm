@@ -10,7 +10,7 @@ export const THEMES = [
 ] as const satisfies readonly { id: string; labelKey: ThemeLabelKey }[];
 
 export type ThemeId = (typeof THEMES)[number]["id"];
-export const DEFAULT_THEME = THEMES[0].id;
+export const DEFAULT_THEME: ThemeId = "spectrum-flow";
 
 export function isThemeId(value: string | null): value is ThemeId {
   return THEMES.some(theme => theme.id === value);

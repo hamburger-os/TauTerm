@@ -34,8 +34,8 @@
   --button-fill: transparent;
   --button-stroke: transparent;
   --button-ink: var(--text-secondary);
-  --button-hover-fill: var(--control-button-hover-bg);
-  --button-hover-ink: var(--text-primary);
+  --button-hover-fill: var(--ghost-button-hover-fill, var(--control-button-hover-bg));
+  --button-hover-ink: var(--ghost-button-hover-ink, var(--text-primary));
   --button-rim: none;
   display: inline-flex;
   align-items: center;

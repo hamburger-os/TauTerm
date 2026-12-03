@@ -266,6 +266,58 @@ describe("TauTerm runtime smoke", () => {
     }
   });
 
+  it("ends a sidebar resize when its handle disappears", async () => {
+    const handle = testId("left-sidebar-resize");
+    const panel = $(".app-body > aside.sidebar");
+    const sidebarToggle = () => browser.execute(() => {
+      document.body.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "b", code: "KeyB", ctrlKey: true, shiftKey: true, bubbles: true,
+      }));
+    });
+    const resizeState = () => browser.execute(() => document.documentElement.dataset.layoutResize ?? null);
+
+    await handle.waitForDisplayed();
+    const originalWidth = await panel.getSize("width");
+    const x = await browser.execute(element => {
+      const { left } = element.getBoundingClientRect();
+      element.dispatchEvent(new MouseEvent("mousedown", { button: 0, bubbles: true, clientX: left }));
+      return left;
+    }, await handle);
+
+    await withCleanup(async () => {
+      expect(await resizeState()).toBe("col-resize");
+      await sidebarToggle();
+      await handle.waitForExist({ reverse: true });
+      expect(await resizeState()).toBeNull();
+
+      // Deliberately move the mouse while the original drag button is still down.
+      await browser.execute(clientX => {
+        document.dispatchEvent(new MouseEvent("mousemove", { buttons: 1, bubbles: true, clientX }));
+      }, x + 48);
+      await sidebarToggle();
+      await handle.waitForDisplayed();
+      await browser.waitUntil(async () => (await panel.getSize("width")) === originalWidth);
+    }, async () => {
+      await browser.execute(() => document.dispatchEvent(new MouseEvent("mouseup", { button: 0, bubbles: true })));
+      if (!(await handle.isExisting())) await sidebarToggle();
+    });
+  });
+
+  it("preserves the custom window close hover in the production styles", async () => {
+    const close = testId("window-close");
+    await close.waitForDisplayed();
+    await close.moveTo();
+    await browser.waitUntil(() => browser.execute(() => {
+      const button = document.querySelector('[data-testid="window-close"]');
+      const sample = document.createElement("span");
+      sample.style.color = "var(--color-error)";
+      document.body.append(sample);
+      const error = getComputedStyle(sample).color;
+      sample.remove();
+      return button.matches(":hover") && getComputedStyle(button).backgroundColor === error;
+    }));
+  });
+
   it("exposes manual development checks while native ACL rejects download and installation", async () => {
     const result = await browser.executeAsync(async done => {
       const invoke = (command, args) => window.__TAURI_INTERNALS__.invoke(command, args);
@@ -294,6 +346,7 @@ describe("TauTerm runtime smoke", () => {
     const originalLanguage = await browser.execute(() => localStorage.getItem("tauterm-language"));
     const overlay = testId("settings-overlay");
     const themeOption = id => overlay.$(`[data-segment-value="${id}"]`);
+    const themeIds = ["spectrum-flow", "obsidian", "frosted"];
     async function selectLanguage(label) {
       await testId("settings-category-language").click();
       await overlay.$(`button=${label}`).click();
@@ -302,10 +355,10 @@ describe("TauTerm runtime smoke", () => {
     await testId("app-version").click();
     await overlay.waitForDisplayed();
     await testId("settings-category-appearance").click();
-    const originalTheme = await overlay.$('[data-segment-value][aria-pressed="true"]').getAttribute("data-segment-value");
+    const originalTheme = await overlay.$('[data-segment-value]:checked').getAttribute("data-segment-value");
     await withCleanup(async () => {
-      const track = await browser.execute(button => {
-        const style = getComputedStyle(button.parentElement);
+      const track = await browser.execute(input => {
+        const style = getComputedStyle(input.closest('[role="radiogroup"]'));
         return {
           radius: parseFloat(style.borderTopLeftRadius),
           image: style.backgroundImage,
@@ -321,18 +374,47 @@ describe("TauTerm runtime smoke", () => {
       ]) {
         await selectLanguage(language);
         await testId("settings-category-appearance").click();
-        for (const [index, id] of ["spectrum-flow", "obsidian", "frosted"].entries()) {
-          await expect(themeOption(id)).toHaveText(names[index]);
+        for (const [index, id] of themeIds.entries()) {
+          await expect(themeOption(id).parentElement()).toHaveText(names[index]);
         }
       }
-      const nextTheme = originalTheme === "frosted" ? "obsidian" : "frosted";
-      await browser.execute(element => element.focus(), await themeOption(nextTheme));
-      await browser.keys("Enter");
-      await expect(themeOption(nextTheme)).toHaveAttribute("aria-pressed", "true");
-      await expect(themeOption(originalTheme)).toHaveAttribute("aria-pressed", "false");
+      const nextTheme = themeIds[(themeIds.indexOf(originalTheme) + 1) % themeIds.length];
+      await browser.execute(element => element.focus(), await themeOption(originalTheme));
+      await browser.keys("Tab");
+      expect(await browser.execute(() => document.activeElement.closest('[role="radiogroup"]') === null)).toBe(true);
+      await browser.keys(["Shift", "Tab"]);
+      await expect(themeOption(originalTheme)).toBeFocused();
+      await browser.keys("ArrowRight");
+      await expect(themeOption(nextTheme)).toBeFocused();
+      await expect(themeOption(nextTheme)).toBeSelected();
+      await expect(themeOption(originalTheme)).not.toBeSelected();
+      await expect($("html")).toHaveAttribute("data-theme", nextTheme);
+
+      const firstTheme = themeOption(themeIds[0]);
+      await firstTheme.parentElement().click();
+      await browser.execute(input => {
+        const group = input.closest('[role="radiogroup"]');
+        const parent = group.parentElement;
+        // Model a loading dialog whose last tab stop is its selected radio.
+        group.closest('[role="dialog"]').append(group);
+        window.__tautermRestoreRadioGroup = () => {
+          parent.append(group);
+          delete window.__tautermRestoreRadioGroup;
+        };
+        input.focus();
+      }, await firstTheme);
+      try {
+        await browser.keys("Tab");
+        expect(await browser.execute(() => Boolean(document.activeElement.closest('[role="dialog"]')))).toBe(true);
+        await expect(firstTheme).not.toBeFocused();
+        await browser.keys(["Shift", "Tab"]);
+        await expect(firstTheme).toBeFocused();
+      } finally {
+        await browser.execute(() => window.__tautermRestoreRadioGroup());
+      }
     }, async () => {
       await testId("settings-category-appearance").click();
-      await themeOption(originalTheme).click();
+      await themeOption(originalTheme).parentElement().click();
       await selectLanguage(originalLanguage === "en-US" ? "English" : "中文");
       await testId("settings-close").click();
       await overlay.waitForExist({ reverse: true });
@@ -459,16 +541,36 @@ describe("TauTerm runtime smoke", () => {
       await (await sessionEntry(name)).click();
       const family = await visibleTestId("quick-tool-family");
       const checksumHex = $('[data-segment-value="hex"]');
+      const bitwise = $('[data-segment-value="bitwise"]');
       const sizeof = $('[data-segment-value="sizeof"]');
-      await checksumHex.click();
-      await expect(checksumHex).toHaveAttribute("aria-pressed", "true");
+      await checksumHex.parentElement().click();
+      await expect(checksumHex).toBeSelected();
+      await browser.execute(input => input.focus(), await checksumHex);
+      await browser.keys(["Control", "Shift", "p"]);
+      await testId("command-palette-input").waitForDisplayed();
+      await browser.keys("Escape");
+      await testId("command-palette-overlay").waitForExist({ reverse: true });
       await family.selectByAttribute("value", "bitops");
-      await sizeof.click();
-      await expect(sizeof).toHaveAttribute("aria-pressed", "true");
+      await bitwise.parentElement().waitForDisplayed();
+      const trackHeight = () => browser.execute(() => {
+        const track = document.querySelector('[data-segment-value="bitwise"]').closest('[role="radiogroup"]');
+        return track.getBoundingClientRect().height;
+      });
+      for (const width of [142, 235]) {
+        await browser.execute(size => {
+          const track = document.querySelector('[data-segment-value="bitwise"]').closest('[role="radiogroup"]');
+          track.style.inlineSize = `${size}px`;
+        }, width);
+        await bitwise.parentElement().click();
+        const height = await trackHeight();
+        await sizeof.parentElement().click();
+        await expect(sizeof).toBeSelected();
+        expect(await trackHeight()).toBe(height);
+      }
       await family.selectByAttribute("value", "checksum");
-      await expect(checksumHex).toHaveAttribute("aria-pressed", "true");
+      await expect(checksumHex).toBeSelected();
       const inactiveLensCount = await browser.execute(() => {
-        const inactiveTool = document.querySelector('[data-segment-value="sizeof"]').parentElement;
+        const inactiveTool = document.querySelector('[data-segment-value="sizeof"]').closest('[role="radiogroup"]');
         return inactiveTool.querySelectorAll('[data-testid="selection-lens"]').length;
       });
       expect(inactiveLensCount).toBe(0);

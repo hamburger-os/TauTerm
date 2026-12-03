@@ -14,7 +14,7 @@ import {
   getSendBarHostMaxHeightCss,
   getSendBarHostMinHeightCss,
 } from "./sendBarLayout";
-import { useLayoutResize } from "../../hooks/useLayoutResize";
+import type { StartLayoutResize } from "../../hooks/useLayoutResize";
 
 interface SendBarLayoutMetrics {
   bodyMinHeight: number;
@@ -29,7 +29,7 @@ interface UseSendBarLayoutOptions {
 interface UseSendBarLayoutResult {
   isResizing: boolean;
   hostStyle: CSSProperties;
-  onResizeStart: (event: ReactMouseEvent) => void;
+  onResizeStart: (event: ReactMouseEvent, startResize: StartLayoutResize) => void;
 }
 
 /** Resolve a CSS length custom property (including calc()) into CSS pixels. */
@@ -70,7 +70,6 @@ export function useSendBarLayout({
   const [metrics, setMetrics] = useState<SendBarLayoutMetrics | null>(null);
   const [bodyHeight, setBodyHeight] = useState<number | null>(null);
   const [isResizing, setIsResizing] = useState(false);
-  const startLayoutResize = useLayoutResize();
 
   useLayoutEffect(() => {
     const nextMetrics = readLayoutMetrics();
@@ -115,19 +114,19 @@ export function useSendBarLayout({
     return () => observer.disconnect();
   }, [containerRef, metrics, showTargetBar]);
 
-  const onResizeStart = useCallback((event: ReactMouseEvent) => {
+  const onResizeStart = useCallback((event: ReactMouseEvent, startResize: StartLayoutResize) => {
     if (event.button !== 0 || metrics === null) return;
     event.preventDefault();
 
     const initialBodyHeight = clampToContainer(bodyHeight ?? metrics.bodyMinHeight);
     const startY = event.clientY;
-    startLayoutResize("row-resize", move => {
+    startResize(move => {
       const height = initialBodyHeight + startY - move.clientY;
       setBodyHeight(clampDuringResize.current(height));
     }, () => setIsResizing(false));
     setBodyHeight(initialBodyHeight);
     setIsResizing(true);
-  }, [bodyHeight, clampToContainer, metrics, startLayoutResize]);
+  }, [bodyHeight, clampToContainer, metrics]);
 
   const hostHeight = getSendBarHostHeightCss(bodyHeight, showTargetBar);
   const hostStyle: CSSProperties = {

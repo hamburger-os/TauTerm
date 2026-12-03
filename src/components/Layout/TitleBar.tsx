@@ -63,6 +63,7 @@ export default function TitleBar({ isMaximized }: TitleBarProps) {
       </button>
       <button
         className={`${styles.controlButton} ${styles.closeButton} liquid-glass-ghost-button`}
+        data-testid="window-close"
         onClick={handleClose}
         aria-label={t("titleBar.close")}
         title={t("titleBar.close")}

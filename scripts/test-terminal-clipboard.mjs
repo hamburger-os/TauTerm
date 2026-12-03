@@ -75,7 +75,7 @@ assert.match(
   /event\.key === "Escape"[\s\S]*?if \(!current\.current\.busy\) current\.current\.onDismiss\(\)/,
   "Escape must dismiss only the active dialog and respect a pending action",
 );
-assert.match(modalFocusSource, /modal\.querySelectorAll<HTMLElement>\(focusableSelector\)/);
+assert.match(modalFocusSource, /getTabStops\(modal\)/);
 assert.match(
   modalFocusSource,
   /event\.shiftKey \? controls\[controls\.length - 1\] : controls\[0\]/,

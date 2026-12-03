@@ -21,7 +21,9 @@ assert.doesNotMatch(
   /querySelector<HTMLElement>\(['"]button:not\(:disabled\), select:not\(:disabled\), textarea:not\(:disabled\)['"]\)[\s\S]{0,80}focus\(\)/,
   "opening the editor must not focus whichever action happens to be first enabled",
 );
-assert.match(dialog, /<TextEditor[\s\S]{0,180}\bautoFocus\b/);
+assert.match(dialog, /<TextEditor[\s\S]{0,180}\bautoFocus=\{focusEditorOnMount\}/);
+assert.match(dialog, /setFocusEditorOnMount\(false\);\s*doc\.setMode\(mode\)/);
+assert.match(dialog, /getTabStops\(focusRoot\)/);
 
 // Editor-owned keys run before the dialog focus trap. Plain Tab indents; Shift+Tab remains navigation.
 assert.match(dialog, /if \(event\.defaultPrevented\) return;/);

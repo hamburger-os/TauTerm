@@ -1,19 +1,16 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useRef } from "react";
 
 type FinishResize = (commit: boolean) => void;
+export type StartLayoutResize = (onMove: (event: MouseEvent) => void, onFinish: FinishResize) => void;
 let activeResize: FinishResize | undefined;
 
-/** One mouse resize owns the document cursor and decoration pause, including portals. */
-export function useLayoutResize() {
+/** Each handle owns its drag. The active drag controls document-wide presentation. */
+export function useLayoutResize(cursor: "col-resize" | "row-resize"): StartLayoutResize {
   const ownedResize = useRef<FinishResize>();
 
-  useEffect(() => () => ownedResize.current?.(false), []);
+  useLayoutEffect(() => () => ownedResize.current?.(false), []);
 
-  return useCallback((
-    cursor: "col-resize" | "row-resize",
-    onMove: (event: MouseEvent) => void,
-    onFinish: FinishResize,
-  ) => {
+  return useCallback<StartLayoutResize>((onMove, onFinish) => {
     activeResize?.(true);
     const root = document.documentElement;
 
@@ -50,5 +47,5 @@ export function useLayoutResize() {
     document.addEventListener("mouseup", onMouseUp, true);
     window.addEventListener("blur", onBlur);
     window.addEventListener("keydown", onKeyDown, true);
-  }, []);
+  }, [cursor]);
 }

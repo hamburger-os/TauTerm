@@ -15,6 +15,6 @@
 }
 
 .closeButton {
-  --button-hover-fill: var(--color-error);
-  --button-hover-ink: var(--text-on-accent);
+  --ghost-button-hover-fill: var(--color-error);
+  --ghost-button-hover-ink: var(--text-on-accent);
 }

@@ -26,7 +26,7 @@ import { useToast } from "./context/ToastContext";
 import { useSession } from "./context/SessionContext";
 import { useTransfer } from "./context/TransferContext";
 import { useKeyboard } from "./hooks/useKeyboard";
-import { useLayoutResize } from "./hooks/useLayoutResize";
+import type { StartLayoutResize } from "./hooks/useLayoutResize";
 import { useTerminalActions } from "./hooks/useTerminalActions";
 import { pluginRegistry } from "./core/plugin-registry";
 import { usePluginSendBarVisible, usePluginSendTargetVisible } from "./core/usePluginRuntime";
@@ -143,24 +143,22 @@ function AppInner() {
     };
   }, [showToast, t]);
 
-  const startLayoutResize = useLayoutResize();
-
-  const handleSidebarMouseDown = useCallback((e: React.MouseEvent) => {
+  const handleSidebarMouseDown = useCallback((e: React.MouseEvent, startResize: StartLayoutResize) => {
     if (e.button !== 0) return;
     e.preventDefault();
     const startX = e.clientX;
-    startLayoutResize("col-resize", event => {
+    startResize(event => {
       const width = sidebarWidth + event.clientX - startX;
       setSidebarWidth(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, width)));
     }, () => setIsResizingSidebar(false));
     setIsResizingSidebar(true);
-  }, [sidebarWidth, startLayoutResize]);
+  }, [sidebarWidth]);
 
-  const handleRightSidebarMouseDown = useCallback((e: React.MouseEvent) => {
+  const handleRightSidebarMouseDown = useCallback((e: React.MouseEvent, startResize: StartLayoutResize) => {
     if (e.button !== 0) return;
     e.preventDefault();
     const startX = e.clientX;
-    startLayoutResize("col-resize", event => {
+    startResize(event => {
       const container = mainContentRef.current;
       const maximum = container
         ? container.getBoundingClientRect().width * 0.8
@@ -169,7 +167,7 @@ function AppInner() {
       setRightSidebarWidth(Math.min(maximum, Math.max(RIGHT_SIDEBAR_MIN, width)));
     }, () => setIsResizingRightSidebar(false));
     setIsResizingRightSidebar(true);
-  }, [rightSidebarWidth, startLayoutResize]);
+  }, [rightSidebarWidth]);
 
   // 窗口最大化/还原状态追踪
   useEffect(() => {
@@ -259,7 +257,7 @@ function AppInner() {
                   onSettingsClick={() => setSettingsOpen(true)}
                 />
               </motion.aside>
-              <ResizeHandle direction="horizontal" active={isResizingSidebar} onMouseDown={handleSidebarMouseDown} />
+              <ResizeHandle direction="horizontal" active={isResizingSidebar} onMouseDown={handleSidebarMouseDown} testId="left-sidebar-resize" />
             </>
           )}
         </AnimatePresence>

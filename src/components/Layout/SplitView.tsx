@@ -54,6 +54,60 @@ interface NonTerminalPlacement {
   rect: PaneRect;
 }
 
+function WorkspaceDivider({ divider, viewRef, onResizeSplit }: {
+  divider: DividerGeometry;
+  viewRef: React.RefObject<HTMLDivElement>;
+  onResizeSplit: SplitViewProps["onResizeSplit"];
+}) {
+  const { rect, ratio, splitId } = divider;
+  const horizontal = divider.direction === "horizontal";
+  const startResize = useLayoutResize(horizontal ? "col-resize" : "row-resize");
+  const style = horizontal
+    ? { left: `${(rect.left + rect.width * ratio) * 100}%`, top: `${rect.top * 100}%`, height: `${rect.height * 100}%` }
+    : { top: `${(rect.top + rect.height * ratio) * 100}%`, left: `${rect.left * 100}%`, width: `${rect.width * 100}%` };
+
+  function handleMouseDown(event: React.MouseEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const bounds = viewRef.current?.getBoundingClientRect();
+    if (!bounds) return;
+    const regionSize = horizontal ? rect.width * bounds.width : rect.height * bounds.height;
+    if (regionSize <= 0) return;
+    const regionStart = horizontal ? bounds.left + rect.left * bounds.width : bounds.top + rect.top * bounds.height;
+    const minRatio = Math.min(0.45, MIN_PANE_PX / regionSize);
+    let animationFrame: number | null = null;
+    let pendingRatio: number | null = null;
+
+    const commitPendingRatio = () => {
+      animationFrame = null;
+      const nextRatio = pendingRatio;
+      pendingRatio = null;
+      if (nextRatio !== null) onResizeSplit(splitId, nextRatio);
+    };
+
+    startResize(move => {
+      const pointer = horizontal ? move.clientX : move.clientY;
+      pendingRatio = Math.max(minRatio, Math.min(1 - minRatio, (pointer - regionStart) / regionSize));
+      animationFrame ??= requestAnimationFrame(commitPendingRatio);
+    }, commit => {
+      if (animationFrame !== null) cancelAnimationFrame(animationFrame);
+      if (commit) commitPendingRatio();
+    });
+  }
+
+  return (
+    <div
+      data-testid="workspace-divider"
+      className={`${styles.divider} ${horizontal ? styles.verticalDivider : styles.horizontalDivider}`}
+      style={style}
+      onMouseDown={handleMouseDown}
+    >
+      <span />
+    </div>
+  );
+}
+
 function rectStyle(rect: PaneRect): React.CSSProperties {
   return {
     left: `${rect.left * 100}%`,
@@ -304,50 +358,6 @@ export default function SplitView({
     for (const sessionId of Object.keys(nonTerminalPlacements)) ids.add(sessionId);
     return [...ids];
   }, [nonTerminalPlacements, retainedNonTerminalSessionIds]);
-
-  const startLayoutResize = useLayoutResize();
-  const handleDividerMouseDown = useCallback((e: React.MouseEvent, divider: DividerGeometry) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const root = viewRef.current;
-    if (!root) return;
-    const bounds = root.getBoundingClientRect();
-    const horizontal = divider.direction === "horizontal";
-
-    let animationFrame: number | null = null;
-    let pendingRatio: number | null = null;
-
-    const commitPendingRatio = () => {
-      animationFrame = null;
-      const ratio = pendingRatio;
-      pendingRatio = null;
-      if (ratio !== null) onResizeSplit(divider.splitId, ratio);
-    };
-
-    const handleMove = (event: MouseEvent) => {
-      const regionStart = horizontal
-        ? bounds.left + divider.rect.left * bounds.width
-        : bounds.top + divider.rect.top * bounds.height;
-      const regionSize = horizontal
-        ? divider.rect.width * bounds.width
-        : divider.rect.height * bounds.height;
-      if (regionSize <= 0) return;
-      const pointer = horizontal ? event.clientX : event.clientY;
-      const minRatio = Math.min(0.45, MIN_PANE_PX / regionSize);
-      pendingRatio = Math.max(minRatio, Math.min(1 - minRatio, (pointer - regionStart) / regionSize));
-      if (animationFrame === null) {
-        animationFrame = requestAnimationFrame(commitPendingRatio);
-      }
-    };
-
-    startLayoutResize(horizontal ? "col-resize" : "row-resize", handleMove, commit => {
-      if (animationFrame !== null) {
-        cancelAnimationFrame(animationFrame);
-      }
-      if (commit) commitPendingRatio();
-    });
-  }, [onResizeSplit, startLayoutResize]);
 
   const openPaneMenuAt = useCallback((paneId: PaneId, x: number, y: number) => {
     closeDisconnectedSessionMenu();
@@ -778,34 +788,9 @@ export default function SplitView({
         </div>
       )}
 
-      {dividers.map(divider => {
-        const horizontal = divider.direction === "horizontal";
-        const boundary = horizontal
-          ? divider.rect.left + divider.rect.width * divider.ratio
-          : divider.rect.top + divider.rect.height * divider.ratio;
-        const dividerStyle: React.CSSProperties = horizontal
-          ? {
-              left: `${boundary * 100}%`,
-              top: `${divider.rect.top * 100}%`,
-              height: `${divider.rect.height * 100}%`,
-            }
-          : {
-              top: `${boundary * 100}%`,
-              left: `${divider.rect.left * 100}%`,
-              width: `${divider.rect.width * 100}%`,
-            };
-        return (
-          <div
-            key={divider.splitId}
-            data-testid="workspace-divider"
-            className={`${styles.divider} ${horizontal ? styles.verticalDivider : styles.horizontalDivider}`}
-            style={dividerStyle}
-            onMouseDown={(e) => handleDividerMouseDown(e, divider)}
-          >
-            <span />
-          </div>
-        );
-      })}
+      {dividers.map(divider => (
+        <WorkspaceDivider key={divider.splitId} divider={divider} viewRef={viewRef} onResizeSplit={onResizeSplit} />
+      ))}
 
       <DisconnectedSessionContextMenu
         state={disconnectedSessionMenu}

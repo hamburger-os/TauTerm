@@ -157,6 +157,12 @@ const FROSTED_TERMINAL_THEME: ITheme = {
   brightWhite: "#0f172a",
 };
 
+const TERMINAL_THEMES: Record<ThemeId, (readToken: TokenReader) => ITheme> = {
+  "spectrum-flow": createSpectrumTerminalTheme,
+  obsidian: () => OBSIDIAN_TERMINAL_THEME,
+  frosted: () => FROSTED_TERMINAL_THEME,
+};
+
 /**
  * Builds the xterm theme for a TauTerm theme. `readToken` is injected so the module
  * stays DOM-free at import time and the palette stays unit-testable; callers default
@@ -166,18 +172,10 @@ export function createTerminalTheme(
   mode: ThemeId,
   readToken: TokenReader = readTerminalCssToken,
 ): ITheme {
-  switch (mode) {
-    case "obsidian":
-      return OBSIDIAN_TERMINAL_THEME;
-    case "frosted":
-      return FROSTED_TERMINAL_THEME;
-    case "spectrum-flow":
-      return createSpectrumTerminalTheme(readToken);
-    default:
-      // Returning undefined would hand xterm its opaque default theme; an unknown
-      // mode must fail loudly instead of silently painting a black terminal.
-      throw new Error(`Unknown terminal theme mode: ${String(mode)}`);
+  if (!Object.prototype.hasOwnProperty.call(TERMINAL_THEMES, mode)) {
+    throw new Error(`Unknown terminal theme mode: ${String(mode)}`);
   }
+  return TERMINAL_THEMES[mode](readToken);
 }
 
 export interface TerminalOptionsInput {

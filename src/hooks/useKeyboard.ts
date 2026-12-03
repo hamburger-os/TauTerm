@@ -19,7 +19,8 @@ function executeRegisteredAction(actionId: ShortcutActionId): boolean {
 }
 
 function handleGlobalKeyDown(event: KeyboardEvent): void {
-  if (isInputFocused() || document.querySelector(modalDialogSelector)) return;
+  const editing = isInputFocused() && !document.activeElement?.matches('input[type="radio"]');
+  if (editing || document.querySelector(modalDialogSelector)) return;
 
   const matched = shortcutRegistry.match(event);
   if (!matched || !executeRegisteredAction(matched.id)) return;
