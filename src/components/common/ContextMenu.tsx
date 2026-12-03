@@ -166,7 +166,7 @@ export default function ContextMenu({ state, items, onSelect, onClose, header }:
       {state.visible && (
         <motion.div
           ref={menuRef}
-          className={`${styles.menu} liquid-glass-float`}
+          className={`${styles.menu} liquid-glass-float liquid-glass-sampling`}
           style={{ left: state.x, top: state.y }}
           role="menu"
           aria-labelledby={header ? headerId : undefined}
@@ -196,7 +196,8 @@ export default function ContextMenu({ state, items, onSelect, onClose, header }:
                 role="menuitem"
                 data-testid={`context-action-${item.id}`}
                 tabIndex={-1}
-                className={`${styles.menuItem} ${item.danger ? styles.danger : ""} ${item.disabled ? styles.disabled : ""}`}
+                className={`${styles.menuItem} liquid-interactive-row`}
+                data-tone={item.danger ? "danger" : undefined}
                 onClick={() => {
                   if (!item.disabled) {
                     // 先关闭菜单再执行回调：原生文件对话框（open/save）会同步阻塞

@@ -51,7 +51,7 @@ React 应用由全局上下文和通用组件组成：
 - 可理解且可撤销的专业配置风险优先使用就地非阻塞提示与就地确认；例如 TFTP 的“非回环监听 + 允许写入 + 允许覆盖”显示行内 warning，并要求在同一配置表单中显式确认风险后才允许提交，不占用 `ConfirmDialog`；
 - 多项互斥业务决策（例如文件冲突 Replace / Keep Both / Skip Existing）仍使用自己的业务选项标签与独立 Cancel，不伪装成二元确认；
 - 通用组件与图标系统供协议模块复用。图标语义、家族与键以 [图标清单](../../src/assets/icons/style-contract.json) 为准，运行时加载同名 PNG，素材生成与校验也读取该清单；互斥 Tab / 模式 / 筛选器只消费主题 SSOT 定义的共享 selector 类，业务组件不再各自维护按钮高度、padding 与切换位移动画。连接配置中的普通 text / number / select 控件统一消费共享 `--select-height` / `--select-padding` 几何，协议表单不得依赖浏览器原生控件高度形成偶然对齐；
-- 原生 checkbox / radio 的可视几何由 `src/styles/selection-controls.css` 全局统一，避免被表格或表单的通用 `input` 尺寸规则放大；协议页面只负责其布局位置，开关型布尔值继续复用全局 `.liquid-glass-toggle`，不在业务 CSS 中再造另一套选择控件；
+- 原生 checkbox、radio 和开关的几何与交互状态由共享控件样式统一，协议页面只负责布局位置；
 - 右侧可折叠工具面板使用 CSS 布局状态完成展开/收起，不为装饰性高度动画持续挂载 ResizeObserver；
 - ErrorBoundary、`window.error` 与 `unhandledrejection` 通过统一诊断桥进入 Rust System Log，并进行重复错误节流；公共错误页只消费 i18n key；
 - Windows/Linux 的真实 TauTerm WebView 使用稳定 `data-testid` 合同通过外部 `tauri-driver` 执行最小运行时 smoke，测试自动化不进入生产运行时插件边界；
@@ -65,7 +65,7 @@ React 应用由全局上下文和通用组件组成：
 - Session Data Log 在状态栏只展开当前活跃 Session 的文件与字节数；其它后台记录只用数量摘要表达，避免多 Session 文件名横向占满整个底栏；
 - 版本入口使用真实 button 语义，所有状态栏交互项必须支持键盘 focus；脉冲类状态遵循 `prefers-reduced-motion`。
 
-主题的材质、颜色和动画规范不在本文复制，唯一实现规范仍是 `.agents/skills/tauterm-theme/SKILL.md`。
+主题清单拥有 UI 的主题 ID、默认项和标签键。共享样式拥有表面材质、控件状态和数据呈现规则，模块只定义布局、内容和操作语义。外观设置和工作区工具复用同一分段选择组件，传输、发送和更新复用同一进度组件。系统视觉偏好通过共享样式作用于普通组件和 Portal。布局拖拽共用文档级交互状态，分屏、侧栏与发送栏各自拥有几何计算。材质规则与验收条件由 [主题规范](../../.agents/skills/tauterm-theme/SKILL.md) 维护。
 
 ## 关键关系
 
@@ -159,7 +159,7 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 - `src/renderers/`
 - `src/i18n/`
 - `src/shortcuts/`
-- `src/styles/selection-controls.css`
+- `src/styles/controls.css` 和 `src/styles/data-display.css`
 - `src/components/common/`
 
 ## 何时更新本文

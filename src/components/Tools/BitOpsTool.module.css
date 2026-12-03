@@ -4,14 +4,6 @@
   gap: 6px;
 }
 
-.modeRow {
-  flex-wrap: wrap;
-}
-
-.modeBtn {
-  flex: 0 0 auto;
-}
-
 /* ── 位运算 ── */
 
 .bitwiseSection {
@@ -43,11 +35,6 @@
   padding: var(--select-padding);
   font-size: var(--text-xs);
   height: var(--select-height);
-  transition:
-    background-color var(--transition-input),
-    border-color var(--transition-input),
-    box-shadow var(--transition-input),
-    color var(--transition-input);
 }
 
 .bitResult {
@@ -81,7 +68,7 @@
   font-family: var(--font-mono, monospace);
   font-size: var(--text-xs);
   color: var(--text-primary);
-  background: var(--glass-fill);
+  background: var(--theme-shell-veil);
   padding: 1px 2px;
   border-radius: 2px;
 }
@@ -199,7 +186,7 @@
   padding: 2px;
   border: 1px solid var(--glass-border-default);
   border-radius: var(--radius-sm);
-  background: var(--glass-fill);
+  background: var(--theme-shell-veil);
   color: var(--text-secondary);
   cursor: pointer;
 }
@@ -218,7 +205,7 @@
 
 .bitCellActive {
   border-color: color-mix(in srgb, var(--color-accent) 55%, var(--glass-border-default));
-  background: color-mix(in srgb, var(--color-accent) 12%, var(--glass-fill));
+  background: color-mix(in srgb, var(--color-accent) 12%, var(--theme-shell-tint));
 }
 
 .bitCellActive strong {

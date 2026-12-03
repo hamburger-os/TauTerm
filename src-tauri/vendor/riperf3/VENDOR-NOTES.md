@@ -29,6 +29,10 @@
    - TauTerm 的 iperf3 产品契约不提供 `--username`、RSA 公私钥或 authorized-users 配置，宿主调用也从未设置这些 builder 字段；vendored fork 因此不再携带未使用的 RSA 认证模块/API。
    - 删除 `auth.rs` 以及仅由该模块使用的 `rsa`/`base64`/`rpassword`/`sha2` 依赖，避免把 `RUSTSEC-2023-0071` 的网络可观察 RSA 时序侧信道带入 TauTerm 依赖图；若未来要提供 iperf3 认证，必须在引入前选择无该 advisory 的实现并重新完成互通与安全审查。
 
+6. **原子更新 API**：
+   - `src/stream.rs` — TCP 字节预算使用 `AtomicI64::try_update`，沿用原有预算条件和内存顺序。
+   - `Cargo.toml` — 最低 Rust 版本为 1.95，与当前使用的原子 API 一致。
+
 ## 上游同步步骤
 
 1. 从 crates.io 下载新版本源码，覆盖本目录（保留本文件）。

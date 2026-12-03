@@ -46,7 +46,7 @@ export default function TitleBar({ isMaximized }: TitleBarProps) {
   return (
     <div className={styles.controls}>
       <button
-        className={styles.controlButton}
+        className={`${styles.controlButton} liquid-glass-ghost-button`}
         onClick={handleMinimize}
         aria-label={t("titleBar.minimize")}
         title={t("titleBar.minimize")}
@@ -54,7 +54,7 @@ export default function TitleBar({ isMaximized }: TitleBarProps) {
         <Icon name="window-minimize" size="sm" />
       </button>
       <button
-        className={styles.controlButton}
+        className={`${styles.controlButton} liquid-glass-ghost-button`}
         onClick={handleToggleMaximize}
         aria-label={isMaximized ? t("titleBar.restore") : t("titleBar.maximize")}
         title={isMaximized ? t("titleBar.restore") : t("titleBar.maximize")}
@@ -62,7 +62,7 @@ export default function TitleBar({ isMaximized }: TitleBarProps) {
         <Icon name={isMaximized ? "window-restore" : "window-maximize"} size="sm" />
       </button>
       <button
-        className={`${styles.controlButton} ${styles.closeButton}`}
+        className={`${styles.controlButton} ${styles.closeButton} liquid-glass-ghost-button`}
         onClick={handleClose}
         aria-label={t("titleBar.close")}
         title={t("titleBar.close")}

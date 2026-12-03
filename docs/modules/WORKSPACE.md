@@ -10,6 +10,8 @@ Workspace 是 TauTerm 的工程上下文容器。长期它不仅回答“在哪�
 
 当前 Workspace Layout 使用 1–4 个 Pane 组成的分割树。每个 Pane 保存稳定 Session 配置的放置关系，选中的 Pane 决定右侧上下文、发送区等辅助 UI 的当前对象。Pane 数量上限由 `src/core/split-layout.ts` 的 `MAX_WORKSPACE_PANES` 统一定义，UI、布局运算和持久化校验不得各自维护副本。
 
+Workspace 根节点拥有工作区材质，Pane 内容共享这层基底，标题栏表达选中态。分屏拖拽负责逐帧提交布局比例，并由 [UI Foundation](UI_FOUNDATION.md) 的共享拖拽状态协调视觉效果。
+
 布局数据和运行时连接严格分离：应用重启后可恢复 Pane 树、分割比例和配置引用，但 Session 仍保持断开，等待用户显式连接。
 
 启动恢复依赖两个明确的读取结果：SessionContext 单独拥有 Session Library 加载，并一次提交目录与 loading/ready/error 状态；SplitLayoutContext 只读取布局，不再维护第二份目录快照或等待预期 ID 的平行 barrier。空目录的成功读取同样进入 ready。只有布局读取成功、目录 ready 且恢复结束后才允许自动保存；任一读取失败都保留磁盘原内容，本次进程不以默认单 Pane 覆盖未成功读取的布局。应用重启后会重新尝试读取。

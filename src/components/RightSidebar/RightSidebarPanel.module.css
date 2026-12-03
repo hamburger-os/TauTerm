@@ -13,18 +13,9 @@
   gap: var(--spacing-xs);
   width: 100%;
   padding: 6px var(--spacing-sm);
-  background: none;
-  border: none;
-  cursor: pointer;
-  color: var(--text-primary);
   font-size: var(--text-sm);
-  text-align: left;
+  text-align: start;
   user-select: none;
-  transition: background-color 0.15s ease;
-}
-
-.header:hover {
-  background-color: var(--glass-hover);
 }
 
 .title {
@@ -67,4 +58,9 @@
   min-height: 0;
   overflow: hidden;
   padding: var(--spacing-sm);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .body,
+  .chevron { transition: none; }
 }

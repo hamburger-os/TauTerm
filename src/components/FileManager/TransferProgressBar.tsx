@@ -9,6 +9,7 @@ import { formatRate } from "../../utils/format";
 import Icon from "../common/Icon";
 import type { TransferPhase } from "./hooks/useSftpProgress";
 import { isTransferTerminalPhase } from "./hooks/useSftpProgress";
+import ProgressBar from "../common/ProgressBar";
 import styles from "./TransferProgressBar.module.css";
 
 function formatSpeed(bytesPerSec: number | null): string {
@@ -112,20 +113,8 @@ export default function TransferProgressBar({
       </span>
 
       <div className={styles.progressArea} aria-hidden="true">
-        <div className={styles.progressTrack}>
-          <div
-            className={styles.progressFill}
-            style={{ width: `${clampedPercent}%` }}
-          />
-        </div>
-        {isBatch && (
-          <div className={`${styles.progressTrack} ${styles.aggregateTrack}`}>
-            <div
-              className={`${styles.progressFill} ${styles.aggregateFill}`}
-              style={{ width: `${clampedAgg}%` }}
-            />
-          </div>
-        )}
+        <ProgressBar percent={clampedPercent} />
+        {isBatch && <ProgressBar percent={clampedAgg} height={3} muted />}
       </div>
 
       <span className={styles.percentText}>

@@ -7,6 +7,7 @@ import OptionButton from "../../common/OptionButton";
 import ConfirmDialog from "../../common/ConfirmDialog";
 import { formatBytes } from "../../../utils/format";
 import type { UpdateInfo, CheckFrequency, UpdaterPolicy } from "../../../types/updater";
+import ProgressBar from "../../common/ProgressBar";
 import styles from "../SettingsPage.module.css";
 
 interface AboutSettingsProps {
@@ -113,8 +114,12 @@ export default function AboutSettings({
             <button className={`${styles.actionBtn} liquid-glass-button`} disabled aria-busy="true">
               {t("updater.downloading")}
             </button>
-            <div role="progressbar" aria-label={t("updater.downloading")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={downloadPct ?? undefined}>
-              {downloadPct !== null && <div className={styles.updateProgressBar}><div className={styles.updateProgressFill} style={{ width: `${downloadPct}%` }} /></div>}
+            <div>
+              <ProgressBar
+                label={t("updater.downloading")}
+                percent={downloadPct ?? undefined}
+                indeterminate={downloadPct === null}
+              />
               <span className={styles.updateProgressText}>
                 {downloadPct !== null ? `${downloadPct}%` : t("updater.downloadedBytes", { bytes: formatBytes(progress.downloadedBytes) })}
               </span>

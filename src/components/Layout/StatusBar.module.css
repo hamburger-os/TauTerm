@@ -69,19 +69,12 @@
 }
 
 .primitiveBadge {
-  display: inline-flex;
-  align-items: center;
   min-height: 16px;
-  padding: 0 4px;
-  border: 1px solid currentColor;
-  border-radius: var(--radius-xs);
+  padding-inline: var(--spacing-xs);
   font-family: var(--font-mono);
   font-size: 9px;
-  font-weight: 600;
   line-height: 1;
-  letter-spacing: 0.02em;
   text-transform: uppercase;
-  background: color-mix(in srgb, currentColor 8%, transparent);
 }
 
 .primitiveAction {

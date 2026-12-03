@@ -1,6 +1,6 @@
 /* 液态玻璃输入框 v6
    基础视觉由全局 .liquid-glass-input 提供
-   本模块仅保留布局、尺寸、hover/disabled/error 状态和 select 样式 */
+   本模块拥有标签、提示和输入框占位。 */
 
 .wrapper {
   display: flex;
@@ -35,17 +35,6 @@
   height: var(--select-height);
   font-size: var(--text-xs);
   font-family: var(--font-ui);
-  border-radius: var(--radius-md);
-}
-
-/* 错误状态 */
-.hasError .input {
-  border-color: var(--color-error);
-}
-
-.hasError .input:focus {
-  box-shadow: var(--glass-input-shadow-inner),
-              0 0 0 3px color-mix(in srgb, var(--color-error) 20%, transparent);
 }
 
 .error {

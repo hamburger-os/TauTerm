@@ -142,7 +142,7 @@
 }
 
 .parentDirRow:hover {
-  background: var(--glass-hover);
+  background: var(--control-hover-overlay);
 }
 
 .parentDirSelected,

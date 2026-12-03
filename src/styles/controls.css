@@ -1,0 +1,544 @@
+/* Shared interaction recipes. Components supply layout and choose a semantic variant. */
+:where(button) {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+:where(button:disabled, input:disabled, select:disabled, textarea:disabled) {
+  cursor: not-allowed;
+}
+
+/* Actions share the same border, rim and interaction states. */
+:is(.liquid-glass-button, .liquid-primary-button, .liquid-glass-ghost-button, .liquid-glass-danger-button) {
+  color: var(--button-ink, var(--text-primary));
+  background: var(--button-fill, var(--control-button-bg));
+  border: 1px solid var(--button-stroke, var(--control-button-border));
+  border-radius: var(--radius-md);
+  box-shadow: var(--button-rim, var(--control-button-rim));
+  transition: background-color var(--transition-fast), border-color var(--transition-fast),
+    color var(--transition-fast), transform var(--transition-knob);
+}
+
+:is(.liquid-glass-button, .liquid-primary-button, .liquid-glass-ghost-button, .liquid-glass-danger-button):hover:not(:disabled) {
+  color: var(--button-hover-ink, var(--button-ink, var(--text-primary)));
+  background: var(--button-hover-fill, var(--button-fill, var(--control-button-hover-bg)));
+  border-color: var(--button-hover-stroke, var(--button-stroke, var(--control-button-hover-border)));
+}
+
+:is(.liquid-glass-button, .liquid-primary-button, .liquid-glass-danger-button):active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.liquid-glass-ghost-button {
+  --button-fill: transparent;
+  --button-stroke: transparent;
+  --button-ink: var(--text-secondary);
+  --button-hover-fill: var(--control-button-hover-bg);
+  --button-hover-ink: var(--text-primary);
+  --button-rim: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.liquid-glass-danger-button {
+  --button-fill: color-mix(in srgb, var(--color-error) 10%, transparent);
+  --button-hover-fill: color-mix(in srgb, var(--color-error) 20%, transparent);
+  --button-stroke: color-mix(in srgb, var(--color-error) 35%, transparent);
+  --button-hover-stroke: var(--color-error);
+  --button-ink: color-mix(in srgb, var(--color-error) 74%, var(--text-primary));
+  --button-rim: none;
+}
+
+.liquid-primary-button {
+  --button-fill: var(--prism-action-fill);
+  --button-stroke: var(--primary-button-border);
+  --button-hover-stroke: var(--primary-button-hover-border);
+  --button-rim: var(--primary-button-shadow);
+  --button-ink: white;
+  text-shadow: var(--primary-button-text-shadow);
+  font-weight: 650;
+}
+
+:is(.liquid-glass-button, .liquid-glass-ghost-button):is(.active, [aria-pressed="true"], [aria-current="page"], [aria-selected="true"]) {
+  --button-fill: var(--control-selected-bg);
+  --button-hover-fill: var(--control-selected-bg);
+  --button-stroke: var(--control-selected-border);
+  --button-ink: var(--text-primary);
+  --button-rim: var(--control-button-rim);
+}
+
+.liquid-glass-button.liquid-theme-selected {
+  --button-fill: var(--selected-surface);
+  --button-hover-fill: var(--selected-surface);
+  --button-stroke: var(--selected-border);
+  --button-rim: var(--selected-shadow);
+  --button-ink: var(--selected-text);
+  text-shadow: var(--primary-button-text-shadow);
+}
+
+:is(.liquid-glass-button, .liquid-primary-button, .liquid-glass-ghost-button, .liquid-glass-danger-button):disabled {
+  background: var(--control-disabled-bg);
+  border-color: var(--control-disabled-border);
+  color: var(--control-disabled-text);
+  box-shadow: none;
+  text-shadow: none;
+  opacity: 1;
+}
+
+.liquid-glass-ghost-button:disabled {
+  background: transparent;
+  border-color: transparent;
+}
+
+/* A fixed-density option can wrap with its peers. The optical track is a separate,
+   nonwrapping layout built on the same foreground button styles. */
+.liquid-selector-strip {
+  display: flex;
+  align-items: stretch;
+  gap: var(--spacing-xs);
+}
+
+.liquid-selector-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: var(--select-height);
+  padding-inline: var(--spacing-sm);
+  font-size: var(--text-xs);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+:is(.liquid-glass-button, .liquid-primary-button).liquid-selector-button:active:not(:disabled) {
+  transform: none;
+}
+
+/* Text editors opt in by role; low-specificity native defaults cover plain form fields. */
+:where(.liquid-glass-input,
+  input:not([type]), input[type="text"], input[type="password"], input[type="search"],
+  input[type="number"], select, textarea:not(.xterm-helper-textarea)
+) {
+  background-color: var(--control-input-bg);
+  border: 1px solid var(--control-input-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--control-input-shadow);
+  color: var(--text-primary);
+  font: inherit;
+  transition: border-color var(--transition-fast), background-color var(--transition-fast);
+}
+
+:where(.liquid-glass-input, input, textarea)::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+:where(.liquid-glass-input, input, select, textarea:not(.xterm-helper-textarea)):hover:not(:disabled, :focus, [aria-invalid="true"]) {
+  border-color: var(--control-button-hover-border);
+}
+
+:where(.liquid-glass-input, input, select, textarea:not(.xterm-helper-textarea)):focus {
+  border-color: var(--control-input-focus-border);
+}
+
+:where(.liquid-glass-input, input, select, textarea)[aria-invalid="true"] {
+  border-color: var(--color-error);
+}
+
+.liquid-glass-input:disabled {
+  background-color: var(--control-disabled-input-bg);
+  border-color: var(--control-disabled-border);
+  color: var(--control-disabled-text);
+  -webkit-text-fill-color: var(--control-disabled-text);
+  box-shadow: none;
+  opacity: 1;
+}
+
+.liquid-glass-input[readonly]:not(:disabled) {
+  border-style: dashed;
+}
+
+.liquid-glass-input[type="number"] {
+  -moz-appearance: textfield;
+}
+
+.liquid-glass-input[type="number"]::-webkit-outer-spin-button,
+.liquid-glass-input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  height: 24px;
+  width: 22px;
+  opacity: 0.86;
+  cursor: pointer;
+  color: var(--text-secondary);
+  background-color: var(--control-input-bg);
+  background-image: var(--number-spinner);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 12px 20px;
+  border-left: 1px solid var(--control-input-border);
+  transition: opacity var(--transition-fast), background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.liquid-glass-input[type="number"]::-webkit-outer-spin-button:hover,
+.liquid-glass-input[type="number"]::-webkit-inner-spin-button:hover {
+  opacity: 1;
+  background-color: var(--control-button-hover-bg);
+}
+
+.liquid-glass-input[type="number"]::-webkit-outer-spin-button:active,
+.liquid-glass-input[type="number"]::-webkit-inner-spin-button:active {
+  color: var(--text-primary);
+}
+
+.liquid-glass-input[type="number"]:disabled::-webkit-outer-spin-button,
+.liquid-glass-input[type="number"]:disabled::-webkit-inner-spin-button {
+  opacity: 0.62;
+  background-color: var(--control-disabled-input-bg);
+  border-left-color: var(--control-disabled-border);
+  cursor: not-allowed;
+}
+
+
+:is(.liquid-glass-input.liquid-glass-select, .liquid-glass-select) {
+  appearance: none;
+  color-scheme: var(--theme-scheme);
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  height: var(--select-height);
+  padding: var(--select-padding);
+  padding-right: 26px;
+}
+
+select:not(:disabled) { cursor: pointer; }
+
+.liquid-glass-select option {
+  background: var(--select-option-bg);
+  color: var(--text-primary);
+}
+
+.liquid-glass-textarea {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  resize: vertical;
+  min-block-size: 48px;
+}
+
+input[type="checkbox"]:not(.liquid-glass-toggle > input),
+input[type="radio"] {
+  inline-size: var(--choice-size);
+  block-size: var(--choice-size);
+  margin: 0;
+  padding: 0;
+  flex: 0 0 var(--choice-size);
+  vertical-align: middle;
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+}
+
+input[type="checkbox"]:not(.liquid-glass-toggle > input) {
+  border-radius: var(--radius-xs);
+}
+
+input[type="radio"] {
+  border-radius: var(--radius-full);
+}
+
+input[type="checkbox"]:not(.liquid-glass-toggle > input):disabled,
+input[type="radio"]:disabled {
+  accent-color: var(--control-disabled-icon);
+  cursor: not-allowed;
+}
+
+
+input[type="range"] {
+  --range-ink: var(--accent-primary);
+  --range-track: linear-gradient(to right, var(--range-ink) var(--range-position, 0%), var(--control-input-border) 0);
+  appearance: none;
+  block-size: 20px;
+  background: transparent;
+  accent-color: var(--range-ink);
+  cursor: pointer;
+}
+
+input[type="range"]:disabled {
+  --range-ink: var(--control-disabled-icon);
+  cursor: not-allowed;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: var(--radius-full);
+  background: var(--range-track);
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  margin-top: -5px;
+  border: 2px solid var(--bg-base);
+  border-radius: var(--radius-full);
+  background: var(--range-ink);
+  box-shadow: 0 0 0 1px var(--range-ink);
+}
+
+input[type="range"]::-moz-range-track {
+  height: 5px;
+  border-radius: var(--radius-full);
+  background: var(--range-track);
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--bg-base);
+  border-radius: var(--radius-full);
+  background: var(--range-ink);
+  box-shadow: 0 0 0 1px var(--range-ink);
+}
+
+/* ==========================================
+   13. 液态玻璃切换开关 — 统一 checkbox-hack 模式
+   用法: <label className="liquid-glass-toggle">
+           <input type="checkbox" />
+           <div />
+         </label>
+   ========================================== */
+.liquid-glass-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.liquid-glass-toggle > input[type="checkbox"] {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.liquid-glass-toggle > input:focus-visible + div {
+  outline: 2px solid var(--glass-border-focus);
+  outline-offset: 2px;
+}
+
+/* 自定义轨道 */
+.liquid-glass-toggle > div {
+  position: relative;
+  width: 30px;
+  height: 17px;
+  background: var(--control-input-bg);
+  border: 1px solid var(--control-input-border);
+  border-radius: var(--radius-full);
+  box-shadow: var(--control-input-shadow);
+  transition:
+    background-color var(--transition-button),
+    border-color var(--transition-button),
+    box-shadow var(--transition-button);
+  flex-shrink: 0;
+}
+
+/* 滑块 ::after */
+.liquid-glass-toggle > div::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 11px;
+  height: 11px;
+  border-radius: var(--radius-full);
+  background: var(--text-muted);
+  transition:
+    transform var(--transition-knob),
+    background-color var(--transition-button),
+    box-shadow var(--transition-button);
+  box-shadow: var(--glass-rim-light);
+}
+
+/* 选中态 */
+.liquid-glass-toggle > input:checked + div {
+  background: var(--accent-gradient);
+  border-color: transparent;
+  box-shadow: 0 0 10px var(--accent-glow);
+}
+
+.liquid-glass-toggle > input:checked + div::after {
+  transform: translateX(13px);
+  background: var(--text-on-accent);
+}
+
+/* 禁用态 */
+.liquid-glass-toggle > input:disabled + div {
+  opacity: 1;
+  background: var(--control-disabled-bg);
+  border-color: var(--control-disabled-border);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--control-disabled-border) 55%, transparent);
+  cursor: not-allowed;
+}
+.liquid-glass-toggle > input:disabled + div::after {
+  background: var(--control-disabled-icon);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+/* 效果优先：只让已经是四色棱镜的高价值按钮流动。
+   使用一个小型 oversized pseudo layer，仅动画 transform；不动画 background-position / gradient，
+   避免每帧重绘渐变。性能优先不创建该层，因此保持现有静态四色按钮。 */
+html[data-performance="quality"] .liquid-primary-button:not(:disabled),
+html[data-performance="quality"] .liquid-glass-button.liquid-theme-selected:not(:disabled) {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+}
+
+html[data-performance="quality"] .liquid-primary-button:not(:disabled) {
+  --prism-flow-surface: var(--prism-action-fill);
+}
+
+html[data-performance="quality"] .liquid-glass-button.liquid-theme-selected:not(:disabled) {
+  --prism-flow-surface: var(--selected-surface);
+}
+
+html[data-performance="quality"] .liquid-primary-button:not(:disabled)::before,
+html[data-performance="quality"] .liquid-glass-button.liquid-theme-selected:not(:disabled)::before {
+  content: "";
+  position: absolute;
+  inset: -68%;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--prism-flow-surface);
+  transform-origin: 50% 50%;
+  animation: prism-button-flow 8s linear infinite;
+}
+
+@keyframes prism-button-flow {
+  0% {
+    transform: translate3d(-8%, -5%, 0) rotate(-8deg) scale(1.06);
+  }
+  25% {
+    transform: translate3d(7%, -4%, 0) rotate(10deg) scale(1.10);
+  }
+  50% {
+    transform: translate3d(8%, 6%, 0) rotate(-5deg) scale(1.07);
+  }
+  75% {
+    transform: translate3d(-7%, 5%, 0) rotate(8deg) scale(1.10);
+  }
+  100% {
+    transform: translate3d(-8%, -5%, 0) rotate(-8deg) scale(1.06);
+  }
+}
+
+/* 与 Ambient 一致：布局拖动/隐藏暂停纯装饰按钮流光；系统 reduced-motion 则静态化。 */
+html[data-layout-resize] .liquid-primary-button:not(:disabled)::before,
+html[data-layout-resize] .liquid-glass-button.liquid-theme-selected:not(:disabled)::before,
+html[data-motion="paused"][data-performance="quality"] .liquid-primary-button:not(:disabled)::before,
+html[data-motion="paused"][data-performance="quality"] .liquid-glass-button.liquid-theme-selected:not(:disabled)::before {
+  animation-play-state: paused;
+}
+
+html[data-motion="reduced"][data-performance="quality"] .liquid-primary-button:not(:disabled)::before,
+html[data-motion="reduced"][data-performance="quality"] .liquid-glass-button.liquid-theme-selected:not(:disabled)::before {
+  animation: none;
+}
+
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  :root {
+    --control-button-bg: var(--accessible-surface);
+    --control-button-hover-bg: var(--accessible-surface);
+    --control-button-border: var(--accessible-ink);
+    --control-button-hover-border: var(--accessible-ink);
+    --control-input-bg: var(--accessible-surface);
+    --control-input-border: var(--accessible-ink);
+    --control-input-focus-border: var(--accessible-ink);
+    --control-button-rim: none;
+    --control-input-shadow: none;
+  }
+
+  :is(.liquid-primary-button, .liquid-theme-selected, .liquid-glass-button, .liquid-glass-ghost-button):not(:disabled):is(
+    .liquid-primary-button, .liquid-theme-selected, .active, [aria-pressed="true"], [aria-current="page"], [aria-selected="true"]
+  ) {
+    --button-fill: var(--accessible-selected);
+    --button-hover-fill: var(--accessible-selected);
+    --button-stroke: var(--accessible-selected);
+    --button-hover-stroke: var(--accessible-selected);
+    --button-ink: var(--accessible-selected-ink);
+    --button-hover-ink: var(--accessible-selected-ink);
+    --button-rim: none;
+    text-shadow: none;
+  }
+
+  html[data-performance="quality"] :is(.liquid-primary-button, .liquid-glass-button.liquid-theme-selected):not(:disabled)::before {
+    display: none;
+  }
+
+  .liquid-glass-toggle > input + div {
+    background: var(--accessible-surface);
+    border-color: var(--accessible-ink);
+    box-shadow: none;
+    transition: none;
+  }
+
+  .liquid-glass-toggle > input + div::after {
+    background: var(--accessible-ink);
+    box-shadow: none;
+    transition: none;
+  }
+
+  .liquid-glass-toggle > input:checked + div {
+    background: var(--accessible-selected);
+    border-color: var(--accessible-selected);
+  }
+
+  .liquid-glass-toggle > input:checked + div::after {
+    background: var(--accessible-selected-ink);
+  }
+
+  .liquid-glass-toggle > input:disabled + div {
+    background: var(--accessible-surface);
+    border-color: var(--accessible-disabled-ink);
+  }
+
+  .liquid-glass-toggle > input:disabled + div::after {
+    background: var(--accessible-disabled-ink);
+  }
+}
+
+@media (forced-colors: active) {
+  input[type="range"] { appearance: auto; }
+
+  :is(.liquid-primary-button, .liquid-theme-selected, .liquid-glass-button, .liquid-glass-ghost-button):not(:disabled):is(
+    .liquid-primary-button, .liquid-theme-selected, .active, [aria-pressed="true"], [aria-current="page"], [aria-selected="true"]
+  ),
+  .liquid-glass-toggle > div {
+    forced-color-adjust: none;
+  }
+
+  :is(.liquid-glass-input.liquid-glass-select, .liquid-glass-select) {
+    appearance: auto;
+    background-image: none;
+    padding-inline: var(--spacing-sm);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-performance="quality"] :is(.liquid-primary-button, .liquid-glass-button.liquid-theme-selected):not(:disabled)::before {
+    animation: none;
+  }
+
+  :is(.liquid-glass-button, .liquid-primary-button, .liquid-glass-ghost-button, .liquid-glass-danger-button, .liquid-glass-input),
+  .liquid-glass-toggle > div,
+  .liquid-glass-toggle > div::after {
+    transition-duration: 0s;
+  }
+
+  :is(.liquid-glass-button, .liquid-primary-button, .liquid-glass-danger-button):active:not(:disabled) {
+    transform: none;
+  }
+}

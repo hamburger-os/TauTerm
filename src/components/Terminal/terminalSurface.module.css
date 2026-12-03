@@ -29,6 +29,15 @@
   padding: 4px;
 }
 
+@media (forced-colors: active) {
+  /* The canvas draws ANSI colors itself. Keep the matching theme backdrop
+     under both the canvas and DOM renderers while the app uses system colors. */
+  .host {
+    forced-color-adjust: none;
+    background-color: var(--bg-base);
+  }
+}
+
 /* 强制覆盖 xterm.css 默认黑色背景，实现玻璃透明效果 */
 .host :global(.xterm) {
   height: 100%;

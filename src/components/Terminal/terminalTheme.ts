@@ -1,4 +1,5 @@
 import type { ITheme, ITerminalOptions } from "@xterm/xterm";
+import type { ThemeId } from "../../core/themes";
 
 /**
  * The single owner of terminal *skin*: theme palette and xterm construction options.
@@ -11,8 +12,6 @@ import type { ITheme, ITerminalOptions } from "@xterm/xterm";
  *
  * `npm run check:terminal-surface` enforces both invariants.
  */
-
-export type TerminalThemeMode = "spectrum-flow" | "obsidian" | "frosted";
 
 /**
  * xterm only parses `#rgb[a]`, `#rrggbb[aa]`, `rgb()` and `rgba()`; its canvas
@@ -164,7 +163,7 @@ const FROSTED_TERMINAL_THEME: ITheme = {
  * to the document-root token reader.
  */
 export function createTerminalTheme(
-  mode: TerminalThemeMode,
+  mode: ThemeId,
   readToken: TokenReader = readTerminalCssToken,
 ): ITheme {
   switch (mode) {
@@ -182,7 +181,7 @@ export function createTerminalTheme(
 }
 
 export interface TerminalOptionsInput {
-  theme: TerminalThemeMode;
+  theme: ThemeId;
   /** 主题 token 读取器；默认读取 document root */
   readToken?: TokenReader;
   /** xterm `convertEol`：只对非 PTY 字节流开启（见 TerminalView 注释） */

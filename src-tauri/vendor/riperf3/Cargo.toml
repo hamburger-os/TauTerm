@@ -8,10 +8,11 @@
 # If you are reading this file be aware that the original Cargo.toml
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
+# Modified by TauTerm. See VENDOR-NOTES.md for downstream changes.
 
 [package]
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 name = "riperf3"
 version = "0.8.0"
 authors = ["Evan Henry"]

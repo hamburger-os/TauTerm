@@ -4,21 +4,9 @@ import {
   isTerminalRendererPolicy,
   type TerminalRendererPolicy,
 } from "../core/terminal-renderer";
+import { DEFAULT_THEME, isThemeId, type ThemeId } from "../core/themes";
 
-export type ThemeId = "spectrum-flow" | "obsidian" | "frosted";
 export type VisualPerformanceMode = "quality" | "performance";
-
-interface ThemeInfo {
-  id: ThemeId;
-  name: string;
-  nameEn: string;
-}
-
-export const THEMES: ThemeInfo[] = [
-  { id: "spectrum-flow", name: "炫彩流光", nameEn: "Spectrum Flow" },
-  { id: "obsidian", name: "黑曜石", nameEn: "Obsidian" },
-  { id: "frosted", name: "白霜", nameEn: "Frosted" },
-];
 
 /** 字体大小范围常量 */
 const FONT_SIZE_MIN = 8;
@@ -48,7 +36,6 @@ function readStoredNumber(key: string, min: number, max: number, fallback: numbe
 
 interface ThemeContextValue {
   theme: ThemeId;
-  themes: ThemeInfo[];
   setTheme: (theme: ThemeId) => void;
   /** 视觉性能档：quality / performance，默认 quality */
   performanceMode: VisualPerformanceMode;
@@ -76,9 +63,7 @@ const ThemeContext = createContext<ThemeContextValue | null>(null);
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<ThemeId>(() => {
     const stored = localStorage.getItem("tauterm-theme");
-    return stored === "spectrum-flow" || stored === "obsidian" || stored === "frosted"
-      ? stored
-      : "spectrum-flow";
+    return isThemeId(stored) ? stored : DEFAULT_THEME;
   });
 
   const [performanceMode, setPerformanceModeState] = useState<VisualPerformanceMode>(() => {
@@ -192,11 +177,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
           setBufferLinesState(n);
         }
       }
-      if (e.key === "tauterm-theme" && e.newValue) {
-        const v = e.newValue as ThemeId;
-        if (v === "spectrum-flow" || v === "obsidian" || v === "frosted") {
-          setThemeState(v);
-        }
+      if (e.key === "tauterm-theme" && isThemeId(e.newValue)) {
+        document.documentElement.dataset.theme = e.newValue;
+        setThemeState(e.newValue);
       }
       if (e.key === "tauterm-performance-mode" && isPerformanceMode(e.newValue)) {
         setPerformanceModeState(e.newValue);
@@ -213,7 +196,6 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     <ThemeContext.Provider
       value={{
         theme,
-        themes: THEMES,
         setTheme,
         performanceMode,
         setPerformanceMode,

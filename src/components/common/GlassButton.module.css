@@ -1,128 +1,45 @@
-/* 液态玻璃按钮 v6
-   基础视觉由全局 .liquid-glass-button / .liquid-primary-button 提供
-   本模块仅保留布局、尺寸和变体差异化样式 */
-
 .button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: var(--spacing-sm);
-  border-radius: var(--radius-md);
-  font-family: var(--font-ui);
-  font-weight: 500;
-  cursor: pointer;
-  position: relative;
-  overflow: hidden;
+  block-size: var(--button-height);
+  padding-inline: var(--button-padding);
+  font-size: var(--button-size);
+  font-weight: 600;
   user-select: none;
   white-space: nowrap;
 }
 
-.button:active:not(:disabled) {
-  transform: scale(0.97);
+.content {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-sm);
 }
-
-.button:disabled {
-  /* disabled 材质由全局 control tokens 统一管理，不降低整个元素 opacity */
-  cursor: not-allowed;
-  transform: none;
-}
-
-/* ===== 尺寸 ===== */
 
 .sm {
-  padding: 4px 12px;
-  font-size: var(--text-xs);
-  height: var(--select-height);
-}
-
-.iconOnly {
-  padding-inline: 0;
-}
-
-.sm.iconOnly {
-  width: var(--select-height);
-  min-width: var(--select-height);
+  --button-height: var(--select-height);
+  --button-padding: var(--spacing-md);
+  --button-size: var(--text-xs);
 }
 
 .md {
-  padding: 6px 16px;
-  font-size: var(--text-sm);
-  height: 34px;
-}
-
-.md.iconOnly {
-  width: 34px;
-  min-width: 34px;
+  --button-height: var(--control-height-md);
+  --button-padding: var(--spacing-lg);
+  --button-size: var(--text-sm);
 }
 
 .lg {
-  padding: 8px 24px;
-  font-size: var(--text-base);
-  height: 40px;
+  --button-height: var(--control-height-lg);
+  --button-padding: var(--spacing-xl);
+  --button-size: var(--text-base);
 }
 
-.lg.iconOnly {
-  width: 40px;
-  min-width: 40px;
+.iconOnly {
+  inline-size: var(--button-height);
+  min-inline-size: var(--button-height);
+  padding-inline: 0;
 }
 
-/* ===== 变体 ===== */
-
-/* 主按钮：视觉由全局 .liquid-primary-button 接管 */
-.primary {
-  /* 仅保留 SVG 过渡增强 */
-}
-
-.primary:hover:not(:disabled) svg {
-  transform: translateX(2px);
-  transition: transform var(--transition-button);
-}
-
-.primary svg {
-  transition: transform var(--transition-button);
-}
-
-/* primary:disabled 样式由全局 .liquid-primary-button:disabled 统一管理 */
-
-/* 次要按钮：视觉由全局 .liquid-glass-button 接管 */
-.secondary {
-  color: var(--text-primary);
-}
-
-/* 幽灵按钮：无背景 */
-.ghost {
-  background: transparent;
-  color: var(--text-secondary);
-  border-color: transparent;
-  box-shadow: none;
-}
-
-.ghost:hover:not(:disabled) {
-  background: var(--glass-button-bg);
-  color: var(--text-primary);
-  box-shadow: none;
-}
-
-/* 危险按钮 */
-.danger {
-  background: color-mix(in srgb, var(--color-error) 10%, transparent);
-  color: var(--color-error);
-  border-color: color-mix(in srgb, var(--color-error) 30%, transparent);
-  box-shadow: none;
-}
-
-.danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--color-error) 20%, transparent);
-  border-color: var(--color-error);
-  box-shadow: 0 5px 15px color-mix(in srgb, var(--color-error) 15%, transparent);
-}
-
-/* 全宽 */
-.fullWidth {
-  width: 100%;
-}
-
-/* 加载状态 */
-.loading .content {
-  opacity: 0;
-}
+.fullWidth { inline-size: 100%; }
+.loading .content { opacity: 0; }

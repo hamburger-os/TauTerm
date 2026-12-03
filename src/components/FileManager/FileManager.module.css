@@ -59,7 +59,7 @@
   gap: var(--spacing-sm);
   border: 1px dashed var(--accent-primary);
   border-radius: var(--radius-md);
-  background: var(--control-surface);
+  background: var(--theme-control-veil);
   color: var(--text-primary);
   font-size: var(--text-sm);
   font-weight: 600;

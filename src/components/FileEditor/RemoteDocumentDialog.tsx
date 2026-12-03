@@ -9,6 +9,7 @@ import { REMOTE_DOCUMENT_ENCODINGS } from "./documentCodec";
 import { useRemoteDocument } from "./useRemoteDocument";
 import TextEditor, { countTextLines } from "./views/TextEditor";
 import HexViewer from "./views/HexViewer";
+import SegmentedControl from "../common/SegmentedControl";
 import styles from "./RemoteDocumentDialog.module.css";
 
 interface RemoteDocumentDialogProps {
@@ -187,24 +188,16 @@ export default function RemoteDocumentDialog({
         </header>
 
         <div className={styles.toolbar}>
-          <div className={`${styles.modeGroup} liquid-selector-strip`} role="group" aria-label={t("fileManager.previewMode")}>
-            <button
-              type="button"
-              className={`liquid-glass-button liquid-selector-button ${doc.mode === "text" ? "active" : ""}`}
-              aria-pressed={doc.mode === "text"}
-              onClick={() => doc.setMode("text")}
-            >
-              {t("fileManager.previewText")}
-            </button>
-            <button
-              type="button"
-              className={`liquid-glass-button liquid-selector-button ${doc.mode === "hex" ? "active" : ""}`}
-              aria-pressed={doc.mode === "hex"}
-              onClick={() => doc.setMode("hex")}
-            >
-              HEX
-            </button>
-          </div>
+          <SegmentedControl
+            className={styles.modeGroup}
+            label={t("fileManager.previewMode")}
+            options={[
+              { value: "text", label: t("fileManager.previewText") },
+              { value: "hex", label: "HEX" },
+            ]}
+            value={doc.mode}
+            onChange={doc.setMode}
+          />
 
           <div className={styles.toolbarActions}>
             {doc.mode === "text" && (

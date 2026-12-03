@@ -2,7 +2,7 @@ import type { BatchFileEntry } from "../../../types/transfer";
 import { formatBytes } from "../../../utils/format";
 import Icon from "../../common/Icon";
 import type { IconName } from "../../common/Icon";
-import ProgressBar from "./ProgressBar";
+import ProgressBar from "../../common/ProgressBar";
 import styles from "./PerFileList.module.css";
 
 function getStatusIconName(status: string): IconName {

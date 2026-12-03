@@ -75,7 +75,7 @@ export default function Toolbar({ onAction, isMaximized }: ToolbarProps) {
   }, []);
 
   return (
-    <div data-testid="toolbar" className={`${styles.toolbar} liquid-glass`} onMouseDown={handleToolbarMouseDown}>
+    <div data-testid="toolbar" className={`${styles.toolbar} liquid-glass liquid-glass-sampling`} onMouseDown={handleToolbarMouseDown}>
       {/* 左侧：Logo（可拖动）+ 侧栏图标按钮 + 插件左区 */}
       <div className={styles.leftZone}>
         <span className={styles.logo}><Icon name="logo" size="lg" /> TauTerm</span>
@@ -108,12 +108,10 @@ export default function Toolbar({ onAction, isMaximized }: ToolbarProps) {
       {/* 中央：VSCode 风格搜索/命令触发器 + 插件中区 */}
       <div className={styles.centerZone}>
         {/* VSCode 风格命令搜索栏 — 点击打开命令面板 */}
-        <div
-          className={`${styles.searchTrigger} liquid-glass-accent`}
+        <button
+          type="button"
+          className={`${styles.searchTrigger} liquid-glass-button`}
           onClick={() => handleClick(ACTION_IDS.PALETTE_OPEN)}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") handleClick(ACTION_IDS.PALETTE_OPEN); }}
           data-testid="command-palette-trigger"
           aria-label={t("toolbar.commands")}
           title={shortcutTitle(t("toolbar.commands"), shortcuts, ACTION_IDS.PALETTE_OPEN)}
@@ -122,7 +120,7 @@ export default function Toolbar({ onAction, isMaximized }: ToolbarProps) {
           <span className={styles.searchPlaceholder}>
             {t("toolbar.searchPlaceholder") || "Search files or run commands..."}
           </span>
-        </div>
+        </button>
 
         <button
           className={`${styles.toolbarButton} liquid-glass-ghost-button`}

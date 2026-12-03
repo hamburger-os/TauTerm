@@ -12,6 +12,7 @@ import {
 } from "../../core/split-layout";
 import { useContextMenu, type ContextMenuState } from "../../hooks/useContextMenu";
 import { useKeyboard } from "../../hooks/useKeyboard";
+import { useLayoutResize } from "../../hooks/useLayoutResize";
 import { ACTION_IDS } from "../../shortcuts/actionIds";
 import TerminalView from "../Terminal/TerminalView";
 import ContextMenu, { type ContextMenuItem } from "../common/ContextMenu";
@@ -304,15 +305,15 @@ export default function SplitView({
     return [...ids];
   }, [nonTerminalPlacements, retainedNonTerminalSessionIds]);
 
+  const startLayoutResize = useLayoutResize();
   const handleDividerMouseDown = useCallback((e: React.MouseEvent, divider: DividerGeometry) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     const root = viewRef.current;
     if (!root) return;
     const bounds = root.getBoundingClientRect();
     const horizontal = divider.direction === "horizontal";
-    document.body.style.userSelect = "none";
-    document.body.style.cursor = horizontal ? "col-resize" : "row-resize";
 
     let animationFrame: number | null = null;
     let pendingRatio: number | null = null;
@@ -340,23 +341,13 @@ export default function SplitView({
       }
     };
 
-    const handleUp = () => {
-      document.removeEventListener("mousemove", handleMove);
-      document.removeEventListener("mouseup", handleUp);
-      window.removeEventListener("blur", handleUp);
+    startLayoutResize(horizontal ? "col-resize" : "row-resize", handleMove, commit => {
       if (animationFrame !== null) {
         cancelAnimationFrame(animationFrame);
-        animationFrame = null;
       }
-      commitPendingRatio();
-      document.body.style.userSelect = "";
-      document.body.style.cursor = "";
-    };
-
-    document.addEventListener("mousemove", handleMove);
-    document.addEventListener("mouseup", handleUp);
-    window.addEventListener("blur", handleUp);
-  }, [onResizeSplit]);
+      if (commit) commitPendingRatio();
+    });
+  }, [onResizeSplit, startLayoutResize]);
 
   const openPaneMenuAt = useCallback((paneId: PaneId, x: number, y: number) => {
     closeDisconnectedSessionMenu();
@@ -578,16 +569,11 @@ export default function SplitView({
         const showDisconnectedPlaceholder = tab
           ? shouldShowDisconnectedPlaceholder(tab, contentType, plugin?.workspace?.availability)
           : false;
-        const selected = paneId === layout.selectedPaneId;
         const contentRect = insetPaneContent(rect, paneCount, viewSize.height);
-        const ownsPaneBackground = !tab || !isTerminal || showDisconnectedPlaceholder;
-        const paneMaterial = ownsPaneBackground && paneCount > 1
-          ? (selected ? "liquid-glass-content-active" : "liquid-glass-content-inactive")
-          : "";
         return (
           <div
             key={`surface-${paneId}`}
-            className={`${styles.paneSurface} ${contentType === "custom" ? styles.customPaneSurface : ""} ${paneMaterial}`}
+            className={`${styles.paneSurface} ${contentType === "custom" ? styles.customPaneSurface : ""}`}
             style={rectStyle(contentRect)}
             onMouseDown={(e) => {
               if (e.button === 0) onSelectPane(paneId);
@@ -653,7 +639,6 @@ export default function SplitView({
 
       <TerminalView
         dockedPlacements={terminalPlacements}
-        paneCount={paneCount}
         onActivateSession={(sessionId) => {
           const paneId = terminalPaneIds[sessionId];
           if (paneId) onSelectPane(paneId);
@@ -685,7 +670,7 @@ export default function SplitView({
           <div key={`header-layer-${paneId}`} className={styles.paneHeaderLayer} style={rectStyle(rect)}>
             {paneCount > 1 && (
               <div
-                className={`${styles.paneHeader} ${showSelection ? styles.selectedHeader : ""}`}
+                className={`liquid-pane-header ${styles.paneHeader} ${showSelection ? styles.selectedHeader : ""}`}
                 onMouseDown={(e) => {
                   e.stopPropagation();
                   // Secondary-button press must not activate the Pane before contextmenu.
@@ -812,6 +797,7 @@ export default function SplitView({
         return (
           <div
             key={divider.splitId}
+            data-testid="workspace-divider"
             className={`${styles.divider} ${horizontal ? styles.verticalDivider : styles.horizontalDivider}`}
             style={dividerStyle}
             onMouseDown={(e) => handleDividerMouseDown(e, divider)}

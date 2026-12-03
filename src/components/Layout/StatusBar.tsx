@@ -177,7 +177,7 @@ export default function StatusBar({
     .sort((a, b) => b.priority - a.priority);
 
   return (
-    <div className={`${styles.bar} liquid-glass`}>
+    <div className={`${styles.bar} liquid-glass liquid-glass-sampling`}>
       <div className={styles.left}>
         {segments.map(segment => (
           <div key={segment.key} className={segmentClass(segment)}>

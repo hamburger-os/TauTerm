@@ -6,7 +6,7 @@
  */
 import { useTranslation } from "react-i18next";
 import type { TransferState } from "./TftpSessionView";
-import ProgressBar from "../../components/FileTransfer/progress/ProgressBar";
+import ProgressBar from "../../components/common/ProgressBar";
 import Icon, { type IconName } from "../../components/common/Icon";
 import styles from "./TftpSessionView.module.css";
 

@@ -108,7 +108,7 @@
 }
 
 .configBtn:hover {
-  background: var(--glass-bg-hover);
+  background: var(--control-hover-overlay);
   color: var(--text-primary);
 }
 
@@ -173,7 +173,7 @@
 }
 
 .commandRow:hover {
-  background: var(--glass-bg-hover);
+  background: var(--control-hover-overlay);
 }
 
 .rowSelected {
@@ -208,7 +208,7 @@
 
 .dragHandle:hover {
   opacity: 0.8;
-  background: var(--glass-bg-hover);
+  background: var(--control-hover-overlay);
 }
 
 .dragHandle:active {
@@ -235,62 +235,6 @@
   align-items: center;
   cursor: pointer;
   flex-shrink: 0;
-}
-
-.checkInput {
-  position: absolute;
-  opacity: 0;
-  width: 0;
-  height: 0;
-}
-
-.checkTrack {
-  position: relative;
-  width: 15px;
-  height: 15px;
-  border: 1.5px solid var(--glass-input-border);
-  border-radius: var(--radius-sm);
-  background: var(--glass-input-bg);
-  box-shadow: var(--glass-input-shadow-inner);
-  transition:
-    background-color var(--transition-fast),
-    border-color var(--transition-fast),
-    box-shadow var(--transition-fast),
-    color var(--transition-fast),
-    opacity var(--transition-fast),
-    transform var(--transition-fast);
-  flex-shrink: 0;
-}
-
-.checkTrack::after {
-  content: "";
-  position: absolute;
-  top: 1px;
-  left: 4px;
-  width: 5px;
-  height: 9px;
-  border: solid transparent;
-  border-width: 0 2px 2px 0;
-  transform: rotate(45deg);
-  transition: border-color var(--transition-fast);
-}
-
-.checkInput:checked + .checkTrack {
-  background: var(--accent-gradient);
-  border-color: transparent;
-  box-shadow: 0 0 6px var(--accent-glow);
-}
-
-.checkInput:checked + .checkTrack::after {
-  border-color: var(--text-on-accent);
-}
-
-.checkInput:disabled + .checkTrack {
-  opacity: 1;
-  background: var(--control-disabled-bg);
-  border-color: var(--control-disabled-border);
-  box-shadow: none;
-  cursor: not-allowed;
 }
 
 /* ── 命令文本 ── */
@@ -403,14 +347,6 @@
   cursor: not-allowed;
 }
 
-.stopBtn {
-  composes: stopBtn from "./Shared.module.css";
-}
-
-.stopBtnWrap {
-  margin-left: auto;
-}
-
 .loopCountInput {
   width: 80px;
   padding: 2px 4px;
@@ -422,26 +358,4 @@
 .progressBar {
   flex: 1;
   min-width: 60px;
-  height: 4px;
-  border-radius: var(--radius-full);
-  background: var(--glass-input-bg);
-  overflow: hidden;
-}
-
-.progressFill {
-  height: 100%;
-  background: var(--accent-gradient);
-  border-radius: var(--radius-full);
-  transition: width var(--transition-normal);
-}
-
-.progressInfinite {
-  width: 30%;
-  animation: progressSlide 1.5s ease-in-out infinite;
-}
-
-@keyframes progressSlide {
-  0% { transform: translateX(0%); }
-  50% { transform: translateX(233%); }
-  100% { transform: translateX(0%); }
 }

@@ -203,7 +203,7 @@
   border-left: 1px solid var(--glass-border-left);
   border-radius: var(--radius-md);
   padding: 6px 8px;
-  background: var(--glass-fill);
+  background: var(--theme-shell-veil);
 }
 
 .commandHeader {
@@ -255,7 +255,7 @@
   border-top: 1px solid var(--glass-border-top);
   border-left: 1px solid var(--glass-border-left);
   border-radius: var(--radius-md);
-  background: var(--glass-fill);
+  background: var(--theme-shell-veil);
   cursor: pointer;
   text-align: left;
   transition: border-color 0.15s ease, background 0.15s ease;
@@ -275,32 +275,6 @@
   display: flex;
   align-items: center;
   gap: 6px;
-}
-
-.roleBadge {
-  font-size: var(--text-xs);
-  padding: 1px 8px;
-  border-radius: var(--radius-full);
-  font-weight: 600;
-  color: var(--text-on-accent);
-}
-
-.roleServer {
-  background: var(--color-info);
-}
-
-.roleClient {
-  background: var(--color-success);
-}
-
-.directionBadge {
-  font-size: var(--text-xs);
-  padding: 1px 6px;
-  border-radius: var(--radius-full);
-  font-weight: 600;
-  font-family: var(--font-mono);
-  color: var(--text-secondary);
-  border: 1px solid var(--glass-border-default);
 }
 
 .recordVersion {
@@ -356,7 +330,7 @@
   margin: var(--spacing-xs) 0 0;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
-  background: var(--glass-fill);
+  background: var(--theme-shell-veil);
   border: 1px solid var(--glass-border-default);
   border-top: 1px solid var(--glass-border-top);
   border-left: 1px solid var(--glass-border-left);
@@ -379,12 +353,10 @@
 .summaryTable th,
 .summaryTable td {
   padding: 3px 6px;
-  border-bottom: 1px solid var(--glass-border-default);
 }
 
 .summaryTable th {
   text-align: start;
-  color: var(--text-secondary);
 }
 
 .summaryTable .intervalRate {
@@ -466,7 +438,7 @@
   padding: 4px 8px;
   border: 1px solid var(--glass-border-default);
   border-radius: var(--radius-md);
-  background: var(--glass-fill);
+  background: var(--theme-shell-veil);
   word-break: break-all;
   user-select: text;
 }

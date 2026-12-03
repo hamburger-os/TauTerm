@@ -66,7 +66,7 @@ export default function SessionSidebarRow({
       )}
       <button
         type="button"
-        className={styles.item}
+        className={`${styles.item} liquid-interactive-row`}
         data-testid={rootPluginId ? "session-entry" : undefined}
         data-session-name={rootPluginId ? name : undefined}
         aria-label={name}

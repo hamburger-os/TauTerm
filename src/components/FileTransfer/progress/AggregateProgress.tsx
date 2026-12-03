@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { formatBytes, formatRate } from "../../../utils/format";
-import ProgressBar from "./ProgressBar";
+import ProgressBar from "../../common/ProgressBar";
 import styles from "./AggregateProgress.module.css";
 
 interface AggregateProgressProps {
