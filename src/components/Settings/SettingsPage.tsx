@@ -149,7 +149,7 @@ export default function SettingsPage({
                     data-testid={`settings-category-${cat.id}`}
                     aria-current={activeCategory === cat.id ? "page" : undefined}
                     data-modal-focus={activeCategory === cat.id || undefined}
-                    className={`${styles.navBtn} liquid-glass-button ${activeCategory === cat.id ? "active" : ""}`}
+                    className={`${styles.navBtn} liquid-glass-ghost-button`}
                     onClick={() => setActiveCategory(cat.id)}
                   >
                     <Icon name={cat.icon} size="md" />

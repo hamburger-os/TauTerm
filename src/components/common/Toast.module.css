@@ -11,6 +11,7 @@
   max-width: 420px;
   border-radius: var(--radius-md);
   z-index: var(--z-toast);
+  border-inline-start: 3px solid var(--status-ink, var(--content-border));
   animation: slideIn 300ms ease-out;
 }
 
@@ -29,52 +30,8 @@
 }
 
 .close {
-  background: none;
-  border: none;
-  color: var(--text-secondary);
-  cursor: pointer;
-  font-size: var(--text-lg);
-  line-height: 1;
-  padding: 0 0 0 8px;
+  padding: var(--spacing-xs);
   flex-shrink: 0;
-  transition: color var(--transition-fast);
-}
-
-.close:hover {
-  color: var(--text-primary);
-}
-
-/* 类型样式 */
-.success {
-  border-left: 3px solid var(--color-success);
-}
-
-.success .icon {
-  color: var(--color-success);
-}
-
-.error {
-  border-left: 3px solid var(--color-error);
-}
-
-.error .icon {
-  color: var(--color-error);
-}
-
-.warning {
-  border-left: 3px solid var(--color-warning);
-}
-
-.warning .icon {
-  color: var(--color-warning);
-}
-
-.info {
-  border-left: 3px solid var(--color-info);
-}
-
-.info .icon {
-  color: var(--color-info);
 }
 
 /* 滑入动画 */
@@ -87,4 +44,8 @@
     transform: translateX(0);
     opacity: 1;
   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toast { animation: none; }
 }

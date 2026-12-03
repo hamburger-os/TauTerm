@@ -13,6 +13,7 @@ import {
   type StructAbi,
   type StructPack,
 } from "../../utils/bitops";
+import SegmentedControl from "../common/SegmentedControl";
 import styles from "./BitOpsTool.module.css";
 
 type ToolMode = "bitwise" | "sizeof";
@@ -21,7 +22,7 @@ const WIDTHS: BitWidth[] = [8, 16, 32, 64];
 const ABIS: StructAbi[] = ["ILP32", "LP64", "LLP64"];
 const PACKS: StructPack[] = [0, 1, 2, 4, 8];
 
-export function BitOpsToolInner() {
+export function BitOpsToolInner({ visible = true }: { visible?: boolean } = {}) {
   const { t } = useTranslation();
   const [mode, setMode] = useState<ToolMode>("bitwise");
   const [width, setWidth] = useState<BitWidth>(32);
@@ -80,24 +81,16 @@ export function BitOpsToolInner() {
 
   return (
     <div className={styles.container}>
-      <div className={styles.modeRow + " liquid-selector-strip"}>
-        <button
-          className={styles.modeBtn + " liquid-glass-button liquid-selector-button " + (mode === "bitwise" ? "active" : "")}
-          onClick={() => setMode("bitwise")}
-          type="button"
-          aria-pressed={mode === "bitwise"}
-        >
-          {t("tools.bitwiseMode")}
-        </button>
-        <button
-          className={styles.modeBtn + " liquid-glass-button liquid-selector-button " + (mode === "sizeof" ? "active" : "")}
-          onClick={() => setMode("sizeof")}
-          type="button"
-          aria-pressed={mode === "sizeof"}
-        >
-          {t("tools.structLayoutMode")}
-        </button>
-      </div>
+      <SegmentedControl
+        label={t("tools.toolTabs.bitops")}
+        options={[
+          { value: "bitwise", label: t("tools.bitwiseMode") },
+          { value: "sizeof", label: t("tools.structLayoutMode") },
+        ]}
+        value={mode}
+        onChange={setMode}
+        visible={visible}
+      />
 
       {mode === "bitwise" && (
         <div className={styles.bitwiseSection}>

@@ -1,8 +1,11 @@
 import { useTranslation } from "react-i18next";
-import { useTheme, THEMES, type VisualPerformanceMode } from "../../../context/ThemeContext";
+import { useTheme, type VisualPerformanceMode } from "../../../context/ThemeContext";
+import { THEMES } from "../../../core/themes";
 import type { TerminalRendererPolicy } from "../../../core/terminal-renderer";
 import OptionButton from "../../common/OptionButton";
+import RangeInput from "../../common/RangeInput";
 import styles from "../SettingsPage.module.css";
+import SegmentedControl from "../../common/SegmentedControl";
 
 /** 行缓冲滑块步长：1,000 行一档，避免拖动时频繁重设 xterm scrollback */
 const BUFFER_LINES_STEP = 1000;
@@ -49,20 +52,15 @@ export default function AppearanceSettings() {
     <div>
       <h3 className={styles.panelTitle}>{t("settings.appearance")}</h3>
 
-      {/* 主题选择 */}
       <h4 className={styles.categoryTitle}>{t("settings.theme")}</h4>
       <div className={styles.settingGroup}>
-        <div className={styles.optionList}>
-          {THEMES.map(tm => (
-            <OptionButton
-              key={tm.id}
-              selected={theme === tm.id}
-              onClick={() => setTheme(tm.id)}
-            >
-              {tm.name}
-            </OptionButton>
-          ))}
-        </div>
+        <SegmentedControl
+          label={t("settings.theme")}
+          options={THEMES.map(option => ({ value: option.id, label: t(option.labelKey) }))}
+          value={theme}
+          onChange={setTheme}
+          size="comfortable"
+        />
       </div>
 
       {/* 两档视觉性能：效果优先保留动态液态玻璃；性能优先使用静态四色 + 低成本半透明表面。 */}
@@ -99,8 +97,8 @@ export default function AppearanceSettings() {
       <h4 className={styles.categoryTitle}>{t("settings.fontSize")}</h4>
       <div className={styles.settingGroup}>
         <div className={styles.fontSlider}>
-          <input
-            type="range"
+          <RangeInput
+            aria-label={t("settings.fontSize")}
             className={styles.fontSliderInput}
             min={10}
             max={24}
@@ -119,8 +117,8 @@ export default function AppearanceSettings() {
       <h4 className={styles.categoryTitle}>{t("settings.bufferLines")}</h4>
       <div className={styles.settingGroup}>
         <div className={styles.fontSlider}>
-          <input
-            type="range"
+          <RangeInput
+            aria-label={t("settings.bufferLines")}
             className={styles.fontSliderInput}
             min={1000}
             max={100000}

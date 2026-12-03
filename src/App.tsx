@@ -26,6 +26,7 @@ import { useToast } from "./context/ToastContext";
 import { useSession } from "./context/SessionContext";
 import { useTransfer } from "./context/TransferContext";
 import { useKeyboard } from "./hooks/useKeyboard";
+import { useLayoutResize } from "./hooks/useLayoutResize";
 import { useTerminalActions } from "./hooks/useTerminalActions";
 import { pluginRegistry } from "./core/plugin-registry";
 import { usePluginSendBarVisible, usePluginSendTargetVisible } from "./core/usePluginRuntime";
@@ -142,53 +143,33 @@ function AppInner() {
     };
   }, [showToast, t]);
 
-  // Resize: sidebar
-  const sidebarStartX = useRef(0); const sidebarStartWidth = useRef(0);
+  const startLayoutResize = useLayoutResize();
+
   const handleSidebarMouseDown = useCallback((e: React.MouseEvent) => {
-    e.preventDefault(); setIsResizingSidebar(true);
-    sidebarStartX.current = e.clientX; sidebarStartWidth.current = sidebarWidth;
-  }, [sidebarWidth]);
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    startLayoutResize("col-resize", event => {
+      const width = sidebarWidth + event.clientX - startX;
+      setSidebarWidth(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, width)));
+    }, () => setIsResizingSidebar(false));
+    setIsResizingSidebar(true);
+  }, [sidebarWidth, startLayoutResize]);
 
-  // Resize: right sidebar
-  const rightSidebarStartX = useRef(0); const rightSidebarStartWidth = useRef(0);
   const handleRightSidebarMouseDown = useCallback((e: React.MouseEvent) => {
-    e.preventDefault(); setIsResizingRightSidebar(true);
-    rightSidebarStartX.current = e.clientX; rightSidebarStartWidth.current = rightSidebarWidth;
-  }, [rightSidebarWidth]);
-
-  useEffect(() => {
-    const resizeActive = isResizingSidebar || isResizingRightSidebar;
-    if (!resizeActive) return;
-
-    const handleMove = (e: MouseEvent) => {
-      if (isResizingSidebar) {
-        setSidebarWidth(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, sidebarStartWidth.current + (e.clientX - sidebarStartX.current))));
-      }
-      if (isResizingRightSidebar) {
-        // 动态上限：主内容区宽度的 80%，保留终端至少 20% 可见空间
-        const container = mainContentRef.current;
-        const dynamicMax = container
-          ? container.getBoundingClientRect().width * 0.8
-          : RIGHT_SIDEBAR_MAX_STATIC;
-        setRightSidebarWidth(Math.min(dynamicMax, Math.max(RIGHT_SIDEBAR_MIN, rightSidebarStartWidth.current - (e.clientX - rightSidebarStartX.current))));
-      }
-    };
-    const handleUp = () => {
-      setIsResizingSidebar(false);
-      setIsResizingRightSidebar(false);
-    };
-    document.addEventListener("mousemove", handleMove);
-    document.addEventListener("mouseup", handleUp);
-    document.body.style.cursor = "col-resize";
-    document.body.style.userSelect = "none";
-
-    return () => {
-      document.removeEventListener("mousemove", handleMove);
-      document.removeEventListener("mouseup", handleUp);
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-    };
-  }, [isResizingSidebar, isResizingRightSidebar]);
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    startLayoutResize("col-resize", event => {
+      const container = mainContentRef.current;
+      const maximum = container
+        ? container.getBoundingClientRect().width * 0.8
+        : RIGHT_SIDEBAR_MAX_STATIC;
+      const width = rightSidebarWidth + startX - event.clientX;
+      setRightSidebarWidth(Math.min(maximum, Math.max(RIGHT_SIDEBAR_MIN, width)));
+    }, () => setIsResizingRightSidebar(false));
+    setIsResizingRightSidebar(true);
+  }, [rightSidebarWidth, startLayoutResize]);
 
   // 窗口最大化/还原状态追踪
   useEffect(() => {
@@ -252,7 +233,7 @@ function AppInner() {
   }, [registerAction, disconnect, closeChannel, switchTab, sessionState.tabs, sessionState.activeTabId]);
 
   return (
-    <div data-testid="app-root" className={`app-root ${isResizingSidebar || isResizingRightSidebar || isResizingSendBar ? "ui-resizing" : ""}`}>
+    <div data-testid="app-root" className="app-root">
       {/* Shared four-color ambient background (z-index: 0) */}
       <SpectrumAmbientBackground />
 
@@ -278,7 +259,7 @@ function AppInner() {
                   onSettingsClick={() => setSettingsOpen(true)}
                 />
               </motion.aside>
-              <ResizeHandle direction="horizontal" onMouseDown={handleSidebarMouseDown} />
+              <ResizeHandle direction="horizontal" active={isResizingSidebar} onMouseDown={handleSidebarMouseDown} />
             </>
           )}
         </AnimatePresence>
@@ -302,7 +283,7 @@ function AppInner() {
 
                 return (
                 <>
-                  <ResizeHandle direction="horizontal" onMouseDown={handleRightSidebarMouseDown} />
+                  <ResizeHandle direction="horizontal" active={isResizingRightSidebar} onMouseDown={handleRightSidebarMouseDown} />
                   <motion.div
                     className="sidebar liquid-glass-panel"
                     style={{ height: "100%", width: rightSidebarWidth, overflow: "hidden" }}
@@ -327,6 +308,7 @@ function AppInner() {
                               sessionId={tab.id}
                               pluginId={tab.pluginId}
                               params={tab.params ?? {}}
+                              visible={isActive}
                               isConnected={tab.state === "connected"}
                               initialProtocol={tab.transferProtocol as ProtocolType | undefined}
                               showTransmission={showTransmission}
@@ -349,7 +331,7 @@ function AppInner() {
             return (
               <React.Fragment key={tab.id}>
                 {(showSendBar && isActive && activeSendBarVisible) && (
-                  <ResizeHandle direction="vertical" onMouseDown={handleSendBarMouseDown} />
+                  <ResizeHandle direction="vertical" active={isResizingSendBar} onMouseDown={handleSendBarMouseDown} />
                 )}
                 {showSendBar && (
                   <div style={isActive && activeSendBarVisible
@@ -409,20 +391,6 @@ function AppInner() {
         return Overlay ? <Overlay key={plugin.manifest.id} /> : null;
       })}
 
-      {/* 拖拽调整大小时的全屏透明遮罩层
-          确保 mouseup 事件始终在遮罩层（而非底层可能吞事件的禁用元素）上触发，
-          同时强制显示正确的 resize 光标 */}
-      {(isResizingSidebar || isResizingRightSidebar || isResizingSendBar) && (
-        <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            zIndex: 35,
-            cursor: isResizingSendBar ? "row-resize" : "col-resize",
-          }}
-          aria-hidden="true"
-        />
-      )}
     </div>
   );
 }

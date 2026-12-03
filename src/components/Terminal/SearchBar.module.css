@@ -4,7 +4,6 @@
   gap: 4px;
   padding: 6px 10px;
   border-radius: 0 var(--radius-lg) 0 var(--radius-md);
-  background: var(--glass-card-fill);
 }
 
 .input {

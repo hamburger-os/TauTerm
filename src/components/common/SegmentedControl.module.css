@@ -1,0 +1,103 @@
+.track {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  border-radius: var(--radius-full);
+  background-color: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  overflow: clip;
+}
+
+.compact { min-block-size: var(--control-height-md); }
+.comfortable { min-block-size: 46px; }
+
+.option {
+  z-index: 1;
+  min-inline-size: 0;
+  margin: 3px;
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border: 1px solid transparent;
+  border-radius: var(--radius-full);
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.15;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.option:hover:not(:disabled),
+.option[aria-pressed="true"] {
+  color: var(--text-primary);
+}
+
+.option[aria-pressed="true"] {
+  font-weight: 650;
+}
+
+.option:disabled { color: var(--control-disabled-text); }
+
+.option:focus-visible {
+  outline: 2px solid var(--glass-border-focus);
+  outline-offset: -2px;
+}
+
+.track:not(:where(:has(.optics))) .option[aria-pressed="true"] {
+  background: var(--control-selected-bg);
+}
+
+@media (forced-colors: active) {
+  .option[aria-pressed="true"] { forced-color-adjust: none; }
+}
+
+.optics {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  pointer-events: none;
+}
+
+:global([inert]) .optics { visibility: hidden; }
+
+.lens { transform: translateX(var(--lens-offset)); }
+
+/* Keep the sampled light aligned to the stationary track as the lens slides. */
+.sample { transform: translateX(calc(-1 * var(--lens-offset))); }
+
+@media (prefers-reduced-motion: no-preference) {
+  :global(html[data-motion="full"]:not([data-layout-resize])) :is(.lens, .sample) {
+    transition: transform var(--transition-knob);
+  }
+}
+
+.trackHighlight { stop-color: white; stop-opacity: 0.32; }
+.trackShoulder { stop-color: white; stop-opacity: 0.17; }
+.trackClear { stop-opacity: 0; }
+.trackShade { stop-color: black; stop-opacity: 0.31; }
+.trackTint { stop-color: var(--accent-primary); stop-opacity: 0.14; }
+
+.lensFill { fill: color-mix(in srgb, var(--bg-base) 86%, var(--text-primary)); }
+.rimHighlight { stop-color: white; stop-opacity: 0.68; }
+.rimShade { stop-color: var(--text-primary); stop-opacity: 0.16; }
+.rimLowerEdge { stop-color: var(--text-primary); stop-opacity: 0.36; }
+
+:global(html[data-performance="quality"]:not([data-layout-resize]):not([data-motion="paused"])) .refraction {
+  filter: var(--lens-filter);
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  .optics { display: none; }
+
+  .track {
+    background: var(--accessible-surface);
+    color: var(--accessible-ink);
+  }
+
+  .track .option[aria-pressed="true"] {
+    background: var(--accessible-selected);
+    border-color: var(--accessible-selected);
+    color: var(--accessible-selected-ink);
+    outline-color: var(--accessible-selected-ink);
+  }
+}

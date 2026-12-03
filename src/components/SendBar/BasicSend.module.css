@@ -166,7 +166,7 @@
 }
 
 .historyItem:hover {
-  background: var(--glass-bg-hover);
+  background: var(--control-hover-overlay);
   color: var(--text-primary);
 }
 

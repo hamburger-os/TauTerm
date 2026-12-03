@@ -117,9 +117,9 @@
   align-items: center;
   padding: var(--select-padding);
   border-radius: var(--radius-md);
-  background: var(--glass-input-bg);
-  border: 1px solid var(--glass-input-border);
-  box-shadow: var(--glass-input-shadow-inner);
+  background: var(--control-input-bg);
+  border: 1px solid var(--control-input-border);
+  box-shadow: var(--control-input-shadow);
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: var(--text-xs);

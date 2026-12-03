@@ -21,6 +21,7 @@ import { parseByteInput } from "../../utils/byteInput";
 import { copyToClipboard } from "../../utils/clipboard";
 import ToolInputHistory from "./ToolInputHistory";
 import { useToolInputHistory } from "../../hooks/useToolInputHistory";
+import SegmentedControl from "../common/SegmentedControl";
 import styles from "./ChecksumTool.module.css";
 
 type InputMode = "string" | "hex";
@@ -98,7 +99,7 @@ function readTrailing(
   return value >>> 0;
 }
 
-export function ChecksumToolInner() {
+export function ChecksumToolInner({ visible = true }: { visible?: boolean } = {}) {
   const { t } = useTranslation();
   const [inputMode, setInputMode] = useState<InputMode>("string");
   const [inputText, setInputText] = useState("");
@@ -263,24 +264,16 @@ export function ChecksumToolInner() {
 
   return (
     <div className={styles.container}>
-      <div className={styles.modeRow + " liquid-selector-strip"}>
-        <button
-          className={styles.modeBtn + " liquid-glass-button liquid-selector-button " + (inputMode === "string" ? "active" : "")}
-          onClick={() => setInputMode("string")}
-          type="button"
-          aria-pressed={inputMode === "string"}
-        >
-          {t("tools.stringMode")}
-        </button>
-        <button
-          className={styles.modeBtn + " liquid-glass-button liquid-selector-button " + (inputMode === "hex" ? "active" : "")}
-          onClick={() => setInputMode("hex")}
-          type="button"
-          aria-pressed={inputMode === "hex"}
-        >
-          {t("tools.hexMode")}
-        </button>
-      </div>
+      <SegmentedControl
+        label={t("tools.checksum")}
+        options={[
+          { value: "string", label: t("tools.stringMode") },
+          { value: "hex", label: t("tools.hexMode") },
+        ]}
+        value={inputMode}
+        onChange={setInputMode}
+        visible={visible}
+      />
 
       {inputMode === "string" && (
         <div className={styles.toolHint}>{t("tools.utf8InputHint")}</div>

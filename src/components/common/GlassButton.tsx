@@ -1,6 +1,13 @@
 import { ButtonHTMLAttributes, ReactNode } from "react";
 import styles from "./GlassButton.module.css";
 
+const BUTTON_VARIANTS = {
+  primary: "liquid-primary-button",
+  secondary: "liquid-glass-button",
+  ghost: "liquid-glass-ghost-button",
+  danger: "liquid-glass-danger-button",
+};
+
 interface GlassButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   children: ReactNode;
   /** 按钮变体 */
@@ -30,12 +37,10 @@ export default function GlassButton({
   disabled,
   ...props
 }: GlassButtonProps) {
-  const globalClass = variant === "primary" ? "liquid-primary-button" : "liquid-glass-button";
   const classes = [
     styles.button,
-    styles[variant],
     styles[size],
-    globalClass,
+    BUTTON_VARIANTS[variant],
     fullWidth && styles.fullWidth,
     loading && styles.loading,
     iconOnly && styles.iconOnly,
@@ -48,6 +53,7 @@ export default function GlassButton({
     <button
       className={classes}
       disabled={disabled || loading}
+      aria-busy={loading || undefined}
       {...props}
     >
       <span className={styles.content}>{children}</span>

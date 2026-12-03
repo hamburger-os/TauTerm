@@ -46,11 +46,11 @@ export default function IperfRecordList({ records, selectedId, onSelect }: Props
             onClick={() => onSelect(r.id)}
           >
             <div className={styles.recordRow1}>
-              <span className={`${styles.roleBadge} ${r.role === "server" ? styles.roleServer : styles.roleClient}`}>
+              <span className="liquid-status-badge" data-tone={r.role === "server" ? "info" : "success"}>
                 {r.role === "server" ? t("iperf.recordServer") : t("iperf.recordClient")}
               </span>
               {r.direction === "rev" && (
-                <span className={styles.directionBadge}>
+                <span className="liquid-status-badge">
                   {t("iperf.directionRev")}
                 </span>
               )}

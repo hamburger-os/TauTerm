@@ -41,16 +41,9 @@ const FileRow = memo(function FileRow({
   onFocus,
   onKeyDown,
 }: FileRowProps) {
-  const rowClass = [
-    styles.row,
-    isSelected ? styles.selected : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-
   return (
     <div
-      className={rowClass}
+      className={`${styles.row} liquid-interactive-row`}
       onClick={(e) => onClick(e.ctrlKey || e.metaKey, e.shiftKey)}
       onDoubleClick={onDoubleClick}
       onContextMenu={onContextMenu}

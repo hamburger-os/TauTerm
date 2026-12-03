@@ -23,7 +23,7 @@ const TABS: CalcTab[] = [
   "engineering",
 ];
 
-export default function CalculatorTool() {
+export default function CalculatorTool({ visible }: { visible: boolean }) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<CalcTab>(() => TABS[0]);
 
@@ -32,6 +32,7 @@ export default function CalculatorTool() {
       <div className={styles.container}>
         <select
           className={styles.select + " liquid-glass-input liquid-glass-select"}
+          data-testid="quick-tool-family"
           value={activeTab}
           onChange={(event) => setActiveTab(event.target.value as CalcTab)}
           aria-label={t("tools.calculator")}
@@ -45,13 +46,13 @@ export default function CalculatorTool() {
 
         <div className={styles.tabBody}>
           <div className={activeTab === "checksum" ? styles.tabPanel : styles.tabPanelHidden}>
-            <ChecksumToolInner />
+            <ChecksumToolInner visible={visible && activeTab === "checksum"} />
           </div>
           <div className={activeTab === "encoding" ? styles.tabPanel : styles.tabPanelHidden}>
             <EncodingToolInner />
           </div>
           <div className={activeTab === "bitops" ? styles.tabPanel : styles.tabPanelHidden}>
-            <BitOpsToolInner />
+            <BitOpsToolInner visible={visible && activeTab === "bitops"} />
           </div>
           <div className={activeTab === "dataInspector" ? styles.tabPanel : styles.tabPanelHidden}>
             <DataInspectorTool />

@@ -12,9 +12,6 @@
   scrollbar-gutter: stable;
   border-radius: var(--radius-xl);
   padding: var(--spacing-xl);
-  /* Chrome material is supplied by .liquid-glass. Keep this component
-     free of custom compositing hints so the global performance tier can
-     disable backdrop sampling in Performance mode. */
 }
 
 /* WebView 的原生滚动条不会可靠地服从滚动容器的圆角裁剪。
@@ -48,10 +45,20 @@
 }
 
 .groupTitle {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
   margin: 0 0 var(--spacing-sm);
   color: var(--text-secondary);
   font-size: var(--text-xs);
   font-weight: 600;
+}
+
+.groupTitle::after {
+  content: "";
+  height: 1px;
+  flex: 1;
+  background: var(--panel-divider);
 }
 
 .typeGrid {
@@ -165,7 +172,7 @@
 
 .iconBtn:hover {
   color: var(--accent-secondary);
-  background: var(--glass-bg-hover);
+  background: var(--control-hover-overlay);
 }
 
 .error {

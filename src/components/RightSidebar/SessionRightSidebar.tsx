@@ -12,6 +12,7 @@ export interface SessionRightSidebarProps {
   sessionId: string;
   pluginId: string;
   params: Record<string, unknown>;
+  visible: boolean;
   isConnected: boolean;
   initialProtocol?: ProtocolType;
   showTransmission: boolean;
@@ -22,6 +23,7 @@ export default function SessionRightSidebar({
   sessionId,
   pluginId,
   params,
+  visible,
   isConnected,
   initialProtocol,
   showTransmission,
@@ -47,7 +49,7 @@ export default function SessionRightSidebar({
       )}
       <Suspense fallback={null}>
         <ProtocolTool sessionId={sessionId} />
-        <CalculatorTool />
+        <CalculatorTool visible={visible} />
       </Suspense>
     </>
   );

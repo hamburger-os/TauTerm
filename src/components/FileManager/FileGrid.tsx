@@ -49,13 +49,9 @@ const FileTile = memo(function FileTile({
   onDoubleClick,
   onContextMenu,
 }: FileTileProps) {
-  const tileClass = [styles.tile, isSelected ? styles.selected : ""]
-    .filter(Boolean)
-    .join(" ");
-
   return (
     <div
-      className={tileClass}
+      className={`${styles.tile} liquid-interactive-row`}
       onClick={(e) => onClick(e.ctrlKey || e.metaKey, e.shiftKey)}
       onDoubleClick={onDoubleClick}
       onContextMenu={onContextMenu}
@@ -222,7 +218,7 @@ export default function FileGrid({
       return (
         <div
           key="__parent__"
-          className={`${styles.tile} ${parentSelected ? styles.selected : ""}`}
+          className={`${styles.tile} liquid-interactive-row`}
           onClick={onParentClick}
           onDoubleClick={onGoUp}
           onContextMenu={(e) => {

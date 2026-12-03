@@ -20,6 +20,7 @@ import {
 } from "./assetStore";
 import { parseCommandConfig, uniqueAssetName } from "./assetValidation";
 import type { CommandItem, CommandConfig } from "./types";
+import ProgressBar from "../common/ProgressBar";
 import styles from "./CommandPanel.module.css";
 
 interface CommandPanelProps {
@@ -478,12 +479,12 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
                 <label className={styles.checkLabel}>
                   <input
                     type="checkbox"
-                    className={styles.checkInput}
+
                     checked={isSelected}
                     onChange={() => toggleSelect(command.id)}
                     disabled={runner.isRunning}
                   />
-                  <div className={styles.checkTrack} />
+
                 </label>
                 <code className={styles.commandText} title={command.command}>{command.command}</code>
                 <span className={styles.commandNote}>{command.note}</span>
@@ -523,12 +524,12 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
         <label className={styles.controlLabel}>
           <input
             type="checkbox"
-            className={styles.checkInput}
+
             checked={selectedIds.size === commands.length && commands.length > 0}
             onChange={handleSelectAll}
             disabled={runner.isRunning}
           />
-          <div className={styles.checkTrack} />
+
           <span>{t("commandPanel.selectAll")}</span>
         </label>
         <div className={styles.controlSep} />
@@ -550,18 +551,16 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
         <div className={styles.controlSep} />
 
         {runner.isRunning && runner.loopProgress && (
-          <div className={styles.progressBar}>
-            <div
-              className={`${styles.progressFill} ${runner.loopProgress.total === -1 ? styles.progressInfinite : ""}`}
-              style={runner.loopProgress.total !== -1
-                ? { width: `${Math.min(100, (runner.loopProgress.current / runner.loopProgress.total) * 100)}%` }
-                : undefined}
-            />
-          </div>
+          <ProgressBar
+            className={styles.progressBar}
+            indeterminate={runner.loopProgress.total === -1}
+            percent={runner.loopProgress.current / runner.loopProgress.total * 100}
+            label={t("commandPanel.loopCount")}
+          />
         )}
 
         <button
-          className={`${styles.runBtn} ${runner.isRunning ? `${styles.stopBtn} ${styles.stopBtnWrap}` : "liquid-primary-button"}`}
+          className={`${styles.runBtn} ${runner.isRunning ? "liquid-glass-danger-button" : "liquid-primary-button"}`}
           onClick={handleStart}
           disabled={!runner.isRunning && (!isConnected || selectedIds.size === 0)}
           title={runner.isRunning ? t("commandPanel.stopExecution") : t("commandPanel.start")}

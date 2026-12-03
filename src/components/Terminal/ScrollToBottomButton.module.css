@@ -25,7 +25,7 @@
 .button:hover {
   color: var(--text-primary);
   border-color: var(--glass-border-hover);
-  background: var(--glass-bg-hover);
+  background: var(--control-hover-overlay);
   transform: translateY(-1px);
 }
 

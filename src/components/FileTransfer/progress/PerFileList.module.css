@@ -14,7 +14,7 @@
   padding: var(--spacing-xs) var(--spacing-sm);
   border-radius: var(--radius-sm);
   font-size: var(--text-xs);
-  background: var(--glass-fill);
+  background: var(--theme-shell-veil);
   border: 1px solid var(--glass-border-default);
   border-top: 1px solid var(--glass-border-top);     /* 3D 不对称高光 — Mini-Card 模式 */
   border-left: 1px solid var(--glass-border-left);   /* 3D 不对称高光 — Mini-Card 模式 */

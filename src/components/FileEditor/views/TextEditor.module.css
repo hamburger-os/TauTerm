@@ -49,7 +49,7 @@
 }
 
 .textarea::selection {
-  background: var(--glass-hover);
+  background: var(--control-hover-overlay);
 }
 
 .textarea:read-only {

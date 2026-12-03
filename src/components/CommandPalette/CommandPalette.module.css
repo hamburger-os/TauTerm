@@ -63,20 +63,16 @@
   transition: background var(--transition-fast);
 }
 
-.item:hover, .item.selected {
-  background: var(--glass-bg-active);
-}
-
 .itemLabel {
-  color: var(--text-primary);
+  color: var(--row-selection-ink, var(--text-primary));
   font-size: var(--text-sm);
 }
 
 .itemShortcut {
-  color: var(--text-muted);
+  color: var(--row-selection-ink, var(--text-muted));
   font-size: var(--text-xs);
   font-family: var(--font-mono);
-  background: var(--glass-fill);
+  background: color-mix(in srgb, currentColor 10%, transparent);
   padding: 2px 6px;
   border-radius: var(--radius-xs);
 }

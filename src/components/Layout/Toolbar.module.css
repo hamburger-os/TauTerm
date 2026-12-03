@@ -30,11 +30,6 @@
   white-space: nowrap;
 }
 
-.toolbarButton.active {
-  background: var(--glass-bg-active);
-  color: var(--text-primary);
-}
-
 .icon {
   font-size: var(--text-sm);
   line-height: 1;
@@ -77,23 +72,12 @@
   height: 28px;
   width: 320px;
   max-width: 50vw;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  color: var(--text-muted);
+  --button-ink: var(--text-secondary);
+  --button-hover-ink: var(--text-primary);
   font-size: var(--text-xs);
   font-family: inherit;
-  transition:
-    border-color var(--transition-input),
-    color var(--transition-input),
-    box-shadow var(--transition-input),
-    transform var(--transition-input);
   flex-shrink: 1;
   min-width: 0;
-}
-
-.searchTrigger:hover {
-  border-color: var(--glass-border-hover);
-  color: var(--text-secondary);
 }
 
 .searchIcon {

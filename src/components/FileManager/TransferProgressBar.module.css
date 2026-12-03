@@ -55,31 +55,6 @@
   gap: 2px;
 }
 
-.progressTrack {
-  width: 100%;
-  height: 4px;
-  background: var(--glass-hover);
-  border-radius: 2px;
-  overflow: hidden;
-}
-
-.progressFill {
-  height: 100%;
-  background: var(--accent-primary);
-  border-radius: 2px;
-  transition: width 0.1s linear;
-}
-
-.aggregateTrack {
-  height: 3px;
-  opacity: 0.8;
-}
-
-.aggregateFill {
-  background: var(--accent-secondary, var(--accent-primary));
-  opacity: 0.6;
-}
-
 .percentText {
   grid-area: percent;
   font-family: var(--font-mono);

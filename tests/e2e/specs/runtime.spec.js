@@ -188,6 +188,84 @@ describe("TauTerm runtime smoke", () => {
     expect(geometry.bodyHeight).toBeLessThanOrEqual(geometry.viewportHeight + 1);
   });
 
+  it("suspends document-wide sampling during split resize and restores it on release or cancellation", async () => {
+    const dividerSelector = "[data-testid='workspace-divider']";
+    const dividerCount = async () => (await $$(dividerSelector)).length;
+    const closeLastPane = async () => {
+      const previousCount = await dividerCount();
+      await (await $$(".liquid-pane-header button")).at(-1).click();
+      await testId("context-action-close-pane").click();
+      await browser.waitUntil(async () => (await dividerCount()) === previousCount - 1);
+    };
+    // A previous run can leave a workspace split in this isolated E2E profile.
+    while (await dividerCount()) {
+      await closeLastPane();
+    }
+
+    const splitRight = await browser.execute(() =>
+      localStorage.getItem("tauterm-language") === "en-US" ? "Split Right" : "向右分屏"
+    );
+    await testId("command-palette-trigger").click();
+    const commandInput = testId("command-palette-input");
+    await commandInput.waitForDisplayed();
+    await fill(commandInput, splitRight);
+    await browser.keys("Enter");
+    await testId("command-palette-overlay").waitForExist({ reverse: true });
+
+    const divider = $(dividerSelector);
+    await divider.waitForDisplayed();
+    try {
+      const previousPosition = await divider.getCSSProperty("left");
+      const result = await browser.execute(handle => {
+        const root = document.documentElement;
+        const workspace = handle.closest(".liquid-glass-content");
+        const float = document.createElement("div");
+        float.className = "liquid-glass-float liquid-glass-sampling";
+        document.body.append(float);
+        const field = document.querySelector(".ambient-field");
+        const snapshot = () => ({
+          state: root.dataset.layoutResize ?? null,
+          sampling: getComputedStyle(float).backdropFilter || getComputedStyle(float).webkitBackdropFilter || "none",
+          motion: getComputedStyle(field).animationPlayState,
+        });
+        const mouse = (target, type, clientX = 0) => {
+          target.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0, clientX }));
+        };
+        const steps = [];
+        const before = snapshot();
+        try {
+          for (const finish of [
+            () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })),
+            () => window.dispatchEvent(new Event("blur")),
+            () => mouse(document, "mouseup"),
+          ]) {
+            const x = handle.getBoundingClientRect().left;
+            mouse(handle, "mousedown", x);
+            steps.push({ during: snapshot() });
+            mouse(document, "mousemove", x + 12);
+            finish();
+            steps[steps.length - 1].after = snapshot();
+          }
+          return { before, steps, nestedSurfaces: workspace.querySelectorAll(".liquid-glass-content").length };
+        } finally {
+          mouse(document, "mouseup");
+          float.remove();
+        }
+      }, await divider);
+      expect(result.before.state).toBeNull();
+      expect(result.nestedSurfaces).toBe(0);
+      for (const { during, after } of result.steps) {
+        expect(during).toEqual({ state: "col-resize", sampling: "none", motion: "paused" });
+        expect(after).toEqual(result.before);
+      }
+      await browser.waitUntil(async () => (await divider.getCSSProperty("left")).value !== previousPosition.value, {
+        timeoutMsg: "The final divider move must be committed on mouseup",
+      });
+    } finally {
+      await closeLastPane();
+    }
+  });
+
   it("exposes manual development checks while native ACL rejects download and installation", async () => {
     const result = await browser.executeAsync(async done => {
       const invoke = (command, args) => window.__TAURI_INTERNALS__.invoke(command, args);
@@ -210,6 +288,55 @@ describe("TauTerm runtime smoke", () => {
     await expect(testId("updater-check")).toBeEnabled();
     await testId("settings-close").click();
     await testId("settings-overlay").waitForExist({ reverse: true });
+  });
+
+  it("renders all theme names in both settings languages and selects themes by keyboard", async () => {
+    const originalLanguage = await browser.execute(() => localStorage.getItem("tauterm-language"));
+    const overlay = testId("settings-overlay");
+    const themeOption = id => overlay.$(`[data-segment-value="${id}"]`);
+    async function selectLanguage(label) {
+      await testId("settings-category-language").click();
+      await overlay.$(`button=${label}`).click();
+    }
+
+    await testId("app-version").click();
+    await overlay.waitForDisplayed();
+    await testId("settings-category-appearance").click();
+    const originalTheme = await overlay.$('[data-segment-value][aria-pressed="true"]').getAttribute("data-segment-value");
+    await withCleanup(async () => {
+      const track = await browser.execute(button => {
+        const style = getComputedStyle(button.parentElement);
+        return {
+          radius: parseFloat(style.borderTopLeftRadius),
+          image: style.backgroundImage,
+          shadow: style.boxShadow,
+        };
+      }, await themeOption(originalTheme));
+      expect(track.radius).toBeGreaterThan(0);
+      expect(track.image).toBe("none");
+      expect(track.shadow).toBe("none");
+      for (const [language, names] of [
+        ["中文", ["炫彩流光", "黑曜石", "白霜"]],
+        ["English", ["Spectrum Flow", "Obsidian", "Frosted"]],
+      ]) {
+        await selectLanguage(language);
+        await testId("settings-category-appearance").click();
+        for (const [index, id] of ["spectrum-flow", "obsidian", "frosted"].entries()) {
+          await expect(themeOption(id)).toHaveText(names[index]);
+        }
+      }
+      const nextTheme = originalTheme === "frosted" ? "obsidian" : "frosted";
+      await browser.execute(element => element.focus(), await themeOption(nextTheme));
+      await browser.keys("Enter");
+      await expect(themeOption(nextTheme)).toHaveAttribute("aria-pressed", "true");
+      await expect(themeOption(originalTheme)).toHaveAttribute("aria-pressed", "false");
+    }, async () => {
+      await testId("settings-category-appearance").click();
+      await themeOption(originalTheme).click();
+      await selectLanguage(originalLanguage === "en-US" ? "English" : "中文");
+      await testId("settings-close").click();
+      await overlay.waitForExist({ reverse: true });
+    });
   });
 
   it("keeps settings shortcuts and Escape scoped to the focused layer", async () => {
@@ -323,6 +450,29 @@ describe("TauTerm runtime smoke", () => {
       await browser.keys("Backspace");
       try { await removeSession(other); } finally { await removeSession(name); }
     });
+  });
+
+  it("reuses the theme selector in quick tools and preserves hidden tool state", async () => {
+    const name = `e2e tcp ${Date.now()}`;
+    await withCleanup(async () => {
+      await saveNetwork(name, "tcp", await availableTcpPort(), "client");
+      await (await sessionEntry(name)).click();
+      const family = await visibleTestId("quick-tool-family");
+      const checksumHex = $('[data-segment-value="hex"]');
+      const sizeof = $('[data-segment-value="sizeof"]');
+      await checksumHex.click();
+      await expect(checksumHex).toHaveAttribute("aria-pressed", "true");
+      await family.selectByAttribute("value", "bitops");
+      await sizeof.click();
+      await expect(sizeof).toHaveAttribute("aria-pressed", "true");
+      await family.selectByAttribute("value", "checksum");
+      await expect(checksumHex).toHaveAttribute("aria-pressed", "true");
+      const inactiveLensCount = await browser.execute(() => {
+        const inactiveTool = document.querySelector('[data-segment-value="sizeof"]').parentElement;
+        return inactiveTool.querySelectorAll('[data-testid="selection-lens"]').length;
+      });
+      expect(inactiveLensCount).toBe(0);
+    }, async () => removeSession(name));
   });
 
   it("receives early TCP bytes, confirms TX, handles remote EOF and reconnects the same saved Session", async () => {

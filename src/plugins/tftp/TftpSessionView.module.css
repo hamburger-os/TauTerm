@@ -226,7 +226,7 @@
   font-size: var(--text-sm);
   font-family: var(--font-mono);
   color: var(--text-primary);
-  background: var(--glass-hover);
+  background: var(--control-hover-overlay);
   border-radius: var(--radius-xs);
 }
 
@@ -247,7 +247,7 @@
   padding: var(--spacing-xs) var(--spacing-sm);
   border-radius: var(--radius-sm);
   font-size: var(--text-xs);
-  background: var(--glass-fill);
+  background: var(--theme-shell-veil);
   border: 1px solid var(--glass-border-default);
   border-top: 1px solid var(--glass-border-top);
   border-left: 1px solid var(--glass-border-left);

@@ -4,6 +4,7 @@ import styles from "./ResizeHandle.module.css";
 
 interface ResizeHandleProps {
   direction: "horizontal" | "vertical";
+  active: boolean;
   onMouseDown: (e: React.MouseEvent) => void;
   className?: string;
 }
@@ -13,9 +14,8 @@ interface ResizeHandleProps {
  *
  * 鼠标接近 10px 范围时显示发光效果和胶囊图标。
  */
-export default function ResizeHandle({ direction, onMouseDown, className }: ResizeHandleProps) {
+export default function ResizeHandle({ direction, active, onMouseDown, className }: ResizeHandleProps) {
   const [isNear, setIsNear] = useState(false);
-  const [isActive, setIsActive] = useState(false);
 
   const isHorizontal = direction === "horizontal";
 
@@ -37,30 +37,19 @@ export default function ResizeHandle({ direction, onMouseDown, className }: Resi
     setIsNear(false);
   }, []);
 
-  const handleMouseDown = useCallback((e: React.MouseEvent) => {
-    setIsActive(true);
-    onMouseDown(e);
-    // Reset after mouse up
-    const handleUp = () => {
-      setIsActive(false);
-      document.removeEventListener("mouseup", handleUp);
-    };
-    document.addEventListener("mouseup", handleUp);
-  }, [onMouseDown]);
-
   return (
     <div
       className={`${styles.handle} ${isHorizontal ? styles.horizontal : styles.vertical} ${className || ""}`}
       onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}
-      onMouseDown={handleMouseDown}
+      onMouseDown={onMouseDown}
     >
       <motion.div
         className={styles.glow}
         animate={{
-          opacity: isNear || isActive ? 1 : 0,
-          scaleX: isActive ? 1.05 : 1,
-          scaleY: isActive ? 1.05 : 1,
+          opacity: isNear || active ? 1 : 0,
+          scaleX: active ? 1.05 : 1,
+          scaleY: active ? 1.05 : 1,
         }}
         transition={{ duration: 0.2 }}
       />

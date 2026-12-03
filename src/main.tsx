@@ -5,7 +5,6 @@ import ErrorBoundary from "./components/common/ErrorBoundary";
 import { installBuiltinPlugins } from "./plugins/catalog";
 import { installFrontendRuntimeDiagnostics } from "./utils/runtimeDiagnostics";
 import "./styles/global.css";
-import "./styles/selection-controls.css";
 
 installBuiltinPlugins();
 installFrontendRuntimeDiagnostics();

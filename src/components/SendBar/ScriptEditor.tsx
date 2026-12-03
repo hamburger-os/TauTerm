@@ -467,7 +467,7 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
               <Icon name="play" size="xs" /> {t("commandPanel.start")}
             </button>
           ) : (
-            <button className={styles.stopBtn} onClick={() => { void handleStop(); }} disabled={isTransitioning}>
+            <button className={`${styles.startBtn} liquid-glass-danger-button`} onClick={() => { void handleStop(); }} disabled={isTransitioning}>
               <Icon name="stop" size="xs" /> {t("commandPanel.stopExecution")}
             </button>
           )}

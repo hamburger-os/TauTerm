@@ -144,7 +144,8 @@ export default function CommandPalette({ isOpen, onClose, onExecute }: CommandPa
                     return (
                       <div
                         key={cmd.id}
-                        className={`${styles.item} ${idx === selectedIndex ? styles.selected : ""}`}
+                        className={`${styles.item} liquid-interactive-row`}
+                        data-current={idx === selectedIndex}
                         onClick={() => handleSelect(cmd)}
                         onMouseEnter={() => setSelectedIndex(idx)}
                       >

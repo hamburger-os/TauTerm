@@ -6,6 +6,7 @@ import ConfirmDialog from "../../common/ConfirmDialog";
 import Icon from "../../common/Icon";
 import GlassButton from "../../common/GlassButton";
 import OptionButton from "../../common/OptionButton";
+import RangeInput from "../../common/RangeInput";
 import styles from "../SettingsPage.module.css";
 
 const LOG_LEVELS = [
@@ -321,8 +322,8 @@ export default function LoggingSettings() {
 
         <span className={styles.settingLabel}>{t("logging.maxFileSize") || "Max File Size"}</span>
         <div className={styles.fontSlider}>
-          <input
-            type="range"
+          <RangeInput
+            aria-label={t("logging.maxFileSize")}
             className={styles.fontSliderInput}
             min={1}
             max={100}
@@ -335,8 +336,8 @@ export default function LoggingSettings() {
 
         <span className={styles.settingLabel}>{t("logging.bufferSize") || "Buffer Size"}</span>
         <div className={styles.fontSlider}>
-          <input
-            type="range"
+          <RangeInput
+            aria-label={t("logging.bufferSize")}
             className={styles.fontSliderInput}
             min={1}
             max={64}
@@ -352,8 +353,8 @@ export default function LoggingSettings() {
 
         <span className={styles.settingLabel}>{t("logging.flushInterval") || "Flush Interval"}</span>
         <div className={styles.fontSlider}>
-          <input
-            type="range"
+          <RangeInput
+            aria-label={t("logging.flushInterval")}
             className={styles.fontSliderInput}
             min={100}
             max={2000}
@@ -366,8 +367,8 @@ export default function LoggingSettings() {
 
         <span className={styles.settingLabel}>{t("logging.retentionDays") || "Keep Logs For"}</span>
         <div className={styles.fontSlider}>
-          <input
-            type="range"
+          <RangeInput
+            aria-label={t("logging.retentionDays")}
             className={styles.fontSliderInput}
             min={1}
             max={90}

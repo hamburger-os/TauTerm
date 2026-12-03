@@ -30,7 +30,7 @@
 }
 
 .shortcutRow:hover {
-  background: var(--glass-fill);
+  background: var(--theme-shell-veil);
   border-color: var(--glass-border-hover);
 }
 
@@ -70,7 +70,7 @@
   color: var(--text-secondary);
   font-size: var(--text-xs);
   font-family: var(--font-mono);
-  background: var(--glass-button-bg);
+  background: var(--control-button-bg);
   border: 1px solid var(--glass-border-default);
   border-top: 1px solid var(--glass-border-top);
   border-left: 1px solid var(--glass-border-left);

@@ -16,32 +16,8 @@
   align-items: center;
   gap: var(--spacing-sm);
   padding: 7px 12px;
-  background: transparent;
-  border: none;
-  border-radius: var(--radius-sm);
-  color: var(--text-primary);
   font-size: var(--text-sm);
-  font-family: var(--font-ui);
-  cursor: pointer;
-  text-align: left;
-  transition: background var(--transition-fast);
-}
-
-.menuItem:hover:not(:disabled) {
-  background: var(--glass-bg-hover);
-}
-
-.menuItem.danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--color-error) 12%, transparent);
-  color: var(--color-error);
-}
-
-.menuItem.disabled,
-.menuItem:disabled {
-  opacity: 1;
-  color: var(--control-disabled-text);
-  background: transparent;
-  cursor: not-allowed;
+  text-align: start;
 }
 
 .itemIcon {

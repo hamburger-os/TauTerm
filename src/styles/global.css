@@ -2,6 +2,8 @@
    Theme SSOT: .agents/skills/tauterm-theme/SKILL.md */
 
 @import "./tokens.css";
+@import "./controls.css";
+@import "./data-display.css";
 
 *,
 *::before,
@@ -22,6 +24,7 @@ body,
 body {
   background: var(--bg-base);
   color: var(--text-primary);
+  color-scheme: var(--theme-scheme);
   font-family: var(--font-ui);
   font-size: var(--text-base);
   -webkit-font-smoothing: antialiased;
@@ -32,7 +35,7 @@ body {
 /* 文字选择 */
 ::selection {
   background: color-mix(in srgb, var(--accent-primary) 30%, transparent);
-  color: #fff;
+  color: var(--text-primary);
 }
 
 /* 滚动条样式 */
@@ -159,44 +162,46 @@ html[data-motion="reduced"] .ambient-field { animation: none; }
 
 /* ==========================================
    4. Liquid Glass 材质分层
-   shell surface: 小面积导航/工具/弹窗，可轻量 backdrop sampling
+   shell surface: 紧凑导航降低阅读区的视觉竞争；大弹窗用稳定承托面
    content: 终端/文件/数据主体，稳定半透明表面，不使用 backdrop-filter
    control: 高密度参数编辑区，稳定控件对比度且不使用 backdrop-filter
    accent: 小型交互强调，靠 tint + rim light，不常驻模糊
    ========================================== */
 .liquid-glass {
   position: relative;
+  --surface-flat-fill: var(--performance-shell-fill);
+  background: var(--liquid-frame-rim), var(--theme-shell-veil), var(--liquid-shell-backing);
+  border: 1px solid var(--content-border);
+  box-shadow: var(--glass-shadow-outer);
+}
+
+.liquid-glass:where(.liquid-glass-sampling) {
+  --surface-backdrop: blur(var(--glass-blur-shell)) saturate(var(--glass-blur-saturate));
   background:
     var(--liquid-specular-shell-fill),
     var(--theme-shell-veil),
     var(--liquid-clear-shell-fill);
-  backdrop-filter: blur(var(--glass-blur-shell)) saturate(var(--glass-blur-saturate));
-  -webkit-backdrop-filter: blur(var(--glass-blur-shell)) saturate(var(--glass-blur-saturate));
   border: 1px solid var(--glass-border-default);
   border-top-color: var(--glass-border-top);
   border-left-color: var(--glass-border-left);
-  box-shadow: var(--glass-shadow-outer), var(--glass-shadow-inner);
+  box-shadow: var(--liquid-shell-edge), var(--glass-shadow-outer);
 }
 
-/* Structural Panel：左/右 Sidebar、SendBar、TargetBar 共用同一材质。
-   不做 backdrop sampling；比 Shell Surface 更透，靠 specular edge + 轻阴影形成液态玻璃轮廓。 */
+/* 左右 Sidebar、SendBar 和 TargetBar 共用同一套薄边与染色。 */
 .liquid-glass-panel {
   position: relative;
-  background:
-    var(--liquid-specular-panel-fill),
-    var(--theme-panel-veil),
-    var(--liquid-clear-panel-fill);
+  --surface-flat-fill: var(--performance-panel-fill);
+  background: var(--theme-panel-veil), var(--liquid-clear-panel-fill);
   border: 1px solid var(--panel-border);
   border-top-color: var(--panel-border-top);
   border-left-color: var(--panel-border-left);
   box-shadow: var(--panel-shadow);
 }
 
-/* Content 与 Structural Panel 共用同一 Clear Glass Physics，但降低 specular、
-   增强 veil，以保证终端文字稳定。它是“同宗不同级”，不是另一套材质。 */
+/* 阅读区用稳定的 veil 承托内容。 */
 .liquid-glass-content {
+  --surface-flat-fill: var(--performance-content-fill);
   background:
-    var(--liquid-specular-content-fill),
     var(--theme-content-veil),
     var(--liquid-clear-content-fill);
   border: 1px solid var(--content-border);
@@ -205,36 +210,18 @@ html[data-motion="reduced"] .ambient-field { animation: none; }
   box-shadow: var(--content-shadow);
 }
 
-.liquid-glass-content-active {
+.liquid-pane-header {
+  --surface-flat-fill: var(--performance-content-fill);
   background:
     var(--liquid-specular-content-fill),
-    var(--theme-content-active-veil),
-    var(--liquid-clear-content-fill);
-  border-color: var(--content-border-active);
-}
-
-.liquid-glass-content-inactive {
-  background:
-    var(--liquid-specular-content-fill),
-    var(--theme-content-inactive-veil),
+    var(--theme-content-header-veil),
     var(--liquid-clear-content-fill);
 }
 
 /* 高密度交互工作台：参数表单 / 编辑工具。
    SendBar / TargetBar 外壳使用 Structural Panel；Control 只用于确实需要更稳定底色的内部区域。 */
 .liquid-control-surface {
-  /* Control Deck 在动态 Ambient 上必须建立自己的稳定对比度环境。
-     通过局部重绑共享 control token，让所有标准 button/input/toggle 自动增强，
-     仍然不使用 backdrop-filter。 */
-  --glass-button-bg: var(--control-button-bg);
-  --glass-button-border: var(--control-button-border);
-  --glass-button-hover-bg: var(--control-button-hover-bg);
-  --glass-button-hover-border: var(--control-button-hover-border);
-  --glass-input-bg: var(--control-input-bg);
-  --glass-input-border: var(--control-input-border);
-  --glass-input-focus-border: var(--control-input-focus-border);
-  --glass-input-shadow-inner: var(--control-input-shadow);
-
+  --surface-flat-fill: var(--performance-control-fill);
   background:
     var(--liquid-specular-content-fill),
     var(--theme-control-veil),
@@ -244,8 +231,9 @@ html[data-motion="reduced"] .ambient-field { animation: none; }
 }
 
 .liquid-glass-accent {
+  --surface-flat-fill: var(--performance-card-fill);
   background:
-    var(--liquid-specular-shell-fill),
+    var(--liquid-frame-rim),
     var(--theme-card-veil),
     var(--liquid-clear-card-fill);
   border: 1px solid var(--glass-border-default);
@@ -257,17 +245,16 @@ html[data-motion="reduced"] .ambient-field { animation: none; }
    适用于嵌套在 .liquid-glass 表面内部的小型卡片元素
    ========================================== */
 .liquid-glass-card {
+  --surface-flat-fill: var(--performance-card-fill);
   background:
-    var(--liquid-specular-shell-fill),
+    var(--liquid-frame-rim),
     var(--theme-card-veil),
     var(--liquid-clear-card-fill);
   border: 1px solid var(--glass-border-default);
   border-top: 1px solid var(--glass-border-top);
   border-left: 1px solid var(--glass-border-left);
-  box-shadow: var(--glass-rim-glow);
-  /* 卡片统一圆角（12px Control tier）——单点真理：
-     组件不再各自补写 border-radius */
-  border-radius: var(--radius-md);
+  box-shadow: var(--glass-rim-light);
+  border-radius: var(--radius-lg);
 }
 
 /* ==========================================
@@ -285,375 +272,6 @@ html[data-motion="reduced"] .ambient-field { animation: none; }
   background: color-mix(in srgb, var(--color-error) 10%, transparent);
   border-bottom: 1px solid color-mix(in srgb, var(--color-error) 28%, transparent);
   color: var(--color-error);
-}
-
-/* ==========================================
-   5. 液态玻璃按钮
-   ========================================== */
-.liquid-glass-button {
-  color: var(--text-primary);
-  background: var(--glass-button-bg);
-  border: 1px solid var(--glass-button-border);
-  border-radius: var(--radius-md);
-  box-shadow: var(--glass-button-shadow-inset);
-  transition:
-    background-color var(--transition-button),
-    border-color var(--transition-button),
-    box-shadow var(--transition-button),
-    color var(--transition-button),
-    transform var(--transition-button);
-}
-
-.liquid-glass-button:hover:not(:disabled) {
-  background: var(--glass-button-hover-bg);
-  border-color: var(--glass-button-hover-border);
-  transform: translateY(-1px);
-  box-shadow: var(--glass-rim-light),
-              var(--glass-button-shadow-inset);
-}
-
-.liquid-glass-button.active {
-  background: color-mix(in srgb, var(--accent-primary) 12%, transparent);
-  color: var(--accent-primary);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-primary) 25%, transparent);
-  transform: translateY(0);
-}
-
-/* 主题高价值 selected 状态。
-   三主题使用同一四色环境色相；主题差异只来自 surface alpha / edge / shadow。
-   只在 selected/active tab 等少量元素上使用；效果优先允许小面积 transform-only 色谱流动。 */
-.liquid-glass-button.liquid-theme-selected {
-  background: var(--selected-surface);
-  border-color: var(--selected-border);
-  color: var(--selected-text);
-  box-shadow: var(--selected-shadow);
-  text-shadow: var(--primary-button-text-shadow);
-  transform: translateY(0);
-  transition:
-    border-color var(--transition-button),
-    box-shadow var(--transition-button),
-    color var(--transition-button),
-    transform var(--transition-button);
-}
-
-.liquid-glass-button.liquid-theme-selected:hover:not(:disabled) {
-  background: var(--selected-surface);
-  border-color: var(--selected-border);
-  color: var(--selected-text);
-  box-shadow: var(--selected-shadow);
-  transform: translateY(-1px) scale(1.025);
-}
-
-/* 互斥模式 / Tab / 筛选器的紧凑选择器。
-   外部几何由主题统一管理；组件只负责 flex/grid 占位与换行。
-   selector 的 hover/active/selected 不允许位移或缩放，避免切换时布局抖动。 */
-.liquid-selector-strip {
-  display: flex;
-  align-items: stretch;
-  gap: var(--spacing-xs);
-}
-
-.liquid-selector-button {
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: var(--select-height);
-  min-height: var(--select-height);
-  padding: 0 var(--spacing-sm);
-  font-family: var(--font-ui);
-  font-size: var(--text-xs);
-  line-height: 1;
-  white-space: nowrap;
-}
-
-.liquid-selector-button:hover:not(:disabled),
-.liquid-selector-button:active:not(:disabled),
-.liquid-selector-button.active,
-.liquid-selector-button.liquid-theme-selected,
-.liquid-selector-button.liquid-theme-selected:hover:not(:disabled) {
-  transform: none;
-}
-
-/* ==========================================
-   5.1 幽灵按钮 — 无背景无边框，hover 显示底色
-   适用于：弹窗关闭按钮、工具栏图标按钮等透明控件
-   与 GlassButton variant="ghost" 同义
-   ========================================== */
-.liquid-glass-ghost-button {
-  background: transparent;
-  border: none;
-  border-radius: var(--radius-sm);
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition: background-color var(--transition-fast),
-              color var(--transition-fast);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.liquid-glass-ghost-button:hover:not(:disabled) {
-  background: var(--glass-bg-hover);
-  color: var(--text-primary);
-}
-
-.liquid-glass-ghost-button:active:not(:disabled) {
-  background: var(--glass-bg-active);
-}
-
-.liquid-glass-ghost-button:disabled {
-  color: var(--control-disabled-text);
-  cursor: not-allowed;
-}
-
-.liquid-glass-button:disabled {
-  opacity: 1;
-  background: var(--control-disabled-bg);
-  border-color: var(--control-disabled-border);
-  color: var(--control-disabled-text);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--control-disabled-border) 65%, transparent);
-  transform: none;
-  cursor: not-allowed;
-  pointer-events: none;
-}
-
-/* ==========================================
-   6. 液态玻璃输入框
-   ========================================== */
-.liquid-glass-input {
-  background-color: var(--glass-input-bg);
-  border: 1px solid var(--glass-input-border);
-  border-radius: var(--radius-md);
-  box-shadow: var(--glass-input-shadow-inner);
-  color: var(--text-primary);
-  outline: none;
-  transition:
-    background-color var(--transition-input),
-    border-color var(--transition-input),
-    box-shadow var(--transition-input),
-    color var(--transition-input);
-}
-
-.liquid-glass-input::placeholder {
-  color: var(--text-muted);
-}
-
-.liquid-glass-input:focus {
-  background: var(--glass-input-bg);
-  border-color: var(--glass-input-focus-border);
-  box-shadow: var(--glass-input-shadow-inner),
-              var(--glass-input-focus-glow);
-}
-
-.liquid-glass-input:hover:not(:disabled) {
-  border-color: var(--glass-border-hover);
-}
-
-.liquid-glass-input:disabled {
-  opacity: 1;
-  background: var(--control-disabled-input-bg);
-  border-color: var(--control-disabled-border);
-  color: var(--control-disabled-text);
-  -webkit-text-fill-color: var(--control-disabled-text);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--control-disabled-border) 55%, transparent);
-  cursor: not-allowed;
-}
-
-.liquid-glass-input:disabled::placeholder {
-  color: var(--control-disabled-text);
-  opacity: 1;
-}
-
-/* 数字输入框微调箭头 —— 统一主题样式
-   - WebKit: 使用主题 --number-spinner SVG，避免 data-URI currentColor 无法继承宿主颜色
-   - 隐藏原生数字输入微调按钮，保持跨平台控件一致性。 */
-.liquid-glass-input[type="number"] {
-  -moz-appearance: textfield;
-}
-
-.liquid-glass-input[type="number"]::-webkit-outer-spin-button,
-.liquid-glass-input[type="number"]::-webkit-inner-spin-button {
-  -webkit-appearance: none;
-  height: 24px;
-  width: 22px;
-  opacity: 0.86;
-  cursor: pointer;
-  color: var(--text-secondary);
-  background-color: var(--glass-input-bg);
-  background-image: var(--number-spinner);
-  background-repeat: no-repeat;
-  background-position: center;
-  background-size: 12px 20px;
-  border-left: 1px solid var(--glass-input-border);
-  transition: opacity var(--transition-fast), background-color var(--transition-fast), color var(--transition-fast);
-}
-
-.liquid-glass-input[type="number"]::-webkit-outer-spin-button:hover,
-.liquid-glass-input[type="number"]::-webkit-inner-spin-button:hover {
-  opacity: 1;
-  background-color: var(--glass-button-hover-bg);
-}
-
-.liquid-glass-input[type="number"]::-webkit-outer-spin-button:active,
-.liquid-glass-input[type="number"]::-webkit-inner-spin-button:active {
-  color: var(--text-primary);
-}
-
-.liquid-glass-input[type="number"]:disabled::-webkit-outer-spin-button,
-.liquid-glass-input[type="number"]:disabled::-webkit-inner-spin-button {
-  opacity: 0.62;
-  background-color: var(--control-disabled-input-bg);
-  border-left-color: var(--control-disabled-border);
-  cursor: not-allowed;
-}
-
-/* 统一 Select 下拉框基类 — 与 .liquid-glass-input 搭配使用
-   所有 <select> 元素应同时使用这两个 class：
-   className={`${styles.select} liquid-glass-input liquid-glass-select`}
-   CSS Module 的 .select 只需设置 padding/font-size/width 等布局属性 */
-.liquid-glass-select {
-  appearance: none;
-  -webkit-appearance: none;
-  /* Expanded native option popups are partly OS/WebView native UI rather than normal
-     DOM painting. Advertise the active scheme so dark themes do not open a white
-     menu with dark-theme option text. */
-  color-scheme: dark;
-  background-image: var(--select-arrow);
-  background-repeat: no-repeat;
-  background-position: right 8px center;
-  cursor: pointer;
-  height: var(--select-height);
-  padding: var(--select-padding);
-  /* Must come after the shorthand above or the arrow-safe inset is reset. */
-  padding-right: 26px;
-}
-.liquid-glass-select option {
-  background: var(--select-option-bg);
-  color: var(--text-primary);
-}
-
-[data-theme="frosted"] .liquid-glass-select {
-  color-scheme: light;
-}
-
-/* 统一 Textarea 工具输入框基类 — 与 .liquid-glass-input 搭配使用 */
-.liquid-glass-textarea {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  resize: vertical;
-  min-height: 48px;
-  outline: none;
-}
-.liquid-glass-textarea:focus {
-  border-color: var(--color-accent);
-}
-.liquid-glass-textarea::placeholder {
-  color: var(--text-tertiary);
-}
-
-/* ==========================================
-   8. 四色棱镜主按钮
-   Idle 始终完整显示四色空间关系；hover 不换色，只提升尺度、边缘与阴影。
-   ========================================== */
-.liquid-primary-button {
-  background: var(--accent-holofoil-gradient);
-  border: 1px solid var(--primary-button-border);
-  border-radius: var(--radius-md);
-  box-shadow: var(--primary-button-shadow);
-  color: #fff;
-  text-shadow: var(--primary-button-text-shadow);
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  transition:
-    border-color var(--transition-button),
-    box-shadow var(--transition-button),
-    transform var(--transition-button);
-  cursor: pointer;
-}
-
-.liquid-primary-button:hover:not(:disabled) {
-  border-color: var(--primary-button-hover-border);
-  transform: translateY(-1px) scale(1.04);
-  box-shadow: var(--primary-button-hover-shadow);
-}
-
-.liquid-primary-button:active:not(:disabled) {
-  transform: translateY(0) scale(0.98);
-}
-
-.liquid-primary-button:disabled {
-  background: var(--control-disabled-bg);
-  border-color: var(--control-disabled-border);
-  color: var(--control-disabled-text);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--control-disabled-border) 65%, transparent);
-  opacity: 1;
-  transform: none;
-  cursor: not-allowed;
-}
-
-/* 效果优先：只让已经是四色棱镜的高价值按钮流动。
-   使用一个小型 oversized pseudo layer，仅动画 transform；不动画 background-position / gradient，
-   避免每帧重绘渐变。性能优先不创建该层，因此保持现有静态四色按钮。 */
-html[data-performance="quality"] .liquid-primary-button:not(:disabled),
-html[data-performance="quality"] .liquid-glass-button.liquid-theme-selected:not(:disabled) {
-  position: relative;
-  isolation: isolate;
-  overflow: hidden;
-}
-
-html[data-performance="quality"] .liquid-primary-button:not(:disabled) {
-  --prism-flow-surface: var(--accent-holofoil-gradient);
-}
-
-html[data-performance="quality"] .liquid-glass-button.liquid-theme-selected:not(:disabled) {
-  --prism-flow-surface: var(--selected-surface);
-}
-
-html[data-performance="quality"] .liquid-primary-button:not(:disabled)::before,
-html[data-performance="quality"] .liquid-glass-button.liquid-theme-selected:not(:disabled)::before {
-  content: "";
-  position: absolute;
-  inset: -68%;
-  z-index: -1;
-  pointer-events: none;
-  background: var(--prism-flow-surface);
-  transform-origin: 50% 50%;
-  animation: prism-button-flow 8s linear infinite;
-}
-
-@keyframes prism-button-flow {
-  0% {
-    transform: translate3d(-8%, -5%, 0) rotate(-8deg) scale(1.06);
-  }
-  25% {
-    transform: translate3d(7%, -4%, 0) rotate(10deg) scale(1.10);
-  }
-  50% {
-    transform: translate3d(8%, 6%, 0) rotate(-5deg) scale(1.07);
-  }
-  75% {
-    transform: translate3d(-7%, 5%, 0) rotate(8deg) scale(1.10);
-  }
-  100% {
-    transform: translate3d(-8%, -5%, 0) rotate(-8deg) scale(1.06);
-  }
-}
-
-/* 与 Ambient 一致：布局拖动/隐藏暂停纯装饰按钮流光；系统 reduced-motion 则静态化。 */
-.ui-resizing .liquid-primary-button:not(:disabled)::before,
-.ui-resizing .liquid-glass-button.liquid-theme-selected:not(:disabled)::before,
-html[data-motion="paused"][data-performance="quality"] .liquid-primary-button:not(:disabled)::before,
-html[data-motion="paused"][data-performance="quality"] .liquid-glass-button.liquid-theme-selected:not(:disabled)::before {
-  animation-play-state: paused;
-}
-
-html[data-motion="reduced"][data-performance="quality"] .liquid-primary-button:not(:disabled)::before,
-html[data-motion="reduced"][data-performance="quality"] .liquid-glass-button.liquid-theme-selected:not(:disabled)::before {
-  animation: none;
 }
 
 /* ==========================================
@@ -690,99 +308,16 @@ html[data-motion="reduced"][data-performance="quality"] .liquid-glass-button.liq
    （Toast、ContextMenu、SearchBar 下拉、SendBar 历史下拉等）
    ========================================== */
 .liquid-glass-float {
+  --surface-flat-fill: var(--performance-float-fill);
+  --surface-backdrop: blur(var(--glass-blur-float)) saturate(var(--glass-blur-saturate));
   background:
     var(--liquid-specular-shell-fill),
     var(--theme-float-veil),
     var(--liquid-clear-shell-fill);
-  backdrop-filter: blur(var(--glass-blur-float)) saturate(var(--glass-blur-saturate));
-  -webkit-backdrop-filter: blur(var(--glass-blur-float)) saturate(var(--glass-blur-saturate));
   border: 1px solid var(--glass-border-default);
   border-top: 1px solid var(--glass-border-top);
   border-left: 1px solid var(--glass-border-left);
-  box-shadow: var(--glass-shadow-outer),
-              var(--glass-shadow-inner);
-}
-
-/* ==========================================
-   13. 液态玻璃切换开关 — 统一 checkbox-hack 模式
-   用法: <label className="liquid-glass-toggle">
-           <input type="checkbox" />
-           <div />
-         </label>
-   ========================================== */
-.liquid-glass-toggle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  user-select: none;
-}
-
-.liquid-glass-toggle > input[type="checkbox"] {
-  position: absolute;
-  opacity: 0;
-  width: 0;
-  height: 0;
-  pointer-events: none;
-}
-
-/* 自定义轨道 */
-.liquid-glass-toggle > div {
-  position: relative;
-  width: 30px;
-  height: 17px;
-  background: var(--glass-input-bg);
-  border: 1px solid var(--glass-input-border);
-  border-radius: var(--radius-full);
-  box-shadow: var(--glass-input-shadow-inner);
-  transition:
-    background-color var(--transition-button),
-    border-color var(--transition-button),
-    box-shadow var(--transition-button);
-  flex-shrink: 0;
-}
-
-/* 滑块 ::after */
-.liquid-glass-toggle > div::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 11px;
-  height: 11px;
-  border-radius: var(--radius-full);
-  background: var(--text-muted);
-  transition:
-    left var(--transition-button),
-    background-color var(--transition-button),
-    box-shadow var(--transition-button);
-  box-shadow: var(--glass-rim-light);
-}
-
-/* 选中态 */
-.liquid-glass-toggle > input:checked + div {
-  background: var(--accent-gradient);
-  border-color: transparent;
-  box-shadow: 0 0 10px var(--accent-glow);
-}
-
-.liquid-glass-toggle > input:checked + div::after {
-  left: 15px;
-  background: var(--text-primary);
-}
-
-/* 禁用态 */
-.liquid-glass-toggle > input:disabled + div {
-  opacity: 1;
-  background: var(--control-disabled-bg);
-  border-color: var(--control-disabled-border);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--control-disabled-border) 55%, transparent);
-  cursor: not-allowed;
-}
-.liquid-glass-toggle > input:disabled + div::after {
-  background: var(--control-disabled-icon);
-  box-shadow: none;
-  cursor: not-allowed;
+  box-shadow: var(--liquid-shell-edge), var(--glass-shadow-outer);
 }
 
 /* ==========================================
@@ -817,6 +352,7 @@ html[data-motion="reduced"][data-performance="quality"] .liquid-glass-button.liq
    6px 轻阴影 + 3D 不对称边框高光
    ========================================== */
 .liquid-glass-mini-card {
+  --surface-flat-fill: var(--performance-card-fill);
   background:
     var(--liquid-specular-content-fill),
     var(--theme-card-veil),
@@ -832,16 +368,35 @@ html[data-motion="reduced"][data-performance="quality"] .liquid-glass-button.liq
 /* ==========================================
    16. 性能与动态降级
    ========================================== */
-/* Drag-resize changes large surface geometry every pointer frame. Suspend
-   shell surface sampling only for the gesture; the full material returns on mouseup. */
-.ui-resizing .liquid-glass,
-.ui-resizing .liquid-glass-float {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
+/* Small surfaces opt in independently of the material. */
+html[data-performance="quality"]:not([data-layout-resize]):not([data-motion="paused"]) .liquid-glass-sampling {
+  backdrop-filter: var(--surface-backdrop);
+  -webkit-backdrop-filter: var(--surface-backdrop);
 }
 
-/* 拖动布局时同时暂停纯装饰 Ambient，避免 resize 与合成动画争抢帧预算。 */
-.ui-resizing .ambient-field {
+:where(html[data-performance="quality"]) .liquid-glass-float:not(:where(.liquid-glass-sampling)) {
+  background-color: var(--liquid-shell-backing);
+}
+
+html[data-layout-resize] .liquid-glass-sampling {
+  background-color: var(--surface-flat-fill);
+}
+
+/* Keep disabled controls and portals from intercepting drag events. */
+html[data-layout-resize]::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-toast);
+  cursor: col-resize;
+  user-select: none;
+}
+
+html[data-layout-resize="row-resize"]::after {
+  cursor: row-resize;
+}
+
+html[data-layout-resize] .ambient-field {
   animation-play-state: paused;
 }
 
@@ -850,59 +405,54 @@ html[data-motion="reduced"][data-performance="quality"] .liquid-glass-button.liq
    - 所有主要玻璃 surface 只保留一层半透明纯色 + 现有 1px border；
    - 不做 backdrop sampling、不叠 specular/clear 多层 gradient，也不保留大面积 glass shadow。
    透明度本身不是主要成本；实时 backdrop blur 和持续合成才是。 */
-html[data-performance="performance"] .liquid-glass {
-  background: var(--performance-shell-fill);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
+html[data-performance="performance"] :where(
+  .liquid-glass, .liquid-glass-panel, .liquid-glass-content, .liquid-pane-header,
+  .liquid-control-surface, .liquid-glass-accent, .liquid-glass-card, .liquid-glass-mini-card, .liquid-glass-float
+) {
+  background: var(--surface-flat-fill);
   box-shadow: none;
 }
 
-html[data-performance="performance"] .liquid-glass-panel {
-  background: var(--performance-panel-fill);
-  box-shadow: none;
-}
-
-html[data-performance="performance"] .liquid-glass-content,
-html[data-performance="performance"] .liquid-glass-content-active,
-html[data-performance="performance"] .liquid-glass-content-inactive {
-  background: var(--performance-content-fill);
-  box-shadow: none;
-}
-
-html[data-performance="performance"] .liquid-control-surface {
-  background: var(--performance-control-fill);
-  box-shadow: none;
-}
-
-html[data-performance="performance"] .liquid-glass-card,
-html[data-performance="performance"] .liquid-glass-mini-card {
-  background: var(--performance-card-fill);
-  box-shadow: none;
-}
-
-html[data-performance="performance"] .liquid-glass-float {
-  background: var(--performance-float-fill);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  box-shadow: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  html[data-performance="quality"] .liquid-primary-button:not(:disabled)::before,
-  html[data-performance="quality"] .liquid-glass-button.liquid-theme-selected:not(:disabled)::before {
-    animation: none;
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  :root {
+    --accessible-surface: var(--bg-base);
+    --accessible-ink: var(--text-primary);
+    --accessible-selected: var(--text-primary);
+    --accessible-selected-ink: var(--bg-base);
+    --accessible-disabled-ink: var(--text-secondary);
+    --glass-border-focus: var(--text-primary);
+    --content-border: var(--text-secondary);
+    --content-divider: var(--text-secondary);
+    --pane-selected-divider: var(--text-primary);
+    --control-surface-border: var(--text-secondary);
+    --select-option-bg: var(--bg-base);
   }
 
-  .liquid-glass-button,
-  .liquid-glass-input,
-  .liquid-primary-button,
-  .liquid-glass-toggle > div,
-  .liquid-glass-toggle > div::after {
-    transition-duration: 80ms;
+  .ambient-field {
+    display: none;
   }
 
-  .liquid-primary-button:hover:not(:disabled),
-  .liquid-glass-button:hover:not(:disabled) {
-    transform: none;
+  html :is(
+    .liquid-glass, .liquid-glass-panel, .liquid-glass-content, .liquid-pane-header,
+    .liquid-control-surface, .liquid-glass-accent, .liquid-glass-card, .liquid-glass-mini-card, .liquid-glass-float
+  ) {
+    /* Reuse the performance selector's local values with an opaque fill. */
+    --surface-flat-fill: var(--bg-base);
+    --surface-backdrop: none;
+    background: var(--surface-flat-fill);
+    border-color: var(--text-secondary);
+    box-shadow: none;
+  }
+}
+
+@media (forced-colors: active) {
+  :root {
+    --accessible-surface: Canvas;
+    --accessible-ink: CanvasText;
+    --accessible-selected: Highlight;
+    --accessible-selected-ink: HighlightText;
+    --accessible-disabled-ink: GrayText;
+    --glass-border-focus: Highlight;
+    --pane-selected-divider: Highlight;
   }
 }

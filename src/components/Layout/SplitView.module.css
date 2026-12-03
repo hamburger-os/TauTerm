@@ -108,15 +108,11 @@
   min-width: 0;
   padding: 0 4px 0 8px;
   border-bottom: 1px solid var(--content-border);
-  background:
-    var(--liquid-specular-content-fill),
-    var(--theme-content-header-veil),
-    var(--liquid-clear-content-fill);
   color: var(--text-secondary);
   pointer-events: auto;
   cursor: default;
   overflow: hidden;
-  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  transition: border-color var(--transition-fast), color var(--transition-fast);
 }
 
 .paneHeader:hover {
@@ -127,7 +123,7 @@
 .paneHeader.selectedHeader {
   color: var(--text-primary);
   /* 选中态只保留一条 1px Header 分隔线，不再叠加第二层 inset shadow。 */
-  border-bottom-color: color-mix(in srgb, var(--accent-primary) 58%, var(--content-border));
+  border-bottom-color: var(--pane-selected-divider);
 }
 
 .paneHeaderTitle {
@@ -190,7 +186,7 @@
 .paneHeaderMenuButton:focus-visible {
   opacity: 1;
   color: var(--text-primary);
-  background: var(--glass-bg-hover);
+  background: var(--control-hover-overlay);
 }
 
 .paneHeaderMenuButton:focus-visible {

@@ -81,12 +81,12 @@
 }
 
 .navItem:hover {
-  background: var(--glass-fill);
+  background: var(--theme-shell-veil);
   color: var(--text-primary);
 }
 
 .navItemActive {
-  background: var(--glass-bg-active);
+  background: var(--control-selected-bg);
   color: var(--accent-primary);
   border: 1px solid var(--glass-border-focus);
 }
@@ -137,7 +137,7 @@
   padding: 10px 14px;
   border: 1px solid var(--glass-border-default);
   border-radius: var(--radius-md);
-  background: var(--glass-button-bg);
+  background: var(--control-button-bg);
 }
 
 .entryHeader {
@@ -174,7 +174,7 @@
 .entryExample {
   margin: 0;
   padding: 8px 12px;
-  background: var(--glass-input-bg);
+  background: var(--control-input-bg);
   border: 1px solid var(--glass-border-default);
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);

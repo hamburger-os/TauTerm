@@ -14,6 +14,7 @@ import {
   getSendBarHostMaxHeightCss,
   getSendBarHostMinHeightCss,
 } from "./sendBarLayout";
+import { useLayoutResize } from "../../hooks/useLayoutResize";
 
 interface SendBarLayoutMetrics {
   bodyMinHeight: number;
@@ -69,8 +70,7 @@ export function useSendBarLayout({
   const [metrics, setMetrics] = useState<SendBarLayoutMetrics | null>(null);
   const [bodyHeight, setBodyHeight] = useState<number | null>(null);
   const [isResizing, setIsResizing] = useState(false);
-  const startYRef = useRef(0);
-  const startBodyHeightRef = useRef(0);
+  const startLayoutResize = useLayoutResize();
 
   useLayoutEffect(() => {
     const nextMetrics = readLayoutMetrics();
@@ -89,6 +89,11 @@ export function useSendBarLayout({
       showTargetBar ? metrics.targetBarHeight : 0,
     );
   }, [containerRef, metrics, showTargetBar]);
+  const clampDuringResize = useRef(clampToContainer);
+
+  useLayoutEffect(() => {
+    clampDuringResize.current = clampToContainer;
+  }, [clampToContainer]);
 
   useEffect(() => {
     if (metrics === null) return;
@@ -111,39 +116,18 @@ export function useSendBarLayout({
   }, [containerRef, metrics, showTargetBar]);
 
   const onResizeStart = useCallback((event: ReactMouseEvent) => {
+    if (event.button !== 0 || metrics === null) return;
     event.preventDefault();
-    if (metrics === null) return;
 
     const initialBodyHeight = clampToContainer(bodyHeight ?? metrics.bodyMinHeight);
-    startYRef.current = event.clientY;
-    startBodyHeightRef.current = initialBodyHeight;
+    const startY = event.clientY;
+    startLayoutResize("row-resize", move => {
+      const height = initialBodyHeight + startY - move.clientY;
+      setBodyHeight(clampDuringResize.current(height));
+    }, () => setIsResizing(false));
     setBodyHeight(initialBodyHeight);
     setIsResizing(true);
-  }, [bodyHeight, clampToContainer, metrics]);
-
-  useEffect(() => {
-    if (!isResizing) return;
-
-    const handleMove = (event: MouseEvent) => {
-      const desiredBodyHeight = startBodyHeightRef.current + (startYRef.current - event.clientY);
-      setBodyHeight(clampToContainer(desiredBodyHeight));
-    };
-    const handleUp = () => setIsResizing(false);
-    const previousCursor = document.body.style.cursor;
-    const previousUserSelect = document.body.style.userSelect;
-
-    document.addEventListener("mousemove", handleMove);
-    document.addEventListener("mouseup", handleUp);
-    document.body.style.cursor = "row-resize";
-    document.body.style.userSelect = "none";
-
-    return () => {
-      document.removeEventListener("mousemove", handleMove);
-      document.removeEventListener("mouseup", handleUp);
-      document.body.style.cursor = previousCursor;
-      document.body.style.userSelect = previousUserSelect;
-    };
-  }, [clampToContainer, isResizing]);
+  }, [bodyHeight, clampToContainer, metrics, startLayoutResize]);
 
   const hostHeight = getSendBarHostHeightCss(bodyHeight, showTargetBar);
   const hostStyle: CSSProperties = {

@@ -1,3 +1,4 @@
+// Modified by TauTerm. See VENDOR-NOTES.md for downstream changes.
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -659,7 +660,7 @@ pub async fn run_tcp_sender(
         // total, consumed across streams as each sends. The claim has NO undo:
         // a fetch_sub + compensating fetch_add could interleave with the omit
         // boundary's refill store and land the undo on the fresh budget,
-        // leaking a block past the target (review r3). fetch_update claims
+        // leaking a block past the target (review r3). try_update claims
         // only from a positive budget, so only one claim can drive it
         // non-positive — BUDGET overshoot is bounded to less than one block.
         // The recorded post-omit net can additionally exceed N by one
@@ -668,7 +669,7 @@ pub async fn run_tcp_sender(
         // don't pin the 1-block figure in tests (review r4).
         if let Some(b) = &byte_budget {
             let len = buf.len() as i64;
-            if b.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            if b.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 (v > 0).then_some(v - len)
             })
             .is_err()

@@ -517,12 +517,12 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
                   <label className={styles.checkLabel}>
                     <input
                       type="checkbox"
-                      className={styles.checkInput}
+
                       checked={rule.enabled}
                       onChange={() => handleToggleRule(rule.id)}
                       disabled={runtimeLocked}
                     />
-                    <div className={styles.checkTrack} />
+
                   </label>
                   <code className={styles.rulePatternText} title={rule.triggerType === "timer" ? `Timer ${rule.timerIntervalMs}ms` : conditionSummary}>
                     {rule.triggerType === "timer"
@@ -626,12 +626,12 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
         <label className={styles.controlLabel}>
           <input
             type="checkbox"
-            className={styles.checkInput}
+
             checked={rules.length > 0 && rules.every(rule => rule.enabled)}
             onChange={handleSelectAllRules}
             disabled={runtimeLocked || rules.length === 0}
           />
-          <div className={styles.checkTrack} />
+
           <span>{t("commandPanel.selectAll")}</span>
         </label>
         <div className={styles.controlBtns}>
@@ -640,7 +640,7 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
               <Icon name="play" size="xs" /> {t("commandPanel.start")}
             </button>
           ) : (
-            <button className={styles.stopBtn} onClick={() => { void handleStop(); }} disabled={isLoading}>
+            <button className={`${styles.startBtn} liquid-glass-danger-button`} onClick={() => { void handleStop(); }} disabled={isLoading}>
               <Icon name="stop" size="xs" /> {t("commandPanel.stopExecution")}
             </button>
           )}

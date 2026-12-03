@@ -218,7 +218,7 @@ export default function SearchBar({ isOpen, onClose, terminal, savedQuery = "", 
       {isOpen && (
         <motion.div
           key="search-bar"
-          className={`${styles.bar} liquid-glass-float`}
+          className={`${styles.bar} liquid-glass-float liquid-glass-sampling`}
           style={{ position: "fixed", top: barPos.top, right: barPos.right, zIndex: 100 }}
           initial={{ opacity: 0, y: -10 }}
           animate={{ opacity: 1, y: 0 }}

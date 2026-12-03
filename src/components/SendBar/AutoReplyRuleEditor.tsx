@@ -259,22 +259,22 @@ export default function AutoReplyRuleEditor({ rule, onSave, onCancel }: Props) {
                               <label className={styles.conditionCheck} title={t("sendBar.caseSensitive")}>
                                 <input
                                   type="checkbox"
-                                  className={styles.checkInput}
+
                                   checked={c.caseSensitive}
                                   onChange={e => updateCondition(idx, { caseSensitive: e.target.checked })}
                                 />
-                                <div className={styles.checkTrack} />
+
                                 Aa
                               </label>
                             )}
                             <label className={styles.conditionCheck} title={t("sendBar.conditionNegate")}>
                               <input
                                 type="checkbox"
-                                className={styles.checkInput}
+
                                 checked={c.negate}
                                 onChange={e => updateCondition(idx, { negate: e.target.checked })}
                               />
-                              <div className={styles.checkTrack} />
+
                               !
                             </label>
                             <button

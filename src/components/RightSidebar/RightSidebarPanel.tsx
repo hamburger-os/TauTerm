@@ -36,7 +36,7 @@ export default function RightSidebarPanel({
       onContextMenu={onContextMenu}
     >
       <button
-        className={styles.header}
+        className={`${styles.header} liquid-interactive-row`}
         onClick={toggle}
         type="button"
         aria-expanded={expanded}
@@ -50,6 +50,7 @@ export default function RightSidebarPanel({
         <span className={styles.title}>{title}</span>
       </button>
       <div
+        ref={element => { if (element) element.inert = !expanded; }}
         className={`${styles.body} ${expanded ? styles.bodyExpanded : ""}`}
         aria-hidden={!expanded}
       >

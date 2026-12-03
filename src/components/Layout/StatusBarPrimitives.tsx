@@ -76,7 +76,7 @@ export function StatusBarBadge({
   ...props
 }: StatusBarBadgeProps) {
   return (
-    <span className={`${styles.primitiveBadge} ${toneClass(tone)} ${className}`.trim()} {...props}>
+    <span className={`${styles.primitiveBadge} liquid-status-badge ${className}`.trim()} data-tone={tone} {...props}>
       {children}
     </span>
   );

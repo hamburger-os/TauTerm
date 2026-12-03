@@ -22,7 +22,7 @@
 }
 
 .frame {
-  fill: color-mix(in srgb, var(--glass-bg-default) 65%, transparent);
+  fill: var(--control-button-bg);
   stroke: var(--glass-border-hover);
   stroke-width: 5;
 }
