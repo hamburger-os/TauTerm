@@ -35,6 +35,7 @@ interface SessionContextValue {
   sendData: (sessionId: string, data: string | Uint8Array) => Promise<void>;
   switchTab: (sessionId: string | null) => Promise<void>;
   renameTab: (sessionId: string, name: string) => Promise<void>;
+  patchSessionParams: (sessionId: string, params: Record<string, unknown>) => void;
   reconfigureSession: (sessionId: string, endpoint: string, params: Record<string, unknown>, name?: string, transferEnabled?: boolean, transferProtocol?: string, sendBarEnabled?: boolean, pluginId?: string) => Promise<void>;
   openChannel: (parentSessionId: string, elevated?: boolean) => Promise<string | null>;
   closeChannel: (channelId: string, parentId: string) => Promise<void>;
@@ -427,6 +428,23 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     pluginId?: string,
   ) => {
     const tab = tabsRef.current.find(t => t.id === sessionId);
+    const ownSave = tab && pluginRegistry.get(tab.pluginId)?.workspace?.saveConfiguration;
+    if (tab && ownSave) {
+      if (pendingOperations.current.has(sessionId)) return;
+      const isCurrent = scopeFor(sessionId).begin();
+      const nextName = name?.trim() || tab.name;
+      pendingOperations.current.add(sessionId);
+      try {
+        const patch = await ownSave({ sessionId, name: nextName, params });
+        if (isCurrent()) {
+          dispatch({ type: "PATCH_TAB_PARAMS", id: sessionId, params: patch });
+          dispatch({ type: "RENAME_TAB", id: sessionId, name: nextName });
+        }
+      } finally {
+        if (isCurrent()) pendingOperations.current.delete(sessionId);
+      }
+      return;
+    }
     const wasConnected = tab?.state === "connected";
     if (wasConnected && !(await disconnect(sessionId))) return;
     if (pendingOperations.current.has(sessionId)) return;
@@ -490,6 +508,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         sendBarEnabled: sessionOptions.sendBarEnabled, sessionId });
     }
   }, [connect, disconnect]);
+
+  const patchSessionParams = useCallback((id: string, params: Record<string, unknown>) => {
+    dispatch({ type: "PATCH_TAB_PARAMS", id, params });
+  }, []);
 
   const openChannel = useCallback(async (parentSessionId: string, elevated = false): Promise<string | null> => {
     try {
@@ -662,7 +684,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       }>("session-connected", event => {
         const sid = event.payload.session_id;
         const eventPluginId = event.payload.plugin_id;
-        const eventParams = pluginRegistry.get(eventPluginId)?.normalizeConnectionParams?.(event.payload.params) ?? event.payload.params;
+        const plugin = pluginRegistry.get(eventPluginId);
+        const eventParams = plugin?.normalizeConnectionParams?.(event.payload.params) ?? event.payload.params;
         const parentId = event.payload.parent_id ?? null;
         const existingTab = tabsRef.current.find(tab => tab.id === sid);
         const eventOptions = pluginRegistry.resolveSessionOptions(eventPluginId, {
@@ -677,7 +700,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             name: event.payload.name || existingTab?.name || pluginRegistry.get(eventPluginId)?.manifest.name || eventPluginId,
             connection_type: event.payload.connection_type,
             endpoint: event.payload.endpoint, state: "connected", pluginId: eventPluginId,
-            params: eventParams, stats: { txBytes: 0, rxBytes: 0 },
+            params: plugin?.workspace?.connectionControls === "workspace" ? existingTab?.params ?? eventParams : eventParams,
+            stats: { txBytes: 0, rxBytes: 0 },
             connectedAt: event.payload.connected_at ?? Date.now(),
             transferEnabled: eventOptions.transferEnabled, transferProtocol: eventOptions.transferProtocol,
             sendBarEnabled: eventOptions.sendBarEnabled, parentId,
@@ -776,6 +800,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       sendData,
       switchTab,
       renameTab,
+      patchSessionParams,
       reconfigureSession,
       openChannel,
       closeChannel,

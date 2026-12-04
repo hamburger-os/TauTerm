@@ -355,7 +355,7 @@ export default function FilePropertiesModal({
                 <div className={styles.fieldRow}>
                   <span className={styles.fieldLabel}>{t("fileManager.size")}</span>
                   <span className={styles.fieldValue}>
-                    {sizeUnavailable ? "-" : formatBytes(statInfo.size)}
+                    {sizeUnavailable || statInfo.size === null ? "-" : formatBytes(statInfo.size)}
                   </span>
                 </div>
 

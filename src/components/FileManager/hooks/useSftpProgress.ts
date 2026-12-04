@@ -85,10 +85,10 @@ function toProgress(task: ManagedTransferTask, error: string | null): TransferPr
  * 后端 started/progress/finished 只由顶层 TransferContext 监听一次；这里仅选择当前
  * Session 最新的 SFTP 任务，并负责可见性、成功自动收起和悬停暂停。
  */
-export function useSftpProgress(sessionId: string) {
+export function useSftpProgress(sessionId: string, protocol: "ftp" | "sftp" = "sftp") {
   const { getTaskForSession, cancelTask, dismissTask } = useTransfer();
   const task = getTaskForSession(sessionId);
-  const sftpTask = task?.protocol === "sftp" ? task : undefined;
+  const sftpTask = task?.protocol === protocol ? task : undefined;
   const [visible, setVisible] = useState(false);
   const [dismissedTransferId, setDismissedTransferId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);

@@ -375,7 +375,7 @@ export default function RemoteDocumentDialog({
         </main>
 
         <footer className={styles.statusBar}>
-          <span>{formatBytes(doc.snapshot?.totalSize ?? entry.size)}</span>
+          <span>{formatBytes(doc.snapshot?.totalSize ?? entry.size ?? 0)}</span>
           <span>
             {doc.mode === "text"
               ? `${t("fileManager.lines", { count: lineCount })} · ${cursorLine}:${cursorColumn}`

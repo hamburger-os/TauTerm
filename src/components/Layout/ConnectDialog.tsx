@@ -32,7 +32,7 @@ const EMPTY_SESSION_OPTIONS: SessionConnectOptions = {
  */
 export default function ConnectDialog({ isOpen, onClose, editSessionId }: ConnectDialogProps) {
   const { t } = useTranslation();
-  const { state, refreshEndpoints, switchTab, createOfflineSession, reconfigureSession } = useSession();
+  const { state, refreshEndpoints, switchTab, createOfflineSession, reconfigureSession, renameTab } = useSession();
   const dialogRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const nameId = useId();
@@ -50,12 +50,16 @@ export default function ConnectDialog({ isOpen, onClose, editSessionId }: Connec
 
   const selectedPlugin = pluginRegistry.get(selectedMode);
   const PluginConnectForm = selectedPlugin?.connectForm;
+  const savedParams = state.tabs.find(tab => tab.id === editSessionId)?.params;
+  const workspaceControlsConnection = selectedPlugin?.workspace?.connectionControls === "workspace";
   const sessionNamePlaceholder = resolvedDefaultSessionName
     || (selectedMode ? pluginRegistry.getSessionDefaultName(selectedMode, pluginParams, endpoint) : "Session");
   const modeEndpoints = state.endpoints.filter(item => item.connection_type === selectedMode);
-  const pluginConnectionConfigValid = selectedPlugin?.isConnectionConfigValid?.(pluginParams, endpoint) !== false;
+  const pluginConnectionConfigValid = selectedPlugin?.isConnectionConfigValid?.(pluginParams, endpoint, savedParams) !== false;
   const canResolveEndpoint = Boolean(selectedPlugin?.resolveEndpoint || endpoint.trim());
-  const canSubmit = Boolean(PluginConnectForm && pluginConnectionConfigValid && canResolveEndpoint && !connecting);
+  const canSubmit = !connecting && (PluginConnectForm
+    ? pluginConnectionConfigValid && (workspaceControlsConnection || canResolveEndpoint)
+    : workspaceControlsConnection && (!editSessionId || Boolean(sessionName.trim())));
 
   const tabsRef = useRef(state.tabs);
   tabsRef.current = state.tabs;
@@ -183,21 +187,31 @@ export default function ConnectDialog({ isOpen, onClose, editSessionId }: Connec
 
   const handleCreate = useCallback(async () => {
     const plugin = pluginRegistry.get(selectedMode);
-    if (!plugin?.connectForm || plugin.isConnectionConfigValid?.(pluginParams, endpoint) === false) return;
+    if (!plugin) return;
+    const workspaceOwned = plugin.workspace?.connectionControls === "workspace";
+    const nameOnly = workspaceOwned && !plugin.connectForm;
+    if (!nameOnly && (!plugin.connectForm || plugin.isConnectionConfigValid?.(pluginParams, endpoint, savedParams) === false)) return;
 
     setError(null);
     setConnecting(true);
     try {
+      if (nameOnly && editSessionId) {
+        const name = sessionName.trim();
+        if (!name) return;
+        await renameTab(editSessionId, name);
+        onClose();
+        return;
+      }
       const prepared = await plugin.prepareConnectionParams?.(pluginParams) ?? pluginParams;
       const params = plugin.normalizeConnectionParams?.(prepared) ?? prepared;
-      if (plugin.isConnectionConfigValid?.(params, endpoint) === false) {
+      if (plugin.isConnectionConfigValid?.(params, endpoint, savedParams) === false) {
         throw new Error(t("session.invalidConfiguration", { defaultValue: "Invalid session configuration" }));
       }
 
       const resolvedEndpoint = String(
         await plugin.resolveEndpoint?.(params, endpoint) ?? endpoint,
       ).trim();
-      if (!resolvedEndpoint) {
+      if (!workspaceOwned && !resolvedEndpoint) {
         throw new Error(t("session.endpointRequired", { defaultValue: "A connection endpoint is required" }));
       }
 
@@ -243,11 +257,13 @@ export default function ConnectDialog({ isOpen, onClose, editSessionId }: Connec
   }, [
     selectedMode,
     pluginParams,
+    savedParams,
     endpoint,
     sessionOptions,
     sessionName,
     editSessionId,
     reconfigureSession,
+    renameTab,
     createOfflineSession,
     switchTab,
     onClose,
@@ -345,6 +361,7 @@ export default function ConnectDialog({ isOpen, onClose, editSessionId }: Connec
                 {PluginConnectForm && (
                   <PluginConnectForm
                     params={pluginParams}
+                    savedParams={savedParams}
                     onChange={setPluginParams}
                     endpoints={modeEndpoints}
                     endpoint={endpoint}

@@ -48,6 +48,7 @@ export interface SessionConnectOptions {
 
 export interface ConnectFormProps {
   params: Record<string, unknown>;
+  savedParams?: Record<string, unknown>;
   onChange: (params: Record<string, unknown>) => void;
   endpoints?: EndpointInfo[];
   endpoint?: string;
@@ -190,6 +191,23 @@ export interface PluginRightSidebarContribution {
 
 export interface PluginWorkspaceContribution {
   availability: "connected" | "always";
+  /** The workspace owns endpoint operations. */
+  connectionControls?: "workspace";
+  menuConnection?: {
+    enabled: (sessionId: string, params: Record<string, unknown>) => boolean;
+    setConnected: (context: WorkspaceConnectionContext, connected: boolean) => Promise<void>;
+  };
+  saveConfiguration?: (request: {
+    sessionId: string;
+    name: string;
+    params: Record<string, unknown>;
+  }) => Promise<Record<string, unknown>>;
+}
+
+export interface WorkspaceConnectionContext {
+  sessionId: string;
+  reconnectSession: (sessionId: string) => Promise<string | null>;
+  getSessionRuntimeId: (sessionId: string) => string | null;
 }
 
 export interface PluginRegistration {
@@ -201,7 +219,7 @@ export interface PluginRegistration {
   prepareConnectionParams?: (
     params: Record<string, unknown>,
   ) => Record<string, unknown> | Promise<Record<string, unknown>>;
-  isConnectionConfigValid?: (params: Record<string, unknown>, endpoint?: string) => boolean;
+  isConnectionConfigValid?: (params: Record<string, unknown>, endpoint?: string, savedParams?: Record<string, unknown>) => boolean;
   resolveEndpoint?: (
     params: Record<string, unknown>,
     endpoint: string,
@@ -255,7 +273,11 @@ function validatePlugin(registration: PluginDefinition): void {
     if (!sessionTypeGroups.includes(registration.manifest.session_group)) {
       throw new Error(`[PluginRegistry] 连接插件 "${id}" 必须声明有效的会话分组`);
     }
-    if (!registration.connectForm) {
+    if (registration.workspace?.connectionControls === "workspace") {
+      if (!registration.customView || registration.workspace.availability !== "always") {
+        throw new Error(`[PluginRegistry] 连接插件 "${id}" 必须使用可离线打开的工作区管理连接`);
+      }
+    } else if (!registration.connectForm) {
       throw new Error(`[PluginRegistry] 连接插件 "${id}" 必须注册 connectForm`);
     }
     if (!registration.sessionPresentation?.defaultName) {

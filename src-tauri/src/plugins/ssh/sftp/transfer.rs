@@ -3,6 +3,7 @@
 //! 将 SFTP 文件服务的自由函数适配到统一的 `FileTransfer` trait。
 //! 由 SSH adapter 直接构造为显式 FileTransfer capability；传输层不恢复或解析协议 runtime 类型。
 
+use crate::transfer::local_files::local_safe_component;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -47,46 +48,6 @@ fn remote_basename(path: &str) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or("download")
         .to_string()
-}
-
-fn local_safe_component(name: &str) -> Result<String, FileTransferError> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-        || name
-            .chars()
-            .any(|ch| matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
-        || name.ends_with(' ')
-        || name.ends_with('.')
-    {
-        return Err(FileTransferError::Other(format!(
-            "远端文件名 '{}' 无法安全映射到本地路径",
-            name
-        )));
-    }
-
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or(name)
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0');
-    if reserved {
-        return Err(FileTransferError::Other(format!(
-            "远端文件名 '{}' 是本地平台保留名称",
-            name
-        )));
-    }
-
-    Ok(name.to_string())
 }
 
 fn safe_local_basename(remote_path: &str) -> Result<String, FileTransferError> {

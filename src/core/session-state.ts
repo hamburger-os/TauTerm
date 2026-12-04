@@ -121,6 +121,7 @@ export type SessionAction =
   | { type: "SET_TAB_DISCONNECTED"; id: string; info?: DisconnectInfo }
   | { type: "UPDATE_TAB_STATS"; id: string; runtimeId: string; stats: SessionStats; connectedAt?: number | null }
   | { type: "UPDATE_TAB_CONFIG"; id: string; endpoint: string; params: Record<string, unknown>; name: string; transferEnabled?: boolean; transferProtocol?: string; sendBarEnabled?: boolean; pluginId?: string; connectedAt?: number | null }
+  | { type: "PATCH_TAB_PARAMS"; id: string; params: Record<string, unknown> }
   | { type: "CLEAR_TABS" }
   | { type: "REMOVE_CHILD"; id: string; parentId: string }
   | { type: "REMOVE_ALL_CHILDREN"; parentId: string };
@@ -210,6 +211,9 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       return { ...state, tabs: state.tabs.map(t => t.id === action.id ? { ...t, state: "disconnected", disconnectInfo: action.info } : t) };
     case "UPDATE_TAB_STATS":
       return { ...state, tabs: state.tabs.map(t => t.id === action.id && t.runtimeId === action.runtimeId && t.state === "connected" ? { ...t, stats: action.stats, connectedAt: action.connectedAt ?? t.connectedAt } : t) };
+    case "PATCH_TAB_PARAMS":
+      return { ...state, tabs: state.tabs.map(tab => tab.id === action.id
+        ? { ...tab, params: { ...tab.params, ...action.params } } : tab) };
     case "UPDATE_TAB_CONFIG":
       return {
         ...state,

@@ -1,0 +1,46 @@
+import { createElement } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { definePlugin, type PluginManifest } from "../../core/plugin-registry";
+import { directorySessionName } from "../../core/plugin-contracts";
+import manifest from "../../plugin-manifests/ftp.json";
+import FtpSessionView, { FtpStatusBar } from "./FtpSessionView";
+import { ftpServerConfigValid, ftpServerProfile, FtpServerConnectForm, normalizeServerParams, prepareServerParams } from "./FtpProfileForm";
+import { ftpRolePending, ftpRuntimeStore, setFtpRoleRunning, type FtpProfiles, type FtpStatus } from "./runtime";
+
+export const ftpPlugin = definePlugin({
+  manifest: manifest as PluginManifest,
+  connectForm: FtpServerConnectForm,
+  defaultConnectionParams: () => normalizeServerParams({}),
+  prepareConnectionParams: prepareServerParams,
+  isConnectionConfigValid: ftpServerConfigValid,
+  persistedConnectionParams: params => ({ server: ftpServerProfile(params), client: null }),
+  defaultSessionOptions: () => ({ transferEnabled: false, sendBarEnabled: false }),
+  workspace: {
+    availability: "always",
+    connectionControls: "workspace",
+    menuConnection: {
+      enabled: (sessionId, params) => Boolean(ftpServerProfile(params)) && !ftpRolePending(sessionId, "server"),
+      setConnected: (context, connected) => setFtpRoleRunning(context, "server", connected),
+    },
+    saveConfiguration: async request => {
+      const { server } = await invoke<FtpProfiles>("ftp_save_server_config", request);
+      return { server };
+    },
+  },
+  runtimeStore: ftpRuntimeStore,
+  sessionPresentation: {
+    defaultName: params => directorySessionName("FTP", String(ftpServerProfile(params)?.root ?? ""), "Workspace"),
+    subtitle: (params, _endpoint, name) => {
+      const address = String(ftpServerProfile(params)?.bind ?? "");
+      return address && !name.includes(address) ? address : "";
+    },
+    state: runtime => (runtime as FtpStatus | undefined)?.server?.listening ? "connected" : "disconnected",
+  },
+  statusBarItems: [{
+    id: "ftp-roles",
+    priority: 1000,
+    overflow: "preserve",
+    render: ({ sessionId }) => createElement(FtpStatusBar, { sessionId }),
+  }],
+  customView: FtpSessionView,
+});

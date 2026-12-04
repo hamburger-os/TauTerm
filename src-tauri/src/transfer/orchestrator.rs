@@ -81,7 +81,7 @@ pub fn create_orchestrator(
         "xmodem" | "ymodem" | "zmodem" => Ok(Box::new(InlineTransferOrchestrator {
             pt: protocol_type.clone(),
         })),
-        "sftp" => Ok(Box::new(AuxiliaryTransferOrchestrator)),
+        "auxiliary" => Ok(Box::new(AuxiliaryTransferOrchestrator)),
         _ => Err(format!("不支持的传输协议: '{}'", protocol_type)),
     }
 }
@@ -230,7 +230,7 @@ impl InlineTransferOrchestrator {
                 *crc_policy,
                 *max_block_size,
             ))),
-            SendProtocolOptions::Sftp => Err("SFTP 不是内联串口协议".into()),
+            SendProtocolOptions::Auxiliary { .. } => Err("辅助传输不使用串口 I/O".into()),
         }
     }
 
@@ -248,7 +248,7 @@ impl InlineTransferOrchestrator {
             ReceiveProtocolOptions::Zmodem { crc_capability } => Ok(Box::new(
                 crate::transfer::zmodem::ZModem::receiver(*crc_capability),
             )),
-            ReceiveProtocolOptions::Sftp => Err("SFTP 不是内联串口协议".into()),
+            ReceiveProtocolOptions::Auxiliary { .. } => Err("辅助传输不使用串口 I/O".into()),
         }
     }
 
@@ -506,6 +506,9 @@ impl TransferOrchestrator for AuxiliaryTransferOrchestrator {
         ctx: SendContext,
         client_id: String,
     ) -> Result<TransferStartAck, String> {
+        let SendProtocolOptions::Auxiliary { provider_id } = &ctx.protocol_options else {
+            return Err("侧通道文件传输需要 Auxiliary 设置".into());
+        };
         let state = app.try_state::<AppState>().ok_or("无法获取应用状态")?;
         let internal_id = ctx.session_id.clone();
         let transfer_id = uuid::Uuid::new_v4().to_string();
@@ -520,6 +523,9 @@ impl TransferOrchestrator for AuxiliaryTransferOrchestrator {
                 .file_transfer
                 .clone()
                 .ok_or_else(|| "此会话不支持侧通道文件传输".to_string())?;
+            if ft.provider_id() != provider_id.as_deref() {
+                return Err("文件传输连接已变化，请刷新远端目录".into());
+            }
             let runtime_id = handle.runtime_id;
             let cancel_flag = store.transfer_start(&internal_id, &transfer_id)?;
             (ft, cancel_flag, runtime_id)
@@ -611,6 +617,9 @@ impl TransferOrchestrator for AuxiliaryTransferOrchestrator {
         ctx: ReceiveContext,
         client_id: String,
     ) -> Result<TransferStartAck, String> {
+        let ReceiveProtocolOptions::Auxiliary { provider_id } = &ctx.protocol_options else {
+            return Err("侧通道文件传输需要 Auxiliary 设置".into());
+        };
         let state = app.try_state::<AppState>().ok_or("无法获取应用状态")?;
         let internal_id = ctx.session_id.clone();
         let transfer_id = uuid::Uuid::new_v4().to_string();
@@ -625,6 +634,9 @@ impl TransferOrchestrator for AuxiliaryTransferOrchestrator {
                 .file_transfer
                 .clone()
                 .ok_or_else(|| "此会话不支持侧通道文件传输".to_string())?;
+            if ft.provider_id() != provider_id.as_deref() {
+                return Err("文件传输连接已变化，请刷新远端目录".into());
+            }
             let runtime_id = handle.runtime_id;
             let cancel_flag = store.transfer_start(&internal_id, &transfer_id)?;
             (ft, cancel_flag, runtime_id)

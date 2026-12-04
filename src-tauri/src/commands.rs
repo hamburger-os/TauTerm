@@ -22,7 +22,7 @@ use crate::AppState;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 
 // ── 数据结构 ────────────────────────────────────────
@@ -445,9 +445,18 @@ pub async fn load_sessions(
 #[tauri::command]
 pub async fn save_session_config(
     app: AppHandle,
-    state: State<'_, AppState>,
     request: SaveSessionConfigRequest,
 ) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || save_session_config_blocking(&app, request))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn save_session_config_blocking(
+    app: &AppHandle,
+    request: SaveSessionConfigRequest,
+) -> Result<String, String> {
+    let state = app.state::<AppState>();
     let SaveSessionConfigRequest {
         endpoint,
         mut params,
@@ -502,7 +511,7 @@ pub async fn save_session_config(
         transfer_protocol,
         send_bar_enabled,
     };
-    SessionStore::save_config_to_disk_transactional(&app, saved, || {
+    SessionStore::save_config_to_disk_transactional(app, saved, || {
         prepared.commit(&state.credential_store)
     })?;
     Ok(id)
@@ -522,7 +531,7 @@ pub async fn delete_session_config(
                 .contribution_by_str::<SessionConfigHandler>(&saved.plugin_id)
             {
                 if let Some(delete) = handler.delete {
-                    delete(&state.credential_store, &session_id)?;
+                    delete(&state.credential_store, saved)?;
                 }
             }
         }
@@ -1133,8 +1142,13 @@ pub async fn file_transfer_send(
         files.len()
     );
 
-    let overwrite_policy =
-        crate::kernel::file_transfer::OverwritePolicy::parse(overwrite_policy.as_deref())?;
+    let overwrite_policy = crate::kernel::file_transfer::OverwritePolicy::parse(
+        overwrite_policy.as_deref().or(if protocol == "auxiliary" {
+            Some("skip")
+        } else {
+            None
+        }),
+    )?;
     let orch = crate::transfer::orchestrator::create_orchestrator(&pt)?;
     orch.execute_send(
         app,

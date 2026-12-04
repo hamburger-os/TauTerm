@@ -8,7 +8,6 @@ import {
 } from '../../../context/TransferContext';
 import {
   startFileTransfer,
-  startFileTransferAndWait,
 } from '../../../services/transferService';
 import {
   SftpEntry,
@@ -80,7 +79,7 @@ function sortEntries(
         result = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
         break;
       case 'size':
-        result = a.size - b.size;
+        result = (a.size ?? -1) - (b.size ?? -1);
         break;
       case 'modified': {
         const ma = a.modified ?? null;
@@ -103,8 +102,10 @@ function sortEntries(
 export function useFileManager(
   sessionId: string,
   isConnected: boolean,
+  protocol: 'ftp' | 'sftp',
+  ftpClientId?: string,
 ): UseFileManagerReturn {
-  const { getTaskForSession } = useTransfer();
+  const { getTaskForSession, startFileTransferAndWait } = useTransfer();
   const { state: sessions } = useSession();
   const runtimeId = sessions.tabs.find(tab => tab.id === sessionId)?.runtimeId;
   const requireRuntimeId = useCallback(() => {
@@ -158,7 +159,7 @@ export function useFileManager(
       const generation = ++availabilityGenerationRef.current;
       setLoading(true);
       try {
-        const availability = await invoke<SftpAvailability>('ssh_sftp_availability_cmd', {
+        const availability = protocol === 'ftp' ? { available: true, reason: null } : await invoke<SftpAvailability>('ssh_sftp_availability_cmd', {
           sessionId: targetSessionId,
           refresh,
         });
@@ -177,8 +178,13 @@ export function useFileManager(
         return false;
       }
     },
-    [],
+    [protocol],
   );
+
+  const listRemote = useCallback((remotePath?: string) => protocol === 'ftp'
+    ? invoke<SftpListing>('ftp_list', { sessionId, runtimeId: requireRuntimeId(), clientId: ftpClientId, remotePath })
+    : invoke<SftpListing>('sftp_list_dir_cmd', { sessionId, remotePath }),
+  [protocol, requireRuntimeId, ftpClientId, sessionId]);
 
   // 打开目录：`remotePath` 省略时由后端通过 SFTP realpath 解析起始目录；
   // 返回的 `path` 是规范化后的当前目录，前端必须采用它，不得猜测（例如回退到 "/"）。
@@ -189,10 +195,7 @@ export function useFileManager(
       setLoading(true);
       setError(null);
       try {
-        const listing = await invoke<SftpListing>(
-          'sftp_list_dir_cmd',
-          remotePath ? { sessionId, remotePath } : { sessionId },
-        );
+        const listing = await listRemote(remotePath);
         if (generation !== directoryGenerationRef.current) return false;
         loadedPathRef.current = listing.path;
         setRawEntries(listing.entries);
@@ -232,7 +235,7 @@ export function useFileManager(
         }
       }
     },
-    [isConnected, sessionId],
+    [isConnected, listRemote],
   );
 
   const loadDirectory = useCallback(
@@ -257,7 +260,7 @@ export function useFileManager(
     setPromptTarget(null);
     if (!isConnected) return;
     void probeSftpAvailability(sessionId);
-  }, [isConnected, probeSftpAvailability, sessionId]);
+  }, [isConnected, probeSftpAvailability, runtimeId, sessionId]);
 
   // 能力可用后才加载目录：起始目录由后端解析；导航时传入目标路径并采用返回的规范化路径。
   useEffect(() => {
@@ -298,7 +301,7 @@ export function useFileManager(
     setSftpAvailability(null);
     if (!isConnected) return;
     void probeSftpAvailability(sessionId, true);
-  }, [isConnected, probeSftpAvailability, sessionId]);
+  }, [isConnected, probeSftpAvailability, runtimeId, sessionId]);
 
   // 文件管理器只表达“启动 SFTP”的用户意图；命令名、ack 和等待竞态集中在 TransferService。
   const uploadFiles = useCallback(
@@ -310,13 +313,13 @@ export function useFileManager(
       return startFileTransfer('send', {
         sessionId,
         runtimeId: requireRuntimeId(),
-        protocolOptions: { protocol: 'sftp' },
+        protocolOptions: { protocol: 'auxiliary', providerId: ftpClientId },
         filePaths: localPaths,
         remoteDir,
         overwritePolicy,
       });
     },
-    [sessionId, requireRuntimeId],
+    [sessionId, requireRuntimeId, ftpClientId, startFileTransferAndWait],
   );
 
   const uploadFile = useCallback(
@@ -361,20 +364,18 @@ export function useFileManager(
           {
             sessionId,
             runtimeId: requireRuntimeId(),
-            protocolOptions: { protocol: 'sftp' },
+            protocolOptions: { protocol: 'auxiliary', providerId: ftpClientId },
             downloadDir,
             remotePaths,
             destinationPaths,
             overwritePolicy: files.length === 1 ? 'replace' : 'keep-both',
           },
-          sessionId,
-          'sftp',
         );
       } catch (downloadError) {
         setError(`Download failed: ${sftpErrorMessage(downloadError)}`);
       }
     },
-    [sessionId, requireRuntimeId],
+    [sessionId, requireRuntimeId, ftpClientId, startFileTransferAndWait],
   );
 
   const downloadDirectory = useCallback(
@@ -385,20 +386,18 @@ export function useFileManager(
           {
             sessionId,
             runtimeId: requireRuntimeId(),
-            protocolOptions: { protocol: 'sftp' },
+            protocolOptions: { protocol: 'auxiliary', providerId: ftpClientId },
             downloadDir: localDir,
             remotePaths: [remoteDir],
             overwritePolicy: 'keep-both',
           },
-          sessionId,
-          'sftp',
         );
       } catch (downloadError) {
         setError(`Download failed: ${sftpErrorMessage(downloadError)}`);
         throw downloadError;
       }
     },
-    [sessionId, requireRuntimeId],
+    [sessionId, requireRuntimeId, ftpClientId, startFileTransferAndWait],
   );
 
   // 默认策略仍为每 Session 单活动任务，因此目录批量下载按目录顺序执行。
@@ -416,13 +415,11 @@ export function useFileManager(
             {
               sessionId,
               runtimeId: requireRuntimeId(),
-              protocolOptions: { protocol: 'sftp' },
+              protocolOptions: { protocol: 'auxiliary', providerId: ftpClientId },
               downloadDir: localRootDir,
               remotePaths: [entry.path],
               overwritePolicy: 'keep-both',
             },
-            sessionId,
-            'sftp',
           );
         } catch (downloadError) {
           if (import.meta.env.DEV) {
@@ -434,7 +431,7 @@ export function useFileManager(
 
       return failed;
     },
-    [sessionId, requireRuntimeId],
+    [sessionId, requireRuntimeId, ftpClientId, startFileTransferAndWait],
   );
 
   // 传输终态来自统一 TransferContext。文件管理器不再单独监听 backend finished 事件；
@@ -442,7 +439,7 @@ export function useFileManager(
   useEffect(() => {
     if (
       !transferTask
-      || transferTask.protocol !== 'sftp'
+      || transferTask.protocol !== protocol
       || !isManagedTransferTerminalPhase(transferTask.phase)
       || refreshedTransferIdRef.current === transferTask.transferId
     ) {
@@ -453,10 +450,7 @@ export function useFileManager(
     if (!path || !isConnected || !sftpAvailability?.available) return;
 
     const generation = ++directoryGenerationRef.current;
-    invoke<SftpListing>('sftp_list_dir_cmd', {
-      sessionId,
-      remotePath: path,
-    }).then(listing => {
+    listRemote(path).then(listing => {
       if (
         generation === directoryGenerationRef.current
         && currentPathRef.current === path
@@ -473,7 +467,8 @@ export function useFileManager(
     });
   }, [
     isConnected,
-    sessionId,
+    protocol,
+    listRemote,
     sftpAvailability,
     transferTask?.phase,
     transferTask?.protocol,
@@ -483,46 +478,26 @@ export function useFileManager(
   const deleteEntries = useCallback(
     async (targetEntries: SftpEntry[]): Promise<string[]> => {
       if (currentPath === null) return [];
-      if (targetEntries.length === 1) {
-        const entry = targetEntries[0];
-        // 递归删除只用于真实目录；符号链接只删除链接本身，绝不递归进目标。
-        if (isDirectory(entry)) {
-          await invoke<void>('sftp_delete_recursive_cmd', {
-            sessionId,
-            remotePath: entry.path,
-          });
-        } else {
-          await invoke<void>('sftp_delete_cmd', {
-            sessionId,
-            remotePath: entry.path,
-          });
-        }
-        await loadDirectory(currentPath);
-        return [];
-      }
-
       const failed: string[] = [];
       for (const entry of targetEntries) {
         try {
-          if (isDirectory(entry)) {
-            await invoke<void>('sftp_delete_recursive_cmd', {
-              sessionId,
-              remotePath: entry.path,
+          const directory = isDirectory(entry);
+          if (protocol === 'ftp') {
+            await invoke('ftp_mutate', {
+              sessionId, runtimeId: requireRuntimeId(), clientId: ftpClientId, action: { operation: 'delete', path: entry.path, directory },
             });
           } else {
-            await invoke<void>('sftp_delete_cmd', {
-              sessionId,
-              remotePath: entry.path,
-            });
+            await invoke(directory ? 'sftp_delete_recursive_cmd' : 'sftp_delete_cmd', { sessionId, remotePath: entry.path });
           }
-        } catch {
+        } catch (error) {
+          if (targetEntries.length === 1) throw error;
           failed.push(entry.path);
         }
       }
       await loadDirectory(currentPath);
       return failed;
     },
-    [currentPath, loadDirectory, sessionId],
+    [currentPath, loadDirectory, protocol, requireRuntimeId, ftpClientId, sessionId],
   );
 
   const renameEntry = useCallback(
@@ -557,13 +532,14 @@ export function useFileManager(
     async (name: string) => {
       if (currentPath === null) return;
       const remotePath = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`;
-      await invoke<void>('sftp_mkdir_cmd', {
-        sessionId,
-        remotePath,
-      });
+      if (protocol === 'ftp') {
+        await invoke('ftp_mutate', { sessionId, runtimeId: requireRuntimeId(), clientId: ftpClientId, action: { operation: 'mkdir', path: remotePath } });
+      } else {
+        await invoke('sftp_mkdir_cmd', { sessionId, remotePath });
+      }
       await loadDirectory(currentPath);
     },
-    [currentPath, loadDirectory, sessionId],
+    [currentPath, ftpClientId, loadDirectory, protocol, requireRuntimeId, sessionId],
   );
 
   const setSort = useCallback((field: SortField) => {

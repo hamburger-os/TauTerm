@@ -63,7 +63,7 @@ pub(crate) type PrepareSessionConfig = fn(
 ) -> Result<PreparedSessionConfig, String>;
 pub(crate) type DefaultSessionName = fn(&Value, &str) -> Result<String, String>;
 pub(crate) type SanitizeSavedSession = fn(&mut SavedSession) -> Result<bool, String>;
-pub(crate) type DeleteSessionConfig = fn(&CredentialStore, &str) -> Result<(), String>;
+pub(crate) type DeleteSessionConfig = fn(&CredentialStore, &SavedSession) -> Result<(), String>;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SessionConfigHandler {
@@ -116,10 +116,13 @@ pub(crate) fn publish_session_connected(
         .session_store
         .lock()
         .map_err(|error| error.to_string())?;
-    if !store.runtime_is_connected(identity) {
-        return Err("会话运行时已变化，拒绝发布旧连接".into());
-    }
+    let owner = store
+        .connected_runtime_owner(identity)
+        .ok_or("会话运行时已变化，拒绝发布旧连接")?;
     let object = payload.as_object_mut().ok_or("连接事件必须是对象")?;
+    let plugin_id = Value::String(owner.plugin_id.clone());
+    object.insert("plugin_id".into(), plugin_id.clone());
+    object.insert("connection_type".into(), plugin_id);
     object.insert(
         "session_id".into(),
         serde_json::to_value(&identity.session_id).map_err(|error| error.to_string())?,
@@ -293,8 +296,6 @@ pub(crate) fn connect_simple_terminal_session(
         &runtime_identity,
         serde_json::json!({
             "endpoint": endpoint,
-            "connection_type": plugin_id,
-            "plugin_id": plugin_id,
             "name": actual_name,
             "params": actual_params,
             "connected_at": connected_at,
@@ -319,7 +320,7 @@ pub(crate) async fn create_terminal_sub_channel(
     announce_connected: bool,
 ) -> Result<String, String> {
     let parent_id = parent_identity.session_id.as_str();
-    let (endpoint, plugin_id, params, data_mode, encoding, send_bar_enabled_val) = {
+    let (endpoint, params, data_mode, encoding, send_bar_enabled_val) = {
         let mut store = app_state.session_store.lock().map_err(|e| e.to_string())?;
         let not_found = store.session_not_found(parent_id);
         let handle = store.get_session_mut(parent_id).ok_or(not_found)?;
@@ -338,7 +339,6 @@ pub(crate) async fn create_terminal_sub_channel(
         }
         (
             handle.endpoint.clone(),
-            handle.plugin_id.clone(),
             handle.params.clone(),
             handle
                 .params
@@ -505,8 +505,6 @@ pub(crate) async fn create_terminal_sub_channel(
             &child_identity,
             serde_json::json!({
                 "endpoint": endpoint,
-                "connection_type": plugin_id,
-                "plugin_id": plugin_id,
                 "name": channel_name,
                 "params": params,
                 "connected_at": connected_at,
@@ -526,17 +524,7 @@ pub(crate) fn terminal_sub_channel_connected_payload(
     parent_id: &str,
     channel_id: &str,
 ) -> Result<serde_json::Value, String> {
-    let (
-        endpoint,
-        plugin_id,
-        params,
-        send_bar_enabled,
-        channel_name,
-        connected_at,
-        channel_index,
-        elevated,
-        runtime_id,
-    ) = {
+    let (endpoint, params, send_bar_enabled, channel_name, connected_at, channel_index, elevated) = {
         let store = app_state.session_store.lock().map_err(|e| e.to_string())?;
         let parent = store
             .get_session(parent_id)
@@ -551,23 +539,17 @@ pub(crate) fn terminal_sub_channel_connected_payload(
             .ok_or_else(|| format!("终端子会话 {} 已在连接完成前关闭", channel_id))?;
         (
             parent.endpoint.clone(),
-            parent.plugin_id.clone(),
             parent.params.clone(),
             parent.send_bar_enabled,
             child.name.clone(),
             child.connected_at,
             child.channel_index,
             child.elevated,
-            child.runtime_id,
         )
     };
 
     Ok(serde_json::json!({
-        "session_id": channel_id,
-        "runtime_id": runtime_id,
         "endpoint": endpoint,
-        "connection_type": plugin_id,
-        "plugin_id": plugin_id,
         "name": channel_name,
         "params": params,
         "connected_at": connected_at,

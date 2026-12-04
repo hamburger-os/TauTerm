@@ -22,6 +22,8 @@ Workspace 根节点拥有工作区材质，Pane 内容共享这层基底，标�
 
 非终端插件的“断连后是否仍展示工作台”属于插件能力，而不是 Workspace 对具体协议的硬编码。`PluginRegistration.workspace.availability` 默认语义为 `connected`；像 TFTP、iPerf 这类客户端任务可独立于常驻服务端运行的工具显式声明 `always`。这类 Session 在未连接时仍渲染完整 custom view，“连接/断开”只管理插件常驻运行时或服务端，不决定工作台本身是否存在。
 
+插件声明由工作区管理连接时，可在公共会话表单贡献配置字段，并提供卡片「连接 / 断开」对应的操作。公共侧栏沿用同一套菜单名称、图标和状态展示。公共状态栏保留传输等通用信息，连接摘要由插件提供。
+
 当前 Layout 只是未来 `TauWorkspace` 的一个字段，而不是完整 Workspace 数据模型。目标模型：
 
 ```text

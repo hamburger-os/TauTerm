@@ -2,14 +2,18 @@
 
 ## 目标
 
-传输子系统把串口 X/Y/ZModem 与 SSH/SFTP 等不同资源模型统一成一套“选择协议 → 建立传输上下文 → 进度 → 取消 → 清理”的 Session 级能力，同时保留协议所需的真实资源语义。
+传输子系统把串口 X/Y/ZModem、SSH/SFTP 与 FTP 客户端统一成一套 Session 级的传输生命周期，同时保留协议所需的资源语义。
 
 ## 当前方案
 
-后端存在统一 `FileTransfer` 抽象和统一进度模型。Kernel 中的 `TransferProtocolType` 只保存规范化后的不透明协议 ID，不知道 X/Y/ZModem、SFTP 等具体 provider，也不保存执行模式或 provider 能力。具体协议 ID 到资源策略的解析只存在于 `transfer/orchestrator.rs::create_orchestrator`：
+后端存在统一 `FileTransfer` 抽象和统一进度模型。请求选择 Inline 协议或 Auxiliary 资源策略。实际提供者对外报告协议 ID。
 
 - **Inline**：X/Y/ZModem 通过 `SessionIo::acquire_exclusive` 获取当前 Session DataPlane 的独占 lease；
-- **Auxiliary**：SFTP 复用 Session 已提供的独立 `FileTransfer` capability，不占用主终端字节流（通道/能力语义见 [SSH.md](SSH.md)）。
+- **Auxiliary**：SFTP 和 FTP 客户端使用已连接 Session 的 `FileTransfer` 能力，进度和工单标识来自该能力。前端共用文件管理界面和传输任务存储，SFTP 的专用操作由 SSH 侧提供。连接语义归 [SSH.md](SSH.md) 和 [NETWORK.md](NETWORK.md)。
+
+可在同一个 Session 内更换的文件传输提供者声明自己的实例标识。Auxiliary 入队时同时核对 Session 运行时代际和提供者实例，并捕获该实例给后台任务。客户端断开时撤销提交入口并取消对应任务，重连后旧操作应重新从当前远端目录发起。
+
+FTP 上传默认保留远端文件。外部服务端支持 `STOU` 时可以以服务端选择的唯一名称另存。TauTerm 服务端在允许接收文件时通过 `SITE` 声明原名排他创建能力。其他服务端按原名上传需要用户选择允许替换，并使用同目录临时文件和重命名提交。服务端拒绝或提交状态不明确时报告失败。FTP 下载与 SFTP 共用本地文件名校验、临时文件提交与冲突处理。
 
 未实现的协议 ID在 transfer provider 路由入口直接失败，不在 Kernel、公共命令层或 UI 建立兜底映射。目录、覆盖、批量等 provider 专属约束由对应传输实现负责；例如 Inline provider 自己拒绝目录发送，公共 IPC 不通过识别 X/Y/ZModem 名称来推导能力。插件 canonical manifest 只负责声明该插件对外支持哪些传输协议 ID，不与 Kernel 再维护一份能力 descriptor。
 
@@ -84,7 +88,7 @@ flowchart LR
 - 失败、取消和 panic 都必须释放 lease/auxiliary resource，不改写连接健康状态。
 - `cancel` 优先使用精确 `transfer_id`；Session 不是任务身份。
 - 文件路径、覆盖策略、远端路径语义由对应传输实现负责，统一层只携带协议无关 `FileTransferOptions`。
-- **SFTP 覆盖事务式提交。** 上传/下载先写同目录 TauTerm 临时文件，完成 write/flush/metadata 后才提交；Replace 使用 backup + rollback，取消/失败不能删除或截断用户原有正式文件。
+- **覆盖事务式提交。** SFTP 和 FTP 下载先写同目录临时文件，完成写入与源文件检查后通过一次本地重命名提交 Replace。SFTP 远端上传使用临时文件、备份和失败回滚。取消或失败不得删除或截断用户原有正式文件。
 - SFTP 冲突策略统一为 `replace / skip / keep-both`；KeepBoth/Skip 的不覆盖约束必须落实到提交时刻而不是只做事前 exists 检查。
 - 新建远程文件与上传临时文件使用 `CREATE | EXCLUDE`，同名对象存在时失败，不能调用会 truncate 的便利 `create()`。
 - SFTP 递归目录上传/下载必须保留空目录；符号链接和特殊文件默认不跟随/不隐式转换。唯一例外是文件管理器里用户显式选中的顶层条目：下载时解析一次并按目标文件/目标目录处理（本地名称仍取链接名），递归树内部的链接继续跳过；上传的 Replace 命中链接目标时按冲突拒绝，绝不替换链接本身。

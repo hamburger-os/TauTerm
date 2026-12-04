@@ -42,6 +42,8 @@ The permanent smoke contract covers:
 - development builds expose manual update checks while native ACL rejects downloading, installation, and combined download/install;
 - new-session workflow opens and closes;
 - the Modbus connection form exposes its default RTU client configuration;
+- FTP saves the local server configuration from the session dialog, displays its listening address in the sidebar, and connects or disconnects the server from the sidebar while a remote client remains usable;
+- the FTPS client opens a directory from the same workspace's local listener with its generated certificate, and TFTP cards display the shared folder name;
 - TCP client receives bytes sent immediately on accept, sends confirmed data, observes remote EOF, and reconnects the same saved Session;
 - UDP client exchanges loopback datagrams before and after disconnect/reconnect;
 - TCP server registers an incoming peer before displaying its early data, sends a reply, and closes the active child when its parent disconnects;

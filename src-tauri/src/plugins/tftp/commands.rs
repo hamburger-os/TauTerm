@@ -110,7 +110,7 @@ async fn connect_session(
         &app,
         &runtime_identity,
         serde_json::json!({
-            "endpoint": endpoint, "name": session_name, "connection_type": "tftp",
+            "endpoint": endpoint, "name": session_name,
             "params": params, "send_bar_enabled": false, "transfer_enabled": false,
         }),
     )?;

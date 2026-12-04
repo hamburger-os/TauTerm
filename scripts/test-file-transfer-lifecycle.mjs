@@ -101,7 +101,7 @@ assert.match(frontendTypes, /export type TransferProgressKind[\s\S]*"file_start"
 assert.match(frontendTypes, /interface UnifiedTransferProgressPayload[\s\S]*kind:\s*TransferProgressKind/);
 assert.match(frontendTypes, /interface TransferFinishedPayload[\s\S]*transfer_id:\s*string[\s\S]*protocol:\s*string[\s\S]*cancelled:\s*boolean[\s\S]*results:\s*BatchFileResult\[\] \| null/);
 assert.doesNotMatch(frontendTypes, /is_file_start|is_file_complete|is_batch_complete|__batch_complete__/);
-assert.match(frontendTypes, /export type SendProtocolOptions[\s\S]*protocol: "ymodem"[\s\S]*protocol: "xmodem"[\s\S]*protocol: "zmodem"[\s\S]*protocol: "sftp"/);
+assert.match(frontendTypes, /export type SendProtocolOptions[\s\S]*protocol: "ymodem"[\s\S]*protocol: "xmodem"[\s\S]*protocol: "zmodem"[\s\S]*protocol: "auxiliary"/);
 assert.match(frontendTypes, /export type ReceiveProtocolOptions[\s\S]*checkMode: XmodemReceiveCheckMode[\s\S]*crcCapability: ZmodemReceiveCrcCapability/);
 assert.match(frontendTypes, /interface FileTransferSendRequest[\s\S]*protocolOptions: SendProtocolOptions/);
 assert.match(frontendTypes, /interface FileTransferReceiveRequest[\s\S]*protocolOptions: ReceiveProtocolOptions/);
@@ -112,18 +112,18 @@ assert.doesNotMatch(frontendTypes, /FileTransferReceiveRequest[\s\S]{0,300}\n  b
 const transferService = await source("src/services/transferService.ts");
 assert.match(transferService, /export async function startFileTransfer\(/);
 assert.match(transferService, /export async function cancelFileTransfer\(/);
-assert.match(transferService, /export async function startFileTransferAndWait\(/);
 assert.match(transferService, /file_transfer_send/);
 assert.match(transferService, /file_transfer_receive/);
 assert.match(transferService, /file_transfer_cancel/);
-assert.match(transferService, /bufferedFinished = new Map<string, TransferFinishedPayload>/);
+const transferWait = await source("src/context/TransferContext.tsx");
+assert.match(transferWait, /const early = new Map<string, TransferFinishedPayload>/);
 assert.match(
-  transferService,
-  /unlisten = await listen<TransferFinishedPayload>[\s\S]*const ack = await startFileTransfer/,
-  "finished listener must be registered before start to cover tiny-transfer races",
+  transferWait,
+  /await listenerReady\.current[\s\S]*onFinishSet\.add\(onFinished\)[\s\S]*const ack = await startFileTransfer/,
+  "the shared completion listener must be ready before issuing a transfer request",
 );
-assert.match(transferService, /payload\.transfer_id !== activeTransferId/);
-assert.doesNotMatch(transferService, /setTimeout|TRANSFER_TIMEOUT_MS/);
+assert.match(transferWait, /transferId === payload\.transfer_id/);
+assert.doesNotMatch(transferService, /listen<|setTimeout|TRANSFER_TIMEOUT_MS/);
 
 // ── FileManager uses the service/store instead of owning a second lifecycle ─
 const fileManager = await source("src/components/FileManager/hooks/useFileManager.ts");
@@ -202,8 +202,8 @@ assert.doesNotMatch(protocol, /create_protocol\(/, "role-aware construction must
 assert.match(protocol, /真正跨传输方式的扩展点是 `kernel::file_transfer::FileTransfer`/);
 
 const roleConfig = await source("src-tauri/src/transfer/config.rs");
-assert.match(roleConfig, /pub enum SendProtocolOptions[\s\S]*Ymodem[\s\S]*Xmodem[\s\S]*Zmodem[\s\S]*Sftp/);
-assert.match(roleConfig, /pub enum ReceiveProtocolOptions[\s\S]*Ymodem[\s\S]*Xmodem[\s\S]*Zmodem[\s\S]*Sftp/);
+assert.match(roleConfig, /pub enum SendProtocolOptions[\s\S]*Ymodem[\s\S]*Xmodem[\s\S]*Zmodem[\s\S]*Auxiliary/);
+assert.match(roleConfig, /pub enum ReceiveProtocolOptions[\s\S]*Ymodem[\s\S]*Xmodem[\s\S]*Zmodem[\s\S]*Auxiliary/);
 assert.match(roleConfig, /pub enum XModemReceiveMode[\s\S]*Auto[\s\S]*Crc16[\s\S]*Checksum/);
 assert.match(roleConfig, /pub enum ZModemCrcPolicy[\s\S]*Crc32Required/);
 
@@ -346,18 +346,18 @@ assert.doesNotMatch(serialTransport, /purge_input|bytes_to_read|serial_drain_inp
 
 // ── Transactional SFTP commit and mid-transfer source mutation guard ─────────
 const service = await source("src-tauri/src/plugins/ssh/sftp/service.rs");
+const localFiles = await source("src-tauri/src/transfer/local_files.rs");
 assert.match(service, /enum SftpWriteOutcome/);
 assert.match(service, /OpenFlags::WRITE\s*\|\s*OpenFlags::CREATE\s*\|\s*OpenFlags::EXCLUDE/);
-assert.match(service, /try_commit_local_noreplace[\s\S]*hard_link\(temp, candidate\)/);
+assert.match(localFiles, /try_commit_local_noreplace[\s\S]*hard_link\(temp, candidate\)/);
 assert.match(service, /try_commit_remote_noreplace/);
 assert.match(service, /sibling_local_artifact\(&final_path, "part"\)/);
 assert.match(service, /remote_sibling_artifact\(&final_path, "part"\)/);
-assert.match(service, /sibling_local_artifact\(final_path, "backup"\)/);
 assert.match(service, /remote_sibling_artifact\(final_path, "backup"\)/);
 assert.match(
-  service,
-  /commit_local_temp[\s\S]*rename\(final_path, &backup\)[\s\S]*rename\(temp, final_path\)[\s\S]*rename\(&backup, final_path\)/,
-  "local Replace must retain rollback capability until new temp is committed",
+  localFiles,
+  /OverwritePolicy::Replace => tokio::fs::rename\(temp, final_path\)/,
+  "local Replace must commit the staged file in one rename",
 );
 assert.match(
   service,

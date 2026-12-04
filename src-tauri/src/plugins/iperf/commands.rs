@@ -149,7 +149,7 @@ async fn connect_session(
         &app,
         &runtime_identity,
         serde_json::json!({
-            "endpoint": endpoint, "name": session_name, "connection_type": "iperf",
+            "endpoint": endpoint, "name": session_name,
             "params": resolved_params, "send_bar_enabled": false, "transfer_enabled": false,
         }),
     )?;

@@ -1,0 +1,13 @@
+{
+  "id": "ftp",
+  "name": "FTP / FTPS",
+  "version": "1.0.0",
+  "category": "file_transfer",
+  "session_group": "transfer",
+  "description": "FTP / FTPS",
+  "icon": "globe",
+  "content_type": "custom",
+  "send_bar": false,
+  "capabilities": ["connection", "transfer"],
+  "transfer_protocols": ["ftp"]
+}

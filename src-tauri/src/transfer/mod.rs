@@ -23,6 +23,7 @@
 pub mod config;
 pub mod crc;
 pub mod io;
+pub(crate) mod local_files;
 pub mod orchestrator;
 pub mod panic_guard;
 pub mod protocol;

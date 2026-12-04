@@ -127,8 +127,6 @@ async fn connect_session(
         &runtime_identity,
         serde_json::json!({
             "endpoint": request.endpoint,
-            "connection_type": "local-shell",
-            "plugin_id": "local-shell",
             "name": session_name,
             "params": request.params,
             "connected_at": connected_at,

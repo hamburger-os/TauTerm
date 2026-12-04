@@ -45,6 +45,7 @@ TauTerm 把远端系统、嵌入式设备和网络调试工作流放进同一个
 | 工作流 | 当前 `master` |
 |---|---|
 | SSH 终端 + SFTP + 远端 journald | ✅ |
+| FTP / FTPS 客户端和本地服务端 | ✅ |
 | 串口 RS-232/485 + Text/HEX/Dual + X/Y/ZModem | ✅ |
 | 原生 PTY/ConPTY 本地 Shell | ✅ |
 | TCP/UDP 网络调试 | ✅ |

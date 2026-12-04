@@ -4,7 +4,7 @@
 
 网络模块提供通用网络连通、协议观察和吞吐测试能力，但共享 Session/Workspace/Transport Runtime，不为每个工具重新实现生命周期或底层 socket 所有权。
 
-当前模块族包括 Network Debug（TCP/UDP）、TFTP、Telnet 和 iperf。
+当前模块族包括 Network Debug（TCP/UDP）、FTP/FTPS、TFTP、Telnet 和 iperf。
 
 ## 当前方案
 
@@ -27,7 +27,23 @@ TCP/UDP 使用统一的网络调试入口，但保持传输语义差异：
 
 TCP connect/listen 使用 `transport::tcp`，UDP bind/recv/send 使用 `transport::udp`。Network 协议层不再维护自己的通用 TCP channel 或第二套 I/O loop。 Network、TFTP、iperf 各自注册到 `PluginRuntime` 的 Adapter 持有自己的 `SessionRuntimeRegistry<T>` 弱索引；SessionStore capability graph 才持有 runtime 强引用，模块级静态 registry 不参与会话生命周期。
 
+### FTP / FTPS
+
+一个 FTP 会话包含客户端和服务端。会话配置页保存本地监听 IP、控制端口、共享目录和服务端账号，默认监听 `127.0.0.1:21`。左侧卡片用 `FTP @ 目录名` 作为默认名称，副行显示服务端地址，状态点跟随监听状态。右键「连接 / 断开」与服务端页按钮共用启停操作。停止监听后可编辑服务端参数，客户端继续独立运行。创建会话和恢复应用时两侧均停止。
+
+工作区顶部并列显示两侧状态和各自地址。客户端页配置远端连接并提供文件管理，服务端页显示共享目录、来访连接和传输记录。
+
+首次启用任一侧时创建公共 Session 运行时。FTP 插件持有两个可替换的角色实例，启停按角色串行化，两侧可并行。切换标签或启停服务端时保留客户端实例。客户端重新连接时创建新的目录与传输上下文。关闭会话由 SessionStore 统一关闭两侧。客户端文件管理与调度契约见 [TRANSFER.md](TRANSFER.md)。
+
+两端支持被动模式。客户端优先使用 EPSV，IPv4 遇到明确的协议不支持时使用 PASV，并坚持使用控制连接对端的 IP。目录优先使用 `MLSD`，在命令不可用时使用可识别的 `LIST` 输出。首版支持 UTF-8 和文件批量传输。主动模式、隐式 FTPS 和目录递归传输留待真实设备需求确认。
+
+服务端默认回环监听和只读。被动监听按配置的端口范围独立绑定，避免并发连接共用同一监听端点。启用上传后，Rust 存储实现将上传写入共享目录内的临时文件，并排他创建最终名称。文件操作使用共享根目录句柄，内部临时名称不可从会话请求，关闭时取消活动流。仍在等待数据连接的被动监听由协议库按接受超时回收。覆盖、递归管理和远端删除不属于服务端接收新文件权限。
+
+显式 FTPS 的传输与身份验证由 [PLATFORM_SECURITY.md](PLATFORM_SECURITY.md) 定义。协议权威依据见 [NETWORK_PROTOCOLS.md](../knowledge/NETWORK_PROTOCOLS.md#ftp--ftps)。
+
 ### TFTP
+
+左侧卡片默认名称为 `TFTP @ 共享目录末级名称`，副行显示监听地址。
 
 TFTP 是自包含 custom Session，文件传输和服务端控制在自己的视图完成，不使用全局 SendBar。工作台声明 `workspace.availability = "always"`：Session 未连接时仍可直接执行客户端 GET/PUT；这些客户端命令使用一次性 UDP 状态，不依赖已连接的 TFTP runtime。对 TFTP 来说，“连接”只创建该 Session 的常驻 runtime 并启动服务端，“断开”停止服务端但不隐藏客户端工作台。
 
@@ -62,6 +78,8 @@ iperf 是自包含测试 Session，承载测试配置、运行过程、结果和
 - `src-tauri/src/transport/udp.rs`
 - `src-tauri/src/transport/runtime.rs`
 - `src-tauri/src/kernel/session_store.rs`
+- `src/plugins/ftp/`
+- `src-tauri/src/plugins/ftp/`
 - `src/plugins/tftp/`
 - `src-tauri/src/plugins/tftp/`
 - `src/plugins/telnet/`
