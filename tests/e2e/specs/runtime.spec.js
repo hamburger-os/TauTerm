@@ -79,6 +79,15 @@ async function sessionEntry(name) {
   });
   return entry;
 }
+async function expectSessionCard(name, endpoint) {
+  const entry = await sessionEntry(name);
+  await entry.waitForDisplayed();
+  const lines = await browser.execute(
+    card => card.innerText.trim().split(/\s*\n\s*/),
+    entry,
+  );
+  expect(lines).toEqual([name, endpoint]);
+}
 async function sessionAction(name, action) {
   await browser.releaseActions();
   const entry = await sessionEntry(name);
@@ -660,8 +669,7 @@ describe("TauTerm runtime smoke", () => {
       await dialog.waitForExist({ reverse: true });
       await expect(clientStatus).toHaveAttribute("data-active", "false");
       await expect(serverStatus).toHaveAttribute("data-active", "false");
-      const card = await sessionEntry(defaultName);
-      expect((await card.getText()).split("\n")).toEqual([defaultName, initialAddress]);
+      await expectSessionCard(defaultName, initialAddress);
       await sessionAction(defaultName, "connect");
       await expect(serverStatus).toHaveAttribute("data-active", "true");
       await expect(clientStatus).toHaveAttribute("data-active", "false");
@@ -689,7 +697,7 @@ describe("TauTerm runtime smoke", () => {
       await fill(testId("session-name"), customName);
       await testId("save-session").click();
       await dialog.waitForExist({ reverse: true });
-      expect((await (await sessionEntry(customName)).getText()).split("\n")).toEqual([customName, editedAddress]);
+      await expectSessionCard(customName, editedAddress);
       expect((await runtimeSnapshot(customName))?.runtimeId).toEqual(clientRuntime?.runtimeId);
 
       const saved = await browser.executeAsync(async (sessionName, done) => {
@@ -798,8 +806,7 @@ describe("TauTerm runtime smoke", () => {
       await fill(testId("session-name"), "TFTP @ " + root);
       await testId("save-session").click();
       await dialog.waitForExist({ reverse: true });
-      const card = await sessionEntry(name);
-      expect((await card.getText()).split("\n")).toEqual([name, "0.0.0.0:69"]);
+      await expectSessionCard(name, "0.0.0.0:69");
     }, async () => {
       try { await removeSession(name); } finally { await rmdir(root); }
     });
