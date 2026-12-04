@@ -103,20 +103,26 @@ async fn ftps_detects_untrusted_peer_and_preserves_existing_file() {
                     .map_err(|e| e.to_string())?;
                 data.write_all(b"new").await.map_err(|e| e.to_string())?;
                 data.finish().await.map_err(|e| e.to_string())?;
-                let mut rejected = ftp
-                    .put_with_stream("/original.txt")
-                    .await
-                    .map_err(|e| e.to_string())?;
-                rejected
-                    .write_all(b"replacement")
-                    .await
-                    .map_err(|e| e.to_string())?;
-                assert!(rejected.finish().await.is_err());
                 Ok(())
             })
         })
         .await
-        .unwrap();
+        .expect("new remote file should upload");
+    let rejected = client
+        .run(|ftp| {
+            Box::pin(async move {
+                let mut data = ftp
+                    .put_with_stream("/original.txt")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                data.write_all(b"replacement")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                data.finish().await.map_err(|e| e.to_string())
+            })
+        })
+        .await;
+    assert!(rejected.is_err(), "existing remote file must reject STOR");
     assert_eq!(
         std::fs::read(root.path().join("fresh.txt")).unwrap(),
         b"new"
