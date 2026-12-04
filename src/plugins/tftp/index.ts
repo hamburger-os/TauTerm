@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { StatusBarBadge } from "../../components/Layout/StatusBarPrimitives";
 import TftpSessionView from "./TftpSessionView";
 import { definePlugin, type PluginManifest } from "../../core/plugin-registry";
+import { directorySessionName } from "../../core/plugin-contracts";
 import i18n from "../../i18n";
 import manifestJson from "../../plugin-manifests/tftp.json";
 import TftpConnectForm, {
@@ -33,11 +34,10 @@ export const tftpPlugin = definePlugin({
     return { ok: true };
   },
   sessionPresentation: {
-    defaultName: (params, endpoint) => {
-      const root = typeof params.file_root === "string" && params.file_root.trim()
-        ? params.file_root.trim()
-        : endpoint;
-      return `TFTP @ ${root}`;
+    defaultName: (params, endpoint) => directorySessionName("TFTP", String(params.file_root ?? ""), endpoint),
+    displayName: (params, savedName) => {
+      const root = String(params.file_root ?? "").trim();
+      return root && savedName === `TFTP @ ${root}` ? directorySessionName("TFTP", root, root) : savedName;
     },
   },
   workspace: { availability: "always" },

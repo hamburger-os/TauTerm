@@ -274,8 +274,6 @@ async fn connect_session(
         &app,
         &runtime_identity,
         serde_json::json!({
-            "plugin_id": "modbus",
-            "connection_type": "modbus",
             "content_type": "custom",
             "endpoint": endpoint,
             "name": session_name,

@@ -81,7 +81,7 @@ const FileTile = memo(function FileTile({
         <span className={styles.tileSub}>
           {isDirectory(entry) || isSymlink(entry)
             ? typeLabel
-            : `${typeLabel} · ${formatBytes(entry.size)}`}
+            : `${typeLabel} · ${(entry.size === null ? "–" : formatBytes(entry.size))}`}
         </span>
       </div>
     </div>

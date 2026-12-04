@@ -132,13 +132,13 @@ export type SendProtocolOptions =
   | { protocol: "ymodem"; blockSize: ModemBlockSize }
   | { protocol: "xmodem"; blockSize: ModemBlockSize }
   | { protocol: "zmodem"; crcPolicy: ZmodemCrcPolicy; maxBlockSize: ZmodemMaxBlockSize }
-  | { protocol: "sftp" };
+  | { protocol: "auxiliary"; providerId?: string };
 
 export type ReceiveProtocolOptions =
   | { protocol: "ymodem" }
   | { protocol: "xmodem"; checkMode: XmodemReceiveCheckMode }
   | { protocol: "zmodem"; crcCapability: ZmodemReceiveCrcCapability }
-  | { protocol: "sftp" };
+  | { protocol: "auxiliary"; providerId?: string };
 
 /** 前端 → 后端发送命令：协议专有设置只存在于 role-aware protocolOptions。 */
 export interface FileTransferSendRequest {

@@ -45,6 +45,7 @@ Core engineering workflows are **local-first**: they are intended to remain usef
 | Workflow | Current `master` |
 |---|---|
 | SSH terminal + SFTP + remote journald | ✅ |
+| FTP / FTPS client and local server | ✅ |
 | Serial RS-232/485 + Text/HEX/Dual + X/Y/ZModem | ✅ |
 | Local Shell with native PTY/ConPTY | ✅ |
 | TCP/UDP Network Debug | ✅ |

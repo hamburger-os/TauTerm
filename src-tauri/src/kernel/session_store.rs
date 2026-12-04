@@ -1065,18 +1065,26 @@ impl SessionStore {
     }
 
     pub fn runtime_is_connected(&self, identity: &RuntimeIdentity) -> bool {
-        if let Some(root) = self.sessions.get(&identity.session_id) {
-            return root.runtime_id == identity.runtime_id && root.state == SessionState::Connected;
-        }
-        let Some((parent_id, index)) = self.find_sub_connection_index(&identity.session_id) else {
-            return false;
+        self.connected_runtime_owner(identity).is_some()
+    }
+
+    /// Resolve the root Session for a current, connected root or child runtime.
+    pub(crate) fn connected_runtime_owner(
+        &self,
+        identity: &RuntimeIdentity,
+    ) -> Option<&ActiveSessionHandle> {
+        let root = if let Some(root) = self.sessions.get(&identity.session_id) {
+            root
+        } else {
+            let (parent_id, index) = self.find_sub_connection_index(&identity.session_id)?;
+            let root = self.sessions.get(&parent_id)?;
+            if root.sub_connections[index].state != SessionState::Connected {
+                return None;
+            }
+            root
         };
-        let Some(root) = self.sessions.get(&parent_id) else {
-            return false;
-        };
-        root.runtime_id == identity.runtime_id
-            && root.state == SessionState::Connected
-            && root.sub_connections[index].state == SessionState::Connected
+        (root.runtime_id == identity.runtime_id && root.state == SessionState::Connected)
+            .then_some(root)
     }
 
     pub fn close_if_current(
@@ -1299,6 +1307,41 @@ impl SessionStore {
     where
         F: FnOnce() -> Result<(), String>,
     {
+        Self::update_saved_config(app_handle, session_id, |target| {
+            let params = target
+                .params
+                .as_object_mut()
+                .ok_or_else(|| format!("Saved Session {} 参数不是 JSON object", session_id))?;
+            params.insert(key.to_string(), value);
+            Ok(((), post_commit))
+        })
+    }
+
+    /// Read a saved Session and any associated state against the same Library snapshot.
+    pub(crate) fn read_saved_config<T>(
+        app_handle: &tauri::AppHandle,
+        session_id: &str,
+        read: impl FnOnce(&SavedSession) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _guard = SESSIONS_FILE_MUTEX.lock().map_err(|e| e.to_string())?;
+        let path = Self::sessions_file_path(app_handle)?;
+        let existing = Self::load_from_disk_unlocked(&path)?;
+        let target = existing
+            .iter()
+            .find(|session| session.id == session_id)
+            .ok_or_else(|| format!("Saved Session 不存在: {}", session_id))?;
+        read(target)
+    }
+
+    /// Edit the latest saved entry without clobbering concurrent changes to other fields.
+    pub(crate) fn update_saved_config<T, F>(
+        app_handle: &tauri::AppHandle,
+        session_id: &str,
+        update: impl FnOnce(&mut SavedSession) -> Result<(T, F), String>,
+    ) -> Result<T, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
         let _guard = SESSIONS_FILE_MUTEX
             .lock()
             .map_err(|e| format!("获取文件锁失败: {}", e))?;
@@ -1309,11 +1352,7 @@ impl SessionStore {
             .iter_mut()
             .find(|session| session.id == session_id)
             .ok_or_else(|| format!("Saved Session 不存在: {}", session_id))?;
-        let params = target
-            .params
-            .as_object_mut()
-            .ok_or_else(|| format!("Saved Session {} 参数不是 JSON object", session_id))?;
-        params.insert(key.to_string(), value);
+        let (result, post_commit) = update(target)?;
         Self::write_library(&path, next)?;
 
         if let Err(commit_error) = post_commit() {
@@ -1325,7 +1364,7 @@ impl SessionStore {
                 )),
             };
         }
-        Ok(())
+        Ok(result)
     }
 
     /// 从磁盘 Session Library 删除指定配置。
@@ -1491,6 +1530,15 @@ mod persistence_tests {
         let child_id = "io-child".to_string();
         let (child, _, _) = test_child(&current.for_session(child_id.clone()));
         store.add_sub_connection(&id, child).unwrap();
+        assert!(store
+            .connected_runtime_owner(&old.for_session(child_id.clone()))
+            .is_none());
+        assert_eq!(
+            store
+                .connected_runtime_owner(&current.for_session(child_id.clone()))
+                .map(|owner| &owner.plugin_id),
+            store.get_session(&id).map(|owner| &owner.plugin_id),
+        );
         assert!(store
             .io_for_runtime(&old.for_session(child_id.clone()))
             .is_err());

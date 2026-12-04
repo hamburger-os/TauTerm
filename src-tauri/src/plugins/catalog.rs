@@ -4,7 +4,7 @@
 //! 专属 IPC 与进程生命周期装配只在本模块出现。`lib.rs`/Kernel 只依赖 `PluginRuntime` 与本
 //! catalog；新增使用既有扩展点的插件无需继续修改应用 bootstrap。
 
-use super::{iperf, local_shell, modbus, network, rtt, serial, ssh, telnet, tftp, trdp};
+use super::{ftp, iperf, local_shell, modbus, network, rtt, serial, ssh, telnet, tftp, trdp};
 use crate::kernel::plugin_adapter::{PluginId, PluginManifest, ProtocolAdapter};
 use crate::kernel::plugin_runtime::PluginRuntime;
 use crate::plugin_application::SessionConnectHandler;
@@ -86,6 +86,13 @@ macro_rules! tauterm_invoke_handler {
             $crate::plugins::tftp::commands::tftp_client_put,
             $crate::plugins::tftp::commands::tftp_update_params,
             $crate::plugins::tftp::commands::tftp_get_status,
+            $crate::plugins::ftp::ftp_list,
+            $crate::plugins::ftp::ftp_mutate,
+            $crate::plugins::ftp::ftp_save_client,
+            $crate::plugins::ftp::ftp_save_server_config,
+            $crate::plugins::ftp::ftp_set_running,
+            $crate::plugins::ftp::ftp_status,
+            $crate::plugins::ftp::ftp_export_certificate,
             $crate::plugins::iperf::commands::iperf_server_start,
             $crate::plugins::iperf::commands::iperf_server_stop,
             $crate::plugins::iperf::commands::iperf_client_run,
@@ -208,6 +215,21 @@ pub fn build_runtime() -> PluginRuntime {
     runtime
         .register_contribution(&trdp_id, trdp::session_config_handler())
         .unwrap_or_else(|error| panic!("注册 TRDP Session 配置 contribution 失败: {error}"));
+
+    let ftp_id = runtime
+        .register_manifest(parse_manifest(include_str!(
+            "../../../src/plugin-manifests/ftp.json"
+        )))
+        .expect("register FTP manifest");
+    runtime
+        .register_contribution(&ftp_id, ftp::session_connector as SessionConnectHandler)
+        .expect("register FTP connector");
+    runtime
+        .register_contribution(&ftp_id, ftp::FtpPlugin::new())
+        .expect("register FTP runtime");
+    runtime
+        .register_contribution(&ftp_id, ftp::config_handler())
+        .expect("register FTP configuration");
 
     let rtt_id = runtime
         .register_manifest(parse_manifest(include_str!(

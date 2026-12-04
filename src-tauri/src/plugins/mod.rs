@@ -4,6 +4,7 @@
 //! Kernel、AppState 与应用 bootstrap 不维护第二套具体插件清单。
 
 pub mod catalog;
+pub mod ftp;
 pub mod iperf;
 pub mod local_shell;
 pub mod modbus;

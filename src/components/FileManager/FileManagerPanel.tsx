@@ -24,7 +24,7 @@ import Icon from "../common/Icon";
 import TransferProgressBar from "./TransferProgressBar";
 import { copyToClipboard } from "../../utils/clipboard";
 import { getEntryIcon } from "./entryIcon";
-import { canOpenAsDocument, isDirectory, isSpecial, isSymlink } from "./entryKind";
+import { canOpenAsDocument, isDirectory, isRegularFile, isSpecial, isSymlink } from "./entryKind";
 import {
   activateEntry,
   classifyDownloadTargets,
@@ -58,11 +58,15 @@ function readStoredViewMode(): ViewMode {
 interface FileManagerPanelProps {
   sessionId: string;
   isConnected: boolean;
+  protocol?: "ftp" | "sftp";
+  ftpClientId?: string;
 }
 
 export default function FileManagerPanel({
   sessionId,
   isConnected,
+  protocol = "sftp",
+  ftpClientId,
 }: FileManagerPanelProps) {
   const { t } = useTranslation();
   const { showToast } = useToast();
@@ -112,7 +116,7 @@ export default function FileManagerPanel({
   }, []);
 
   // ── Core file manager state ────────────────────────
-  const fm = useFileManager(sessionId, isConnected);
+  const fm = useFileManager(sessionId, isConnected, protocol, ftpClientId);
   // 后端 SFTP 能力探测为 available=false（或命令以 unsupported 拒绝）时，
   // 面板显示“不可用 + 原因 + 重试”，而不是把原始传输错误抛给用户。
   const sftpUnavailable = fm.sftpAvailability !== null && !fm.sftpAvailability.available;
@@ -139,7 +143,7 @@ export default function FileManagerPanel({
     cancelTransfer,
     pauseAutoHide,
     resumeAutoHide,
-  } = useSftpProgress(sessionId);
+  } = useSftpProgress(sessionId, protocol);
 
   // ── 监听父级空白区域右键事件 ──
   // 文件管理器面板内按钮/列表之外的大面积空白区域可能落在
@@ -245,12 +249,17 @@ export default function FileManagerPanel({
       const target = explicitTarget
         ?? (ms.selectedEntries.length === 1 ? ms.selectedEntries[0] : ctxTarget);
       if (!target) return;
+      if (protocol === "ftp") {
+        if (isDirectory(target)) activationHandlers.navigate(target.path);
+        else if (isRegularFile(target)) void fm.downloadFiles([target]);
+        return;
+      }
       activationInFlightRef.current = true;
       void activateEntry(sessionId, target, activationHandlers).finally(() => {
         activationInFlightRef.current = false;
       });
     },
-    [activationHandlers, ctxTarget, ms.selectedEntries, sessionId],
+    [activationHandlers, ctxTarget, fm, ms.selectedEntries, protocol, sessionId],
   );
 
   // ── Entry click / double-click ──────────────────────
@@ -279,6 +288,29 @@ export default function FileManagerPanel({
   }, [fm, ms]);
 
   // ── Context menu actions ────────────────────────────
+  const uploadPaths = useCallback(async (paths: string[], allowReplace: boolean) => {
+    if (paths.length === 0) return;
+    if (fm.currentPath === null) {
+      showToast("warning", t("fileManager.startDirectoryUnavailable"));
+      return;
+    }
+    const remoteDir = fm.currentPath === "/" ? "/" : `${fm.currentPath}/`;
+    const existingNames = new Set(fm.entries.map((entry) => entry.name));
+    const conflictCount = paths
+      .map((path) => path.replace(/\\/g, "/").split("/").filter(Boolean).pop() || path)
+      .filter((name) => existingNames.has(name))
+      .length;
+
+    // The listing can be stale. Only user consent permits replacing an original.
+    let overwritePolicy: OverwritePolicy = "keep-both";
+    if (conflictCount > 0 || protocol === "ftp") {
+      const policy = await requestConflictPolicy(conflictCount, allowReplace);
+      if (!policy) return;
+      overwritePolicy = policy;
+    }
+    await fm.uploadFiles(paths, remoteDir, overwritePolicy);
+  }, [fm, protocol, requestConflictPolicy, showToast, t]);
+
   const handleUpload = useCallback(async () => {
     if (!isConnected) {
       showToast("warning", t("fileManager.sessionDisconnected"));
@@ -292,32 +324,15 @@ export default function FileManagerPanel({
     try {
       const selected = await open({ multiple: true });
       if (!selected) return;
-      const paths = Array.isArray(selected) ? selected : [selected as string];
-      if (paths.length === 0) return;
-      const remoteDir = fm.currentPath === "/" ? "/" : `${fm.currentPath}/`;
-
-      const existingNames = new Set(fm.entries.map((entry) => entry.name));
-      const conflictCount = paths
-        .map((path) => path.replace(/\\/g, "/").split("/").pop() || path)
-        .filter((name) => existingNames.has(name))
-        .length;
-
-      // 当前目录列表只用于提前提示；若列表过期而后端才发现冲突，默认必须 no-clobber。
-      let overwritePolicy: OverwritePolicy = "keep-both";
-      if (conflictCount > 0) {
-        const policy = await requestConflictPolicy(conflictCount);
-        if (!policy) return;
-        overwritePolicy = policy;
-      }
-
-      await fm.uploadFiles(paths, remoteDir, overwritePolicy);
+      await uploadPaths(Array.isArray(selected) ? selected : [selected], true);
     } catch (e) {
       console.error("上传失败:", e);
       showToast("error", t("fileManager.uploadFailed", { error: sftpErrorMessage(e) }));
     }
-  }, [fm, isConnected, requestConflictPolicy, showToast, t]);
+  }, [fm.currentPath, isConnected, showToast, t, uploadPaths]);
 
   const handleUploadFolder = useCallback(async () => {
+    if (protocol === "ftp") return;
     if (!isConnected) {
       showToast("warning", t("fileManager.sessionDisconnected"));
       return;
@@ -349,35 +364,15 @@ export default function FileManagerPanel({
   }, [fm, isConnected, requestConflictPolicy, showToast, t]);
 
   const handleDroppedPaths = useCallback(async (paths: string[]) => {
-    if (!isConnected || paths.length === 0) return;
-    if (fm.currentPath === null) {
-      showToast("warning", t("fileManager.startDirectoryUnavailable"));
-      return;
-    }
-
-    const remoteDir = fm.currentPath === "/" ? "/" : `${fm.currentPath}/`;
-    const existingNames = new Set(fm.entries.map((entry) => entry.name));
-    const conflictCount = paths
-      .map((path) => path.replace(/\\/g, "/").split("/").filter(Boolean).pop() || path)
-      .filter((name) => existingNames.has(name))
-      .length;
-
-    // 原生拖放只给路径，不在 WebView 中猜测每个路径是文件还是目录。
-    // 冲突时禁用目录不安全的 Replace；KeepBoth/Skip 对混合文件+目录都安全。
-    let overwritePolicy: OverwritePolicy = "keep-both";
-    if (conflictCount > 0) {
-      const policy = await requestConflictPolicy(conflictCount, false);
-      if (!policy) return;
-      overwritePolicy = policy;
-    }
-
     try {
-      await fm.uploadFiles(paths, remoteDir, overwritePolicy);
+      // Native drops can include directories. FTP accepts files only, while
+      // SFTP needs the conflict policies safe for a mixed file/directory batch.
+      await uploadPaths(paths, protocol === "ftp");
     } catch (error) {
       console.error("拖放上传失败:", error);
       showToast("error", t("fileManager.uploadFailed", { error: sftpErrorMessage(error) }));
     }
-  }, [fm, isConnected, requestConflictPolicy, showToast, t]);
+  }, [protocol, showToast, t, uploadPaths]);
 
   useEffect(() => {
     let disposed = false;
@@ -464,6 +459,11 @@ export default function FileManagerPanel({
     const targets =
       ms.selectedEntries.length > 0 ? ms.selectedEntries : ctxTarget ? [ctxTarget] : [];
     if (targets.length === 0) return;
+    if (protocol === "ftp") {
+      await fm.downloadFiles(targets.filter(isRegularFile));
+      ms.clearSelection();
+      return;
+    }
 
     // 下载前先解析符号链接一次：目录目标走目录流程、文件目标走文件流程，
     // 断链与特殊文件目标不下载并给出原因。分类逻辑集中在 entryActivation。
@@ -522,16 +522,17 @@ export default function FileManagerPanel({
     }
 
     ms.clearSelection();
-  }, [fm, ms, ctxTarget, isConnected, sessionId, showToast, t]);
+  }, [fm, ms, ctxTarget, isConnected, protocol, sessionId, showToast, t]);
 
   const handleRename = useCallback(() => {
+    if (protocol === "ftp") return;
     const target = ms.selectedEntries.length === 1 ? ms.selectedEntries[0] : ctxTarget;
     if (target) {
       fm.setPromptTarget(target);
       fm.setPromptMode("rename");
       fm.setPromptValue(target.name);
     }
-  }, [fm, ms, ctxTarget]);
+  }, [fm, ms, ctxTarget, protocol]);
 
   const handleCopyPath = useCallback(async () => {
     const target = ms.selectedEntries.length === 1 ? ms.selectedEntries[0] : ctxTarget;
@@ -780,11 +781,22 @@ export default function FileManagerPanel({
 
   // ── Build context menu items ─────────────────────────
   const contextMenuItems = useMemo((): ContextMenuItem[] => {
+    if (protocol === "ftp" && ctxTarget !== null) {
+      return [
+        ...(isDirectory(ctxTarget) ? [{ id: "open", label: t("fileManager.open") }] : []),
+        ...(isRegularFile(ctxTarget) || ms.selectedEntries.some(isRegularFile)
+          ? [{ id: "download", label: t("fileManager.download") }] : []),
+        { id: "copyPath", label: t("fileManager.copyPath") },
+        { id: "delete", label: t("fileManager.delete"), danger: true },
+      ];
+    }
     if (ctxTarget === null) {
       return [
         { id: "upload", label: t("fileManager.upload"), disabled: !isConnected || sftpUnavailable || fm.currentPath === null },
-        { id: "uploadFolder", label: t("fileManager.uploadFolder"), disabled: !isConnected || sftpUnavailable || fm.currentPath === null },
-        { id: "newFile", label: t("fileManager.newFile"), disabled: !isConnected || sftpUnavailable || fm.currentPath === null },
+        ...(protocol === "sftp" ? [
+          { id: "uploadFolder", label: t("fileManager.uploadFolder"), disabled: !isConnected || sftpUnavailable || fm.currentPath === null },
+          { id: "newFile", label: t("fileManager.newFile"), disabled: !isConnected || sftpUnavailable || fm.currentPath === null },
+        ] : []),
         { id: "newFolder", label: t("fileManager.newFolder"), disabled: !isConnected || sftpUnavailable || fm.currentPath === null },
         { id: "sep1", label: "", type: "separator" },
         { id: "refresh", label: t("fileManager.refresh"), disabled: !isConnected || sftpUnavailable },
@@ -860,7 +872,7 @@ export default function FileManagerPanel({
         danger: true,
       },
     ];
-  }, [ctxTarget, contextMenuSelectedCount, fm.currentPath, isConnected, sftpUnavailable, t]);
+  }, [ctxTarget, contextMenuSelectedCount, fm.currentPath, isConnected, ms.selectedEntries, protocol, sftpUnavailable, t]);
 
   const handleContextMenuSelect = useCallback(
     (id: string) => {
@@ -923,7 +935,7 @@ export default function FileManagerPanel({
           >
             <Icon name="refresh" size="sm" />
           </button>
-          <button
+          {protocol === "sftp" && <button
             type="button"
             className={`${styles.toolbarBtn} liquid-glass-ghost-button`}
             onClick={handleNewFile}
@@ -932,7 +944,7 @@ export default function FileManagerPanel({
             aria-label={t("fileManager.newFile")}
           >
             <Icon name="file" size="sm" />
-          </button>
+          </button>}
           <button
             type="button"
             className={`${styles.toolbarBtn} liquid-glass-ghost-button`}
@@ -1093,6 +1105,7 @@ export default function FileManagerPanel({
             visible
             conflictCount={conflictCount}
             allowReplace={conflictAllowReplace}
+            ftp={protocol === "ftp"}
             onResolve={resolveConflictPolicy}
           />
         )}

@@ -210,8 +210,6 @@ async fn connect_session(
         &runtime_identity,
         serde_json::json!({
             "endpoint": endpoint,
-            "connection_type": "ssh",
-            "plugin_id": "ssh",
             "name": actual_name,
             "params": actual_params,
             "connected_at": connected_at,

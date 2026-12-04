@@ -7,7 +7,7 @@ import ConfirmDialog from "../common/ConfirmDialog";
 import ContextMenu from "../common/ContextMenu";
 import Icon from "../common/Icon";
 import SessionSidebarRow, { type SessionPaneLocation } from "./SessionSidebarRow";
-import { getSessionSubtitle } from "./sessionPresentation";
+import { getSessionDisplayName, getSessionDisplayState, getSessionSubtitle } from "./sessionPresentation";
 import type { ContextMenuItem } from "../common/ContextMenu";
 import type { TabInfo } from "../../context/SessionContext";
 import { pluginRegistry, type PluginSessionTreeChild } from "../../core/plugin-registry";
@@ -43,7 +43,7 @@ interface SessionSidebarProps {
 export default function SessionSidebar({ onSelectSession, onEditSession, onSettingsClick, onNewSession }: SessionSidebarProps) {
   const { t } = useTranslation();
   const shortcuts = useShortcuts();
-  const { state, switchTab, disconnect, deleteSession, reconnectSession, startSessionLog, stopSessionLog, loggingSessions, openChannel, closeChannel } = useSession();
+  const { state, switchTab, disconnect, deleteSession, reconnectSession, getSessionRuntimeId, reportError, startSessionLog, stopSessionLog, loggingSessions, openChannel, closeChannel } = useSession();
   const { state: splitLayout, sessionToPane, paneCount, selectPane } = useSplitLayout();
   const [search, setSearch] = useState("");
   const { menu, openMenu, closeMenu } = useContextMenu();
@@ -137,6 +137,7 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
     if (!search) return tree;
     return tree.filter(node => {
       const parentMatch = node.tab.name.toLowerCase().includes(searchLower)
+        || getSessionDisplayName(node.tab).toLowerCase().includes(searchLower)
         || getSessionSubtitle(node.tab).toLowerCase().includes(searchLower)
         || node.tab.endpoint.toLowerCase().includes(searchLower);
       const childMatch = node.children.some(c =>
@@ -209,8 +210,11 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
       }));
     }
 
-    const { state: sessionState, parentId, pluginId } = menu.session;
+    const session = state.tabs.find(tab => tab.id === menu.session?.id) ?? menu.session;
+    const { state: sessionState, parentId, pluginId } = session;
     const registration = pluginRegistry.get(pluginId);
+    const workspaceControlsConnection = registration?.workspace?.connectionControls === "workspace";
+    const menuConnection = registration?.workspace?.menuConnection;
     const capabilities = registration?.manifest.capabilities ?? [];
     const supportsMultiple = capabilities.includes("multi_session");
     const supportsElevation = capabilities.includes("elevated_session")
@@ -220,6 +224,16 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
     if (parentId) {
       return [
         { id: "close_channel", label: t("contextMenu.closeChannel") || "Disconnect", icon: "stop" },
+      ];
+    }
+
+    if (menuConnection) {
+      const connected = getSessionDisplayState(session) === "connected";
+      return [
+        { id: connected ? "disconnect" : "connect", label: t(connected ? "contextMenu.disconnect" : "contextMenu.connect"),
+          icon: connected ? "stop" : "play", disabled: !menuConnection.enabled(session.id, session.params ?? {}) },
+        { id: "configure", label: t("contextMenu.configure"), icon: "settings", disabled: connected },
+        { id: "delete", label: t("contextMenu.delete"), icon: "trash", danger: true },
       ];
     }
 
@@ -235,8 +249,8 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
         items.push({ id: "connect_elevated", label: t("contextMenu.connectAsAdministrator"), icon: "shield" });
       }
       items.push(
-        { id: "disconnect", label: t("contextMenu.disconnect") || "Disconnect All", icon: "stop" },
-        { id: "configure", label: t("contextMenu.configure") || "Configure", icon: "settings" },
+        { id: "disconnect", label: t(workspaceControlsConnection ? "contextMenu.closeAll" : "contextMenu.disconnect"), icon: "stop" },
+        { id: "configure", label: t(workspaceControlsConnection ? "contextMenu.rename" : "contextMenu.configure"), icon: "settings" },
       );
       if (supportsLogging) {
         items.push(
@@ -250,15 +264,17 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
     }
     // 已断开会话（所有类型）
     const items: ContextMenuItem[] = [
-      { id: "connect", label: t("contextMenu.connect") || "Connect", icon: "play" },
-      { id: "configure", label: t("contextMenu.configure") || "Configure", icon: "settings" },
+      { id: "configure", label: t(workspaceControlsConnection ? "contextMenu.rename" : "contextMenu.configure"), icon: "settings" },
     ];
+    if (!workspaceControlsConnection) {
+      items.unshift({ id: "connect", label: t("contextMenu.connect") || "Connect", icon: "play" });
+    }
     if (supportsElevation) {
       items.splice(1, 0, { id: "connect_elevated", label: t("contextMenu.connectAsAdministrator"), icon: "shield" });
     }
     items.push({ id: "delete", label: t("contextMenu.delete") || "Delete", icon: "trash", danger: true });
     return items;
-  }, [menu.session, menu.extension, tree, t, loggingSessions]);
+  }, [menu.session, menu.extension, tree, t, loggingSessions, state.tabs]);
 
   const handleMenuSelect = useCallback(async (itemId: string) => {
     if (menu.extension) {
@@ -268,6 +284,20 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
       return;
     }
     const sessionId = menu.session?.id || "";
+
+    if (itemId === "connect" || itemId === "disconnect") {
+      const tab = state.tabs.find(tab => tab.id === sessionId);
+      const actions = tab && !tab.parentId ? pluginRegistry.get(tab.pluginId)?.workspace?.menuConnection : undefined;
+      if (actions && tab) {
+        if (!actions.enabled(tab.id, tab.params ?? {})) return;
+        try {
+          await actions.setConnected({ sessionId, reconnectSession, getSessionRuntimeId }, itemId === "connect");
+        } catch (failure) {
+          reportError(String(failure));
+        }
+        return;
+      }
+    }
 
     switch (itemId) {
       case "connect": {
@@ -331,7 +361,7 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
         break;
       }
     }
-  }, [menu.session, menu.extension, tree, state.tabs, reconnectSession, disconnect, openChannel, closeChannel, selectPane, onEditSession, loggingSessions, startSessionLog, stopSessionLog]);
+  }, [menu.session, menu.extension, tree, state.tabs, reconnectSession, getSessionRuntimeId, reportError, disconnect, openChannel, closeChannel, selectPane, onEditSession, loggingSessions, startSessionLog, stopSessionLog]);
 
   const confirmSessionDelete = useCallback(() => {
     const sessionId = pendingDeleteSessionId;
@@ -389,9 +419,9 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
               return (
                 <li key={tab.id}>
                   <SessionSidebarRow
-                    name={tab.name}
+                    name={getSessionDisplayName(tab)}
                     subtitle={getSessionSubtitle(tab)}
-                    state={tab.state}
+                    state={getSessionDisplayState(tab)}
                     active={state.activeTabId === tab.id}
                     rootPluginId={tab.pluginId}
                     location={getPaneLocation(sessionToPane[tab.id])}

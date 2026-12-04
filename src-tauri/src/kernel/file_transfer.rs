@@ -400,6 +400,11 @@ pub enum FileTransferError {
 pub trait FileTransfer: Send + Sync {
     fn protocol(&self) -> &str;
 
+    /// Identity for providers that can be replaced within one Session runtime.
+    fn provider_id(&self) -> Option<&str> {
+        None
+    }
+
     async fn send(
         &self,
         files: &[crate::transfer::types::FileInfo],

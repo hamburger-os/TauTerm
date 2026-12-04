@@ -203,8 +203,6 @@ async fn connect_session(
         &runtime_identity,
         serde_json::json!({
             "endpoint": endpoint,
-            "connection_type": "network",
-            "plugin_id": "network",
             "name": actual_name,
             "params": params,
             "connected_at": connected_at,

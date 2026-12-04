@@ -842,8 +842,6 @@ async fn connect_session(
         &runtime_identity,
         json!({
             "endpoint": endpoint,
-            "connection_type": "trdp",
-            "plugin_id": "trdp",
             "name": session_name,
             "params": params,
             "connected_at": connected_at,

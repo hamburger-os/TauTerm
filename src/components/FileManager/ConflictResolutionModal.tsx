@@ -11,6 +11,7 @@ interface ConflictResolutionModalProps {
   visible: boolean;
   conflictCount: number;
   allowReplace?: boolean;
+  ftp?: boolean;
   onResolve: (policy: OverwritePolicy | null) => void;
 }
 
@@ -18,6 +19,7 @@ export default function ConflictResolutionModal({
   visible,
   conflictCount,
   allowReplace = true,
+  ftp = false,
   onResolve,
 }: ConflictResolutionModalProps) {
   const { t } = useTranslation();
@@ -94,10 +96,10 @@ export default function ConflictResolutionModal({
               </span>
               <div className={styles.headerText}>
                 <h3 id="file-conflict-title" className={styles.title}>
-                  {t("fileManager.conflictTitle")}
+                  {t(ftp ? "ftp.uploadTitle" : "fileManager.conflictTitle")}
                 </h3>
                 <p id="file-conflict-message" className={styles.message}>
-                  {t("fileManager.conflictMessage", { count: conflictCount })}
+                  {t(ftp ? "ftp.uploadMessage" : "fileManager.conflictMessage", { count: conflictCount })}
                 </p>
               </div>
             </div>
@@ -116,10 +118,10 @@ export default function ConflictResolutionModal({
                     data-policy="replace"
                     onClick={() => onResolve("replace")}
                   >
-                    {t("fileManager.conflictReplace")}
+                    {t(ftp ? "ftp.uploadOriginal" : "fileManager.conflictReplace")}
                   </GlassButton>
                   <span className={styles.policyHint}>
-                    {t("fileManager.conflictReplaceHint")}
+                    {t(ftp ? "ftp.uploadOriginalHint" : "fileManager.conflictReplaceHint")}
                   </span>
                 </div>
               )}
@@ -132,10 +134,10 @@ export default function ConflictResolutionModal({
                   data-policy="keep-both"
                   onClick={() => onResolve("keep-both")}
                 >
-                  {t("fileManager.conflictKeepBoth")}
+                  {t(ftp ? "ftp.uploadUnique" : "fileManager.conflictKeepBoth")}
                 </GlassButton>
                 <span className={styles.policyHint}>
-                  {t("fileManager.conflictKeepBothHint")}
+                  {t(ftp ? "ftp.uploadUniqueHint" : "fileManager.conflictKeepBothHint")}
                 </span>
               </div>
 
@@ -147,10 +149,10 @@ export default function ConflictResolutionModal({
                   data-policy="skip"
                   onClick={() => onResolve("skip")}
                 >
-                  {t("fileManager.conflictSkip")}
+                  {t(ftp ? "ftp.uploadSkip" : "fileManager.conflictSkip")}
                 </GlassButton>
                 <span className={styles.policyHint}>
-                  {t("fileManager.conflictSkipHint")}
+                  {t(ftp ? "ftp.uploadSkipHint" : "fileManager.conflictSkipHint")}
                 </span>
               </div>
             </div>

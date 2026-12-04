@@ -180,7 +180,7 @@ pub(crate) fn session_config_handler() -> SessionConfigHandler {
         prepare: prepare_persisted_config,
         default_name: None,
         sanitize_saved: Some(sanitize_saved_session),
-        delete: Some(delete_session_config),
+        delete: Some(|store, saved| delete_session_config(store, &saved.id)),
     }
 }
 

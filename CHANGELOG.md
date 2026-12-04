@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- FTP and explicit FTPS workspace with independently configured client and server roles, passive data connections, and opt-in server uploads that preserve existing files.
+
 ## [0.6.15] — 2026-12-03
 
 ### Changed

@@ -54,7 +54,10 @@ pub enum SendProtocolOptions {
         #[serde(rename = "maxBlockSize")]
         max_block_size: usize,
     },
-    Sftp,
+    Auxiliary {
+        #[serde(rename = "providerId")]
+        provider_id: Option<String>,
+    },
 }
 
 impl SendProtocolOptions {
@@ -63,7 +66,7 @@ impl SendProtocolOptions {
             Self::Ymodem { .. } => "ymodem",
             Self::Xmodem { .. } => "xmodem",
             Self::Zmodem { .. } => "zmodem",
-            Self::Sftp => "sftp",
+            Self::Auxiliary { .. } => "auxiliary",
         }
     }
 
@@ -90,7 +93,7 @@ impl SendProtocolOptions {
                     ))
                 }
             }
-            Self::Sftp => Ok(()),
+            Self::Auxiliary { .. } => Ok(()),
         }
     }
 }
@@ -107,7 +110,10 @@ pub enum ReceiveProtocolOptions {
         #[serde(rename = "crcCapability")]
         crc_capability: ZModemReceiveCrcCapability,
     },
-    Sftp,
+    Auxiliary {
+        #[serde(rename = "providerId")]
+        provider_id: Option<String>,
+    },
 }
 
 impl ReceiveProtocolOptions {
@@ -116,7 +122,7 @@ impl ReceiveProtocolOptions {
             Self::Ymodem => "ymodem",
             Self::Xmodem { .. } => "xmodem",
             Self::Zmodem { .. } => "zmodem",
-            Self::Sftp => "sftp",
+            Self::Auxiliary { .. } => "auxiliary",
         }
     }
 }

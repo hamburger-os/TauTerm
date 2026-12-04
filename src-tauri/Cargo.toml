@@ -26,7 +26,7 @@ tauri = { version = "2", features = ["image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serialport = "4"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "io-util", "fs"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "io-util", "fs", "net"] }
 thiserror = "1"
 tauri-plugin-dialog = "2"
 # Updater is release infrastructure: keep the Rust side pinned to the version
@@ -43,6 +43,16 @@ russh = { version = "0.65", default-features = false, features = ["ring"] }
 russh-sftp = "2.0"
 
 tftpd = "1.0"
+suppaftp = { version = "=13.1.0", default-features = false, features = ["tokio-rustls-ring"] }
+libunftp = { version = "=0.25.1", default-features = false, features = ["ring", "experimental"] }
+unftp-core = "0.1"
+cap-std = "4"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+x509-parser = "0.18"
 telnet = "0.2.5"
 socket2 = "0.6"
 async-trait = "0.1"

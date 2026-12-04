@@ -10,15 +10,26 @@
 export interface SessionPresentation {
   /** Stable default name generated once when a saved Session is created. */
   defaultName?: (params: Record<string, unknown>, endpoint: string) => string;
-  /** Dynamic second-line summary derived from the current Session configuration. */
-  subtitle?: (params: Record<string, unknown>, endpoint: string) => string;
+  displayName?: (params: Record<string, unknown>, savedName: string) => string;
+  /** Dynamic second-line summary derived from configuration and current runtime. */
+  subtitle?: (params: Record<string, unknown>, endpoint: string, name: string, runtime?: unknown) => string;
+  /** Display state when the workspace can have several independently active endpoints. */
+  state?: (runtime: unknown) => import("./session-lifecycle.ts").ConnectionStatus;
+}
+
+/** Paths saved by another platform may contain either separator. */
+export function directorySessionName(protocol: string, root: string, fallback: string): string {
+  const directory = root.trim().split(/[/\\]/).filter(Boolean).pop();
+  return `${protocol} @ ${directory || fallback}`;
 }
 
 /** Minimal dependency-free input for resolving the common Session subtitle fallback. */
 export interface SessionPresentationSnapshot {
+  name: string;
   endpoint: string;
   params?: Record<string, unknown>;
   parentId?: string | null;
+  runtime?: unknown;
 }
 
 /**
@@ -32,7 +43,7 @@ export function resolveSessionSubtitle(
 ): string {
   if (session.parentId) return session.endpoint;
   const subtitle = presentation
-    ?.subtitle?.(session.params ?? {}, session.endpoint)
+    ?.subtitle?.(session.params ?? {}, session.endpoint, session.name, session.runtime)
     ?.trim();
   return subtitle || session.endpoint;
 }

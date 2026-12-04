@@ -2,6 +2,7 @@ import {
   installPlugins,
   type PluginDefinition,
 } from "../core/plugin-registry";
+import { ftpPlugin } from "./ftp";
 import { iperfPlugin } from "./iperf";
 import { localShellPlugin } from "./local-shell";
 import { modbusPlugin } from "./modbus";
@@ -24,6 +25,7 @@ export const builtinPlugins = [
   telnetPlugin,
   localShellPlugin,
   tftpPlugin,
+  ftpPlugin,
   iperfPlugin,
   networkPlugin,
   trdpPlugin,

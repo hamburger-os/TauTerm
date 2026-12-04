@@ -66,7 +66,7 @@ export default function TftpConnectForm({ params, onChange, disabled = false }: 
       <div className={styles.field}>
         <label className={styles.label}>{t("tftp.fileRoot")}</label>
         <div className={styles.row}>
-          <input className={`${styles.control} liquid-glass-input`} value={String(p.file_root ?? "")} onChange={event => update({ file_root: event.target.value })} placeholder={"C:\\tftp-root\\"} disabled={disabled} />
+          <input className={`${styles.control} liquid-glass-input`} name="file_root" value={String(p.file_root ?? "")} onChange={event => update({ file_root: event.target.value })} placeholder={"C:\\tftp-root\\"} disabled={disabled} />
           <button type="button" className={`${styles.iconButton} liquid-glass-button`} onClick={async () => {
             const selected = await open({ directory: true, multiple: false });
             if (typeof selected === "string") update({ file_root: selected });

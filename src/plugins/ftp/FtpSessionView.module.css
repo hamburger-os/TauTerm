@@ -1,0 +1,122 @@
+.workspace {
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+}
+
+.header {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+}
+
+.states {
+  width: 100%;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 8px;
+}
+
+.roleState {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--panel-divider);
+  border-radius: var(--radius-md);
+}
+
+.roleState > svg,
+.roleState > img { flex: none; }
+
+.stateText {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.stateText strong { font-size: var(--text-sm); }
+
+.stateText span,
+.profileSummary span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.rolePane {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  flex-direction: column;
+  overflow: auto;
+  gap: 8px;
+}
+
+.rolePane[hidden] { display: none; }
+
+.profileForm {
+  width: min(100%, 640px);
+  padding: 12px 0;
+}
+
+.advanced > summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.advanced[open] > summary { margin-block-end: 12px; }
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.profileSummary {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.profileSummary span { max-width: 100%; }
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.fileManager { flex: 1; min-height: 0; }
+
+.activity {
+  padding: 12px;
+  display: grid;
+  gap: 12px;
+}
+
+.activity h2 { margin: 0 0 8px; font-size: var(--text-sm); }
+.activity p, .message { color: var(--text-secondary); font-size: var(--text-sm); }
+.activity ul { margin: 0; padding-inline-start: 20px; }
+.error { margin: 4px 0; color: var(--color-error); overflow-wrap: anywhere; }
+.table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+.table th, .table td { padding: 6px; text-align: start; overflow-wrap: anywhere; }
+.table th { color: var(--text-secondary); }
+
+@container session-pane (max-width: 420px) {
+  .profileForm .fieldPair { grid-template-columns: 1fr; }
+}

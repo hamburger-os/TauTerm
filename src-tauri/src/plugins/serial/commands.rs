@@ -151,8 +151,6 @@ async fn connect_session(
         &runtime_identity,
         serde_json::json!({
             "endpoint": endpoint,
-            "connection_type": crate::plugins::serial::PLUGIN_ID,
-            "plugin_id": crate::plugins::serial::PLUGIN_ID,
             "name": actual_name,
             "params": actual_params,
             "connected_at": connected_at,

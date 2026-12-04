@@ -19,7 +19,7 @@ export interface SftpEntry {
   name: string;
   path: string;
   entry_type: SftpEntryType;
-  size: number;
+  size: number | null;
   accessed: number | null;
   modified: number | null;
   permissions: string | null;

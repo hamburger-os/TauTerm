@@ -20,6 +20,7 @@ async function exists(target) {
 assert.deepEqual(
   manifestFiles,
   [
+    "ftp.json",
     "iperf.json",
     "local-shell.json",
     "modbus.json",
@@ -123,7 +124,7 @@ const main = await readFile(path.join(ROOT, "src", "main.tsx"), "utf8");
 assert.match(main, /installBuiltinPlugins\(\)/, "main.tsx must install the explicit frontend plugin catalog");
 assert.doesNotMatch(
   main,
-  /import\s+["']\.\/plugins\/(?:serial|ssh|telnet|local-shell|tftp|iperf|network|modbus|trdp|rtt)["']/,
+  /import\s+["']\.\/plugins\/(?:serial|ssh|telnet|local-shell|ftp|tftp|iperf|network|modbus|trdp|rtt)["']/,
   "main.tsx must not register concrete plugins through side-effect imports",
 );
 
@@ -163,7 +164,7 @@ assert.doesNotMatch(lib, /PluginDescriptor\s*\{/, "manual backend plugin descrip
 for (const adapter of ["SerialAdapter", "SshAdapter", "TelnetAdapter", "TftpAdapter", "IperfAdapter", "NetworkAdapter", "ModbusAdapter"]) {
   assert.doesNotMatch(lib, new RegExp(`${adapter}::new`), `lib.rs must not assemble ${adapter} directly`);
 }
-for (const plugin of ["serial", "ssh", "telnet", "local_shell", "tftp", "iperf", "network", "modbus", "trdp", "rtt"]) {
+for (const plugin of ["serial", "ssh", "telnet", "local_shell", "ftp", "tftp", "iperf", "network", "modbus", "trdp", "rtt"]) {
   assert.doesNotMatch(
     lib,
     new RegExp(`plugins::${plugin}::`),

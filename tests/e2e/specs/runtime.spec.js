@@ -1,15 +1,55 @@
-import { tcpFixture, udpFixture, availableTcpPort, tcpClient } from "../helpers/loopback.mjs";
+import { tcpFixture, udpFixture, availableTcpPort, tcpClient, ftpDirectoryFixture } from "../helpers/loopback.mjs";
+import { mkdtemp, rmdir, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 
 const testId = id => $(`[data-testid="${id}"]`);
 async function fill(element, value) {
-  await element.setValue(value);
-  await browser.releaseActions();
+  if (process.platform === "linux" && /[A-Z]/.test(value)) {
+    // WebKitWebDriver's key simulation can lowercase fixture paths and names.
+    await browser.execute((field, text) => {
+      const prototype = field instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(prototype, "value").set.call(field, text);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }, await element, value);
+  } else {
+    await element.setValue(value);
+    await browser.releaseActions();
+  }
   await expect(element).toHaveValue(value);
+}
+
+async function ensureCredentialStore() {
+  // The isolated test app only uses fixture credentials.
+  const error = await browser.executeAsync(async done => {
+    try {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      const status = await invoke("credential_storage_status");
+      if (!status.native_available && !status.fallback_unlocked) {
+        await invoke("unlock_credential_vault", { masterPassword: "tauterm-e2e-fixture-vault" });
+      }
+      done(null);
+    } catch (error) { done(String(error)); }
+  });
+  expect(error).toBeNull();
 }
 async function withCleanup(work, cleanup) {
   let primaryFailure;
   try { await work(); }
-  catch (error) { primaryFailure = error; throw error; }
+  catch (error) {
+    primaryFailure = error;
+    const dialog = testId("connect-dialog-overlay");
+    try {
+      if (await dialog.isDisplayed()) {
+        await browser.keys("Escape");
+        await dialog.waitForExist({ reverse: true });
+      }
+    } catch (closeError) {
+      console.error("Session dialog cleanup also failed:", closeError);
+    }
+    throw error;
+  }
   finally {
     try { await cleanup(); }
     catch (error) {
@@ -38,6 +78,15 @@ async function sessionEntry(name) {
     timeout: 10_000, timeoutMsg: `Session entry missing: ${name}`,
   });
   return entry;
+}
+async function expectSessionCard(name, endpoint) {
+  const entry = await sessionEntry(name);
+  await entry.waitForDisplayed();
+  const lines = await browser.execute(
+    card => card.innerText.trim().split(/\s*\n\s*/),
+    entry,
+  );
+  expect(lines).toEqual([name, endpoint]);
 }
 async function sessionAction(name, action) {
   await browser.releaseActions();
@@ -98,11 +147,6 @@ async function runtimeSnapshot(name) {
 async function removeSession(name) {
   const entry = await findSessionEntry(name);
   if (!entry) return;
-  const runtime = await runtimeSnapshot(name);
-  if (runtime?.state === "connected") {
-    await sessionAction(name, "disconnect");
-    await (await visibleTestId("send-input")).waitForEnabled({ reverse: true });
-  }
   await sessionAction(name, "delete");
   const confirm = $('[role="alertdialog"] [data-action="confirm"]');
   await confirm.waitForDisplayed();
@@ -578,6 +622,194 @@ describe("TauTerm runtime smoke", () => {
       });
       expect(inactiveLensCount).toBe(0);
     }, async () => removeSession(name));
+  });
+
+  it("configures FTP in the session dialog and uses the standard sidebar connection actions", async () => {
+    const filename = "e2e-ftp-listing.txt";
+    const peer = await ftpDirectoryFixture(filename);
+    const root = await mkdtemp(join(tmpdir(), "tauterm-ftp-e2e-"));
+    const defaultName = `FTP @ ${basename(root)}`;
+    const customName = `FTP laboratory ${basename(root)}`;
+    const listenPort = await availableTcpPort();
+    const editedPort = await availableTcpPort();
+    const initialAddress = `127.0.0.1:${listenPort}`;
+    const editedAddress = `127.0.0.1:${editedPort}`;
+    const dialog = testId("connect-dialog-overlay");
+    const clientStatus = testId("ftp-client-status");
+    const serverStatus = testId("ftp-server-status");
+    const selectRole = role => testId("ftp-workspace").$(`input[data-segment-value="${role}"]`).click();
+    const waitForListing = () => browser.waitUntil(
+      () => browser.execute(file => document.body.innerText.includes(file), filename),
+      { timeout: 10_000, timeoutMsg: "FTP workspace did not render the remote listing" },
+    );
+    await withCleanup(async () => {
+      await ensureCredentialStore();
+
+      await testId("new-session-button").click();
+      await testId("connection-type-ftp").click();
+      const server = testId("ftp-server-profile");
+      const ip = server.$('input[name="listen_ip"]');
+      const port = server.$('input[name="listen_port"]');
+      await expect(ip).toHaveValue("127.0.0.1");
+      await expect(port).toHaveValue("21");
+      await expect(testId("save-session")).toBeDisabled();
+      await fill(port, String(listenPort));
+      await fill(server.$('input[name="root"]'), root);
+      await expect(testId("session-name")).toHaveAttribute("placeholder", defaultName);
+      await fill(server.$('input[name="username"]'), "e2e-server");
+      await expect(testId("save-session")).toBeDisabled();
+      await fill(server.$('input[name="password"]'), "e2e-local-ftp");
+      await server.$('select[name="security"]').selectByAttribute("value", "plain");
+      if ([listenPort, editedPort].some(port => port >= 50000 && port <= 50031)) {
+        await server.$("summary").click();
+        await fill(server.$('input[name="passive_end"]'), "51031");
+        await fill(server.$('input[name="passive_start"]'), "51000");
+      }
+      await testId("save-session").click();
+      await dialog.waitForExist({ reverse: true });
+      await expect(clientStatus).toHaveAttribute("data-active", "false");
+      await expect(serverStatus).toHaveAttribute("data-active", "false");
+      await expectSessionCard(defaultName, initialAddress);
+      await sessionAction(defaultName, "connect");
+      await expect(serverStatus).toHaveAttribute("data-active", "true");
+      await expect(clientStatus).toHaveAttribute("data-active", "false");
+
+      const client = testId("ftp-client-profile");
+      await client.$('select[name="security"]').selectByAttribute("value", "plain");
+      await fill(client.$('input[name="host"]'), "127.0.0.1");
+      await fill(client.$('input[name="port"]'), String(peer.port));
+      await client.$('input[name="anonymous"] + div').click();
+      await testId("ftp-save-client").click();
+      await expect(clientStatus).toHaveAttribute("data-active", "false");
+      await testId("ftp-toggle-client").click();
+      await expect(clientStatus).toHaveAttribute("data-active", "true");
+      await waitForListing();
+      const clientRuntime = await runtimeSnapshot(defaultName);
+
+      await sessionAction(defaultName, "disconnect");
+      await expect(serverStatus).toHaveAttribute("data-active", "false");
+      await expect(clientStatus).toHaveAttribute("data-active", "true");
+      await waitForListing();
+      await sessionAction(defaultName, "configure");
+      await expect(dialog).toBeDisplayed();
+      await expect(server.$('input[name="password"]')).toHaveValue("");
+      await fill(port, String(editedPort));
+      await fill(testId("session-name"), customName);
+      await testId("save-session").click();
+      await dialog.waitForExist({ reverse: true });
+      await expectSessionCard(customName, editedAddress);
+      expect((await runtimeSnapshot(customName))?.runtimeId).toEqual(clientRuntime?.runtimeId);
+
+      const saved = await browser.executeAsync(async (sessionName, done) => {
+        try {
+          const sessions = await window.__TAURI_INTERNALS__.invoke("load_sessions");
+          const config = sessions.find(session => session.name === sessionName)?.params;
+          done(config ? { host: config.client?.host, root: config.server?.root, hasPassword: "password" in config.server } : null);
+        } catch { done(null); }
+      }, customName);
+      expect(saved).toEqual({ host: "127.0.0.1", root, hasPassword: false });
+
+      await sessionAction(customName, "connect");
+      await expect(serverStatus).toHaveAttribute("data-active", "true");
+      await selectRole("server");
+      await testId("ftp-toggle-server").click();
+      await expect(serverStatus).toHaveAttribute("data-active", "false");
+      await selectRole("client");
+      await expect(clientStatus).toHaveAttribute("data-active", "true");
+      await waitForListing();
+
+      await selectRole("server");
+      await testId("ftp-toggle-server").click();
+      await expect(serverStatus).toHaveAttribute("data-active", "true");
+      await selectRole("client");
+      await testId("ftp-toggle-client").click();
+      await expect(clientStatus).toHaveAttribute("data-active", "false");
+      await expect(serverStatus).toHaveAttribute("data-active", "true");
+
+      await sessionAction(customName, "disconnect");
+      await expect(serverStatus).toHaveAttribute("data-active", "false");
+      await expect(testId("ftp-toggle-client")).toBeDisplayed();
+    }, async () => {
+      try {
+        await removeSession(customName);
+        await removeSession(defaultName);
+      } finally {
+        await peer.close();
+        await rmdir(root);
+      }
+    });
+  });
+
+  it("connects to the same workspace's generated FTPS identity with the default trust configuration", async () => {
+    const root = await mkdtemp(join(tmpdir(), "tauterm-ftps-loopback-"));
+    const name = "FTP @ " + basename(root);
+    const filename = "ftps-loopback-listing.txt";
+    const file = join(root, filename);
+    const port = await availableTcpPort();
+    const dialog = testId("connect-dialog-overlay");
+    const server = testId("ftp-server-profile");
+    const client = testId("ftp-client-profile");
+    const password = "e2e-ftp-fixture-password";
+    await writeFile(file, "FTPS loopback");
+    await withCleanup(async () => {
+      await ensureCredentialStore();
+      await testId("new-session-button").click();
+      await testId("connection-type-ftp").click();
+      await expect(server.$('select[name="security"]')).toHaveValue("explicit_tls");
+      await fill(server.$('input[name="listen_port"]'), String(port));
+      await fill(server.$('input[name="root"]'), root);
+      await fill(server.$('input[name="username"]'), "e2e-ftps");
+      await fill(server.$('input[name="password"]'), password);
+      if (port >= 50000 && port <= 50031) {
+        await server.$("summary").click();
+        await fill(server.$('input[name="passive_end"]'), "51031");
+        await fill(server.$('input[name="passive_start"]'), "51000");
+      }
+      await testId("save-session").click();
+      await dialog.waitForExist({ reverse: true });
+      await sessionAction(name, "connect");
+      await expect(testId("ftp-server-status")).toHaveAttribute("data-active", "true");
+
+      await expect(client.$('select[name="security"]')).toHaveValue("explicit_tls");
+      await fill(client.$('input[name="host"]'), "127.0.0.1");
+      await fill(client.$('input[name="port"]'), String(port));
+      await fill(client.$('input[name="username"]'), "e2e-ftps");
+      await fill(client.$('input[name="password"]'), password);
+      await testId("ftp-save-client").click();
+      await testId("ftp-toggle-client").click();
+      await browser.waitUntil(
+        () => browser.execute(file => document.body.innerText.includes(file), filename),
+        { timeout: 10_000, timeoutMsg: "FTPS loopback did not render its directory listing" },
+      );
+      await expect(testId("ftp-client-status")).toHaveAttribute("data-active", "true");
+      await testId("ftp-toggle-client").click();
+      await expect(testId("ftp-client-status")).toHaveAttribute("data-active", "false");
+      await sessionAction(name, "disconnect");
+      await expect(testId("ftp-server-status")).toHaveAttribute("data-active", "false");
+    }, async () => {
+      try { await removeSession(name); } finally {
+        await unlink(file);
+        await rmdir(root);
+      }
+    });
+  });
+
+  it("uses the shared directory basename for new and previously generated TFTP card titles", async () => {
+    const root = await mkdtemp(join(tmpdir(), "tauterm-tftp-card-"));
+    const name = "TFTP @ " + basename(root);
+    await withCleanup(async () => {
+      await testId("new-session-button").click();
+      await testId("connection-type-tftp").click();
+      const dialog = testId("connect-dialog-overlay");
+      await fill(dialog.$('input[name="file_root"]'), root);
+      await expect(testId("session-name")).toHaveAttribute("placeholder", name);
+      await fill(testId("session-name"), "TFTP @ " + root);
+      await testId("save-session").click();
+      await dialog.waitForExist({ reverse: true });
+      await expectSessionCard(name, "0.0.0.0:69");
+    }, async () => {
+      try { await removeSession(name); } finally { await rmdir(root); }
+    });
   });
 
   it("receives early TCP bytes, confirms TX, handles remote EOF and reconnects the same saved Session", async () => {

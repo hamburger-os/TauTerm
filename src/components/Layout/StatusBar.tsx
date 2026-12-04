@@ -87,6 +87,7 @@ export default function StatusBar({
   const { getActiveTaskForSession } = useTransfer();
   const activeTab = state.tabs.find(tab => tab.id === state.activeTabId) ?? null;
   const activePlugin = activeTab ? pluginRegistry.get(activeTab.pluginId) : undefined;
+  const workspaceControlsConnection = activePlugin?.workspace?.connectionControls === "workspace";
   const connected = activeTab?.state === "connected";
   const activeTransfer = activeTab ? getActiveTaskForSession(activeTab.id) : undefined;
   const transferring = connected && activeTransfer?.runtimeId === activeTab?.runtimeId;
@@ -112,7 +113,7 @@ export default function StatusBar({
     }));
 
   const coreSegments: Array<StatusSegment | null> = [
-    activeTab
+    activeTab && !workspaceControlsConnection
       ? {
           key: "core:connection",
           priority: PRI.connection,
@@ -127,7 +128,7 @@ export default function StatusBar({
           node: <SessionActivityStatus active />,
         }
       : null,
-    connected
+    connected && !workspaceControlsConnection
       ? {
           key: "core:uptime",
           priority: PRI.uptime,

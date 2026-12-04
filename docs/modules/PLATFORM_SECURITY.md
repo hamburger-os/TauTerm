@@ -14,6 +14,10 @@ SSH 的持久化 Session 只保存由 Session ID 确定的 `credential_account` 
 
 SSH 主机身份另由版本化 `known_hosts.json` 保存公开的 host/port/fingerprint 与 first/last seen。首次信任需要明确确认；已知 fingerprint 匹配时自动通过；已知主机密钥变化时 fail-closed。known-host 文件损坏、schema 版本不支持或存储未初始化时同样 fail-closed：可以备份原文件用于诊断，但不能把已有信任状态解释成空库重新 TOFU。并发确认使用独立 request ID，不以 fingerprint 作为 pending key。
 
+FTP 复用安全凭据接口，根据 Session ID 定位凭据记录。两侧分别保存配置，安全记录也按角色存放，修改一侧时保留对侧凭据。客户端密码绑定目标、模式和用户名，服务端保存带盐密码验证数据。Session Library 和凭据提交共用事务边界，读取建连材料时使用同一份已保存配置快照。FTPS 两个通道均要求 TLS，客户端使用系统信任和会话显式选择的附加证书，同时校验目标身份。服务端生成的证书使用紧凑凭据记录保存，导入的证书与私钥由 Rust 从用户选择的文件加载。会话可导出公开证书，WebView 无权读取私钥。显式 FTPS 失败即结束连接，明文 FTP 是单独选择的模式。
+
+FTPS 自测时，客户端连接同一会话中正在监听的回环端点，并且没有指定附加证书，可用该运行实例自生成的公开证书作为此次连接的信任根，仍校验证书有效期和地址身份。证书来自本地运行实例。远端、其他会话和导入的服务端证书沿用原有信任路径。
+
 ### WebView 文件访问边界
 
 主 WebView 不拥有通用文件系统读写 capability，也不注册 `tauri-plugin-fs` 作为前端直接文件通道。文件/目录选择使用系统 dialog 获取用户明确选择的路径，实际 SFTP、Serial transfer、Command Set 导入导出、配置、日志和诊断文件读写继续由 Rust 后端的受控命令/服务完成。这样文件选择能力与任意路径读写能力保持分离。

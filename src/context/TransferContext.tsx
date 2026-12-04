@@ -12,6 +12,7 @@ import { useSession } from "./SessionContext";
 import {
   cancelFileTransfer,
   startFileTransfer,
+  type TransferRequest,
 } from "../services/transferService";
 import type { BatchFileEntry, FileTransferReceiveRequest, FileTransferSendRequest, ReceiveProtocolOptions, SendProtocolOptions, TransferConfig, TransferDirection, TransferFinishedPayload, TransferHistoryItem, TransferStartedPayload, TransferStartAck, TransferStatus, UnifiedTransferProgressPayload } from "../types/transfer";
 import { PROTOCOL_REGISTRY } from "../types/transfer";
@@ -40,7 +41,7 @@ function sendProtocolOptions(config: TransferConfig): SendProtocolOptions {
         maxBlockSize: config.send.maxBlockSize,
       };
     case "sftp":
-      return { protocol: "sftp" };
+      return { protocol: "auxiliary" };
   }
 }
 
@@ -53,12 +54,13 @@ function receiveProtocolOptions(config: TransferConfig): ReceiveProtocolOptions 
     case "zmodem":
       return { protocol: "zmodem", crcCapability: config.receive.crcCapability };
     case "sftp":
-      return { protocol: "sftp" };
+      return { protocol: "auxiliary" };
   }
 }
 
 interface TransferContextValue {
   state: TransferState;
+  startFileTransferAndWait: (direction: TransferDirection, request: TransferRequest) => Promise<TransferFinishedPayload>;
   startTransfer: (
     config: TransferConfig,
     sessionId: string,
@@ -83,6 +85,40 @@ export function TransferProvider({ children }: { children: ReactNode }) {
   const { isSessionRuntimeCurrent, getSessionRuntimeId } = useSession();
   const [state, dispatch] = useReducer(transferReducer, initialTransferState);
   const listenerReady = useRef<Promise<void> | null>(null);
+  const finishedWaiters = useRef(new Set<(payload: TransferFinishedPayload) => void>());
+  const disconnectedWaiters = useRef(new Set<(sessionId: string, runtimeId: string) => void>());
+
+  const startFileTransferAndWait = useCallback(async (direction: TransferDirection, request: TransferRequest) => {
+    await listenerReady.current;
+    const early = new Map<string, TransferFinishedPayload>();
+    let transferId: string | undefined;
+    let settle!: (payload: TransferFinishedPayload | undefined) => void;
+    const finished = new Promise<TransferFinishedPayload | undefined>(resolve => { settle = resolve; });
+    const onFinished = (payload: TransferFinishedPayload) => {
+      if (payload.session_id !== request.sessionId || payload.runtime_id !== request.runtimeId) return;
+      if (transferId === payload.transfer_id) settle(payload);
+      else if (!transferId) early.set(payload.transfer_id, payload);
+    };
+    const onDisconnect = (sessionId: string, runtimeId: string) => {
+      if (sessionId === request.sessionId && runtimeId === request.runtimeId) settle(undefined);
+    };
+    const onFinishSet = finishedWaiters.current;
+    const onDisconnectSet = disconnectedWaiters.current;
+    onFinishSet.add(onFinished);
+    onDisconnectSet.add(onDisconnect);
+    try {
+      const ack = await startFileTransfer(direction, request);
+      transferId = ack.transfer_id;
+      const buffered = early.get(transferId);
+      if (buffered) settle(buffered);
+      const payload = await finished;
+      if (!payload?.success) throw new Error(payload?.error ?? (payload?.cancelled ? "Transfer cancelled" : "Transfer interrupted"));
+      return payload;
+    } finally {
+      onFinishSet.delete(onFinished);
+      onDisconnectSet.delete(onDisconnect);
+    }
+  }, []);
 
   const startTransfer = useCallback(
     async (
@@ -107,7 +143,10 @@ export function TransferProvider({ children }: { children: ReactNode }) {
             protocolOptions: sendProtocolOptions(config),
             filePaths: filePaths ?? [],
           };
-          if (config.protocol === "sftp") request.remoteDir = config.remotePath;
+          if (config.protocol === "sftp") {
+            request.remoteDir = config.remotePath;
+            request.overwritePolicy = "replace";
+          }
           ack = await startFileTransfer("send", request);
         } else {
           const request: FileTransferReceiveRequest = {
@@ -232,6 +271,7 @@ export function TransferProvider({ children }: { children: ReactNode }) {
       const disconnected = await listen<{ session_id: string; runtime_id: string }>(
         "session-disconnected",
         (event) => {
+          disconnectedWaiters.current.forEach(waiter => waiter(event.payload.session_id, event.payload.runtime_id));
           dispatch({ type: "TASK_DISCARD_SESSION", sessionId: event.payload.session_id, runtimeId: event.payload.runtime_id });
         },
       );
@@ -267,7 +307,10 @@ export function TransferProvider({ children }: { children: ReactNode }) {
 
       const finished = await listen<TransferFinishedPayload>(
         "file-transfer:finished",
-        (event) => dispatch({ type: "TASK_FINISHED", payload: event.payload }),
+        (event) => {
+          dispatch({ type: "TASK_FINISHED", payload: event.payload });
+          finishedWaiters.current.forEach(waiter => waiter(event.payload));
+        },
       );
       if (cancelled) {
         finished();
@@ -290,6 +333,7 @@ export function TransferProvider({ children }: { children: ReactNode }) {
     <TransferContext.Provider
       value={{
         state,
+        startFileTransferAndWait,
         startTransfer,
         sendFiles,
         receiveFiles,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { resolveSessionSubtitle } from "../src/core/plugin-contracts.ts";
+import { directorySessionName, resolveSessionSubtitle } from "../src/core/plugin-contracts.ts";
 
 const ROOT = process.cwd();
 const splitView = await readFile(
@@ -139,7 +139,7 @@ assert.match(
 );
 assert.match(
   presentationHelper,
-  /pluginRegistry\.get\(tab\.pluginId\)\?\.sessionPresentation/,
+  /const plugin = pluginRegistry\.get\(tab\.pluginId\);\s*return resolveSessionSubtitle\(\s*plugin\?\.sessionPresentation/,
   "Common Session presentation must resolve descriptors from the single PluginRegistry",
 );
 assert.match(
@@ -298,10 +298,13 @@ assert.doesNotMatch(
 );
 
 const baseSession = {
+  name: "Serial",
   endpoint: "COM1",
   params: {},
   parentId: null,
 };
+assert.equal(directorySessionName("TFTP", "D:\\firmware\\", "fallback"), "TFTP @ firmware");
+assert.equal(directorySessionName("FTP", "/srv/firmware/", "fallback"), "FTP @ firmware");
 assert.equal(resolveSessionSubtitle(undefined, baseSession), "COM1");
 
 const descriptor = {
@@ -309,6 +312,7 @@ const descriptor = {
 };
 assert.equal(
   resolveSessionSubtitle(descriptor, {
+    ...baseSession,
     endpoint: "internal-endpoint",
     params: { target: "192.0.2.10:1234" },
     parentId: null,
@@ -318,6 +322,7 @@ assert.equal(
 );
 assert.equal(
   resolveSessionSubtitle(descriptor, {
+    ...baseSession,
     endpoint: "Windows PowerShell",
     params: { target: "must-not-override-child" },
     parentId: "shell-root",
@@ -360,8 +365,8 @@ for (const plugin of builtinPluginIds) {
   );
   assert.match(
     source,
-    /connectForm\s*:/,
-    `${plugin} must own its connection form contribution`,
+    /connectForm\s*:|connectionControls\s*:\s*["']workspace["']/,
+    `${plugin} must own its connection form or workspace controls`,
   );
 }
 

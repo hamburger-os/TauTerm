@@ -69,7 +69,7 @@ const FileRow = memo(function FileRow({
       <span className={styles.icon} role="gridcell">{getEntryIcon(entry)}</span>
       <span className={styles.name} role="gridcell">{entry.name}</span>
       <span className={styles.size} role="gridcell">
-        {isDirectory(entry) || isSymlink(entry) ? "-" : formatBytes(entry.size)}
+        {isDirectory(entry) || isSymlink(entry) ? "-" : (entry.size === null ? "–" : formatBytes(entry.size))}
       </span>
       <span className={styles.time} role="gridcell">{formatTime(entry.modified)}</span>
       <span className={styles.perms} role="gridcell">{entry.permissions || "-"}</span>

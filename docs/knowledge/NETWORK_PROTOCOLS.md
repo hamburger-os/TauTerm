@@ -65,6 +65,15 @@ SFTP 没有最终发布为 IETF RFC。TauTerm 当前依赖 `russh-sftp`，其实
 
 TauTerm 的 option negotiation、local echo 和窗口尺寸更新需要同时满足协议状态机与当前 telnet crate 的能力。
 
+## FTP / FTPS
+
+- FTP 基础协议、回复和文件操作见 [RFC 959](https://www.rfc-editor.org/rfc/rfc959)。
+- 被动数据连接、IPv6 与 NAT 扩展见 [RFC 2428](https://www.rfc-editor.org/rfc/rfc2428)。
+- 文件名国际化和能力协商见 [RFC 2640](https://www.rfc-editor.org/rfc/rfc2640)、[RFC 2389](https://www.rfc-editor.org/rfc/rfc2389)，机器可读目录列表见 [RFC 3659](https://www.rfc-editor.org/rfc/rfc3659)。
+- 显式 FTPS 协商、TLS 配置和服务端身份验证见 [RFC 4217](https://www.rfc-editor.org/rfc/rfc4217)、[RFC 9325](https://www.rfc-editor.org/rfc/rfc9325) 和 [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525)。
+
+具体支持范围见 [NETWORK.md](../modules/NETWORK.md#ftp--ftps)。
+
 ## TFTP
 
 ### 权威来源

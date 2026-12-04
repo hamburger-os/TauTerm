@@ -56,7 +56,7 @@ Transport 只拥有底层资源和 I/O；Protocol 解释协议语义；Session R
 | [TRANSFER.md](modules/TRANSFER.md) | 公共文件传输抽象、ExclusiveIo、X/Y/ZModem、传输编排与 SFTP 传输语义、进度/取消/清理 |
 | [SSH.md](modules/SSH.md) | SSH、多终端、SFTP 侧通道能力、远端文件管理与 journald |
 | [LOCAL_SHELL.md](modules/LOCAL_SHELL.md) | 本地 PTY/ConPTY、多终端与单 child 提权 |
-| [NETWORK.md](modules/NETWORK.md) | TCP/UDP Network Debug、TFTP、Telnet 与 iperf |
+| [NETWORK.md](modules/NETWORK.md) | TCP/UDP Network Debug、FTP/FTPS、TFTP、Telnet 与 iperf |
 | [MODBUS.md](modules/MODBUS.md) | Modbus RTU/ASCII/TCP Client、Monitor、Transactions、Raw 与 Server Simulator |
 | [TRDP.md](modules/TRDP.md) | TRDP Node/Monitor、抓包、XML/Dataset 与 native runtime |
 | [RTT.md](modules/RTT.md) | 共享 debug-target ownership、RTT 多 Channel、后台 runtime 与 Terminal/Log/HEX 工作流 |
