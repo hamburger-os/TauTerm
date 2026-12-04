@@ -5,8 +5,18 @@ import { basename, join } from "node:path";
 
 const testId = id => $(`[data-testid="${id}"]`);
 async function fill(element, value) {
-  await element.setValue(value);
-  await browser.releaseActions();
+  if (process.platform === "linux" && /[A-Z]/.test(value)) {
+    // WebKitWebDriver's key simulation can lowercase fixture paths and names.
+    await browser.execute((field, text) => {
+      const prototype = field instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(prototype, "value").set.call(field, text);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }, await element, value);
+  } else {
+    await element.setValue(value);
+    await browser.releaseActions();
+  }
   await expect(element).toHaveValue(value);
 }
 
@@ -27,7 +37,19 @@ async function ensureCredentialStore() {
 async function withCleanup(work, cleanup) {
   let primaryFailure;
   try { await work(); }
-  catch (error) { primaryFailure = error; throw error; }
+  catch (error) {
+    primaryFailure = error;
+    const dialog = testId("connect-dialog-overlay");
+    try {
+      if (await dialog.isDisplayed()) {
+        await browser.keys("Escape");
+        await dialog.waitForExist({ reverse: true });
+      }
+    } catch (closeError) {
+      console.error("Session dialog cleanup also failed:", closeError);
+    }
+    throw error;
+  }
   finally {
     try { await cleanup(); }
     catch (error) {
