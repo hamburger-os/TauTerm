@@ -42,7 +42,7 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
   const { showToast } = useToast();
   const isConnected = isSessionConnected(sessionId);
 
-  const { state: sendBarState, dispatch } = useSendBar();
+  const { state: sendBarState, dispatch, assetsReady } = useSendBar();
   const { scripts, activeScriptId: selectedScriptId, drafts, isRunning } = sendBarState.script;
   const scriptLogs = sendBarState.scriptLogs;
 
@@ -65,7 +65,7 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const outputRef = useRef<HTMLDivElement>(null);
-  const runtimeLocked = isRunning || isTransitioning;
+  const runtimeLocked = isRunning || isTransitioning || !assetsReady;
 
   const storedDraft = selectedScriptId ? drafts[selectedScriptId] : undefined;
   const builtin = useBuiltinExample(SCRIPT_EXAMPLES, selectedScriptId, scripts.length > 0 || Boolean(storedDraft));

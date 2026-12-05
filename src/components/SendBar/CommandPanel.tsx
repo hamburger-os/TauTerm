@@ -50,6 +50,7 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
   const commandExecutionLocked = sendBarState.executionMode === "command";
 
   const [configs, setConfigs] = useState<CommandConfig[]>([]);
+  const [assetsReady, setAssetsReady] = useState(false);
   const activeConfigIdRef = useRef(activeConfigId);
   activeConfigIdRef.current = activeConfigId;
   const executionLockedRef = useRef(commandExecutionLocked);
@@ -57,6 +58,7 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
   const pendingConfigsRef = useRef<CommandConfig[] | null>(null);
 
   const setActiveConfigId = useCallback((name: string) => {
+    activeConfigIdRef.current = name;
     dispatch({ type: "SET_ACTIVE_COMMAND_CONFIG", id: name });
   }, [dispatch]);
 
@@ -94,8 +96,8 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
   useEffect(() => {
     let cancelled = false;
     void Promise.all([
-      loadAsset<CommandConfig[]>(CONFIG_STORE_KEY),
-      loadAsset<string>(ACTIVE_CONFIG_STORE_KEY),
+      loadAsset<CommandConfig[]>(CONFIG_STORE_KEY).catch(() => null),
+      loadAsset<string>(ACTIVE_CONFIG_STORE_KEY).catch(() => null),
     ]).then(([storedConfigs, storedActive]) => {
       if (cancelled) return;
       const nextConfigs = storedConfigs ?? [];
@@ -108,8 +110,7 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
 
       setConfigs(nextConfigs);
       setActiveConfigId(nextActive);
-    }).catch(() => {
-      // The asset store reports persistence errors.
+      setAssetsReady(true);
     });
     return () => { cancelled = true; };
   }, [setActiveConfigId]);
@@ -372,7 +373,7 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
             data-testid="automation-command-selection"
             onChange={event => handleConfigChange(event.target.value)}
             title={t("commandPanel.switchConfig")}
-            disabled={runner.isRunning}
+            disabled={!assetsReady || runner.isRunning}
           >
             <AssetOptions examples={COMMAND_EXAMPLES}>
               {configs.length > 0 && configs.map(config => (

@@ -1,5 +1,5 @@
 import { hasBuiltinExample, REPLY_EXAMPLES, SCRIPT_EXAMPLES } from "./examples";
-import { createContext, useContext, useEffect, useReducer, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useReducer, useState, type ReactNode } from "react";
 import type { SendBarMode, NewlineMode, SendMode, AutoReplyConfig, ScriptRecord } from "./types";
 import { ASSET_KEYS, loadAsset, subscribeAsset } from "./assetStore";
 
@@ -223,20 +223,22 @@ function sendBarReducer(state: SendBarState, action: SendBarAction): SendBarStat
 interface SendBarContextValue {
   state: SendBarState;
   dispatch: React.Dispatch<SendBarAction>;
+  assetsReady: boolean;
 }
 
 const SendBarContext = createContext<SendBarContextValue | null>(null);
 
 export function SendBarProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(sendBarReducer, buildInitialState());
+  const [assetsReady, setAssetsReady] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     void Promise.all([
-      loadAsset<AutoReplyConfig[]>(ASSET_KEYS.autoReplyConfigs),
-      loadAsset<string>(ASSET_KEYS.activeAutoReplyConfig),
-      loadAsset<ScriptRecord[]>(ASSET_KEYS.scripts),
-      loadAsset<string>(ASSET_KEYS.activeScriptId),
+      loadAsset<AutoReplyConfig[]>(ASSET_KEYS.autoReplyConfigs).catch(() => null),
+      loadAsset<string>(ASSET_KEYS.activeAutoReplyConfig).catch(() => null),
+      loadAsset<ScriptRecord[]>(ASSET_KEYS.scripts).catch(() => null),
+      loadAsset<string>(ASSET_KEYS.activeScriptId).catch(() => null),
     ]).then(([storedConfigs, storedActiveConfig, storedScripts, storedActiveScript]) => {
       if (cancelled) return;
 
@@ -256,8 +258,7 @@ export function SendBarProvider({ children }: { children: ReactNode }) {
       dispatch({ type: "SET_ACTIVE_AUTO_REPLY_CONFIG", id: activeConfigId });
       dispatch({ type: "SET_SCRIPTS", scripts });
       dispatch({ type: "SET_ACTIVE_SCRIPT", id: activeScriptId });
-    }).catch(() => {
-      // The asset store reports persistence errors.
+      setAssetsReady(true);
     });
 
     return () => { cancelled = true; };
@@ -282,7 +283,7 @@ export function SendBarProvider({ children }: { children: ReactNode }) {
   }, []);
 
   return (
-    <SendBarContext.Provider value={{ state, dispatch }}>
+    <SendBarContext.Provider value={{ state, dispatch, assetsReady }}>
       {children}
     </SendBarContext.Provider>
   );

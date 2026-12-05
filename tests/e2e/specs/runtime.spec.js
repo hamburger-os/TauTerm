@@ -69,6 +69,12 @@ async function visibleTestId(id) {
   }, { timeout: 10_000, timeoutMsg: `Visible control missing: ${id}` });
   return visible;
 }
+async function selectSendBarAsset(picker, id) {
+  const select = await visibleTestId(picker);
+  await select.waitForEnabled();
+  await select.selectByAttribute("value", id);
+  await expect(select).toHaveValue(id);
+}
 async function findSessionEntry(name) {
   const entry = $(`[data-testid="session-entry"][data-session-name=${JSON.stringify(name)}]`);
   return await entry.isExisting() ? entry : null;
@@ -890,6 +896,7 @@ describe("TauTerm runtime smoke", () => {
       ]) {
         await (await visibleTestId("sendbar-mode-" + mode)).click();
         const select = await visibleTestId(picker);
+        await select.waitForEnabled();
         await browser.waitUntil(() => select.getValue().then(Boolean));
         const initial = await browser.execute(picker => ({
           value: picker.value,
@@ -919,7 +926,7 @@ describe("TauTerm runtime smoke", () => {
       await (await sessionEntry(name)).click();
 
       await (await visibleTestId("sendbar-mode-command")).click();
-      await (await visibleTestId("automation-command-selection")).selectByAttribute("value", "builtin:linux");
+      await selectSendBarAsset("automation-command-selection", "builtin:linux");
       await (await visibleTestId("automation-command-copy-example")).click();
       const add = await visibleTestId("automation-command-add");
       await add.waitForEnabled();
@@ -942,7 +949,7 @@ describe("TauTerm runtime smoke", () => {
     await withCleanup(async () => {
       await createNetwork(name, "tcp", peer.port);
       await (await visibleTestId("sendbar-mode-script")).click();
-      await (await visibleTestId("automation-script-selection")).selectByAttribute("value", "builtin:linuxClock");
+      await selectSendBarAsset("automation-script-selection", "builtin:linuxClock");
       await (await visibleTestId("automation-script-start")).click();
 
       let request;
@@ -968,7 +975,7 @@ describe("TauTerm runtime smoke", () => {
     await withCleanup(async () => {
       await createNetwork(name, "tcp", peer.port);
       await (await visibleTestId("sendbar-mode-script")).click();
-      await (await visibleTestId("automation-script-selection")).selectByAttribute("value", "builtin:timer");
+      await selectSendBarAsset("automation-script-selection", "builtin:timer");
       await (await visibleTestId("automation-script-copy-example")).click();
 
       const editor = await visibleTestId("automation-script-editor");
@@ -1003,7 +1010,7 @@ describe("TauTerm runtime smoke", () => {
     await withCleanup(async () => {
       await createNetwork(name, "tcp", peer.port);
       await (await visibleTestId("sendbar-mode-auto-reply")).click();
-      await (await visibleTestId("automation-reply-selection")).selectByAttribute("value", "builtin:atReply");
+      await selectSendBarAsset("automation-reply-selection", "builtin:atReply");
       const modal = $('[role="dialog"]');
       await (await visibleTestId("automation-reply-preview")).click();
       await modal.waitForDisplayed();

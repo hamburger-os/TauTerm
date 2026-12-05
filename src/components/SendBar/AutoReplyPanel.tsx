@@ -45,7 +45,7 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
   const { showToast } = useToast();
   const isConnected = isSessionConnected(sessionId);
 
-  const { state: sendBarState, dispatch } = useSendBar();
+  const { state: sendBarState, dispatch, assetsReady } = useSendBar();
   const { configs, activeConfigId, isRunning } = sendBarState.autoReply;
   const { scripts } = sendBarState.script;
   const scriptLogs = sendBarState.scriptLogs;
@@ -67,7 +67,7 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
   const [importOpen, setImportOpen] = useState(false);
   const [logExpanded, setLogExpanded] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
-  const runtimeLocked = isRunning || isLoading;
+  const runtimeLocked = isRunning || isLoading || !assetsReady;
 
   const builtin = useBuiltinExample(REPLY_EXAMPLES, activeConfigId, configs.length > 0);
   const personalConfig = configs.find(config => config.id === activeConfigId) ?? configs[0];
