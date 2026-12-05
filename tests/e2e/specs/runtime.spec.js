@@ -913,7 +913,10 @@ describe("TauTerm runtime smoke", () => {
           await expect(await visibleTestId("automation-script-start")).toBeDisabled();
         } else {
           const content = mode === "command" ? "uname -a" : "AT+GMR";
-          await browser.waitUntil(async () => (await $("body").getText()).includes(content));
+          const items = testId(`automation-${mode}-list`);
+          await browser.waitUntil(async () => (await items.getProperty("textContent")).includes(content), {
+            timeoutMsg: `Missing ${content} in the selected ${mode} example`,
+          });
         }
       }
     }, () => removeSession(name));

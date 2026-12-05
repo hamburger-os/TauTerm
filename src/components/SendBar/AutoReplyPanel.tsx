@@ -437,7 +437,7 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
           <div className={styles.empty}>{t("sendBar.noConfigs")}</div>
         </div>
       ) : (
-        <div ref={listRef} className={`${styles.ruleList} ${isDragging ? styles.listDragging : ""}`}>
+        <div ref={listRef} data-testid="automation-auto-reply-list" className={`${styles.ruleList} ${isDragging ? styles.listDragging : ""}`}>
           {rules.length === 0 && <div className={styles.empty}>{t("sendBar.noRules")}</div>}
           {rules.map((rule, index) => {
             const seqSummary = rule.actions.map(action => action.data).filter(Boolean).join(" › ");

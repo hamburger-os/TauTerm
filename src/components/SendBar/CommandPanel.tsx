@@ -412,7 +412,7 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
         </div>
       </div>
 
-      <div ref={listRef} className={`${styles.commandList} ${isDragging ? styles.listDragging : ""}`}>
+      <div ref={listRef} data-testid="automation-command-list" className={`${styles.commandList} ${isDragging ? styles.listDragging : ""}`}>
         {commands.length === 0 && (
           <div className={styles.empty}>{t("commandPanel.empty")}</div>
         )}
