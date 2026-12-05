@@ -870,212 +870,99 @@ pub async fn clear_all_logs(state: State<'_, AppState>) -> Result<(), String> {
 
 // ── 脚本引擎命令 ────────────────────────────────────
 
-/// 启动会话的脚本引擎
-///
-/// 首次调用创建 Lua VM 线程，后续调用热加载新脚本代码。
+/// 启动会话脚本。Lua 加载结果和终态由 script-run-state 发出。
 #[tauri::command]
 pub fn start_script_engine(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
+    runtime_id: crate::session::RuntimeId,
+    run_id: String,
     code: String,
 ) -> Result<(), String> {
     let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-    store.start_script(&session_id, &code, app)
+    let identity = crate::session::RuntimeIdentity {
+        session_id,
+        runtime_id,
+    };
+    if !store.runtime_is_connected(&identity) {
+        return Err("会话运行时已变化或断开".into());
+    }
+    store.start_script(&identity.session_id, run_id, code, app)
 }
 
-/// 停止会话的脚本引擎
 #[tauri::command]
-pub async fn stop_script_engine(
+pub fn stop_script_engine(
     state: State<'_, AppState>,
     session_id: String,
+    run_id: String,
 ) -> Result<(), String> {
-    let cleanup = {
-        let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-        store.stop_script(&session_id)?
-    };
-    if let Some(cleanup) = cleanup {
-        tauri::async_runtime::spawn_blocking(move || cleanup.join())
-            .await
-            .map_err(|error| format!("等待脚本停止失败: {error}"))?;
-    }
-    Ok(())
+    let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
+    store.cancel_script(&session_id, &run_id)
 }
 
-/// 将自动应答规则列表编译为 Lua 脚本代码
+/// 将自动应答规则列表编译为 Lua 脚本代码。
 #[tauri::command]
-pub fn rules_to_script(
+pub async fn rules_to_script(
     rules: Vec<crate::kernel::script_engine::codegen::AutoReplyRule>,
     name: String,
     match_strategy: String,
-) -> String {
-    crate::kernel::script_engine::codegen::rules_to_lua_script(&rules, &name, &match_strategy)
+    framing: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::kernel::script_engine::codegen::compile_rules(
+            &rules,
+            &name,
+            &match_strategy,
+            &framing,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
-/// 测试匹配表达式
-///
-/// 对应前端 MatchTester 组件，支持全部 5 种匹配模式。
-/// `match_format` 为 "hex" 时，pattern 被视为十六进制字符串进行字节级匹配。
 #[tauri::command]
-pub fn test_match(
-    pattern: String,
-    mode: String,
-    test_data: String,
-    case_sensitive: bool,
-    match_format: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let is_hex = match_format.as_deref() == Some("hex");
-    // 解释测试数据中的转义序列（\r \n \t \0 \\），保持与脚本引擎行为一致
-    let test_data = if is_hex {
-        hex_to_bytes(&test_data)?
-    } else {
-        interpret_escape_sequences(&test_data).into_bytes()
-    };
-    let test_data_str = if is_hex {
-        None
-    } else {
-        Some(String::from_utf8_lossy(&test_data).to_string())
-    };
-    match mode.as_str() {
-        "regex" => test_match_regex(&pattern, &test_data, test_data_str.as_deref(), is_hex),
-        "lua_pattern" => test_match_lua_pattern(&pattern, test_data_str.as_deref()),
-        _ => test_match_text(&pattern, mode.as_str(), &test_data, case_sensitive, is_hex),
+pub async fn preview_auto_reply(
+    rules: Vec<crate::kernel::script_engine::codegen::AutoReplyRule>,
+    match_strategy: String,
+    framing: String,
+    input: String,
+    hex: bool,
+) -> Result<crate::kernel::script_engine::preview::ReplyPreview, String> {
+    if input.len() > 65536 {
+        return Err("预演输入超出上限".into());
     }
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = if hex {
+            hex_to_bytes(&input)?
+        } else {
+            interpret_escape_sequences(&input).into_bytes()
+        };
+        let code = crate::kernel::script_engine::codegen::compile_rules(
+            &rules,
+            "Preview",
+            &match_strategy,
+            &framing,
+        )?;
+        crate::kernel::script_engine::preview::preview(&code, &[bytes])
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
-/// 正则匹配测试
-fn test_match_regex(
-    pattern: &str,
-    test_data: &[u8],
-    test_data_str: Option<&str>,
-    is_hex: bool,
-) -> Result<serde_json::Value, String> {
-    let regex_data = if is_hex {
-        String::from_utf8_lossy(test_data).to_string()
-    } else {
-        test_data_str.unwrap_or("").to_string()
-    };
-    let re = regex::Regex::new(pattern).map_err(|e| format!("正则语法错误: {}", e))?;
-    let matched = if regex_data.is_empty() {
-        None
-    } else {
-        Some(re.is_match(&regex_data))
-    };
-    let groups: Vec<String> = if !regex_data.is_empty() {
-        re.captures(&regex_data)
-            .map(|caps| {
-                caps.iter()
-                    .map(|c| c.map(|m| m.as_str().to_string()).unwrap_or_default())
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        vec![]
-    };
-    Ok(serde_json::json!({
-        "valid": true,
-        "matched": matched,
-        "groups": groups,
-    }))
-}
-
-/// 文本/HEX 匹配测试（contains / equals / starts_with）
-fn test_match_text(
-    pattern: &str,
-    mode: &str,
-    test_data: &[u8],
-    case_sensitive: bool,
-    is_hex: bool,
-) -> Result<serde_json::Value, String> {
-    let pat_bytes = if is_hex {
-        hex_to_bytes(pattern)?
-    } else {
-        interpret_escape_sequences(pattern).into_bytes()
-    };
-    if is_hex {
-        let matched = if test_data.is_empty() {
-            None
-        } else {
-            Some(match mode {
-                "contains" => test_data
-                    .windows(pat_bytes.len())
-                    .any(|w| w == pat_bytes.as_slice()),
-                "equals" => *test_data == pat_bytes,
-                "starts_with" => test_data.starts_with(&pat_bytes),
-                _ => return Err(format!("未知匹配模式: {}", mode)),
-            })
-        };
-        Ok(serde_json::json!({
-            "valid": true,
-            "matched": matched,
-            "groups": [],
-        }))
-    } else {
-        let pat_str = String::from_utf8_lossy(&pat_bytes).to_string();
-        let data_str = String::from_utf8_lossy(test_data).to_string();
-        let (data, pat) = if case_sensitive {
-            (data_str.clone(), pat_str.clone())
-        } else {
-            (data_str.to_lowercase(), pat_str.to_lowercase())
-        };
-        let matched = if data_str.is_empty() {
-            None
-        } else {
-            Some(match mode {
-                "contains" => data.contains(&pat),
-                "equals" => data == pat,
-                "starts_with" => data.starts_with(&pat),
-                _ => return Err(format!("未知匹配模式: {}", mode)),
-            })
-        };
-        Ok(serde_json::json!({
-            "valid": true,
-            "matched": matched,
-            "groups": [],
-        }))
-    }
-}
-
-/// Lua pattern 匹配测试
-///
-/// 使用沙箱化 Lua VM + 安全传值（create_string / globals.set），
-/// 避免字符串插值注入的代码执行风险。VM 已移除 os/io/require 等危险模块。
-fn test_match_lua_pattern(
-    pattern: &str,
-    test_data_str: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    let data_str = test_data_str.unwrap_or("");
-    if data_str.is_empty() {
-        return Ok(serde_json::json!({
-            "valid": true,
-            "matched": null,
-            "groups": [],
-        }));
-    }
-    let lua = create_sandboxed_lua().map_err(|e| format!("创建测试 VM 失败: {}", e))?;
-    lua.globals()
-        .set(
-            "__test_data",
-            lua.create_string(data_str.as_bytes())
-                .map_err(|e| format!("Lua 传值失败: {}", e))?,
-        )
-        .map_err(|e| format!("Lua 传值失败: {}", e))?;
-    lua.globals()
-        .set(
-            "__test_pattern",
-            lua.create_string(pattern.as_bytes())
-                .map_err(|e| format!("Lua 传值失败: {}", e))?,
-        )
-        .map_err(|e| format!("Lua 传值失败: {}", e))?;
-    let matched: bool = lua
-        .load(r#"return string.find(__test_data, __test_pattern) ~= nil"#)
-        .eval()
-        .unwrap_or(false);
-    Ok(serde_json::json!({
-        "valid": true,
-        "matched": Some(matched),
-        "groups": [],
-    }))
+#[tauri::command]
+pub async fn check_lua_syntax(code: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let lua = create_sandboxed_lua().map_err(|error| error.to_string())?;
+        lua.load(&code)
+            .set_name("script")
+            .into_function()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 // ── 统一文件传输命令（协议无关）────────────────────────────

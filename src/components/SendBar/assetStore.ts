@@ -1,12 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export const ASSET_KEYS = {
-  commandSets: "assets.command_sets",
-  activeCommandSet: "assets.active_command_set",
-  autoReplyConfigs: "assets.auto_reply_configs",
-  activeAutoReplyConfig: "assets.active_auto_reply_config",
-  scripts: "assets.scripts",
-  activeScriptId: "assets.active_script_id",
+  commandSets: "assets.v2.command_sets",
+  activeCommandSet: "assets.v2.active_command_set",
+  autoReplyConfigs: "assets.v2.auto_reply_configs",
+  activeAutoReplyConfig: "assets.v2.active_auto_reply_config",
+  scripts: "assets.v2.scripts",
+  activeScriptId: "assets.v2.active_script_id",
 } as const;
 
 export const ASSET_PERSISTENCE_ERROR_EVENT = "tauterm-asset-persistence-error";
@@ -102,34 +102,59 @@ export function loadAsset<T>(key: string): Promise<T | null> {
   return load;
 }
 
-export function persistAsset(key: string, value: unknown): Promise<boolean> {
+function writeAsset(key: string, change: (previous: unknown | null) => unknown): Promise<boolean> {
   return enqueueWrite(key, async () => {
-    await loadPromises.get(key)?.catch(() => null);
-    const previous = cache.has(key) ? cache.get(key) ?? null : null;
     try {
+      const value = change(await loadAsset(key));
       await invoke("set_config", { key, value });
       cache.set(key, value);
       notify(key, value);
       return true;
     } catch (error) {
-      notify(key, previous);
       reportPersistenceError(key, "save", error);
       return false;
     }
   });
 }
 
+export function persistAsset(key: string, value: unknown): Promise<boolean> {
+  return writeAsset(key, () => value);
+}
+
+/** Rebase edits to separate IDs and reject a concurrent edit to the same snapshot. */
+export function saveAssetChanges<T extends { id: string }>(
+  key: string, base: readonly T[], updated: readonly T[],
+): Promise<boolean> {
+  const changes = new Map<string, { before?: T; after?: T }>();
+  const replacements = new Map(updated.map(item => [item.id, item]));
+  for (const before of base) {
+    const after = replacements.get(before.id);
+    if (before !== after) changes.set(before.id, { before, after });
+    replacements.delete(before.id);
+  }
+  for (const after of replacements.values()) changes.set(after.id, { after });
+  if (!changes.size) return Promise.resolve(true);
+
+  return writeAsset(key, value => {
+    const latest = new Map(((value ?? []) as T[]).map(item => [item.id, item]));
+    for (const [id, { before, after }] of changes) {
+      if (latest.get(id) !== before) throw new Error("Asset was changed in another session");
+      if (after) latest.set(id, after);
+      else latest.delete(id);
+    }
+    return Array.from(latest.values());
+  });
+}
+
 export function clearAsset(key: string): Promise<boolean> {
   return enqueueWrite(key, async () => {
     await loadPromises.get(key)?.catch(() => null);
-    const previous = cache.has(key) ? cache.get(key) ?? null : null;
     try {
       await invoke("delete_config", { key });
       cache.set(key, null);
       notify(key, null);
       return true;
     } catch (error) {
-      notify(key, previous);
       reportPersistenceError(key, "delete", error);
       return false;
     }

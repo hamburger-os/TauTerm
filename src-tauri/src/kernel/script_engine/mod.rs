@@ -6,7 +6,9 @@
 
 pub mod codegen;
 mod execution;
+mod input;
 pub mod lua_api;
+pub mod preview;
 mod runtime;
 pub mod sandbox;
 
@@ -14,17 +16,23 @@ pub use runtime::{ScriptCleanup, ScriptRuntime};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use tauri::Emitter;
 
 use crate::session::{AutomationIo, AutomationRx, AutomationRxEvent};
 
 use self::execution::ScriptExecution;
+use self::input::ScriptInput;
 use self::lua_api::inject_lua_api;
 use self::sandbox::create_sandboxed_lua;
 
-pub enum ScriptCmd {
-    LoadScript(String),
+struct ScriptRun {
+    session_id: String,
+    id: String,
+    code: String,
+    shutdown: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
 }
 
 struct ScriptEngine {
@@ -32,7 +40,8 @@ struct ScriptEngine {
     app_handle: tauri::AppHandle,
     session_id: String,
     execution: ScriptExecution,
-    match_fn: mlua::Function,
+    input: ScriptInput,
+    clock: Instant,
 }
 
 impl ScriptEngine {
@@ -44,85 +53,65 @@ impl ScriptEngine {
     ) -> Result<Self, ScriptEngineError> {
         let lua = create_sandboxed_lua()?;
         let execution = ScriptExecution::new(&lua, shutdown.clone())?;
-        inject_lua_api(&lua, io, app_handle.clone(), session_id, shutdown)?;
-        let string: mlua::Table = lua.globals().get("string")?;
-        let match_fn = string.get("find")?;
+        let clock = Instant::now();
+        inject_lua_api(&lua, io, app_handle.clone(), session_id, shutdown, clock)?;
+        let input = ScriptInput::new(&lua)?;
         Ok(Self {
             lua,
             app_handle,
             session_id: session_id.to_string(),
             execution,
-            match_fn,
+            input,
+            clock,
         })
     }
 
     fn load_script(&self, code: &str) -> Result<(), ScriptEngineError> {
-        self.clear_callbacks()?;
         let result = self
             .execution
             .call(&self.lua, self.lua.load(code).into_function()?, ());
         if let Err(error) = result {
-            self.clear_callbacks()?;
             return Err(error.into());
         }
-        let handlers: mlua::Table = self.lua.globals().raw_get("__handlers")?;
-        let count = handlers.raw_len();
+        let count = self.input.handler_count();
         log::info!("脚本已加载，注册了 {} 个数据处理器", count);
         self.emit_log(&format!("脚本已加载（{} 个处理器）", count));
         Ok(())
     }
 
-    fn feed_data(&self, data: &[u8]) {
-        let result = (|| -> mlua::Result<()> {
-            let data = self.lua.create_string(data)?;
-            for handler in self.callbacks("__handlers")? {
-                if self.execution.is_cancelled() {
-                    break;
-                }
-                let pattern: mlua::String = handler.raw_get("pattern")?;
-                match self
-                    .execution
-                    .call(&self.lua, self.match_fn.clone(), (data.clone(), pattern))
-                {
-                    Ok(values) if !matches!(values.front(), None | Some(mlua::Value::Nil)) => {
-                        let callback = handler.raw_get("callback")?;
-                        if let Err(error) = self.execution.call(&self.lua, callback, data.clone()) {
-                            self.report_error("Handler", &error);
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) => self.report_error("Pre-filter", &error),
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            self.report_error("Data", &error);
-        }
+    fn feed_data(&self, bytes: &[u8]) -> Result<(), ScriptEngineError> {
+        self.input.feed(&self.lua, &self.execution, bytes)?;
+        Ok(())
     }
 
-    fn tick_timers(&self) {
-        let result = (|| -> mlua::Result<()> {
-            let now = chrono::Utc::now().timestamp_millis() as f64;
-            for timer in self.callbacks("__timers")? {
-                if self.execution.is_cancelled() {
-                    break;
-                }
-                let last_fire: f64 = timer.raw_get("last_fire")?;
-                let interval: f64 = timer.raw_get("interval_ms")?;
-                if now - last_fire >= interval {
-                    timer.raw_set("last_fire", now)?;
-                    let callback = timer.raw_get("callback")?;
-                    if let Err(error) = self.execution.call(&self.lua, callback, ()) {
-                        self.report_error("Timer", &error);
-                    }
-                }
+    fn tick_timers(&self) -> Result<(), ScriptEngineError> {
+        let now = self.clock.elapsed().as_millis() as f64;
+        for timer in self.callbacks("__timers")? {
+            if self.execution.is_cancelled() {
+                break;
             }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            self.report_error("Timer dispatch", &error);
+            let last_fire: f64 = timer.raw_get("last_fire")?;
+            let interval: f64 = timer.raw_get("interval_ms")?;
+            if now - last_fire < interval {
+                continue;
+            }
+            let id: mlua::String = timer.raw_get("id")?;
+            let timers: mlua::Table = self.lua.globals().raw_get("__timers")?;
+            if !timers.sequence_values::<mlua::Table>().any(|current| {
+                current.is_ok_and(|current| current.to_pointer() == timer.to_pointer())
+            }) {
+                continue;
+            }
+            if timer.raw_get::<bool>("once")? {
+                let remove: mlua::Function = self.lua.globals().raw_get("unregister_timer")?;
+                remove.call::<()>(id)?;
+            } else {
+                timer.raw_set("last_fire", now)?;
+            }
+            let callback = timer.raw_get("callback")?;
+            self.execution.call(&self.lua, callback, ())?;
         }
+        Ok(())
     }
 
     fn callbacks(&self, name: &str) -> mlua::Result<Vec<mlua::Table>> {
@@ -132,25 +121,9 @@ impl ScriptEngine {
             .collect()
     }
 
-    fn clear_callbacks(&self) -> mlua::Result<()> {
-        self.lua
-            .globals()
-            .raw_set("__handlers", self.lua.create_table()?)?;
-        self.lua
-            .globals()
-            .raw_set("__timers", self.lua.create_table()?)
-    }
-
-    fn report_error(&self, context: &str, error: &mlua::Error) {
-        if !self.execution.is_cancelled() {
-            log::error!("Script {context}: {error}");
-            self.emit_log(&format!("{context}: {error}"));
-        }
-    }
-
-    fn stop(&mut self) {
-        let _ = self.clear_callbacks();
-        log::info!("ScriptEngine 已停止");
+    fn is_idle(&self) -> Result<bool, ScriptEngineError> {
+        let timers: mlua::Table = self.lua.globals().raw_get("__timers")?;
+        Ok(self.input.handler_count() == 0 && timers.raw_len() == 0)
     }
 
     fn emit_log(&self, message: &str) {
@@ -178,75 +151,78 @@ impl From<mlua::Error> for ScriptEngineError {
 
 fn drain_automation(
     engine: &ScriptEngine,
-    subscription: &mut Option<Box<dyn AutomationRx>>,
-) -> bool {
-    let Some(subscription) = subscription.as_mut() else {
-        return true;
-    };
+    subscription: &mut dyn AutomationRx,
+) -> Result<bool, ScriptEngineError> {
     // Bound each drain so continuous RX cannot starve commands or timer callbacks.
     for _ in 0..64 {
         if engine.execution.is_cancelled() {
-            return false;
+            return Ok(false);
         }
         match subscription.try_recv() {
-            Ok(AutomationRxEvent::Data(data)) => engine.feed_data(&data),
-            Ok(AutomationRxEvent::Closed) => return false,
-            Err(mpsc::TryRecvError::Empty) => return true,
-            Err(mpsc::TryRecvError::Disconnected) => return false,
+            Ok(AutomationRxEvent::Data(data)) => engine.feed_data(&data)?,
+            Ok(AutomationRxEvent::Closed) => return Ok(false),
+            Err(mpsc::TryRecvError::Empty) => return Ok(true),
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(false),
         }
     }
-    true
+    Ok(true)
 }
 
-/// Start one per-session Lua VM. Ordinary sessions adapt their canonical DataPlane subscription;
-/// multiplexed/container plugins can provide a protocol-owned bounded AutomationRx.
-/// The shared cancellation flag is independent of command admission and queue capacity.
-pub fn spawn_script_thread(
+/// A run owns a fresh VM and its receive subscription.
+fn spawn_script_thread(
     io: Arc<dyn AutomationIo>,
-    mut subscription: Option<Box<dyn AutomationRx>>,
+    mut subscription: Box<dyn AutomationRx>,
     app_handle: tauri::AppHandle,
-    rx: mpsc::Receiver<ScriptCmd>,
-    session_id: String,
-    shutdown: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut engine =
-            match ScriptEngine::new(io, app_handle.clone(), &session_id, shutdown.clone()) {
-                Ok(engine) => engine,
-                Err(error) => {
-                    log::error!("创建 ScriptEngine 失败: {}", error);
-                    let _ = app_handle.emit(
-                        "script-log",
-                        serde_json::json!({
-                            "session_id": session_id,
-                            "message": format!("脚本引擎初始化失败: {error}"),
-                        }),
-                    );
-                    return;
-                }
+    run: ScriptRun,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    std::thread::Builder::new()
+        .name("tauterm-script".into())
+        .spawn(move || {
+            let emit = |status: &str, error: Option<String>| {
+                let _ = app_handle.emit(
+                    "script-run-state",
+                    serde_json::json!({
+                        "sessionId": run.session_id,
+                        "runId": run.id,
+                        "status": status,
+                        "error": error,
+                    }),
+                );
             };
-
-        log::info!("ScriptEngine 线程已启动");
-        loop {
-            if shutdown.load(Ordering::Acquire) || !drain_automation(&engine, &mut subscription) {
-                engine.stop();
-                log::info!("ScriptEngine 自动化数据源已关闭");
-                break;
-            }
-            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                Ok(ScriptCmd::LoadScript(code)) => {
-                    if let Err(error) = engine.load_script(&code) {
-                        log::error!("脚本加载失败: {}", error);
-                        engine.emit_log(&format!("脚本加载失败: {error}"));
+            let result = (|| -> Result<&str, ScriptEngineError> {
+                let engine = ScriptEngine::new(
+                    io,
+                    app_handle.clone(),
+                    &run.session_id,
+                    run.shutdown.clone(),
+                )?;
+                engine.load_script(&run.code)?;
+                if run.shutdown.load(Ordering::Acquire) {
+                    return Ok("cancelled");
+                }
+                if engine.is_idle()? {
+                    return Ok("completed");
+                }
+                emit("running", None);
+                while drain_automation(&engine, subscription.as_mut())? {
+                    engine.tick_timers()?;
+                    if engine.is_idle()? {
+                        return Ok("completed");
                     }
+                    std::thread::park_timeout(Duration::from_millis(10));
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => engine.tick_timers(),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    engine.stop();
-                    log::info!("ScriptEngine 线程退出 (channel 断开)");
-                    break;
+                Ok("disconnected")
+            })();
+            drop(subscription);
+            run.finished.store(true, Ordering::Release);
+            if run.shutdown.load(Ordering::Acquire) {
+                emit("cancelled", None);
+            } else {
+                match result {
+                    Ok(status) => emit(status, None),
+                    Err(error) => emit("failed", Some(error.to_string())),
                 }
             }
-        }
-    })
+        })
+        .map_err(|error| error.to_string())
 }

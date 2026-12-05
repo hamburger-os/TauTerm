@@ -2,13 +2,10 @@
 //!
 //! 向 Lua VM 全局环境注入 `send()`、`sleep()`、`log()`、`on_data()` 函数，
 //! 以及 regex 匹配引擎和时间工具函数。
-//!
-//! 所有 handler 存储在 Lua 全局表 `__handlers` 中，完全在 Lua VM 内部管理，
-//! 无需从 Rust 侧持有 RegistryKey 引用。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mlua::{Function, Lua, Table};
 use tauri::Emitter;
@@ -33,11 +30,10 @@ pub fn inject_lua_api(
     app_handle: tauri::AppHandle,
     session_id: &str,
     shutdown: Arc<AtomicBool>,
+    clock: Instant,
 ) -> mlua::Result<()> {
     let globals = lua.globals();
 
-    let handlers_table = lua.create_table()?;
-    globals.set("__handlers", handlers_table)?;
     let timers_table = lua.create_table()?;
     globals.set("__timers", timers_table)?;
 
@@ -123,36 +119,33 @@ pub fn inject_lua_api(
     })?;
     globals.set("log", log_fn)?;
 
-    let on_data_fn =
-        lua.create_function(|lua, (pattern, callback): (mlua::String, Function)| {
-            let pattern_str = pattern.to_str()?.to_string();
-            let globals = lua.globals();
-            let handlers: Table = globals.get("__handlers")?;
-            let entry = lua.create_table()?;
-            entry.set("pattern", pattern_str)?;
-            entry.set("callback", callback)?;
-            let len: i64 = handlers.len()?;
-            handlers.set(len + 1, entry)?;
-            Ok(())
-        })?;
-    globals.set("on_data", on_data_fn)?;
-
-    let register_timer_fn = lua.create_function(
-        |lua, (id, interval_ms, callback): (mlua::String, u64, Function)| {
-            let id_str = id.to_str()?.to_string();
-            let globals = lua.globals();
-            let timers: Table = globals.get("__timers")?;
-            let entry = lua.create_table()?;
-            entry.set("id", id_str)?;
-            entry.set("interval_ms", interval_ms.max(1) as f64)?;
-            entry.set("last_fire", 0.0f64)?;
-            entry.set("callback", callback)?;
-            let len: i64 = timers.len()?;
-            timers.set(len + 1, entry)?;
-            Ok(())
-        },
+    for (name, once) in [("register_timer", false), ("register_timeout", true)] {
+        let register = lua.create_function(
+            move |lua, (id, interval_ms, callback): (mlua::String, u64, Function)| {
+                let id = id.to_str()?.to_string();
+                let globals = lua.globals();
+                let remove: Function = globals.raw_get("unregister_timer")?;
+                remove.call::<()>(id.clone())?;
+                let timers: Table = globals.raw_get("__timers")?;
+                if timers.raw_len() >= 1024 {
+                    return Err(mlua::Error::RuntimeError("计时器数量超出上限".into()));
+                }
+                let entry = lua.create_table()?;
+                entry.raw_set("id", id)?;
+                entry.raw_set("interval_ms", interval_ms.max(1) as f64)?;
+                entry.raw_set("last_fire", clock.elapsed().as_millis() as f64)?;
+                entry.raw_set("once", once)?;
+                entry.raw_set("callback", callback)?;
+                timers.raw_set(timers.raw_len() + 1, entry)?;
+                Ok(())
+            },
+        )?;
+        globals.set(name, register)?;
+    }
+    globals.set(
+        "_monotonic_ms",
+        lua.create_function(move |_, ()| Ok(clock.elapsed().as_millis() as f64))?,
     )?;
-    globals.set("register_timer", register_timer_fn)?;
 
     let unregister_timer_fn = lua.create_function(|lua, id: mlua::String| {
         let id_str = id.to_str()?.to_string();
@@ -173,27 +166,13 @@ pub fn inject_lua_api(
     })?;
     globals.set("unregister_timer", unregister_timer_fn)?;
 
-    let regex_find_fn =
-        lua.create_function(|lua, (pattern, data): (mlua::String, mlua::String)| {
-            let pat_str = pattern.to_str()?;
-            let data_str = data.to_str()?;
-            let re = regex::Regex::new(&pat_str).map_err(|error| {
-                mlua::Error::RuntimeError(format!("正则表达式语法错误: {error}"))
-            })?;
-            if let Some(caps) = re.captures(&data_str) {
-                let result = lua.create_table()?;
-                for (index, cap) in caps.iter().enumerate() {
-                    if let Some(value) = cap {
-                        result.set(index, value.as_str().to_string())?;
-                    }
-                }
-                Ok(mlua::Value::Table(result))
-            } else {
-                Ok(mlua::Value::Nil)
-            }
-        })?;
-    globals.set("regex_find", regex_find_fn)?;
+    inject_regex(lua)?;
 
+    inject_wall_clock(lua)
+}
+
+pub(super) fn inject_wall_clock(lua: &Lua) -> mlua::Result<()> {
+    let globals = lua.globals();
     let time_ms_fn = lua.create_function(|_, _: ()| {
         let ts = chrono::Utc::now().timestamp_millis() as f64;
         Ok(ts)
@@ -214,4 +193,33 @@ pub fn inject_lua_api(
     globals.set("_datetime_format", datetime_format_fn)?;
 
     Ok(())
+}
+
+pub(super) fn inject_regex(lua: &Lua) -> mlua::Result<()> {
+    let regex_find_fn = lua.create_function(
+        |lua, (pattern, data, case_sensitive): (mlua::String, mlua::String, Option<bool>)| {
+            let pat_str = pattern.to_str()?;
+            let re = regex::RegexBuilder::new(&pat_str)
+                .case_insensitive(case_sensitive == Some(false))
+                .build()
+                .map_err(|error| {
+                    mlua::Error::RuntimeError(format!("正则表达式语法错误: {error}"))
+                })?;
+            let Ok(data_str) = data.to_str() else {
+                return Ok(mlua::Value::Nil);
+            };
+            if let Some(caps) = re.captures(&data_str) {
+                let result = lua.create_table()?;
+                for (index, cap) in caps.iter().enumerate() {
+                    if let Some(value) = cap {
+                        result.set(index, value.as_str().to_string())?;
+                    }
+                }
+                Ok(mlua::Value::Table(result))
+            } else {
+                Ok(mlua::Value::Nil)
+            }
+        },
+    )?;
+    lua.globals().set("regex_find", regex_find_fn)
 }

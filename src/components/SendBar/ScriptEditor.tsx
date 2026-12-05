@@ -2,7 +2,7 @@ import { useState, useCallback, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { useScriptRun } from "./useScriptRun";
 import { useSession } from "../../context/SessionContext";
 import { useToast } from "../../context/ToastContext";
 import ConfirmDialog from "../common/ConfirmDialog";
@@ -10,8 +10,8 @@ import Icon from "../common/Icon";
 import LuaHelpModal from "./LuaHelpModal";
 import { useSendBar } from "./SendBarContext";
 import type { ScriptRecord } from "./types";
-import { BUILTIN_SCRIPTS } from "./builtinScripts";
-import { ASSET_KEYS, clearAsset, persistAsset } from "./assetStore";
+import { AssetOptions, SCRIPT_EXAMPLES, useBuiltinExample } from "./examples";
+import { ASSET_KEYS, clearAsset, persistAsset, saveAssetChanges } from "./assetStore";
 import { parseScriptImport, uniqueAssetName, type ScriptImport } from "./assetValidation";
 import styles from "./ScriptEditor.module.css";
 
@@ -38,14 +38,15 @@ function defaultScript(name: string): ScriptRecord {
 
 export default function ScriptEditor({ sessionId, isActive, onRunningChange }: ScriptEditorProps) {
   const { t } = useTranslation();
-  const { isSessionConnected } = useSession();
+  const { state: sessions, isSessionConnected } = useSession();
   const { showToast } = useToast();
   const isConnected = isSessionConnected(sessionId);
 
-  const { state: sendBarState, dispatch } = useSendBar();
-  const { scripts, activeScriptId, code, isRunning } = sendBarState.script;
+  const { state: sendBarState, dispatch, assetsReady } = useSendBar();
+  const { scripts, activeScriptId: selectedScriptId, drafts, isRunning } = sendBarState.script;
   const scriptLogs = sendBarState.scriptLogs;
 
+  const [syntax, setSyntax] = useState<{ code: string; issue: string | null } | null>(null);
   const [outputExpanded, setOutputExpanded] = useState(false);
   const [scriptDeleteConfirm, setScriptDeleteConfirm] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -53,41 +54,40 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
   const [importOpen, setImportOpen] = useState(false);
   const [importData, setImportData] = useState<ScriptImport | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
-  const [isTransitioning, setIsTransitioning] = useState(false);
+  const run = useScriptRun(sessionId, phase => {
+    dispatch({ type: "SET_SCRIPT_RUNNING", running: phase === "running" || phase === "stopping" });
+    onRunningChange?.(phase !== "idle");
+  }, message => {
+    dispatch({ type: "APPEND_SCRIPT_LOG", message });
+    setOutputExpanded(true);
+  });
+  const isTransitioning = run.phase === "starting" || run.phase === "stopping";
+  const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const outputRef = useRef<HTMLDivElement>(null);
-  const transitionAttemptRef = useRef(0);
-  const runtimeLocked = isRunning || isTransitioning;
+  const runtimeLocked = isRunning || isTransitioning || !assetsReady;
 
-  const activeScript = scripts.find(script => script.id === activeScriptId);
-  const isDirty = activeScript != null && code !== activeScript.code;
-
-  useEffect(() => {
-    return () => {
-      transitionAttemptRef.current += 1;
-    };
-  }, []);
-
-  // 会话断开时使任何启动尝试失效，并释放当前运行态。
-  useEffect(() => {
-    const unlisten = listen<{ session_id: string }>("session-disconnected", event => {
-      if (event.payload.session_id !== sessionId) return;
-      transitionAttemptRef.current += 1;
-      if (isTransitioning) setIsTransitioning(false);
-      if (isRunning) dispatch({ type: "SET_SCRIPT_RUNNING", running: false });
-      if (isTransitioning || isRunning) onRunningChange?.(false);
-    });
-    return () => { unlisten.then(fn => fn()); };
-  }, [sessionId, isRunning, isTransitioning, dispatch, onRunningChange]);
+  const storedDraft = selectedScriptId ? drafts[selectedScriptId] : undefined;
+  const builtin = useBuiltinExample(SCRIPT_EXAMPLES, selectedScriptId, scripts.length > 0 || Boolean(storedDraft));
+  const activeScript = builtin || (storedDraft && !scripts.some(script => script.id === selectedScriptId))
+    ? undefined
+    : scripts.find(script => script.id === selectedScriptId) ?? scripts[0];
+  const activeScriptId = activeScript?.id ?? (storedDraft ? selectedScriptId : null);
+  const draft = activeScriptId ? drafts[activeScriptId] : undefined;
+  const displayedScript = builtin ?? activeScript ?? draft?.base;
+  const code = draft?.code ?? displayedScript?.code ?? "";
+  const readOnly = runtimeLocked || Boolean(builtin);
+  const isDirty = Boolean(draft);
+  const hasConflict = Boolean(draft && draft.base !== activeScript);
+  const errorLine = syntax?.code === code ? Number(syntax.issue?.match(/:(\d+):/)?.[1] ?? 0) : 0;
 
   useEffect(() => {
     if (outputRef.current) outputRef.current.scrollTop = outputRef.current.scrollHeight;
   }, [scriptLogs]);
 
   const persistScripts = useCallback((updated: ScriptRecord[]) => {
-    dispatch({ type: "SET_SCRIPTS", scripts: updated });
-    return persistAsset(ASSET_KEYS.scripts, updated);
-  }, [dispatch]);
+    return saveAssetChanges(ASSET_KEYS.scripts, scripts, updated);
+  }, [scripts]);
 
   // Active selection is session-local; this key is only the default for a newly mounted session.
   const persistActive = useCallback((id: string | null) => {
@@ -101,11 +101,9 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
   const handleSelectScript = useCallback((id: string) => {
     if (runtimeLocked) return;
     void persistActive(id);
-    const script = scripts.find(item => item.id === id);
-    if (script) dispatch({ type: "SET_SCRIPT_CODE", code: script.code });
-  }, [runtimeLocked, scripts, dispatch, persistActive]);
+  }, [runtimeLocked, persistActive]);
 
-  const handleNewScript = useCallback(() => {
+  const handleNewScript = useCallback(async () => {
     if (runtimeLocked) return;
     const names = new Set(scripts.map(script => script.name));
     let index = scripts.length + 1;
@@ -116,21 +114,19 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
     }
 
     const script = defaultScript(name);
-    void persistScripts([...scripts, script]);
-    void persistActive(script.id);
-    dispatch({ type: "SET_SCRIPT_CODE", code: script.code });
+    if (await persistScripts([...scripts, script])) void persistActive(script.id);
   }, [runtimeLocked, scripts, persistScripts, persistActive, dispatch, t]);
 
   const handleRenameScript = useCallback(() => {
-    if (runtimeLocked || !activeScriptId) return;
+    if (runtimeLocked || !activeScript) return;
     setRenameValue(activeScript?.name || "");
     setRenameOpen(true);
   }, [runtimeLocked, activeScriptId, activeScript]);
 
-  const handleConfirmRename = useCallback(() => {
-    if (runtimeLocked) return;
+  const handleConfirmRename = useCallback(async () => {
+    if (runtimeLocked || !activeScript) return;
     const newName = renameValue.trim();
-    if (!newName || newName === activeScript?.name) {
+    if (!newName || newName === activeScript.name) {
       setRenameOpen(false);
       return;
     }
@@ -139,22 +135,21 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
       return;
     }
 
-    const updated = scripts.map(script =>
-      script.id === activeScriptId ? { ...script, name: newName, updatedAt: Date.now() } : script,
-    );
-    void persistScripts(updated);
+    const base = { ...activeScript, name: newName, updatedAt: Date.now() };
+    const updated = scripts.map(script => script.id === base.id ? base : script);
+    if (!await persistScripts(updated)) return;
+    dispatch({ type: "SCRIPT_DRAFT_SAVED", previous: activeScript, base });
     setRenameOpen(false);
-  }, [runtimeLocked, renameValue, activeScript, activeScriptId, scripts, persistScripts, showToast, t]);
+  }, [runtimeLocked, renameValue, activeScript, activeScriptId, scripts, persistScripts, dispatch, showToast, t]);
 
   const handleCancelRename = useCallback(() => setRenameOpen(false), []);
 
-  const handleDeleteScript = useCallback(() => {
+  const handleDeleteScript = useCallback(async () => {
     if (runtimeLocked || !activeScriptId) return;
     const updated = scripts.filter(script => script.id !== activeScriptId);
-    void persistScripts(updated);
-    const next = updated[0];
-    void persistActive(next?.id || null);
-    dispatch({ type: "SET_SCRIPT_CODE", code: next?.code || "" });
+    if (!await persistScripts(updated)) return;
+    dispatch({ type: "CLEAR_SCRIPT_DRAFT", id: activeScriptId });
+    void persistActive(updated[0]?.id ?? null);
     setScriptDeleteConfirm(false);
   }, [runtimeLocked, activeScriptId, scripts, persistScripts, persistActive, dispatch]);
 
@@ -164,19 +159,42 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
 
   // ── 代码编辑 ──
   const handleCodeChange = useCallback((newCode: string) => {
-    if (!runtimeLocked) dispatch({ type: "SET_SCRIPT_CODE", code: newCode });
-  }, [runtimeLocked, dispatch]);
+    const base = draft?.base ?? activeScript;
+    if (runtimeLocked || !activeScriptId || !base) return;
+    if (newCode === activeScript?.code) {
+      dispatch({ type: "CLEAR_SCRIPT_DRAFT", id: activeScriptId });
+    } else {
+      dispatch({ type: "SET_SCRIPT_DRAFT", id: activeScriptId, code: newCode, base });
+    }
+  }, [runtimeLocked, activeScriptId, activeScript, draft, dispatch]);
 
   const handleSave = useCallback(async () => {
-    if (runtimeLocked || !activeScriptId) return false;
-    const updated = scripts.map(script =>
-      script.id === activeScriptId ? { ...script, code, updatedAt: Date.now() } : script,
-    );
-    return persistScripts(updated);
-  }, [runtimeLocked, activeScriptId, code, scripts, persistScripts]);
+    if (runtimeLocked || !activeScriptId || !draft || hasConflict) return;
+    const base = { ...draft.base, code, updatedAt: Date.now() };
+    const updated = scripts.map(script => script.id === activeScriptId ? base : script);
+    if (await persistScripts(updated)) dispatch({ type: "SCRIPT_DRAFT_SAVED", previous: draft.base, base });
+  }, [runtimeLocked, activeScriptId, code, scripts, persistScripts, draft, hasConflict, dispatch]);
+
+  async function saveCopy() {
+    if (!draft || !activeScriptId || runtimeLocked) return;
+    const name = uniqueAssetName(draft.base.name, scripts.map(script => script.name), t("sendBar.imported"));
+    const script = { ...defaultScript(name), code };
+    if (!await persistScripts([...scripts, script])) return;
+    dispatch({ type: "SCRIPT_DRAFT_COPIED", previous: draft.base, copy: script });
+    void persistActive(script.id);
+  }
+
+  async function checkSyntax() {
+    try {
+      await invoke("check_lua_syntax", { code });
+      setSyntax({ code, issue: null });
+    } catch (error) {
+      setSyntax({ code, issue: String(error) });
+    }
+  }
 
   useEffect(() => {
-    if (!isActive || runtimeLocked) return;
+    if (!isActive || runtimeLocked || sessions.activeTabId !== sessionId) return;
     const handler = (event: KeyboardEvent) => {
       if (event.ctrlKey && event.key.toLowerCase() === "s") {
         event.preventDefault();
@@ -185,73 +203,33 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
-  }, [handleSave, isActive, runtimeLocked]);
+  }, [handleSave, isActive, runtimeLocked, sessions.activeTabId, sessionId]);
 
   // ── 执行控制 ──
-  const handleStart = useCallback(async () => {
+  function handleStart() {
     if (runtimeLocked || !isConnected || !code.trim()) return;
-
-    const attempt = transitionAttemptRef.current + 1;
-    transitionAttemptRef.current = attempt;
-    setIsTransitioning(true);
-    onRunningChange?.(true);
     setRenameOpen(false);
     setImportOpen(false);
     setImportData(null);
     setScriptDeleteConfirm(false);
+    setOutputExpanded(true);
+    void run.start(() => code);
+  }
 
-    let started = false;
-    try {
-      // Save the exact runtime snapshot without calling handleSave: the transition lock is already
-      // active and must stay active across this first asynchronous persistence boundary.
-      if (activeScriptId) {
-        const updated = scripts.map(script =>
-          script.id === activeScriptId ? { ...script, code, updatedAt: Date.now() } : script,
-        );
-        await persistScripts(updated);
-      }
-      if (transitionAttemptRef.current !== attempt) return;
-
-      await invoke("start_script_engine", { sessionId, code });
-      if (transitionAttemptRef.current !== attempt) {
-        void invoke("stop_script_engine", { sessionId }).catch(() => undefined);
-        return;
-      }
-
-      dispatch({ type: "SET_SCRIPT_RUNNING", running: true });
-      started = true;
-    } catch (error) {
-      if (transitionAttemptRef.current === attempt) {
-        dispatch({ type: "APPEND_SCRIPT_LOG", message: `[Error] ${String(error)}` });
-      }
-    } finally {
-      if (transitionAttemptRef.current === attempt) {
-        setIsTransitioning(false);
-        if (!started) onRunningChange?.(false);
-      }
-    }
-  }, [runtimeLocked, isConnected, code, activeScriptId, scripts, persistScripts, sessionId, dispatch, onRunningChange]);
-
-  const handleStop = useCallback(async () => {
-    if (!isRunning || isTransitioning) return;
-    setIsTransitioning(true);
-    try {
-      await invoke("stop_script_engine", { sessionId });
-      dispatch({ type: "SET_SCRIPT_RUNNING", running: false });
-      setIsTransitioning(false);
-      onRunningChange?.(false);
-    } catch (error) {
-      setIsTransitioning(false);
-      dispatch({ type: "APPEND_SCRIPT_LOG", message: `[Error] ${String(error)}` });
-    }
-  }, [sessionId, isRunning, isTransitioning, dispatch, onRunningChange]);
+  const handleStop = run.stop;
+  const runLabel = run.phase === "idle" && run.result ? {
+    completed: "sendBar.runCompleted",
+    failed: "sendBar.runFailed",
+    cancelled: "sendBar.runCancelled",
+    disconnected: "sendBar.disconnected",
+  }[run.result] : undefined;
 
   // ── 导入/导出 ──
   const handleExportJSON = useCallback(() => {
     if (runtimeLocked) return;
-    const script = activeScript;
+    const script = displayedScript;
     if (!script) return;
-    const json = JSON.stringify(script, null, 2);
+    const json = JSON.stringify({ ...script, code }, null, 2);
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -259,33 +237,28 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
     anchor.download = `${(script.name || "script").replace(/\s+/g, "_")}.tauterm-script.json`;
     anchor.click();
     URL.revokeObjectURL(url);
-  }, [runtimeLocked, activeScript]);
+  }, [runtimeLocked, displayedScript, code]);
 
   const handleExportLua = useCallback(() => {
     if (runtimeLocked) return;
-    const script = activeScript;
+    const script = displayedScript;
     if (!script) return;
-    const blob = new Blob([script.code], { type: "text/plain" });
+    const blob = new Blob([code], { type: "text/plain" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = `${(script.name || "script").replace(/\s+/g, "_")}.lua`;
     anchor.click();
     URL.revokeObjectURL(url);
-  }, [runtimeLocked, activeScript]);
+  }, [runtimeLocked, displayedScript, code]);
 
-  const handleLoadBuiltinExamples = useCallback(async () => {
+  async function copyExample(template: ScriptRecord) {
     if (runtimeLocked) return;
-    const existingIds = new Set(scripts.map(script => script.id));
-    const newBuiltins = BUILTIN_SCRIPTS.filter(script => !existingIds.has(script.id));
-    if (newBuiltins.length === 0) {
-      showToast("info", t("sendBar.noNewExamples"));
-      return;
-    }
-    if (await persistScripts([...scripts, ...newBuiltins])) {
-      showToast("success", t("sendBar.builtinScriptsLoaded", { count: newBuiltins.length }));
-    }
-  }, [runtimeLocked, scripts, persistScripts, showToast, t]);
+    const name = uniqueAssetName(template.name, scripts.map(script => script.name), t("sendBar.imported"));
+    const script = { ...template, id: makeId(), name };
+    if (!await persistScripts([...scripts, script])) return;
+    void persistActive(script.id);
+  }
 
   const handleImport = useCallback(() => {
     if (runtimeLocked) return;
@@ -313,7 +286,7 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
   }, [runtimeLocked, showToast, t]);
 
   const handleImportOverwrite = useCallback(async () => {
-    if (runtimeLocked || !importData || !activeScriptId) return;
+    if (runtimeLocked || !importData || !activeScript || hasConflict || draft) return;
     const name = uniqueAssetName(
       importData.name,
       scripts.filter(script => script.id !== activeScriptId).map(script => script.name),
@@ -325,11 +298,11 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
         : script,
     );
     const saved = await persistScripts(updated);
-    dispatch({ type: "SET_SCRIPT_CODE", code: importData.code });
+    if (!saved) return;
     setImportOpen(false);
     setImportData(null);
     if (saved) showToast("success", t("sendBar.importScriptSuccess"));
-  }, [runtimeLocked, importData, activeScriptId, scripts, persistScripts, dispatch, showToast, t]);
+  }, [runtimeLocked, importData, activeScript, activeScriptId, hasConflict, draft, scripts, persistScripts, showToast, t]);
 
   const handleImportAppend = useCallback(async () => {
     if (runtimeLocked || !importData) return;
@@ -344,7 +317,6 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
     const savedScripts = await persistScripts([...scripts, newScript]);
     if (!savedScripts) return;
     const savedActive = await persistActive(newScript.id);
-    dispatch({ type: "SET_SCRIPT_CODE", code: newScript.code });
     setImportOpen(false);
     setImportData(null);
     if (savedActive) showToast("success", t("sendBar.importScriptSuccess"));
@@ -358,18 +330,24 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
         <div className={styles.configActions}>
           <select
             className={`${styles.scriptSelect} liquid-glass-input liquid-glass-select`}
-            value={activeScriptId || ""}
+            value={displayedScript?.id ?? ""}
+            data-testid="automation-script-selection"
             onChange={event => handleSelectScript(event.target.value)}
             disabled={runtimeLocked}
           >
-            {scripts.map(script => (
-              <option key={script.id} value={script.id}>{script.name}</option>
-            ))}
+            <AssetOptions examples={SCRIPT_EXAMPLES}>
+              {Object.values(drafts).filter(item => !scripts.some(script => script.id === item.base.id)).map(item => (
+                <option key={item.base.id} value={item.base.id}>{item.base.name} *</option>
+              ))}
+              {scripts.map(script => (
+                <option key={script.id} value={script.id}>{script.name}</option>
+              ))}
+            </AssetOptions>
           </select>
           <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleNewScript} title={t("sendBar.new")} disabled={runtimeLocked}>
             <Icon name="plus" size="sm" />
           </button>
-          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleRenameScript} title={t("sendBar.rename")} disabled={runtimeLocked || !activeScriptId}>
+          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleRenameScript} title={t("sendBar.rename")} disabled={runtimeLocked || !activeScript}>
             <Icon name="edit" size="sm" />
           </button>
           <button
@@ -382,46 +360,52 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
           </button>
         </div>
         <div className={styles.toolbarActions}>
+          {builtin && <button data-testid="automation-script-copy-example" className={styles.toolBtn + " liquid-glass-button"}
+            onClick={() => void copyExample(builtin)} disabled={runtimeLocked}>{t("sendBar.copyExample")}</button>}
           <button className={`${styles.toolBtn} liquid-glass-button`} onClick={() => setHelpOpen(true)} title={t("sendBar.helpTitle")}>
             {t("sendBar.help")}
           </button>
-          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={() => { void handleLoadBuiltinExamples(); }} title={t("sendBar.loadBuiltinScripts")} disabled={runtimeLocked}>
-            {t("sendBar.loadBuiltinScripts")}
-          </button>
-          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleExportJSON} disabled={runtimeLocked || !activeScriptId} title={t("sendBar.exportScriptJSON")}>
+          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleExportJSON} disabled={runtimeLocked || !displayedScript} title={t("sendBar.exportScriptJSON")}>
             {t("sendBar.exportScriptJSON")}
           </button>
-          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleExportLua} disabled={runtimeLocked || !activeScriptId} title={t("sendBar.exportScriptLua")}>
+          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleExportLua} disabled={runtimeLocked || !displayedScript} title={t("sendBar.exportScriptLua")}>
             {t("sendBar.exportScriptLua")}
           </button>
           <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleImport} title={t("sendBar.importScript")} disabled={runtimeLocked}>
             {t("sendBar.importScript")}
           </button>
-          <button className={`${styles.saveBtn} liquid-glass-button`} onClick={() => { void handleSave(); }} disabled={runtimeLocked || !isDirty} title={t("sendBar.save")}>
+          <button className={styles.toolBtn + " liquid-glass-button"} onClick={() => void checkSyntax()}
+            disabled={runtimeLocked || !code.trim()}>{t("sendBar.checkSyntax")}</button>
+          {hasConflict && <button className={styles.toolBtn + " liquid-glass-button"} onClick={() => void saveCopy()}
+            disabled={runtimeLocked}>{t("sendBar.saveDraftCopy")}</button>}
+          <button className={`${styles.saveBtn} liquid-glass-button`} onClick={() => { void handleSave(); }} disabled={runtimeLocked || !isDirty || hasConflict} title={t("sendBar.save")}>
             {t("sendBar.save")}
           </button>
         </div>
       </div>
 
-      {scripts.length === 0 ? (
+      {!displayedScript ? (
         <div className={styles.empty}>{t("sendBar.noScripts")}</div>
       ) : (
         <>
           <div className={styles.editorContainer}>
-            <div className={styles.lineNumbers}>
+            <div className={styles.lineNumbers} ref={gutterRef} aria-hidden="true">
               {Array.from({ length: Math.max(lineCount, 1) }, (_, index) => (
-                <span key={index}>{index + 1}</span>
+                <span key={index} className={errorLine === index + 1 ? styles.errorLine : undefined}>{index + 1}</span>
               ))}
             </div>
             <textarea
+              data-testid="automation-script-editor"
               ref={textareaRef}
+              wrap="off"
+              onScroll={event => { if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop; }}
               className={styles.editor}
               value={code}
               onChange={event => handleCodeChange(event.target.value)}
               placeholder={t("sendBar.scriptPlaceholder")}
               spellCheck={false}
-              readOnly={runtimeLocked}
-              aria-readonly={runtimeLocked}
+              readOnly={readOnly}
+              aria-readonly={readOnly}
             />
           </div>
 
@@ -445,7 +429,7 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
               </div>
             </div>
             {outputExpanded && (
-              <div ref={outputRef} className={styles.outputContent}>
+              <div ref={outputRef} className={styles.outputContent} data-testid="automation-script-output">
                 {scriptLogs.length === 0 && <div className={styles.outputEmpty}>{t("sendBar.noOutput")}</div>}
                 {scriptLogs.map((message, index) => (
                   <div key={index} className={styles.outputLine}>{message}</div>
@@ -457,17 +441,17 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
       )}
 
       <div className={styles.controls}>
-        <span className={styles.status}>
+        <span className={styles.status} role="status">
           <Icon name={isRunning ? "status-connected" : "status-idle"} size={10} />
-          {isRunning ? t("sendBar.running") : t("sendBar.stopped")}
+          {t(runLabel ?? (isRunning ? "sendBar.running" : "sendBar.stopped"))}
         </span>
         <div className={styles.controlBtns}>
-          {!isRunning ? (
-            <button className={`${styles.startBtn} liquid-primary-button`} onClick={() => { void handleStart(); }} disabled={runtimeLocked || !isConnected || !code.trim()}>
+          {run.phase === "idle" ? (
+            <button className={`${styles.startBtn} liquid-primary-button`} data-testid="automation-script-start" onClick={handleStart} disabled={runtimeLocked || !isConnected || !code.trim()}>
               <Icon name="play" size="xs" /> {t("commandPanel.start")}
             </button>
           ) : (
-            <button className={`${styles.startBtn} liquid-glass-danger-button`} onClick={() => { void handleStop(); }} disabled={isTransitioning}>
+            <button className={`${styles.startBtn} liquid-glass-danger-button`} data-testid="automation-script-stop" onClick={() => { void handleStop(); }} disabled={run.phase === "stopping"}>
               <Icon name="stop" size="xs" /> {t("commandPanel.stopExecution")}
             </button>
           )}
@@ -503,6 +487,10 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
         document.body,
       )}
 
+      {syntax?.code === code && <div className={styles.syntaxStatus} role="status">
+        {syntax.issue ?? t("sendBar.syntaxValid")}
+      </div>}
+
       <LuaHelpModal isOpen={helpOpen} onClose={() => setHelpOpen(false)} />
 
       {importOpen && importData && !runtimeLocked && createPortal(
@@ -520,7 +508,7 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
               <button className={`${styles.renameSaveBtn} liquid-glass-button`} onClick={() => { void handleImportAppend(); }}>
                 {t("sendBar.importScriptAppend")}
               </button>
-              <button className={`${styles.renameSaveBtn} liquid-primary-button`} onClick={() => { void handleImportOverwrite(); }} disabled={!activeScriptId}>
+              <button className={`${styles.renameSaveBtn} liquid-primary-button`} onClick={() => { void handleImportOverwrite(); }} disabled={!activeScript || Boolean(draft)}>
                 {t("sendBar.importScriptOverwrite")}
               </button>
             </div>

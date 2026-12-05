@@ -1,0 +1,112 @@
+.overlay {
+  z-index: var(--z-overlay);
+  --tool-dialog-inset: var(--spacing-xl);
+  padding: var(--tool-dialog-inset);
+}
+
+.dialog {
+  width: min(560px, 100%);
+  max-height: min(680px, calc(100dvh - var(--tool-dialog-inset) - var(--tool-dialog-inset)));
+  min-width: 0;
+  container: tool-dialog / inline-size;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-xl);
+  overflow: hidden;
+}
+
+.title, .actions {
+  margin: 0;
+  padding: var(--spacing-lg) var(--tool-dialog-inset);
+  flex: 0 0 auto;
+}
+
+.title {
+  font-size: var(--text-md);
+  font-weight: 700;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--glass-border-default);
+}
+
+.content {
+  min-height: 0;
+  overflow: auto;
+  padding: var(--tool-dialog-inset);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--spacing-lg);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.content p {
+  margin: 0;
+}
+
+.field,
+.checkbox {
+  display: grid;
+  gap: var(--spacing-sm);
+}
+
+.field {
+  min-width: 0;
+}
+
+.field > input,
+.field > select {
+  min-block-size: var(--control-height-md);
+}
+
+.field > input {
+  padding-inline: var(--spacing-md);
+}
+
+.field > textarea {
+  width: 100%;
+  min-height: 4.5em;
+  resize: vertical;
+  padding: var(--spacing-sm) var(--spacing-md);
+  font-family: var(--font-mono);
+  line-height: 1.5;
+}
+
+.checkbox {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+}
+
+.checkbox > input {
+  margin: 0;
+  align-self: start;
+  margin-block-start: 0.2em;
+}
+
+.hint {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--spacing-sm);
+  border-top: 1px solid var(--glass-border-default);
+}
+
+@media (max-width: 460px) {
+  .overlay {
+    --tool-dialog-inset: var(--spacing-lg);
+  }
+}
+
+@container tool-dialog (max-width: 430px) {
+  .actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

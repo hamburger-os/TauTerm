@@ -10,12 +10,14 @@ import Icon from "../common/Icon";
 import { useSendBar } from "./SendBarContext";
 import CommandEditorModal from "./CommandEditorModal";
 import useCommandRunner from "./useCommandRunner";
-import defaultCommands from "./default-commands.json";
+import { buildSendPayload } from "./sendPayload";
+import { AssetOptions, COMMAND_EXAMPLES, hasBuiltinExample, useBuiltinExample } from "./examples";
 import {
   ASSET_KEYS,
   clearAsset,
   loadAsset,
   persistAsset,
+  saveAssetChanges,
   subscribeAsset,
 } from "./assetStore";
 import { parseCommandConfig, uniqueAssetName } from "./assetValidation";
@@ -32,10 +34,6 @@ interface CommandPanelProps {
 const CONFIG_STORE_KEY = ASSET_KEYS.commandSets;
 const ACTIVE_CONFIG_STORE_KEY = ASSET_KEYS.activeCommandSet;
 
-function saveConfigs(configs: CommandConfig[]) {
-  return persistAsset(CONFIG_STORE_KEY, configs);
-}
-
 function saveActiveConfig(name: string) {
   return name
     ? persistAsset(ACTIVE_CONFIG_STORE_KEY, name)
@@ -48,22 +46,23 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
   const { sendToTarget, isSessionConnected } = useSession();
   const isConnected = isSessionConnected(sessionId);
   const { state: sendBarState, dispatch } = useSendBar();
-  const { activeConfigName, selectedIds, loopCount } = sendBarState.command;
+  const { activeConfigId, selectedIds, loopCount } = sendBarState.command;
   const commandExecutionLocked = sendBarState.executionMode === "command";
 
-  const [configs, setConfigs] = useState<CommandConfig[]>([defaultCommands as CommandConfig]);
-  const activeConfigNameRef = useRef(activeConfigName);
-  activeConfigNameRef.current = activeConfigName;
+  const [configs, setConfigs] = useState<CommandConfig[]>([]);
+  const [assetsReady, setAssetsReady] = useState(false);
+  const activeConfigIdRef = useRef(activeConfigId);
+  activeConfigIdRef.current = activeConfigId;
   const executionLockedRef = useRef(commandExecutionLocked);
   executionLockedRef.current = commandExecutionLocked;
   const pendingConfigsRef = useRef<CommandConfig[] | null>(null);
 
-  const setActiveConfigName = useCallback((name: string) => {
-    dispatch({ type: "SET_ACTIVE_COMMAND_CONFIG", name });
+  const setActiveConfigId = useCallback((name: string) => {
+    activeConfigIdRef.current = name;
+    dispatch({ type: "SET_ACTIVE_COMMAND_CONFIG", id: name });
   }, [dispatch]);
 
-  const [editorOpen, setEditorOpen] = useState(false);
-  const [editingItem, setEditingItem] = useState<CommandItem | null>(null);
+  const [editor, setEditor] = useState<{ base: CommandConfig; item: CommandItem | null } | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState("");
@@ -74,7 +73,9 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
     onSend: useCallback(async (command: CommandItem) => {
       if (!isConnected) throw new Error(t("sendBar.disconnected"));
       try {
-        await sendToTarget(sessionId, command.command + "\r\n");
+        const data = buildSendPayload(command.command, command.format, command.newline);
+        if (data === null) throw new Error(t("sendBar.invalidPayload"));
+        await sendToTarget(sessionId, data);
       } catch (error) {
         showToast("error", String(error));
         throw error;
@@ -84,39 +85,35 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
 
   const applySharedConfigs = useCallback((next: CommandConfig[]) => {
     setConfigs(next);
-    const current = activeConfigNameRef.current;
-    if (!next.some(config => config.name === current)) {
-      setActiveConfigName(next[0]?.name ?? "");
+    const current = activeConfigIdRef.current;
+    if (!hasBuiltinExample(COMMAND_EXAMPLES, current) && !next.some(config => config.id === current)) {
+      setActiveConfigId(next[0]?.id ?? "");
       dispatch({ type: "CLEAR_COMMAND_SELECTION" });
     }
-  }, [dispatch, setActiveConfigName]);
+  }, [dispatch, setActiveConfigId]);
 
   // Command Set 是全局工程资产；当前命令集选择由 SendBarContext 按会话保留。
-  // 内置命令只在存储尚未初始化时播种一次；空数组代表用户明确删除了全部命令集。
   useEffect(() => {
     let cancelled = false;
     void Promise.all([
-      loadAsset<CommandConfig[]>(CONFIG_STORE_KEY),
-      loadAsset<string>(ACTIVE_CONFIG_STORE_KEY),
+      loadAsset<CommandConfig[]>(CONFIG_STORE_KEY).catch(() => null),
+      loadAsset<string>(ACTIVE_CONFIG_STORE_KEY).catch(() => null),
     ]).then(([storedConfigs, storedActive]) => {
       if (cancelled) return;
-      const hasStoredConfigs = Array.isArray(storedConfigs);
-      const nextConfigs = hasStoredConfigs ? storedConfigs : [defaultCommands as CommandConfig];
-      const sessionActive = activeConfigNameRef.current;
-      const nextActive = sessionActive && nextConfigs.some(config => config.name === sessionActive)
+      const nextConfigs = storedConfigs ?? [];
+      const sessionActive = activeConfigIdRef.current;
+      const nextActive = sessionActive && (hasBuiltinExample(COMMAND_EXAMPLES, sessionActive) || nextConfigs.some(config => config.id === sessionActive))
         ? sessionActive
-        : storedActive && nextConfigs.some(config => config.name === storedActive)
+        : storedActive && (hasBuiltinExample(COMMAND_EXAMPLES, storedActive) || nextConfigs.some(config => config.id === storedActive))
           ? storedActive
-          : nextConfigs[0]?.name ?? "";
+          : nextConfigs[0]?.id ?? "";
 
       setConfigs(nextConfigs);
-      setActiveConfigName(nextActive);
-      if (!hasStoredConfigs) void saveConfigs(nextConfigs);
-    }).catch(() => {
-      // 内置命令集保持可用；统一持久化层负责报告存储错误。
+      setActiveConfigId(nextActive);
+      setAssetsReady(true);
     });
     return () => { cancelled = true; };
-  }, [setActiveConfigName]);
+  }, [setActiveConfigId]);
 
   // 执行中的命令队列是启动时快照。其他 Session 可以继续保存全局 Command Set，
   // 但当前面板延迟应用这些广播，直到命令执行结束，避免 UI 高亮/内容与实际发送快照不一致。
@@ -139,12 +136,13 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
     applySharedConfigs(pending);
   }, [commandExecutionLocked, applySharedConfigs]);
 
-  const activeConfig = useMemo(
-    () => configs.find(config => config.name === activeConfigName) ?? configs[0],
-    [configs, activeConfigName],
-  );
+  const builtin = useBuiltinExample(COMMAND_EXAMPLES, activeConfigId, configs.length > 0);
+  const personalConfig = configs.find(config => config.id === activeConfigId) ?? configs[0];
+  const activeConfig = builtin ?? personalConfig;
+  const canEdit = !runner.isRunning && Boolean(!builtin && personalConfig);
   const commands = activeConfig?.commands ?? [];
-  const defaultDelay = activeConfig?.defaultDelay ?? 500;
+  const allSelected = commands.length > 0 && commands.every(command => selectedIds.has(command.id));
+  const hasSelection = commands.some(command => selectedIds.has(command.id));
   const deletingCommand = useMemo(
     () => commands.find(command => command.id === deleteConfirmId) ?? null,
     [commands, deleteConfirmId],
@@ -159,17 +157,12 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
     }
   }, [runner.isRunning, isActive]);
 
-  const persistConfig = useCallback((nextCommands: CommandItem[], delay = defaultDelay) => {
-    setConfigs(previous => {
-      const updated = previous.map(config =>
-        config.name === activeConfigName
-          ? { ...config, commands: nextCommands, defaultDelay: delay }
-          : config,
-      );
-      void saveConfigs(updated);
-      return updated;
-    });
-  }, [activeConfigName, defaultDelay]);
+  const persistConfig = useCallback((nextCommands: CommandItem[]) => {
+    if (!canEdit || !personalConfig) return Promise.resolve(false);
+    return saveAssetChanges(CONFIG_STORE_KEY, configs, configs.map(config =>
+      config.id === personalConfig.id ? { ...config, commands: nextCommands } : config,
+    ));
+  }, [canEdit, configs, personalConfig]);
 
   const handleReorder = useCallback((next: CommandItem[]) => {
     persistConfig(next);
@@ -185,29 +178,29 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
   } = usePointerDragReorder(commands, handleReorder, {
     itemSelector: `.${styles.commandRow}`,
     draggingClass: styles.rowDragging,
-    disabled: runner.isRunning,
+    disabled: !canEdit,
     listRef,
   });
 
   const handleConfigChange = useCallback((name: string) => {
     if (runner.isRunning) return;
-    setActiveConfigName(name);
+    setActiveConfigId(name);
     void saveActiveConfig(name);
     dispatch({ type: "CLEAR_COMMAND_SELECTION" });
     setDeleteConfirmId(null);
     setConfigDeleteConfirm(false);
-  }, [runner.isRunning, dispatch, setActiveConfigName]);
+  }, [runner.isRunning, dispatch, setActiveConfigId]);
 
   const handleRenameStart = useCallback(() => {
-    if (runner.isRunning || !activeConfig) return;
+    if (!canEdit || !activeConfig) return;
     setRenameValue(activeConfig.name);
     setRenameOpen(true);
-  }, [runner.isRunning, activeConfig]);
+  }, [canEdit, activeConfig]);
 
   const handleRenameConfirm = useCallback(() => {
-    if (runner.isRunning) return;
+    if (!canEdit || !personalConfig) return;
     const newName = renameValue.trim();
-    if (!newName || newName === activeConfigName) {
+    if (!newName || newName === activeConfig?.name) {
       setRenameOpen(false);
       return;
     }
@@ -216,35 +209,27 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
       return;
     }
 
-    setConfigs(previous => {
-      const updated = previous.map(config =>
-        config.name === activeConfigName ? { ...config, name: newName } : config,
-      );
-      void saveConfigs(updated);
-      return updated;
-    });
-    setActiveConfigName(newName);
-    void saveActiveConfig(newName);
-    setRenameOpen(false);
-  }, [runner.isRunning, renameValue, activeConfigName, configs, showToast, t, setActiveConfigName]);
+    void saveAssetChanges(CONFIG_STORE_KEY, configs, configs.map(config =>
+      config.id === personalConfig.id ? { ...config, name: newName } : config,
+    )).then(saved => { if (saved) setRenameOpen(false); });
+  }, [canEdit, renameValue, personalConfig, activeConfig, configs, showToast, t]);
 
   const handleRenameCancel = useCallback(() => setRenameOpen(false), []);
 
-  const handleDeleteConfig = useCallback(() => {
-    if (runner.isRunning || !activeConfig) return;
-    const remaining = configs.filter(config => config.name !== activeConfigName);
-    setConfigs(remaining);
-    void saveConfigs(remaining);
+  const handleDeleteConfig = useCallback(async () => {
+    if (!canEdit || !personalConfig) return;
+    const remaining = configs.filter(config => config.id !== personalConfig.id);
+    if (!await saveAssetChanges(CONFIG_STORE_KEY, configs, remaining)) return;
 
-    const nextActive = remaining[0]?.name ?? "";
-    setActiveConfigName(nextActive);
+    const nextActive = remaining[0]?.id ?? "";
+    setActiveConfigId(nextActive);
     void saveActiveConfig(nextActive);
     dispatch({ type: "CLEAR_COMMAND_SELECTION" });
     setDeleteConfirmId(null);
     setConfigDeleteConfirm(false);
-  }, [runner.isRunning, activeConfig, configs, activeConfigName, dispatch, setActiveConfigName]);
+  }, [canEdit, personalConfig, configs, dispatch, setActiveConfigId]);
 
-  const handleAddConfig = useCallback(() => {
+  const handleAddConfig = useCallback(async () => {
     if (runner.isRunning) return;
     const existing = new Set(configs.map(config => config.name));
     let counter = 1;
@@ -254,31 +239,27 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
       newName = t("commandPanel.newConfigName", { n: counter });
     }
     const newConfig: CommandConfig = {
-      version: 1,
+      id: crypto.randomUUID(),
+      version: 2,
       name: newName,
       defaultDelay: 500,
       commands: [],
     };
     const updated = [...configs, newConfig];
-    setConfigs(updated);
-    void saveConfigs(updated);
-    setActiveConfigName(newName);
-    void saveActiveConfig(newName);
+    if (!await saveAssetChanges(CONFIG_STORE_KEY, configs, updated)) return;
+    setActiveConfigId(newConfig.id);
+    void saveActiveConfig(newConfig.id);
     dispatch({ type: "CLEAR_COMMAND_SELECTION" });
     setConfigDeleteConfirm(false);
-  }, [runner.isRunning, configs, dispatch, t, setActiveConfigName]);
+  }, [runner.isRunning, configs, dispatch, t, setActiveConfigId]);
 
   const handleAdd = useCallback(() => {
-    if (runner.isRunning) return;
-    setEditingItem(null);
-    setEditorOpen(true);
-  }, [runner.isRunning]);
+    if (canEdit && personalConfig) setEditor({ base: personalConfig, item: null });
+  }, [canEdit, personalConfig]);
 
   const handleEdit = useCallback((item: CommandItem) => {
-    if (runner.isRunning) return;
-    setEditingItem(item);
-    setEditorOpen(true);
-  }, [runner.isRunning]);
+    if (canEdit && personalConfig) setEditor({ base: personalConfig, item });
+  }, [canEdit, personalConfig]);
 
   const handleDeleteConfirmed = useCallback(() => {
     if (runner.isRunning || !deleteConfirmId) return;
@@ -290,16 +271,13 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
   }, [runner.isRunning, deleteConfirmId, commands, persistConfig, selectedIds, dispatch]);
 
   const handleSaveCommand = useCallback((item: CommandItem) => {
-    if (runner.isRunning) return;
-    const index = commands.findIndex(command => command.id === item.id);
-    if (index >= 0) {
-      const next = [...commands];
-      next[index] = item;
-      persistConfig(next);
-    } else {
-      persistConfig([...commands, item]);
-    }
-  }, [runner.isRunning, commands, persistConfig]);
+    if (runner.isRunning || !editor) return Promise.resolve(false);
+    const { base } = editor;
+    const commands = editor.item
+      ? base.commands.map(command => command.id === item.id ? item : command)
+      : [...base.commands, item];
+    return saveAssetChanges(CONFIG_STORE_KEY, [base], [{ ...base, commands }]);
+  }, [runner.isRunning, editor]);
 
   const toggleSelect = useCallback((id: string) => {
     if (!runner.isRunning) dispatch({ type: "TOGGLE_COMMAND_SELECT", id });
@@ -309,15 +287,8 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
     if (runner.isRunning) return;
     const value = Number(event.target.value);
     if (!Number.isFinite(value)) return;
-    dispatch({ type: "SET_LOOP_COUNT", count: Math.max(0, Math.floor(value)) });
+    dispatch({ type: "SET_LOOP_COUNT", count: Math.min(1000, Math.max(1, Math.floor(value))) });
   }, [runner.isRunning, dispatch]);
-
-  const handleDelayChange = useCallback((id: string, newDelay: number) => {
-    if (runner.isRunning || !Number.isFinite(newDelay)) return;
-    persistConfig(commands.map(command =>
-      command.id === id ? { ...command, delay: Math.max(0, newDelay) } : command,
-    ));
-  }, [runner.isRunning, commands, persistConfig]);
 
   const handleStart = useCallback(() => {
     if (runner.isRunning) {
@@ -327,7 +298,7 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
     const selected = commands.filter(command => selectedIds.has(command.id));
     if (!isConnected || selected.length === 0) return;
     runner.start(selected, loopCount);
-    setEditorOpen(false);
+    setEditor(null);
     setRenameOpen(false);
     setDeleteConfirmId(null);
     setConfigDeleteConfirm(false);
@@ -339,12 +310,12 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
 
   const handleSelectAll = useCallback(() => {
     if (runner.isRunning) return;
-    if (selectedIds.size === commands.length) {
+    if (allSelected) {
       dispatch({ type: "CLEAR_COMMAND_SELECTION" });
     } else {
       dispatch({ type: "SELECT_ALL_COMMANDS", ids: commands.map(command => command.id) });
     }
-  }, [runner.isRunning, commands, selectedIds, dispatch]);
+  }, [runner.isRunning, commands, allSelected, dispatch]);
 
   const handleImport = useCallback(async () => {
     if (runner.isRunning) return;
@@ -357,39 +328,27 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
         configs.map(config => config.name),
         t("sendBar.imported"),
       );
-      const newConfig = { ...imported, name: importName };
+      const newConfig = { ...imported, id: crypto.randomUUID(), name: importName };
       const updated = [...configs, newConfig];
-      setConfigs(updated);
-      void saveConfigs(updated);
-      setActiveConfigName(importName);
-      void saveActiveConfig(importName);
+      if (!await saveAssetChanges(CONFIG_STORE_KEY, configs, updated)) return;
+      setActiveConfigId(newConfig.id);
+      void saveActiveConfig(newConfig.id);
       dispatch({ type: "CLEAR_COMMAND_SELECTION" });
     } catch (error) {
       console.error("Import command set failed:", error);
       showToast("error", t("commandPanel.importFailed"));
     }
-  }, [runner.isRunning, configs, showToast, t, dispatch, setActiveConfigName]);
+  }, [runner.isRunning, configs, showToast, t, dispatch, setActiveConfigId]);
 
-  const handleLoadExamples = useCallback(async () => {
+  async function copyExample(template: CommandConfig) {
     if (runner.isRunning) return;
-    const existingNames = new Set(configs.map(config => config.name));
-    if (existingNames.has(defaultCommands.name)) {
-      showToast("info", t("sendBar.noNewExamples"));
-      return;
-    }
-    const newConfig = { ...defaultCommands, name: defaultCommands.name } as CommandConfig;
-    const updated = [...configs, newConfig];
-    setConfigs(updated);
-    setActiveConfigName(defaultCommands.name);
+    const name = uniqueAssetName(template.name, configs.map(config => config.name), t("sendBar.imported"));
+    const config = { ...template, name, id: crypto.randomUUID() };
+    if (!await saveAssetChanges(CONFIG_STORE_KEY, configs, [...configs, config])) return;
+    setActiveConfigId(config.id);
+    void saveActiveConfig(config.id);
     dispatch({ type: "CLEAR_COMMAND_SELECTION" });
-    const [savedConfigs, savedActive] = await Promise.all([
-      saveConfigs(updated),
-      saveActiveConfig(defaultCommands.name),
-    ]);
-    if (savedConfigs && savedActive) {
-      showToast("success", t("sendBar.examplesLoaded", { count: 1 }));
-    }
-  }, [runner.isRunning, configs, showToast, t, dispatch, setActiveConfigName]);
+  }
 
   const handleExport = useCallback(async () => {
     if (runner.isRunning || !activeConfig) return;
@@ -410,56 +369,56 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
         <div className={styles.configActions}>
           <select
             className={`${styles.configSelect} liquid-glass-input liquid-glass-select`}
-            value={activeConfigName}
+            value={activeConfig?.id ?? ""}
+            data-testid="automation-command-selection"
             onChange={event => handleConfigChange(event.target.value)}
             title={t("commandPanel.switchConfig")}
-            disabled={runner.isRunning}
+            disabled={!assetsReady || runner.isRunning}
           >
-            {configs.map(config => (
-              <option key={config.name} value={config.name}>{config.name}</option>
-            ))}
+            <AssetOptions examples={COMMAND_EXAMPLES}>
+              {configs.length > 0 && configs.map(config => (
+                <option key={config.id} value={config.id}>{config.name}</option>
+              ))}
+            </AssetOptions>
           </select>
           <button className={`${styles.configBtn} liquid-glass-button`} onClick={handleAddConfig} title={t("sendBar.new")} disabled={runner.isRunning}>
             <Icon name="plus" size="sm" />
           </button>
-          <button className={`${styles.configBtn} liquid-glass-button`} onClick={handleRenameStart} title={t("sendBar.rename")} disabled={runner.isRunning || !activeConfig}>
+          <button className={`${styles.configBtn} liquid-glass-button`} onClick={handleRenameStart} title={t("sendBar.rename")} disabled={!canEdit}>
             <Icon name="edit" size="sm" />
           </button>
           <button
             className={`${styles.configBtn} liquid-glass-button ${styles.configBtnDanger}`}
             onClick={() => setConfigDeleteConfirm(true)}
             title={t("sendBar.delete")}
-            disabled={runner.isRunning || !activeConfig}
+            disabled={!canEdit}
           >
             <Icon name="trash" size="sm" />
           </button>
         </div>
 
         <div className={styles.toolbarActions}>
-          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={() => { void handleLoadExamples(); }} title={t("sendBar.loadBuiltinExamples")} disabled={runner.isRunning}>
-            {t("sendBar.loadBuiltinExamples")}
-          </button>
+          {builtin && <button data-testid="automation-command-copy-example" className={styles.toolBtn + " liquid-glass-button"}
+            onClick={() => void copyExample(builtin)} disabled={runner.isRunning}>{t("sendBar.copyExample")}</button>}
           <button className={`${styles.toolBtn} liquid-glass-button`} onClick={() => { void handleImport(); }} title={t("commandPanel.import")} disabled={runner.isRunning}>
             {t("commandPanel.import")}
           </button>
           <button className={`${styles.toolBtn} liquid-glass-button`} onClick={() => { void handleExport(); }} title={t("commandPanel.export")} disabled={runner.isRunning || !activeConfig}>
             {t("commandPanel.export")}
           </button>
-          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleAdd} title={t("commandPanel.addCommand")} disabled={runner.isRunning || !activeConfig}>
+          <button data-testid="automation-command-add" className={`${styles.toolBtn} liquid-glass-button`} onClick={handleAdd} title={t("commandPanel.addCommand")} disabled={!canEdit}>
             + {t("commandPanel.addCommand")}
           </button>
         </div>
       </div>
 
-      <div ref={listRef} className={`${styles.commandList} ${isDragging ? styles.listDragging : ""}`}>
-        {configs.length === 0 ? (
-          <div className={styles.empty}>{t("commandPanel.noConfigs")}</div>
-        ) : commands.length === 0 && (
+      <div ref={listRef} data-testid="automation-command-list" className={`${styles.commandList} ${isDragging ? styles.listDragging : ""}`}>
+        {commands.length === 0 && (
           <div className={styles.empty}>{t("commandPanel.empty")}</div>
         )}
         {commands.map((command, index) => {
           const isSelected = selectedIds.has(command.id);
-          const isCurrent = runner.isRunning && runner.currentIndex === index;
+          const isCurrent = runner.isRunning && runner.currentId === command.id;
           return (
             <Fragment key={command.id}>
               {isDragging && dropIndex === index && <div className={styles.dropIndicator} />}
@@ -488,23 +447,17 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
                 </label>
                 <code className={styles.commandText} title={command.command}>{command.command}</code>
                 <span className={styles.commandNote}>{command.note}</span>
-                <input
-                  type="number"
-                  className={`${styles.delayInput} liquid-glass-input`}
-                  value={command.delay}
-                  onChange={event => handleDelayChange(command.id, Number(event.target.value))}
-                  min={0}
-                  max={60000}
-                  step={100}
-                  title={t("commandPanel.delay")}
-                  disabled={runner.isRunning}
-                />
-                <span className={styles.delayUnit}>ms</span>
+                <span className={styles.delayUnit}>{command.delay} ms</span>
+                <button className={styles.editBtn + " liquid-glass-button"}
+                  onClick={() => runner.start([command], 1)}
+                  title={t("sendBar.send")} disabled={runner.isRunning || !isConnected}>
+                  <Icon name="send" size="sm" />
+                </button>
 
-                <button className={`${styles.editBtn} liquid-glass-button`} onClick={() => handleEdit(command)} title={t("sendBar.edit")} disabled={runner.isRunning}>
+                <button className={`${styles.editBtn} liquid-glass-button`} onClick={() => handleEdit(command)} title={t("sendBar.edit")} disabled={!canEdit}>
                   <Icon name="edit" size="sm" />
                 </button>
-                <button className={`${styles.deleteBtn} liquid-glass-button`} onClick={() => setDeleteConfirmId(command.id)} title={t("common.delete")} disabled={runner.isRunning}>
+                <button className={`${styles.deleteBtn} liquid-glass-button`} onClick={() => setDeleteConfirmId(command.id)} title={t("common.delete")} disabled={!canEdit}>
                   <Icon name="trash" size="sm" />
                 </button>
               </div>
@@ -525,7 +478,7 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
           <input
             type="checkbox"
 
-            checked={selectedIds.size === commands.length && commands.length > 0}
+            checked={allSelected}
             onChange={handleSelectAll}
             disabled={runner.isRunning}
           />
@@ -541,19 +494,19 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
             className={`${styles.loopCountInput} liquid-glass-input`}
             value={loopCount}
             onChange={handleLoopCountChange}
-            min={0}
+            min={1}
+            max={1000}
             step={1}
             disabled={runner.isRunning}
             title={t("commandPanel.loopCount")}
           />
-          <span>{loopCount === 0 ? t("commandPanel.infinite") : t("commandPanel.times")}</span>
+          <span>{t("commandPanel.times")}</span>
         </label>
         <div className={styles.controlSep} />
 
         {runner.isRunning && runner.loopProgress && (
           <ProgressBar
             className={styles.progressBar}
-            indeterminate={runner.loopProgress.total === -1}
             percent={runner.loopProgress.current / runner.loopProgress.total * 100}
             label={t("commandPanel.loopCount")}
           />
@@ -562,7 +515,7 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
         <button
           className={`${styles.runBtn} ${runner.isRunning ? "liquid-glass-danger-button" : "liquid-primary-button"}`}
           onClick={handleStart}
-          disabled={!runner.isRunning && (!isConnected || selectedIds.size === 0)}
+          disabled={!runner.isRunning && (!isConnected || !hasSelection)}
           title={runner.isRunning ? t("commandPanel.stopExecution") : t("commandPanel.start")}
         >
           {runner.isRunning
@@ -571,12 +524,13 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
         </button>
       </div>
 
+
       <CommandEditorModal
-        isOpen={editorOpen && !runner.isRunning}
-        editItem={editingItem}
-        defaultDelay={defaultDelay}
+        isOpen={editor !== null && !runner.isRunning}
+        editItem={editor?.item ?? null}
+        defaultDelay={editor?.base.defaultDelay ?? 500}
         onSave={handleSaveCommand}
-        onClose={() => setEditorOpen(false)}
+        onClose={() => setEditor(null)}
       />
 
       {renameOpen && !runner.isRunning && createPortal(

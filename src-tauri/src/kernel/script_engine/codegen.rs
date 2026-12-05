@@ -403,9 +403,8 @@ local function _hex_expand(template, rule_index, captures)
     local expanded = _expand_reply(template, rule_index, captures)
     -- 去除空白字符
     local clean = string.gsub(expanded, "%s+", "")
-    if #clean % 2 ~= 0 then
-        log("HEX reply: odd length after expansion (" .. #clean .. " chars)")
-        return ""
+    if #clean == 0 or #clean % 2 ~= 0 or clean:find("[^%x]") then
+        error("Invalid HEX reply after macro expansion")
     end
     local result = ""
     for i = 1, #clean - 1, 2 do
@@ -423,13 +422,36 @@ local function _check_cooldown(rule_index, cooldown_ms)
     if not cooldown_ms or cooldown_ms <= 0 then
         return true
     end
-    local now = _time_ms()
-    local last = __cooldowns[rule_index] or 0
-    if now - last < cooldown_ms then
+    local now = _monotonic_ms()
+    local last = __cooldowns[rule_index]
+    if last and now - last < cooldown_ms then
         return false
     end
     __cooldowns[rule_index] = now
     return true
+end
+
+-- Delayed actions stay ordered within a reply without blocking input and timers.
+local _reply_sequence = 0
+local function _run_actions(actions)
+    _reply_sequence = _reply_sequence + 1
+    local id = "__reply_" .. _reply_sequence
+    local index = 1
+    local function advance()
+        while index <= #actions do
+            local action = actions[index]
+            index = index + 1
+            if action[1] > 0 then
+                register_timeout(id, action[1], function()
+                    action[2]()
+                    advance()
+                end)
+                return
+            end
+            action[2]()
+        end
+    end
+    advance()
 end
 
 -- ── 匹配辅助函数 ──
@@ -438,7 +460,7 @@ end
 local function match_data(data, pattern, mode, case_sensitive)
     local text = data
     local pat = pattern
-    if not case_sensitive then
+    if not case_sensitive and mode ~= "lua_pattern" then
         text = string.lower(data)
         pat = string.lower(pattern)
     end
@@ -493,6 +515,55 @@ const FIRST_MATCH_FOOTER: &str = r#"end)
 
 // ── 公开 API ────────────────────────────────────────────
 
+pub fn compile_rules(
+    rules: &[AutoReplyRule],
+    name: &str,
+    strategy: &str,
+    framing: &str,
+) -> Result<String, String> {
+    if !matches!(strategy, "first" | "all") || !matches!(framing, "line" | "chunk") {
+        return Err("未知的应答策略或分帧方式".into());
+    }
+    if rules.len() > 256 {
+        return Err("规则数量超出上限".into());
+    }
+    for rule in rules.iter().filter(|rule| rule.enabled) {
+        if !matches!(rule.trigger_type.as_str(), "data" | "timer")
+            || (rule.trigger_type == "data" && rule.conditions.is_empty())
+            || (rule.trigger_type == "timer" && rule.timer_interval_ms == 0)
+            || !matches!(rule.condition_logic.as_str(), "and" | "or")
+            || rule.conditions.len() > 32
+            || rule.actions.len() > 64
+        {
+            return Err(format!("无效的应答规则 {}", rule.id));
+        }
+        for c in &rule.conditions {
+            let validation = match (c.match_format.as_str(), c.mode.as_str()) {
+                ("hex", "contains" | "equals" | "starts_with") => {
+                    hex_to_bytes(&c.pattern).map(|_| ())
+                }
+                ("text", "regex") => regex::Regex::new(&c.pattern)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+                ("text", "contains" | "equals" | "starts_with" | "lua_pattern") => Ok(()),
+                _ => Err("未知的匹配类型".into()),
+            };
+            validation.map_err(|error| format!("规则 {}: {error}", rule.id))?;
+        }
+        for action in &rule.actions {
+            match action.format.as_str() {
+                "hex" if !action.data.contains("{{") => {
+                    hex_to_bytes(&action.data)
+                        .map_err(|error| format!("规则 {}: {error}", rule.id))?;
+                }
+                "hex" | "text" => {}
+                _ => return Err(format!("规则 {}: 未知的发送格式", rule.id)),
+            }
+        }
+    }
+    Ok(rules_to_lua_script(rules, name, strategy, framing))
+}
+
 /// 将规则列表编译为 Lua 脚本代码
 ///
 /// # 参数
@@ -503,6 +574,7 @@ pub fn rules_to_lua_script(
     rules: &[AutoReplyRule],
     script_name: &str,
     match_strategy: &str,
+    framing: &str,
 ) -> String {
     let mut code = String::new();
 
@@ -533,13 +605,16 @@ pub fn rules_to_lua_script(
 
     // 分离定时器规则与数据驱动规则。
     // 定时器规则始终通过 register_timer 独立注册（不受 first/all 策略影响），
-    // 因此必须置于 first-match 的 on_data("*") 调度器之外。
+    // 因此必须置于 first-match 的统一接收调度器之外。
     let (timer_rules, data_rules): (Vec<_>, Vec<_>) = enabled_rules
         .iter()
         .partition(|(_, r)| r.trigger_type == "timer");
 
     // ── 数据驱动规则 ──
     if !data_rules.is_empty() {
+        if framing == "line" {
+            code.push_str("local function on_data(_, callback) on_line(callback) end\n");
+        }
         if is_first_match {
             code.push_str(FIRST_MATCH_HEADER);
         }
@@ -645,7 +720,6 @@ fn generate_on_data_handler(idx: usize, rule: &AutoReplyRule) -> String {
 /// 生成定时器规则的 register_timer 调用
 ///
 /// 定时器规则不进行数据匹配，按固定间隔周期性执行动作序列。
-/// 注意：定时器回调内的 sleep() 会阻塞其他定时器，建议用 timerIntervalMs 控制速率。
 fn generate_timer_handler(idx: usize, rule: &AutoReplyRule) -> String {
     let interval = rule.timer_interval_ms.max(1);
     let mut body = String::new();
@@ -658,17 +732,8 @@ fn generate_timer_handler(idx: usize, rule: &AutoReplyRule) -> String {
         ));
     }
 
-    // 回复动作（复用 send 生成逻辑；定时器无捕获组，caps 为 nil → {}）
-    for (i, action) in rule.actions.iter().enumerate() {
-        body.push_str(&format!("    -- Action {}\n", i + 1));
-        if action.delay_ms > 0 {
-            body.push_str(&format!("    sleep({})\n", action.delay_ms));
-        }
-        body.push_str(&format!(
-            "{}\n",
-            generate_send_call(idx, &action.data, &action.format, "    ")
-        ));
-    }
+    body.push_str("    local caps = nil\n");
+    body.push_str(&generate_actions(idx, rule, "    "));
 
     format!(
         "register_timer(\"__timer_rule_{}\", {}, function()\n{}end)\n",
@@ -681,7 +746,9 @@ fn generate_inline_handler(idx: usize, rule: &AutoReplyRule) -> String {
     let mut code = String::new();
     code.push_str(&format!("    -- Rule #{}\n", idx));
     // first-match: 匹配成功执行动作后 return，短路后续规则
-    code.push_str(&generate_handler_body(idx, rule, "    ", true));
+    code.push_str("    do\n");
+    code.push_str(&generate_handler_body(idx, rule, "        ", true));
+    code.push_str("    end\n");
     code
 }
 
@@ -697,75 +764,73 @@ fn generate_handler_body(
 ) -> String {
     let mut code = String::new();
 
-    // ── 匹配逻辑 ──
     let conditions = &rule.conditions;
-    let logic_or = rule.condition_logic == "or";
-
-    // 单条正则（未取反、text 格式）→ 保留捕获组路径
-    let single_regex_capture = conditions.len() == 1
-        && conditions[0].mode == "regex"
-        && !conditions[0].negate
-        && conditions[0].match_format != "hex";
-
-    if conditions.is_empty() {
-        // 防御：data 规则理应至少 1 条件，空则永不触发
-        code.push_str(&format!("{indent}if false then -- no conditions\n"));
-    } else if single_regex_capture {
-        // Regex 模式：调用 regex_find，获取捕获组
-        code.push_str(&format!(
-            r#"{indent}local caps = regex_find("{}", data)
-{indent}if caps then
-"#,
-            escape_lua_string(&conditions[0].pattern)
-        ));
+    let joiner = if rule.condition_logic == "or" {
+        " or "
     } else {
-        // 组合布尔表达式（捕获组不可用，caps 为 nil → 展开时回退 {}）
-        let joiner = if logic_or { " or " } else { " and " };
-        let expr = conditions
-            .iter()
-            .map(|c| {
-                let e = condition_expr(c);
-                if c.negate {
-                    format!("not ({})", e)
-                } else {
-                    e
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(joiner);
-        code.push_str(&format!("{indent}if {} then\n", expr));
+        " and "
+    };
+    let captures = conditions.iter().any(|c| c.mode == "regex" && !c.negate);
+    code.push_str(&format!("{indent}local caps = nil\n"));
+    if captures {
+        code.push_str(&format!(
+            "{indent}local function capture(pattern, case_sensitive)\n\
+             {indent}    local groups = regex_find(pattern, data, case_sensitive)\n\
+             {indent}    if groups and not caps then caps = groups end\n\
+             {indent}    return groups ~= nil\n\
+             {indent}end\n"
+        ));
     }
+    let expr = conditions
+        .iter()
+        .map(|c| {
+            let expr = condition_expr(c);
+            if c.negate {
+                format!("not ({expr})")
+            } else {
+                expr
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(joiner);
+    code.push_str(&format!(
+        "{indent}if {} then\n",
+        if expr.is_empty() { "false" } else { &expr }
+    ));
 
-    // ── 冷却检查 ──
+    let indent2 = format!("{indent}    ");
+    let mut body_indent = indent2.clone();
     if rule.cooldown_ms > 0 {
         code.push_str(&format!(
-            "{indent}    if not _check_cooldown({}, {}) then return end\n",
-            idx, rule.cooldown_ms,
+            "{indent2}if _check_cooldown({idx}, {}) then\n",
+            rule.cooldown_ms,
+        ));
+        body_indent.push_str("    ");
+    }
+    code.push_str(&generate_actions(idx, rule, &body_indent));
+    if is_first_match {
+        code.push_str(&format!("{body_indent}return\n"));
+    }
+    if rule.cooldown_ms > 0 {
+        code.push_str(&format!("{indent2}end\n"));
+    }
+    code.push_str(&format!("{indent}end\n"));
+    code
+}
+
+fn generate_actions(idx: usize, rule: &AutoReplyRule, indent: &str) -> String {
+    let mut code = format!(
+        "{indent}if _trace_reply then _trace_reply(\"{}\", caps) end\n{indent}_run_actions({{\n",
+        escape_lua_string(&rule.id)
+    );
+    for action in &rule.actions {
+        let send = generate_send_call(idx, &action.data, &action.format, "");
+        code.push_str(&format!(
+            "{indent}    {{{}, function()\n{indent}        {send}\n{indent}    end}},\n",
+            action.delay_ms
         ));
     }
-
-    // ── 回复动作 ──
-    let indent2 = format!("{}    ", indent);
-    if !rule.actions.is_empty() {
-        for (i, action) in rule.actions.iter().enumerate() {
-            code.push_str(&format!("{}-- Action {}\n", indent2, i + 1));
-            if action.delay_ms > 0 {
-                code.push_str(&format!("{}sleep({})\n", indent2, action.delay_ms));
-            }
-            code.push_str(&format!(
-                "{}\n",
-                generate_send_call(idx, &action.data, &action.format, &indent2)
-            ));
-        }
-    }
-
-    // ── 闭合 ──
-    // first-match 模式：动作执行完毕后 return，短路后续规则检查
-    if is_first_match {
-        code.push_str(&format!("{}    return\n", indent));
-    }
-    code.push_str(&format!("{}end\n", indent));
-
+    code.push_str(&format!("{indent}}})\n"));
     code
 }
 
@@ -775,6 +840,8 @@ fn generate_handler_body(
 /// - 文本格式：`send_text()` — 按会话编码转码（UTF-8 → GBK 等），
 ///   与 SendBar 文本发送行为一致；UTF-8 会话下等价 `send()`（短路透传）
 fn generate_send_call(idx: usize, data: &str, format: &str, indent: &str) -> String {
+    let data = interpret_escape_sequences(data);
+    let data = data.as_str();
     let has_macros = data.contains("{{");
 
     if format == "hex" {
@@ -828,9 +895,15 @@ fn condition_expr(c: &MatchCondition) -> String {
     }
 
     match c.mode.as_str() {
+        "regex" if !c.negate => format!(
+            "capture(\"{}\", {})",
+            escape_lua_string(&c.pattern),
+            c.case_sensitive,
+        ),
         "regex" => format!(
-            "(regex_find(\"{}\", data) ~= nil)",
-            escape_lua_string(&c.pattern)
+            "(regex_find(\"{}\", data, {}) ~= nil)",
+            escape_lua_string(&c.pattern),
+            c.case_sensitive,
         ),
         // contains/equals/starts_with：解释 \r\n\t\0 转义序列为实际控制字符
         "contains" | "equals" | "starts_with" => {
@@ -1050,7 +1123,7 @@ mod tests {
 
     #[test]
     fn test_empty_rules() {
-        let code = rules_to_lua_script(&[], "test", "all");
+        let code = rules_to_lua_script(&[], "test", "all", "chunk");
         assert!(code.contains("-- (no enabled rules)"));
     }
 
@@ -1058,25 +1131,25 @@ mod tests {
     fn test_disabled_rule_skipped() {
         let mut rule = make_rule("1", "AT", "contains", "OK", 0);
         rule.enabled = false;
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         assert!(code.contains("-- (no enabled rules)"));
     }
 
     #[test]
     fn test_simple_contains_rule_all_match() {
         let rule = make_rule("1", "AT", "contains", "OK\r\n", 10);
-        let code = rules_to_lua_script(&[rule], "AT Test", "all");
+        let code = rules_to_lua_script(&[rule], "AT Test", "all", "chunk");
         eprintln!("=== CODE ===\n{}\n=== END ===", code);
         assert!(code.contains("on_data(\"\""));
         assert!(code.contains("match_data(data, \"AT\", \"contains\", false)"));
-        assert!(code.contains("sleep(10)"));
+        assert!(code.contains("{10, function()"));
         assert!(code.contains("send_text(\"OK\\r\\n\")"));
     }
 
     #[test]
     fn test_simple_equals_rule() {
         let rule = make_rule("1", "*IDN?", "equals", "TauTerm v1.0\r\n", 0);
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         assert!(code.contains("match_data(data, \"*IDN?\", \"equals\", false)"));
         assert!(!code.contains("sleep(")); // delay=0 → no sleep
         assert!(code.contains("send_text(\"TauTerm v1.0\\r\\n\")"));
@@ -1092,11 +1165,11 @@ mod tests {
             0,
         );
         set_case_sensitive(&mut rule, true);
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         eprintln!("=== REGEX CODE ===\n{}\n=== END ===", code);
         assert!(code.contains("regex_find"));
         assert!(code.contains("on_data(\"\"")); // empty pattern for regex
-        assert!(code.contains("local caps = regex_find"));
+        assert!(code.contains("local groups = regex_find"));
         assert!(code.contains("_expand_reply"));
         assert!(code.contains("{{CAPTURE(1)}}"));
         assert!(code.contains("{{TIMESTAMP}}"));
@@ -1106,7 +1179,7 @@ mod tests {
     fn test_regex_rule_no_macro() {
         let mut rule = make_rule("1", r"AT\+.*", "regex", "OK\r\n", 0);
         set_case_sensitive(&mut rule, true);
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         assert!(code.contains("regex_find"));
         // 无宏 → 不使用 _expand_reply
         assert!(code.contains("send_text(\"OK\\r\\n\")"));
@@ -1121,7 +1194,7 @@ mod tests {
             "TEMP:{{RANDOM(20,30)}}C\r\n",
             0,
         );
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         eprintln!("=== MACRO CODE ===\n{}\n=== END ===", code);
         assert!(code.contains("_expand_reply"));
         assert!(code.contains("{{RANDOM(20,30)}}"));
@@ -1142,13 +1215,11 @@ mod tests {
                 format: "text".into(),
             },
         ];
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         eprintln!("=== SEQUENCE CODE ===\n{}\n=== END ===", code);
-        assert!(code.contains("-- Action 1"));
-        assert!(code.contains("sleep(50)"));
+        assert!(code.contains("{50, function()"));
         assert!(code.contains("send_text(\"ACK\\r\\n\")"));
-        assert!(code.contains("-- Action 2"));
-        assert!(code.contains("sleep(200)"));
+        assert!(code.contains("{200, function()"));
         assert!(code.contains("_expand_reply"));
     }
 
@@ -1156,7 +1227,7 @@ mod tests {
     fn test_cooldown_generation() {
         let mut rule = make_rule("1", "AT", "contains", "OK\r\n", 0);
         rule.cooldown_ms = 2000;
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         eprintln!("=== COOLDOWN CODE ===\n{}\n=== END ===", code);
         assert!(code.contains("_check_cooldown(1, 2000)"));
         assert!(!code.contains("_check_cooldown(1, 0)"));
@@ -1166,7 +1237,7 @@ mod tests {
     fn test_first_match_strategy() {
         let r1 = make_rule("1", "AT", "contains", "OK\r\n", 0);
         let r2 = make_rule("2", "AT+", "contains", "ERROR\r\n", 0);
-        let code = rules_to_lua_script(&[r1, r2], "test", "first");
+        let code = rules_to_lua_script(&[r1, r2], "test", "first", "chunk");
         eprintln!("=== FIRST MATCH CODE ===\n{}\n=== END ===", code);
         // first-match 模式应使用统一的 on_data 调度器（空 pattern，预过滤恒通过）
         assert!(code.contains("on_data(\"\", function(data)"));
@@ -1184,7 +1255,7 @@ mod tests {
     fn test_hex_reply() {
         let mut rule = make_rule("1", "7E", "lua_pattern", "7E01", 0);
         rule.actions[0].format = "hex".into();
-        let code = rules_to_lua_script(&[rule], "Hex Test", "all");
+        let code = rules_to_lua_script(&[rule], "Hex Test", "all", "chunk");
         assert!(code.contains("\\x7e\\x01"));
     }
 
@@ -1192,7 +1263,7 @@ mod tests {
     fn test_hex_reply_invalid() {
         let mut rule = make_rule("1", "AT", "contains", "ZZ", 0);
         rule.actions[0].format = "hex".into();
-        let code = rules_to_lua_script(&[rule], "Invalid Hex", "all");
+        let code = rules_to_lua_script(&[rule], "Invalid Hex", "all", "chunk");
         assert!(code.contains("ERROR"));
     }
 
@@ -1200,7 +1271,7 @@ mod tests {
     fn test_macro_hex_reply() {
         let mut rule = make_rule("1", "AT", "contains", "{{HEX(OK)}}", 0);
         rule.actions[0].format = "hex".into();
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         eprintln!("=== MACRO HEX CODE ===\n{}\n=== END ===", code);
         assert!(code.contains("_hex_expand"));
         assert!(code.contains("{{HEX(OK)}}"));
@@ -1208,7 +1279,7 @@ mod tests {
 
     #[test]
     fn test_script_header_includes_all_macros() {
-        let code = rules_to_lua_script(&[], "test", "all");
+        let code = rules_to_lua_script(&[], "test", "all", "chunk");
         assert!(code.contains("_expand_reply"));
         assert!(code.contains("CAPTURE"));
         assert!(code.contains("RANDOM"));
@@ -1232,7 +1303,7 @@ mod tests {
     fn test_multiple_rules_all_match() {
         let r1 = make_rule("1", "AT", "contains", "OK\r\n", 0);
         let r2 = make_rule("2", "ERROR", "contains", "RESET\r\n", 100);
-        let code = rules_to_lua_script(&[r1, r2], "test", "all");
+        let code = rules_to_lua_script(&[r1, r2], "test", "all", "chunk");
         // all-match 模式：每个规则独立的 on_data
         let count = code.matches("on_data(").count();
         assert_eq!(count, 2, "all-match 应有 2 个 on_data");
@@ -1242,7 +1313,7 @@ mod tests {
     fn test_case_sensitive_rule() {
         let mut rule = make_rule("1", "AT", "equals", "OK\r\n", 0);
         set_case_sensitive(&mut rule, true);
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         assert!(code.contains("match_data(data, \"AT\", \"equals\", true)"));
     }
 
@@ -1253,7 +1324,7 @@ mod tests {
         // first-match 规则命中动作后应生成 return 短路后续规则
         let r1 = make_rule("1", "AT", "contains", "OK\r\n", 0);
         let r2 = make_rule("2", "AT+", "contains", "ERROR\r\n", 0);
-        let code = rules_to_lua_script(&[r1, r2], "test", "first");
+        let code = rules_to_lua_script(&[r1, r2], "test", "first", "chunk");
         eprintln!("=== FIRST-MATCH RETURN ===\n{}\n=== END ===", code);
         // 每条内联规则动作后有 return
         assert!(code.contains("return"), "first-match 应生成 return 短路");
@@ -1269,7 +1340,7 @@ mod tests {
         // 纯字符串断言（test_first_match_strategy）掩盖了此 bug，故补此执行级测试。
         let r1 = make_rule("1", "AT", "contains", "FIRST\r\n", 0);
         let r2 = make_rule("2", "AT", "contains", "SECOND\r\n", 0);
-        let code = rules_to_lua_script(&[r1, r2], "exec", "first");
+        let code = rules_to_lua_script(&[r1, r2], "exec", "first", "chunk");
 
         let lua = mlua::Lua::new();
         // 注入最小 API 桩：记录 send 到 __sent，on_data 收集 handler，其余空实现
@@ -1282,6 +1353,8 @@ mod tests {
             function log(_) end
             function sleep(_) end
             function _time_ms() return 0 end
+            function _monotonic_ms() return 0 end
+            function register_timeout(_, _, cb) cb() end
             function on_data(pattern, cb) __handlers[#__handlers + 1] = { pattern = pattern, callback = cb } end
             "#,
         )
@@ -1324,7 +1397,7 @@ mod tests {
     fn test_escape_sequences_interpreted() {
         // equals 模式下 \r\n 应被解释为真实 CR+LF（而非字面反斜杠）
         let rule = make_rule("1", "*IDN?\\r\\n", "equals", "OK\r\n", 0);
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         eprintln!("=== ESCAPE ===\n{}\n=== END ===", code);
         // 生成的 Lua 字面量应含真实换行的转义 \r\n（escape_lua_string 会把真实 CR→\r）
         assert!(code.contains("match_data(data, \"*IDN?\\r\\n\", \"equals\", false)"));
@@ -1335,7 +1408,7 @@ mod tests {
         // HEX 匹配格式：pattern "7E 01" → 字节匹配
         let mut rule = make_rule("1", "7E 01", "contains", "OK\r\n", 0);
         rule.conditions[0].match_format = "hex".into();
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         eprintln!("=== HEX MATCH ===\n{}\n=== END ===", code);
         assert!(code.contains("match_data_hex(data, \"\\x7e\\x01\", \"contains\")"));
     }
@@ -1361,7 +1434,7 @@ mod tests {
             },
         ];
         rule.condition_logic = "and".into();
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         eprintln!("=== CONDITIONS AND ===\n{}\n=== END ===", code);
         assert!(code.contains("match_data(data, \"TEMP\", \"contains\", false)"));
         assert!(code.contains("not (match_data(data, \"ERROR\", \"contains\", false))"));
@@ -1388,7 +1461,7 @@ mod tests {
             },
         ];
         rule.condition_logic = "or".into();
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         assert!(code.contains(" or "));
     }
 
@@ -1397,7 +1470,7 @@ mod tests {
         let mut rule = make_rule("1", "", "contains", "HEARTBEAT\r\n", 0);
         rule.trigger_type = "timer".into();
         rule.timer_interval_ms = 1000;
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         eprintln!("=== TIMER ===\n{}\n=== END ===", code);
         assert!(code.contains("register_timer(\"__timer_rule_1\", 1000, function()"));
         assert!(code.contains("send_text(\"HEARTBEAT\\r\\n\")"));
@@ -1412,7 +1485,7 @@ mod tests {
         let mut timer_rule = make_rule("2", "", "contains", "PING\r\n", 0);
         timer_rule.trigger_type = "timer".into();
         timer_rule.timer_interval_ms = 500;
-        let code = rules_to_lua_script(&[data_rule, timer_rule], "test", "first");
+        let code = rules_to_lua_script(&[data_rule, timer_rule], "test", "first", "chunk");
         eprintln!("=== TIMER + FIRST ===\n{}\n=== END ===", code);
         assert!(code.contains("on_data(\"\", function(data)"));
         assert!(code.contains("register_timer"));
@@ -1424,7 +1497,7 @@ mod tests {
 
     #[test]
     fn test_expr_macro_in_header() {
-        let code = rules_to_lua_script(&[], "test", "all");
+        let code = rules_to_lua_script(&[], "test", "all", "chunk");
         // EXPR 现在由 _expand_one 分发处理，不再是独立的 gsub 模式
         assert!(code.contains("EXPR:"));
         assert!(code.contains("unsafe expression rejected"));
@@ -1546,7 +1619,7 @@ mod tests {
             data: "{{CRC(hello, 16, 0x8005)}}".into(),
             format: "text".into(),
         }];
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         eprintln!("=== CRC CODE ===\n{}\n=== END ===", code);
         assert!(code.contains("CRC"));
         assert!(code.contains("_crc_compute"));
@@ -1626,7 +1699,7 @@ mod tests {
             data: "{{HEXVAL(255,2)}}".into(),
             format: "text".into(),
         }];
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         eprintln!("=== HEXVAL CODE ===\n{}\n=== END ===", code);
         assert!(code.contains("HEXVAL"));
     }
@@ -1688,6 +1761,8 @@ mod tests {
             function log(_) end
             function sleep(_) end
             function _time_ms() return 0 end
+            function _monotonic_ms() return 0 end
+            function register_timeout(_, _, cb) cb() end
             function _datetime_iso() return "" end
             function _datetime_format(_) return "" end
             function on_data(pattern, cb) __handlers[#__handlers + 1] = { pattern = pattern, callback = cb } end
@@ -1703,7 +1778,7 @@ mod tests {
             data: "VAL:{{HEXVAL({{COUNTER}},4)}}".into(),
             format: "text".into(),
         }];
-        let code = rules_to_lua_script(&[rule], "nest", "all");
+        let code = rules_to_lua_script(&[rule], "nest", "all", "chunk");
         eprintln!("=== NESTED CODE ===\n{}\n=== END ===", code);
 
         lua.load(&code).exec().unwrap();
@@ -1773,7 +1848,7 @@ mod tests {
             data: "{{EXPR:(255 & 15) << 4}}".into(),
             format: "text".into(),
         }];
-        let code = rules_to_lua_script(&[rule], "test", "all");
+        let code = rules_to_lua_script(&[rule], "test", "all", "chunk");
         eprintln!("=== EXPR BITWISE ===\n{}\n=== END ===", code);
         // 验证包含 EXPR 和位运算符（不会被白名单拦截）
         assert!(code.contains("EXPR"));

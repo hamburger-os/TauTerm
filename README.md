@@ -54,7 +54,7 @@ Core engineering workflows are **local-first**: they are intended to remain usef
 | iPerf2 / iPerf3 testing | ✅ |
 | TRDP Node + passive live/offline Monitor | ✅ |
 | RTT Debug Assistant via debug probes or an existing local J-Link debug session | ✅ |
-| Lua scripting and auto-reply for supported sessions | ✅ |
+| Command sets, auto-reply, and Lua scripting with built-in examples | ✅ |
 | Persistent 1–4-pane Workspace | ✅ |
 | Protocol Inspector + data/CRC/bit engineering tools | ✅ |
 

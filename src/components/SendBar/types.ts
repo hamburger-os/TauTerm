@@ -11,13 +11,16 @@ export type SendMode = "text" | "hex";
 export interface CommandItem {
   id: string;
   command: string;
+  format: SendMode;
+  newline: NewlineMode;
   note: string;
   delay: number; // ms
 }
 
 /** 指令面板的命令配置 */
 export interface CommandConfig {
-  version: 1;
+  id: string;
+  version: 2;
   name: string;
   defaultDelay: number;
   commands: CommandItem[];
@@ -59,27 +62,7 @@ export interface MatchCondition {
   matchFormat?: MatchFormat;
 }
 
-/** 序列回复中的单个动作
- *
- * 支持以下动态宏（{{MACRO}} 模板）：
- *   {{CAPTURE(n)}}          — 正则捕获组 n
- *   {{RANDOM(min,max)}}      — 随机整数
- *   {{RANDOM_F(min,max,dec)}}— 随机浮点数
- *   {{TIMESTAMP}}            — Unix 毫秒时间戳
- *   {{DATETIME}}             — ISO 8601 日期时间
- *   {{DATETIME_F(format)}}   — 自定义 strftime 格式
- *   {{COUNTER}}              — 规则级自增计数器
- *   {{HEX(text)}}            — 文本转 HEX 大写字符串
- *   {{HEXVAL(num,width)}}    — 数字格式化为大写 HEX（如 {{HEXVAL(255,2)}} → "FF"）
- *   {{SIN(min,max,period)}}  — 正弦波传感器模拟值
- *   {{EXPR:expression}}      — 安全算术表达式（支持位运算 & | ~ << >>）
- *   {{CRC(data, width, poly)}} — 统一 CRC 计算（width: 8/16/32, poly: 多项式）
- *      示例: {{CRC(data, 16, 0x8005)}}=Modbus, {{CRC(data, 16, 0x1021)}}=CCITT
- *      {{CRC(data, 32, 0x04C11DB7)}}=CRC-32, {{CRC(data, 8, 0x07)}}=CRC-8/ITU
- *   {{XOR_SUM(data)}}        — XOR 校验和（NMEA *XX 格式）
- *   {{SUM8(data)}}           — 求和校验低 8 位（Intel HEX 格式）
- *
- * 宏支持嵌套展开，如 {{HEXVAL({{RANDOM(0,255)}},2)}}。 */
+/** 序列回复中的单个动作。 */
 export interface ReplyAction {
   /** 本步延时 (ms) */
   delayMs: number;
@@ -122,7 +105,11 @@ export interface AutoReplyRule {
 }
 
 /** 自动应答规则集配置 */
+export type ReplyFraming = "line" | "chunk";
+
 export interface AutoReplyConfig {
+  id: string;
+  framing: ReplyFraming;
   name: string;
   /** 匹配策略：first = 首条命中即停 | all = 全部执行 */
   matchStrategy: MatchStrategy;

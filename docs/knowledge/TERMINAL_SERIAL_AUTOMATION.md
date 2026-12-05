@@ -96,3 +96,12 @@ V.250 提供通用 ATtention 命令/响应语法基线，但实际蜂窝模组�
 TauTerm 使用 `mlua` 的 `lua54` + `vendored` 配置。脚本 API、sandbox 和线程/生命周期限制属于 TauTerm 自己的合同；Lua 语言语义以 Lua 5.4 官方手册为准。
 
 内部设计：[AUTOMATION.md](../modules/AUTOMATION.md)。
+
+
+## Linux 系统时钟
+
+- [GNU Coreutils 日期工具](https://www.gnu.org/software/coreutils/manual/coreutils.pdf#page=217)
+- [BusyBox date applet](https://github.com/mirror/busybox/blob/master/coreutils/date.c)
+- [systemd timedatectl](https://www.freedesktop.org/software/systemd/man/latest/timedatectl.html)
+
+内置 Lua 对时示例的适用范围和操作方法见 [发送与自动化设计](../modules/AUTOMATION.md)。

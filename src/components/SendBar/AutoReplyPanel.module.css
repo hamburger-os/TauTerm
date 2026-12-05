@@ -11,6 +11,7 @@
 /* ── 工具栏 ── */
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -216,14 +217,17 @@
 /* ── 工具栏左右分区 ── */
 .configActions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
 
 .toolbarActions {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
   gap: 4px;
-  flex-shrink: 0;
 }
 
 .toolbarActions .toolBtn {

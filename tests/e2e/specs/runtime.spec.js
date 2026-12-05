@@ -5,8 +5,9 @@ import { basename, join } from "node:path";
 
 const testId = id => $(`[data-testid="${id}"]`);
 async function fill(element, value) {
-  if (process.platform === "linux" && /[A-Z]/.test(value)) {
-    // WebKitWebDriver's key simulation can lowercase fixture paths and names.
+  if (await element.getTagName() === "textarea" || (process.platform === "linux" && /[A-Z]/.test(value))) {
+    // Native clear may leave a controlled textarea's previous value in React.
+    // WebKitWebDriver can also lowercase fixture paths and names.
     await browser.execute((field, text) => {
       const prototype = field instanceof HTMLTextAreaElement
         ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -67,6 +68,12 @@ async function visibleTestId(id) {
     return false;
   }, { timeout: 10_000, timeoutMsg: `Visible control missing: ${id}` });
   return visible;
+}
+async function selectSendBarAsset(picker, id) {
+  const select = await visibleTestId(picker);
+  await select.waitForEnabled();
+  await select.selectByAttribute("value", id);
+  await expect(select).toHaveValue(id);
 }
 async function findSessionEntry(name) {
   const entry = $(`[data-testid="session-entry"][data-session-name=${JSON.stringify(name)}]`);
@@ -152,6 +159,71 @@ async function removeSession(name) {
   await confirm.waitForDisplayed();
   await confirm.click();
   await browser.waitUntil(async () => !(await findSessionEntry(name)), { timeout: 10_000 });
+}
+
+async function expectSendBarDialogLayout(dialog, { editor = false } = {}) {
+  const issues = await browser.execute((modal, hasEditor) => {
+    const issues = [];
+    const [heading, body, footer] = modal.children;
+    const root = document.documentElement;
+    const previousTheme = root.getAttribute("data-theme");
+    const previousPerformance = root.getAttribute("data-performance");
+    const previousStyle = modal.getAttribute("style");
+    const checkGeometry = context => {
+      const gap = body.getBoundingClientRect().top - heading.getBoundingClientRect().bottom;
+      const footerBox = footer.getBoundingClientRect();
+      if (gap < -0.5 || footerBox.top < body.getBoundingClientRect().bottom - 0.5) {
+        issues.push(context + " sections overlap");
+      }
+      for (const button of footer.querySelectorAll("button")) {
+        const box = button.getBoundingClientRect();
+        const label = button.firstElementChild?.getBoundingClientRect();
+        if (!label || label.left - box.left < 8 || box.right - label.right < 8 || box.height < 32) {
+          issues.push(context + " button lacks space around its label");
+        }
+        if (box.right > footerBox.right || box.bottom > modal.getBoundingClientRect().bottom) {
+          issues.push(context + " footer action overflows the dialog");
+        }
+      }
+      if (hasEditor) {
+        body.scrollTop = 0;
+        const textarea = body.querySelector("textarea");
+        const input = textarea?.getBoundingClientRect();
+        const caption = textarea?.previousElementSibling?.getBoundingClientRect();
+        if (!input || !caption || input.top - caption.bottom < 2 || input.width < body.clientWidth * 0.8) {
+          issues.push(context + " input and label are not stacked");
+        }
+      }
+      for (const field of body.querySelectorAll('input:not([type="checkbox"]), select')) {
+        if (field.getBoundingClientRect().height < 32) {
+          issues.push(context + " field uses compact toolbar sizing");
+        }
+      }
+    };
+    try {
+      for (const theme of ["spectrum-flow", "obsidian", "frosted"]) {
+        for (const performance of ["quality", "performance"]) {
+          root.setAttribute("data-theme", theme);
+          root.setAttribute("data-performance", performance);
+          modal.style.maxWidth = "";
+          modal.style.maxHeight = "";
+          checkGeometry(theme + "/" + performance);
+          modal.style.maxWidth = "360px";
+          modal.style.maxHeight = "360px";
+          checkGeometry(theme + "/" + performance + " compact");
+        }
+      }
+    } finally {
+      for (const [attribute, value] of [["data-theme", previousTheme], ["data-performance", previousPerformance]]) {
+        if (value === null) root.removeAttribute(attribute);
+        else root.setAttribute(attribute, value);
+      }
+      if (previousStyle === null) modal.removeAttribute("style");
+      else modal.setAttribute("style", previousStyle);
+    }
+    return issues;
+  }, await dialog, editor);
+  expect(issues).toEqual([]);
 }
 
 describe("TauTerm runtime smoke", () => {
@@ -809,6 +881,161 @@ describe("TauTerm runtime smoke", () => {
       await expectSessionCard(name, "0.0.0.0:69");
     }, async () => {
       try { await removeSession(name); } finally { await rmdir(root); }
+    });
+  });
+
+  it("shows built-in SendBar examples directly in all three modes while disconnected", async () => {
+    const name = "e2e tcp " + Date.now();
+    await withCleanup(async () => {
+      await saveNetwork(name, "tcp", 9, "client");
+      await (await sessionEntry(name)).click();
+      for (const [mode, picker, example] of [
+        ["command", "automation-command-selection", "builtin:linux"],
+        ["auto-reply", "automation-reply-selection", "builtin:atReply"],
+        ["script", "automation-script-selection", "builtin:linuxClock"],
+      ]) {
+        await (await visibleTestId("sendbar-mode-" + mode)).click();
+        const select = await visibleTestId(picker);
+        await select.waitForEnabled();
+        await browser.waitUntil(() => select.getValue().then(Boolean));
+        const initial = await browser.execute(picker => ({
+          value: picker.value,
+          hasPersonal: [...picker.options].some(option => !option.value.startsWith("builtin:")),
+        }), await select);
+        if (!initial.hasPersonal) expect(initial.value).toMatch(/^builtin:/);
+        await select.selectByAttribute("value", example);
+        await expect(select).toHaveValue(example);
+        await expect($('[data-testid^="automation-"][data-testid$="-examples"]')).not.toExist();
+        if (mode === "script") {
+          const editor = await visibleTestId("automation-script-editor");
+          expect(await editor.getValue()).toContain("local APPLY = false");
+          expect(await editor.getProperty("readOnly")).toBe(true);
+          await expect(await visibleTestId("automation-script-start")).toBeDisabled();
+        } else {
+          const content = mode === "command" ? "uname -a" : "AT+GMR";
+          const items = testId(`automation-${mode}-list`);
+          await browser.waitUntil(async () => (await items.getProperty("textContent")).includes(content), {
+            timeoutMsg: `Missing ${content} in the selected ${mode} example`,
+          });
+        }
+      }
+    }, () => removeSession(name));
+  });
+
+  it("lays out the SendBar command editor with readable actions", async () => {
+    const name = "e2e tcp " + Date.now();
+    await withCleanup(async () => {
+      await saveNetwork(name, "tcp", 9, "client");
+      await (await sessionEntry(name)).click();
+
+      await (await visibleTestId("sendbar-mode-command")).click();
+      await selectSendBarAsset("automation-command-selection", "builtin:linux");
+      await (await visibleTestId("automation-command-copy-example")).click();
+      const add = await visibleTestId("automation-command-add");
+      await add.waitForEnabled();
+      await add.click();
+      const modal = $('[role="dialog"]');
+      await modal.waitForDisplayed();
+      await expectSendBarDialogLayout(modal, { editor: true });
+      await browser.keys("Escape");
+      await modal.waitForExist({ reverse: true });
+
+      await browser.waitUntil(() => browser.execute(
+        () => document.activeElement?.getAttribute("data-testid") === "automation-command-add",
+      ));
+    }, () => removeSession(name));
+  });
+
+  it("runs the built-in SendBar Linux clock comparison without writing", async () => {
+    const peer = await tcpFixture();
+    const name = "e2e tcp " + Date.now();
+    await withCleanup(async () => {
+      await createNetwork(name, "tcp", peer.port);
+      await (await visibleTestId("sendbar-mode-script")).click();
+      await selectSendBarAsset("automation-script-selection", "builtin:linuxClock");
+      await (await visibleTestId("automation-script-start")).click();
+
+      let request;
+      await browser.waitUntil(() => Boolean(request = peer.clients[0]?.received.match(
+        /date -u \+%s[^\r\n]*'(__TAUTERM_CLOCK_\w+)'[^\r\n]*\r/,
+      )));
+      // Simulate the tagged POSIX shell output without executing a date command.
+      peer.clients[0].socket.write(`\n${request[1]} 1700000000\r`);
+      peer.clients[0].socket.write("\n");
+      const output = await visibleTestId("automation-script-output");
+      await expect(output).toHaveText(expect.stringContaining("device minus computer"));
+      await expect(output).toHaveText(expect.stringContaining("Compare only."));
+      await (await visibleTestId("sendbar-mode-basic")).waitForEnabled();
+      expect(peer.clients[0].received).not.toContain("date -u -s");
+    }, async () => {
+      try { await removeSession(name); } finally { await peer.close(); }
+    });
+  });
+
+  it("releases SendBar ownership after Lua startup failure, completion and cancellation", async () => {
+    const peer = await tcpFixture();
+    const name = "e2e tcp " + Date.now();
+    await withCleanup(async () => {
+      await createNetwork(name, "tcp", peer.port);
+      await (await visibleTestId("sendbar-mode-script")).click();
+      await selectSendBarAsset("automation-script-selection", "builtin:timer");
+      await (await visibleTestId("automation-script-copy-example")).click();
+
+      const editor = await visibleTestId("automation-script-editor");
+      await browser.waitUntil(async () => !await editor.getProperty("readOnly"));
+      const basic = await visibleTestId("sendbar-mode-basic");
+      await fill(editor, "local = invalid");
+      await (await visibleTestId("automation-script-start")).click();
+      await browser.waitUntil(async () => (await $("body").getText()).includes("syntax error"), {
+        timeout: 10_000,
+      });
+      await basic.waitForEnabled();
+
+      await fill(editor, 'send_text("lua-once")');
+      await (await visibleTestId("automation-script-start")).click();
+      await browser.waitUntil(() => peer.clients[0].received.includes("lua-once"));
+      await basic.waitForEnabled();
+
+      await fill(editor, "sleep(10000)");
+      await (await visibleTestId("automation-script-start")).click();
+      await (await visibleTestId("automation-script-stop")).click();
+      await basic.waitForEnabled();
+      await basic.click();
+      await visibleTestId("send-input");
+    }, async () => {
+      try { await removeSession(name); } finally { await peer.close(); }
+    });
+  });
+
+  it("previews and runs the same SendBar AT reply over a TCP session", async () => {
+    const peer = await tcpFixture();
+    const name = "e2e tcp " + Date.now();
+    await withCleanup(async () => {
+      await createNetwork(name, "tcp", peer.port);
+      await (await visibleTestId("sendbar-mode-auto-reply")).click();
+      await selectSendBarAsset("automation-reply-selection", "builtin:atReply");
+      const modal = $('[role="dialog"]');
+      await (await visibleTestId("automation-reply-preview")).click();
+      await modal.waitForDisplayed();
+      await expectSendBarDialogLayout(modal, { editor: true });
+      await fill(modal.$("textarea"), "AT\\r\\n");
+      await modal.$("button.liquid-primary-button").click();
+      await browser.waitUntil(async () => (await modal.getText()).includes("4F 4B 0D 0A"));
+      expect(peer.clients[0].received).not.toContain("OK");
+      await modal.$("button.liquid-glass-button").click();
+      await modal.waitForExist({ reverse: true });
+
+      await (await visibleTestId("automation-reply-start")).click();
+      const stop = await visibleTestId("automation-reply-stop");
+      await browser.waitUntil(async () => await stop.getAttribute("data-phase") === "running");
+      const socket = peer.clients[0].socket;
+      socket.write("A");
+      socket.write("T\r\n");
+      await browser.waitUntil(() => peer.clients[0].received.includes("OK\r\n"));
+      await stop.click();
+      await (await visibleTestId("sendbar-mode-basic")).waitForEnabled();
+    }, async () => {
+      try { await removeSession(name); } finally { await peer.close(); }
     });
   });
 

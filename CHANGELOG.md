@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - FTP and explicit FTPS workspace with independently configured client and server roles, passive data connections, and opt-in server uploads that preserve existing files.
+- Browse and copy SendBar examples, including paired device simulators and command sets, and a Lua example that compares an embedded Linux clock and supports an opt-in one-shot sync with readback.
+
+### Changed
+
+- Send individual text or HEX commands with explicit line endings, or run a finite batch. The SendBar selectors show built-in examples alongside personal assets and open a built-in example when there are no personal assets. Existing stored records remain intact.
+
+### Fixed
+
+- Use the same rule compiler for automatic replies, previews, and Lua conversion. Match split or coalesced lines, and schedule delayed replies without blocking subsequent input.
+- Release SendBar controls when a Lua run fails, completes, or is cancelled. Keep unsaved script drafts separate from shared assets.
 
 ## [0.6.15] — 2026-12-03
 

@@ -32,7 +32,8 @@ function SendBarInner({ containerId, showTargetBar }: SendBarProps) {
   const { state: sessionState } = useSession();
   const { mode, executionMode } = state;
   const tab = sessionState.tabs.find(item => item.id === containerId);
-  const SendTarget = tab ? pluginRegistry.get(tab.pluginId)?.sendTarget : undefined;
+  const plugin = tab ? pluginRegistry.get(tab.pluginId) : undefined;
+  const SendTarget = plugin?.sendTarget;
 
   const handleModeChange = useCallback((newMode: SendBarMode) => {
     if (executionMode !== null) return;
@@ -69,6 +70,7 @@ function SendBarInner({ containerId, showTargetBar }: SendBarProps) {
           {modeButtons.map(btn => (
             <button
               key={btn.mode}
+              data-testid={"sendbar-mode-" + btn.mode}
               className={`${styles.modeBtn} liquid-glass-button ${mode === btn.mode ? "liquid-theme-selected" : ""}`}
               onClick={() => handleModeChange(btn.mode)}
               disabled={executionMode !== null}
