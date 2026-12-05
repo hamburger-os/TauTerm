@@ -281,8 +281,6 @@ const sendTargetCatch = sessionContext.match(
 assert.ok(sendTargetCatch.includes("throw error"), "SendBar write failures must propagate to execution owners");
 
 const context = source("src/components/SendBar/SendBarContext.tsx");
-assert.ok(!context.includes("subscribeAsset<string>(\n      ASSET_KEYS.activeScriptId"));
-assert.ok(!context.includes("subscribeAsset<string>(\n      ASSET_KEYS.activeAutoReplyConfig"));
 assert.ok(context.includes('type: "SET_ACTIVE_COMMAND_CONFIG"'));
 assert.ok(context.includes('type: "SET_EXECUTION_MODE"'));
 assert.ok(context.includes("executionMode: SendBarMode | null"));
@@ -326,7 +324,6 @@ assert.ok(sendBarLayoutHook.includes("new ResizeObserver(normalizeHeight)"));
 const commandPanel = source("src/components/SendBar/CommandPanel.tsx");
 assert.ok(commandPanel.includes("usePointerDragReorder"));
 assert.ok(!commandPanel.includes("dragIndexRef"), "command panel must use the shared reorder hook");
-assert.ok(!commandPanel.includes("subscribeAsset<string>(ACTIVE_CONFIG_STORE_KEY"));
 assert.ok(commandPanel.includes("sendBarState.command"));
 assert.ok(commandPanel.includes('sendBarState.executionMode === "command"'));
 assert.ok(commandPanel.includes("pendingConfigsRef"), "shared command assets must be deferred while executing");
@@ -353,6 +350,11 @@ assert.ok(scriptEditor.includes("parseScriptImport"));
 assert.ok(scriptEditor.includes("const runtimeLocked = isRunning || isTransitioning"));
 assert.ok(scriptEditor.includes("useScriptRun("));
 assert.ok(scriptEditor.includes("run.start(() => code)"));
+const assetStore = source("src/components/SendBar/assetStore.ts");
+for (const sourceText of [assetStore, context, commandPanel, autoReplyPanel, scriptEditor]) {
+  assert.ok(!/assets\.v2\.active_|ASSET_KEYS\.(?:activeCommandSet|activeAutoReplyConfig|activeScriptId)|ACTIVE_CONFIG_STORE_KEY|\bpersistAsset\b|\bclearAsset\b/.test(sourceText),
+    "SendBar selections must not have a global persistence path");
+}
 const scriptRun = source("src/components/SendBar/useScriptRun.ts");
 assert.ok(scriptRun.includes('listen<RunEvent>("script-run-state"'));
 assert.ok(scriptRun.includes("payload.runId !== runId.current"));
