@@ -1,8 +1,7 @@
-import { createContext, useContext, useEffect, useReducer, useRef, type ReactNode } from "react";
-import type { SendBarMode, NewlineMode, SendMode, AutoReplyRule, AutoReplyConfig, MatchStrategy, ScriptRecord } from "./types";
-import { BUILTIN_CONFIGS } from "./builtinRules";
-import { BUILTIN_SCRIPTS } from "./builtinScripts";
-import { ASSET_KEYS, loadAsset, persistAsset, subscribeAsset } from "./assetStore";
+import { hasBuiltinExample, REPLY_EXAMPLES, SCRIPT_EXAMPLES } from "./examples";
+import { createContext, useContext, useEffect, useReducer, type ReactNode } from "react";
+import type { SendBarMode, NewlineMode, SendMode, AutoReplyConfig, ScriptRecord } from "./types";
+import { ASSET_KEYS, loadAsset, subscribeAsset } from "./assetStore";
 
 // ── State ────────────────────────────────────────────
 
@@ -20,22 +19,20 @@ export interface SendBarState {
   };
   command: {
     /** Per-session selection. The global asset key is only a default for a new SendBar. */
-    activeConfigName: string;
+    activeConfigId: string;
     selectedIds: Set<string>;
     loopCount: number;
   };
   autoReply: {
     configs: AutoReplyConfig[];
-    activeConfigName: string;
-    rules: AutoReplyRule[];
+    activeConfigId: string;
     isRunning: boolean;
-    matchStrategy: MatchStrategy;
   };
   script: {
     scripts: ScriptRecord[];
     activeScriptId: string | null;
     /** Per-session editor draft. Shared asset updates must never overwrite it implicitly. */
-    code: string;
+    drafts: Record<string, { code: string; base: ScriptRecord }>;
     isRunning: boolean;
   };
   /** 共享脚本日志 — 始终由 Provider 层监听，不依赖面板模式焦点 */
@@ -52,29 +49,24 @@ const initialBasicState = (): SendBarState["basic"] => ({
 });
 
 function buildInitialState(): SendBarState {
-  const autoReplyConfigs = [...BUILTIN_CONFIGS];
-  const activeConfigName = autoReplyConfigs[0]?.name ?? "";
-  const active = autoReplyConfigs.find(config => config.name === activeConfigName);
   return {
     mode: "basic",
     executionMode: null,
     basic: initialBasicState(),
     command: {
-      activeConfigName: "",
+      activeConfigId: "",
       selectedIds: new Set<string>(),
       loopCount: 1,
     },
     autoReply: {
-      configs: autoReplyConfigs,
-      activeConfigName,
-      rules: active?.rules ?? [],
+      configs: [],
+      activeConfigId: "",
       isRunning: false,
-      matchStrategy: active?.matchStrategy ?? "all",
     },
     script: {
-      scripts: [...BUILTIN_SCRIPTS],
+      scripts: [],
       activeScriptId: null,
-      code: "",
+      drafts: {},
       isRunning: false,
     },
     scriptLogs: [],
@@ -85,6 +77,7 @@ function buildInitialState(): SendBarState {
 
 export type SendBarAction =
   | { type: "SET_MODE"; mode: SendBarMode }
+  | { type: "OPEN_CONVERTED_SCRIPT"; id: string }
   | { type: "SET_EXECUTION_MODE"; owner: SendBarMode; running: boolean }
   // Basic
   | { type: "SET_INPUT_TEXT"; text: string }
@@ -95,21 +88,22 @@ export type SendBarAction =
   | { type: "ADD_SEND_HISTORY"; entry: string }
   | { type: "RESET_BASIC" }
   // Command
-  | { type: "SET_ACTIVE_COMMAND_CONFIG"; name: string }
+  | { type: "SET_ACTIVE_COMMAND_CONFIG"; id: string }
   | { type: "TOGGLE_COMMAND_SELECT"; id: string }
   | { type: "CLEAR_COMMAND_SELECTION" }
   | { type: "SELECT_ALL_COMMANDS"; ids: string[] }
   | { type: "SET_LOOP_COUNT"; count: number }
   // AutoReply
   | { type: "SET_AUTO_REPLY_CONFIGS"; configs: AutoReplyConfig[] }
-  | { type: "SET_ACTIVE_AUTO_REPLY_CONFIG"; name: string }
-  | { type: "SET_AUTO_REPLY_RULES"; rules: AutoReplyRule[] }
+  | { type: "SET_ACTIVE_AUTO_REPLY_CONFIG"; id: string }
   | { type: "SET_AUTO_REPLY_RUNNING"; running: boolean }
-  | { type: "SET_MATCH_STRATEGY"; strategy: MatchStrategy }
   // Script
   | { type: "SET_SCRIPTS"; scripts: ScriptRecord[] }
   | { type: "SET_ACTIVE_SCRIPT"; id: string | null }
-  | { type: "SET_SCRIPT_CODE"; code: string }
+  | { type: "SET_SCRIPT_DRAFT"; id: string; code: string; base: ScriptRecord }
+  | { type: "CLEAR_SCRIPT_DRAFT"; id: string }
+  | { type: "SCRIPT_DRAFT_SAVED"; previous: ScriptRecord; base: ScriptRecord }
+  | { type: "SCRIPT_DRAFT_COPIED"; previous: ScriptRecord; copy: ScriptRecord }
   | { type: "SET_SCRIPT_RUNNING"; running: boolean }
   // Shared script logs (always-on listener in SendBarInner)
   | { type: "APPEND_SCRIPT_LOG"; message: string }
@@ -118,7 +112,10 @@ export type SendBarAction =
 function sendBarReducer(state: SendBarState, action: SendBarAction): SendBarState {
   switch (action.type) {
     case "SET_MODE":
-      return { ...state, mode: action.mode };
+      return state.executionMode === null ? { ...state, mode: action.mode } : state;
+    case "OPEN_CONVERTED_SCRIPT":
+      if (state.executionMode !== null || state.mode !== "auto-reply") return state;
+      return { ...state, mode: "script", script: { ...state.script, activeScriptId: action.id } };
     case "SET_EXECUTION_MODE":
       if (action.running) return { ...state, executionMode: action.owner };
       return state.executionMode === action.owner ? { ...state, executionMode: null } : state;
@@ -147,7 +144,7 @@ function sendBarReducer(state: SendBarState, action: SendBarAction): SendBarStat
 
     // Command
     case "SET_ACTIVE_COMMAND_CONFIG":
-      return { ...state, command: { ...state.command, activeConfigName: action.name } };
+      return { ...state, command: { ...state.command, activeConfigId: action.id } };
     case "TOGGLE_COMMAND_SELECT": {
       const next = new Set(state.command.selectedIds);
       if (next.has(action.id)) next.delete(action.id);
@@ -165,52 +162,48 @@ function sendBarReducer(state: SendBarState, action: SendBarAction): SendBarStat
     case "SET_AUTO_REPLY_CONFIGS":
       return { ...state, autoReply: { ...state.autoReply, configs: action.configs } };
     case "SET_ACTIVE_AUTO_REPLY_CONFIG":
-      return { ...state, autoReply: { ...state.autoReply, activeConfigName: action.name } };
-    case "SET_AUTO_REPLY_RULES":
-      return { ...state, autoReply: { ...state.autoReply, rules: action.rules } };
-    case "SET_AUTO_REPLY_RUNNING": {
-      if (action.running) {
-        return { ...state, autoReply: { ...state.autoReply, isRunning: true } };
-      }
-      const current = state.autoReply;
-      if (current.activeConfigName && !current.configs.some(config => config.name === current.activeConfigName)) {
-        const fallback = current.configs[0];
-        return {
-          ...state,
-          autoReply: {
-            ...current,
-            activeConfigName: fallback?.name ?? "",
-            rules: fallback?.rules ?? [],
-            matchStrategy: fallback?.matchStrategy ?? "all",
-            isRunning: false,
-          },
-        };
-      }
-      return { ...state, autoReply: { ...current, isRunning: false } };
-    }
-    case "SET_MATCH_STRATEGY":
-      return { ...state, autoReply: { ...state.autoReply, matchStrategy: action.strategy } };
+      return { ...state, autoReply: { ...state.autoReply, activeConfigId: action.id } };
+    case "SET_AUTO_REPLY_RUNNING":
+      return { ...state, autoReply: { ...state.autoReply, isRunning: action.running } };
 
     // Script
     case "SET_SCRIPTS":
       return { ...state, script: { ...state.script, scripts: action.scripts } };
     case "SET_ACTIVE_SCRIPT":
       return { ...state, script: { ...state.script, activeScriptId: action.id } };
-    case "SET_SCRIPT_CODE":
-      return { ...state, script: { ...state.script, code: action.code } };
-    case "SET_SCRIPT_RUNNING": {
-      if (action.running) {
-        return { ...state, script: { ...state.script, isRunning: true } };
-      }
-      const current = state.script;
-      if (current.activeScriptId && !current.scripts.some(script => script.id === current.activeScriptId)) {
-        return {
-          ...state,
-          script: { ...current, activeScriptId: null, code: "", isRunning: false },
-        };
-      }
-      return { ...state, script: { ...current, isRunning: false } };
+    case "SET_SCRIPT_DRAFT":
+      return {
+        ...state,
+        script: {
+          ...state.script,
+          drafts: { ...state.script.drafts, [action.id]: { code: action.code, base: action.base } },
+        },
+      };
+    case "CLEAR_SCRIPT_DRAFT": {
+      const drafts = { ...state.script.drafts };
+      delete drafts[action.id];
+      return { ...state, script: { ...state.script, drafts } };
     }
+    case "SCRIPT_DRAFT_SAVED": {
+      const { base } = action;
+      const draft = state.script.drafts[base.id];
+      if (!draft || draft.base !== action.previous) return state;
+      if (draft.code === base.code) {
+        return sendBarReducer(state, { type: "CLEAR_SCRIPT_DRAFT", id: base.id });
+      }
+      return sendBarReducer(state, { type: "SET_SCRIPT_DRAFT", id: base.id, base, code: draft.code });
+    }
+    case "SCRIPT_DRAFT_COPIED": {
+      const { previous, copy } = action;
+      const draft = state.script.drafts[previous.id];
+      if (!draft || draft.base !== previous) return state;
+      const cleared = sendBarReducer(state, { type: "CLEAR_SCRIPT_DRAFT", id: previous.id });
+      return draft.code === copy.code ? cleared : sendBarReducer(cleared, {
+        type: "SET_SCRIPT_DRAFT", id: copy.id, base: copy, code: draft.code,
+      });
+    }
+    case "SET_SCRIPT_RUNNING":
+      return { ...state, script: { ...state.script, isRunning: action.running } };
 
     // Shared script logs
     case "APPEND_SCRIPT_LOG":
@@ -236,8 +229,6 @@ const SendBarContext = createContext<SendBarContextValue | null>(null);
 
 export function SendBarProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(sendBarReducer, buildInitialState());
-  const stateRef = useRef(state);
-  stateRef.current = state;
 
   useEffect(() => {
     let cancelled = false;
@@ -249,36 +240,24 @@ export function SendBarProvider({ children }: { children: ReactNode }) {
     ]).then(([storedConfigs, storedActiveConfig, storedScripts, storedActiveScript]) => {
       if (cancelled) return;
 
-      // Built-ins seed an uninitialized store once. An explicit empty array is a valid user state:
-      // deleted examples stay deleted until the user chooses "load built-in examples" again.
-      const hasStoredConfigs = Array.isArray(storedConfigs);
-      const autoReplyConfigs = hasStoredConfigs ? storedConfigs : [...BUILTIN_CONFIGS];
-      const activeConfigName = storedActiveConfig
-        && autoReplyConfigs.some(config => config.name === storedActiveConfig)
+      const autoReplyConfigs = storedConfigs ?? [];
+      const activeConfigId = storedActiveConfig
+        && (hasBuiltinExample(REPLY_EXAMPLES, storedActiveConfig) || autoReplyConfigs.some(config => config.id === storedActiveConfig))
         ? storedActiveConfig
-        : autoReplyConfigs[0]?.name ?? "";
-      const activeConfig = autoReplyConfigs.find(config => config.name === activeConfigName);
+        : autoReplyConfigs[0]?.id ?? "";
 
-      const hasStoredScripts = Array.isArray(storedScripts);
-      const scripts = hasStoredScripts ? storedScripts : [...BUILTIN_SCRIPTS];
+      const scripts = storedScripts ?? [];
       const activeScriptId = storedActiveScript
-        && scripts.some(script => script.id === storedActiveScript)
+        && (hasBuiltinExample(SCRIPT_EXAMPLES, storedActiveScript) || scripts.some(script => script.id === storedActiveScript))
         ? storedActiveScript
         : null;
-      const activeCode = scripts.find(script => script.id === activeScriptId)?.code ?? "";
 
       dispatch({ type: "SET_AUTO_REPLY_CONFIGS", configs: autoReplyConfigs });
-      dispatch({ type: "SET_ACTIVE_AUTO_REPLY_CONFIG", name: activeConfigName });
-      dispatch({ type: "SET_AUTO_REPLY_RULES", rules: activeConfig?.rules ?? [] });
-      dispatch({ type: "SET_MATCH_STRATEGY", strategy: activeConfig?.matchStrategy ?? "all" });
+      dispatch({ type: "SET_ACTIVE_AUTO_REPLY_CONFIG", id: activeConfigId });
       dispatch({ type: "SET_SCRIPTS", scripts });
       dispatch({ type: "SET_ACTIVE_SCRIPT", id: activeScriptId });
-      dispatch({ type: "SET_SCRIPT_CODE", code: activeCode });
-
-      if (!hasStoredConfigs) void persistAsset(ASSET_KEYS.autoReplyConfigs, autoReplyConfigs);
-      if (!hasStoredScripts) void persistAsset(ASSET_KEYS.scripts, scripts);
     }).catch(() => {
-      // Built-ins remain usable if the persistent store is temporarily unavailable.
+      // The asset store reports persistence errors.
     });
 
     return () => { cancelled = true; };
@@ -288,55 +267,12 @@ export function SendBarProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const unsubscribeConfigs = subscribeAsset<AutoReplyConfig[]>(
       ASSET_KEYS.autoReplyConfigs,
-      value => {
-        const configs = Array.isArray(value) ? value : [];
-        const current = stateRef.current.autoReply;
-        dispatch({ type: "SET_AUTO_REPLY_CONFIGS", configs });
-
-        // From the first start request until stop/failure finishes, the session executes one immutable
-        // snapshot. Shared edits may refresh the catalog, but cannot change the active runtime view.
-        if (stateRef.current.executionMode === "auto-reply" || current.isRunning) return;
-
-        const activeName = configs.some(config => config.name === current.activeConfigName)
-          ? current.activeConfigName
-          : configs[0]?.name ?? "";
-        const active = configs.find(config => config.name === activeName);
-        if (activeName !== current.activeConfigName) {
-          dispatch({ type: "SET_ACTIVE_AUTO_REPLY_CONFIG", name: activeName });
-          dispatch({ type: "SET_AUTO_REPLY_RULES", rules: active?.rules ?? [] });
-          dispatch({ type: "SET_MATCH_STRATEGY", strategy: active?.matchStrategy ?? "all" });
-        }
-      },
+      value => dispatch({ type: "SET_AUTO_REPLY_CONFIGS", configs: value ?? [] }),
     );
 
     const unsubscribeScripts = subscribeAsset<ScriptRecord[]>(
       ASSET_KEYS.scripts,
-      value => {
-        const scripts = Array.isArray(value) ? value : [];
-        const current = stateRef.current.script;
-        const previousActive = current.activeScriptId
-          ? current.scripts.find(script => script.id === current.activeScriptId)
-          : undefined;
-        const nextActive = current.activeScriptId
-          ? scripts.find(script => script.id === current.activeScriptId)
-          : undefined;
-        const hasLocalDraft = previousActive != null && current.code !== previousActive.code;
-
-        dispatch({ type: "SET_SCRIPTS", scripts });
-
-        if (stateRef.current.executionMode === "script" || current.isRunning) return;
-
-        if (current.activeScriptId && !nextActive) {
-          dispatch({ type: "SET_ACTIVE_SCRIPT", id: null });
-          dispatch({ type: "SET_SCRIPT_CODE", code: "" });
-          return;
-        }
-
-        // A clean editor follows shared asset changes; an unsaved local draft remains untouched.
-        if (nextActive && !hasLocalDraft && nextActive.code !== current.code) {
-          dispatch({ type: "SET_SCRIPT_CODE", code: nextActive.code });
-        }
-      },
+      value => dispatch({ type: "SET_SCRIPTS", scripts: value ?? [] }),
     );
 
     return () => {

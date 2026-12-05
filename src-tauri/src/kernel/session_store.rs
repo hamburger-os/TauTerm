@@ -850,14 +850,15 @@ impl SessionStore {
         ids
     }
 
-    /// 启动脚本引擎（首次启动创建线程，后续发送新脚本）。
+    /// 启动脚本引擎（每次运行创建独立 VM）。
     ///
     /// 脚本只依赖 AutomationIo。普通流式 Session 由 SessionIo 适配；RTT 等容器
     /// Session 可以提供自己的多路复用自动化能力，而不需要伪造根 DataPlane。
     pub fn start_script(
         &mut self,
         session_id: &str,
-        code: &str,
+        run_id: String,
+        code: String,
         app_handle: tauri::AppHandle,
     ) -> Result<(), String> {
         let not_found = self.session_not_found(session_id);
@@ -876,17 +877,16 @@ impl SessionStore {
             let automation: Arc<dyn AutomationIo> = sub.io.clone();
             (&mut sub.script, automation)
         };
-        if let Some(runtime) = script {
-            return runtime.load(code);
+        if script.as_ref().is_some_and(|run| !run.is_finished()) {
+            return Err("当前会话已有脚本正在运行".into());
         }
         *script = Some(ScriptRuntime::start(
-            automation, app_handle, session_id, code,
+            automation, app_handle, session_id, run_id, code,
         )?);
         Ok(())
     }
 
-    /// Cancel under the store lock; the caller joins the returned owner outside it.
-    pub fn stop_script(&mut self, session_id: &str) -> Result<Option<ScriptCleanup>, String> {
+    pub fn cancel_script(&mut self, session_id: &str, run_id: &str) -> Result<(), String> {
         let not_found = self.session_not_found(session_id);
         let script = if let Some(handle) = self.sessions.get_mut(session_id) {
             &mut handle.script
@@ -897,7 +897,10 @@ impl SessionStore {
             let handle = self.sessions.get_mut(&parent_id).ok_or("父会话不存在")?;
             &mut handle.sub_connections[sub_idx].script
         };
-        Ok(script.take().map(ScriptRuntime::into_cleanup))
+        if let Some(runtime) = script {
+            runtime.cancel_run(run_id);
+        }
+        Ok(())
     }
 
     /// 获取活跃会话 ID

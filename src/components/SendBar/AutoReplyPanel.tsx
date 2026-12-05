@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { useScriptRun } from "./useScriptRun";
 import { useSession } from "../../context/SessionContext";
 import { useToast } from "../../context/ToastContext";
 import { usePointerDragReorder } from "../../hooks/usePointerDragReorder";
@@ -10,9 +10,10 @@ import ConfirmDialog from "../common/ConfirmDialog";
 import Icon from "../common/Icon";
 import AutoReplyRuleEditor from "./AutoReplyRuleEditor";
 import { useSendBar } from "./SendBarContext";
-import type { AutoReplyRule, AutoReplyConfig, MatchStrategy, ScriptRecord } from "./types";
-import { BUILTIN_CONFIGS } from "./builtinRules";
-import { ASSET_KEYS, clearAsset, persistAsset } from "./assetStore";
+import type { AutoReplyRule, AutoReplyConfig, MatchStrategy, ReplyFraming, ScriptRecord } from "./types";
+import { AssetOptions, REPLY_EXAMPLES, useBuiltinExample } from "./examples";
+import MatchTester from "./MatchTester";
+import { ASSET_KEYS, clearAsset, persistAsset, saveAssetChanges } from "./assetStore";
 import { parseAutoReplyConfig, uniqueAssetName } from "./assetValidation";
 import styles from "./AutoReplyPanel.module.css";
 
@@ -35,7 +36,7 @@ function makeId(): string {
 }
 
 function defaultConfig(name: string): AutoReplyConfig {
-  return { name, matchStrategy: "all", rules: [] };
+  return { id: makeId(), name, framing: "line", matchStrategy: "all", rules: [] };
 }
 
 export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }: AutoReplyPanelProps) {
@@ -45,65 +46,52 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
   const isConnected = isSessionConnected(sessionId);
 
   const { state: sendBarState, dispatch } = useSendBar();
-  const { configs, activeConfigName, rules, isRunning, matchStrategy } = sendBarState.autoReply;
+  const { configs, activeConfigId, isRunning } = sendBarState.autoReply;
   const { scripts } = sendBarState.script;
   const scriptLogs = sendBarState.scriptLogs;
 
-  const [editorOpen, setEditorOpen] = useState(false);
-  const [editingRule, setEditingRule] = useState<AutoReplyRule | null>(null);
+  const [editor, setEditor] = useState<{ base: AutoReplyConfig; rule: AutoReplyRule } | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [configDeleteConfirm, setConfigDeleteConfirm] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [runningConfig, setRunningConfig] = useState<AutoReplyConfig | null>(null);
+  const run = useScriptRun(sessionId, phase => {
+    dispatch({ type: "SET_AUTO_REPLY_RUNNING", running: phase === "running" || phase === "stopping" });
+    if (phase === "idle") setRunningConfig(null);
+    onRunningChange?.(phase !== "idle");
+  }, error => showToast("error", error));
+  const isLoading = run.phase === "starting" || run.phase === "stopping";
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState("");
   const [importData, setImportData] = useState<AutoReplyConfig | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [logExpanded, setLogExpanded] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
-  const transitionAttemptRef = useRef(0);
   const runtimeLocked = isRunning || isLoading;
 
-  const activeConfig = useMemo(
-    () => configs.find(config => config.name === activeConfigName) ?? configs[0],
-    [configs, activeConfigName],
-  );
+  const builtin = useBuiltinExample(REPLY_EXAMPLES, activeConfigId, configs.length > 0);
+  const personalConfig = configs.find(config => config.id === activeConfigId) ?? configs[0];
+  const activeConfig = runningConfig ?? builtin ?? personalConfig;
+  const canEdit = !runtimeLocked && Boolean(!builtin && personalConfig);
+  const rules = activeConfig?.rules ?? [];
+  const matchStrategy = activeConfig?.matchStrategy ?? "all";
   const deletingRule = useMemo(
     () => rules.find(rule => rule.id === deleteConfirmId) ?? null,
     [rules, deleteConfirmId],
   );
 
   useEffect(() => {
-    return () => {
-      transitionAttemptRef.current += 1;
-    };
-  }, []);
-
-  // Runtime uses a generated Lua snapshot. While starting/running, keep the visible rule set frozen.
-  useEffect(() => {
-    if (!activeConfig || runtimeLocked) return;
-    if (activeConfig.name !== activeConfigName) {
-      dispatch({ type: "SET_ACTIVE_AUTO_REPLY_CONFIG", name: activeConfig.name });
+    if (runtimeLocked) return;
+    const id = activeConfig?.id ?? "";
+    if (id !== activeConfigId) {
+      dispatch({ type: "SET_ACTIVE_AUTO_REPLY_CONFIG", id });
     }
-    dispatch({ type: "SET_AUTO_REPLY_RULES", rules: activeConfig.rules });
-    dispatch({ type: "SET_MATCH_STRATEGY", strategy: activeConfig.matchStrategy });
-  }, [activeConfigName, activeConfig, runtimeLocked, dispatch]);
+  }, [activeConfigId, activeConfig, runtimeLocked, dispatch]);
 
   useEffect(() => {
     setConfigDeleteConfirm(false);
     setDeleteConfirmId(null);
-  }, [activeConfigName]);
-
-  // A disconnect invalidates a pending start attempt as well as an already running engine.
-  useEffect(() => {
-    const unlisten = listen<{ session_id: string }>("session-disconnected", event => {
-      if (event.payload.session_id !== sessionId) return;
-      transitionAttemptRef.current += 1;
-      if (isLoading) setIsLoading(false);
-      if (isRunning) dispatch({ type: "SET_AUTO_REPLY_RUNNING", running: false });
-      if (isLoading || isRunning) onRunningChange?.(false);
-    });
-    return () => { unlisten.then(fn => fn()); };
-  }, [sessionId, isLoading, isRunning, dispatch, onRunningChange]);
+  }, [activeConfigId]);
 
   useEffect(() => {
     const lastMsg = scriptLogs[scriptLogs.length - 1];
@@ -113,25 +101,23 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
   }, [scriptLogs, isActive, isRunning, showToast]);
 
   const persist = useCallback((updated: AutoReplyConfig[]) => {
-    dispatch({ type: "SET_AUTO_REPLY_CONFIGS", configs: updated });
-    return persistAsset(ASSET_KEYS.autoReplyConfigs, updated);
-  }, [dispatch]);
+    return saveAssetChanges(ASSET_KEYS.autoReplyConfigs, configs, updated);
+  }, [configs]);
 
   const persistActive = useCallback((name: string) => {
-    dispatch({ type: "SET_ACTIVE_AUTO_REPLY_CONFIG", name });
+    dispatch({ type: "SET_ACTIVE_AUTO_REPLY_CONFIG", id: name });
     return name
       ? persistAsset(ASSET_KEYS.activeAutoReplyConfig, name)
       : clearAsset(ASSET_KEYS.activeAutoReplyConfig);
   }, [dispatch]);
 
   const persistRules = useCallback((updated: AutoReplyRule[]) => {
-    if (runtimeLocked) return;
-    dispatch({ type: "SET_AUTO_REPLY_RULES", rules: updated });
+    if (!canEdit || !personalConfig) return Promise.resolve(false);
     const updatedConfigs = configs.map(config =>
-      config.name === activeConfigName ? { ...config, rules: updated } : config,
+      config.id === personalConfig.id ? { ...config, rules: updated } : config,
     );
-    void persist(updatedConfigs);
-  }, [runtimeLocked, configs, activeConfigName, dispatch, persist]);
+    return persist(updatedConfigs);
+  }, [canEdit, configs, personalConfig, persist]);
 
   const {
     isDragging,
@@ -143,7 +129,7 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
   } = usePointerDragReorder(rules, persistRules, {
     itemSelector: `.${styles.ruleRow}`,
     draggingClass: styles.rowDragging,
-    disabled: runtimeLocked,
+    disabled: !canEdit,
     listRef,
   });
 
@@ -161,20 +147,20 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
       index += 1;
       name = t("sendBar.newConfigName", { n: index });
     }
-    void persist([...configs, defaultConfig(name)]);
-    void persistActive(name);
+    const config = defaultConfig(name);
+    void persist([...configs, config]).then(saved => { if (saved) void persistActive(config.id); });
   }, [runtimeLocked, configs, persist, persistActive, t]);
 
   const handleRenameConfig = useCallback(() => {
-    if (runtimeLocked || !activeConfig) return;
+    if (!canEdit || !activeConfig) return;
     setRenameValue(activeConfig.name);
     setRenameOpen(true);
-  }, [runtimeLocked, activeConfig]);
+  }, [canEdit, activeConfig]);
 
   const handleConfirmRename = useCallback(() => {
-    if (runtimeLocked) return;
+    if (!canEdit || !personalConfig) return;
     const newName = renameValue.trim();
-    if (!newName || newName === activeConfigName) {
+    if (!newName || newName === activeConfig?.name) {
       setRenameOpen(false);
       return;
     }
@@ -183,29 +169,25 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
       return;
     }
     const updated = configs.map(config =>
-      config.name === activeConfigName ? { ...config, name: newName } : config,
+      config.id === personalConfig.id ? { ...config, name: newName } : config,
     );
     void persist(updated);
-    void persistActive(newName);
     setRenameOpen(false);
-  }, [runtimeLocked, renameValue, activeConfigName, configs, persist, persistActive, showToast, t]);
+  }, [canEdit, renameValue, personalConfig, activeConfig, configs, persist, persistActive, showToast, t]);
 
   const handleCancelRename = useCallback(() => setRenameOpen(false), []);
 
-  const handleDeleteConfig = useCallback(() => {
-    if (runtimeLocked || configs.length === 0) return;
-    const updated = configs.filter(config => config.name !== activeConfigName);
-    void persist(updated);
-    void persistActive(updated[0]?.name || "");
-    if (updated.length === 0) {
-      dispatch({ type: "SET_AUTO_REPLY_RULES", rules: [] });
-    }
+  const handleDeleteConfig = useCallback(async () => {
+    if (!canEdit || !personalConfig) return;
+    const updated = configs.filter(config => config.id !== personalConfig.id);
+    if (!await persist(updated)) return;
+    void persistActive(updated[0]?.id || "");
     setConfigDeleteConfirm(false);
-  }, [runtimeLocked, activeConfigName, configs, persist, persistActive, dispatch]);
+  }, [canEdit, personalConfig, configs, persist, persistActive]);
 
   // ── 规则管理 ──
   const handleAddRule = useCallback(() => {
-    if (runtimeLocked) return;
+    if (!canEdit || !personalConfig) return;
     const newRule: AutoReplyRule = {
       id: makeId(),
       label: undefined,
@@ -217,140 +199,94 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
       enabled: true,
       cooldownMs: 0,
     };
-    setEditingRule(newRule);
-    setEditorOpen(true);
-  }, [runtimeLocked]);
+    setEditor({ base: personalConfig, rule: newRule });
+  }, [canEdit, personalConfig]);
 
   const handleEditRule = useCallback((rule: AutoReplyRule) => {
-    if (runtimeLocked) return;
+    if (!canEdit || !personalConfig) return;
     setDeleteConfirmId(null);
-    setEditingRule({ ...rule });
-    setEditorOpen(true);
-  }, [runtimeLocked]);
+    setEditor({ base: personalConfig, rule });
+  }, [canEdit, personalConfig]);
 
-  const handleSaveRule = useCallback((rule: AutoReplyRule) => {
-    if (runtimeLocked) return;
-    const exists = rules.some(existing => existing.id === rule.id);
-    const next = exists ? rules.map(existing => existing.id === rule.id ? rule : existing) : [...rules, rule];
-    persistRules(next);
-    setEditorOpen(false);
-    setEditingRule(null);
-  }, [runtimeLocked, rules, persistRules]);
+  const handleSaveRule = useCallback(async (rule: AutoReplyRule) => {
+    if (runtimeLocked || !editor) return;
+    const { base } = editor;
+    const exists = base.rules.some(existing => existing.id === rule.id);
+    const rules = exists ? base.rules.map(existing => existing.id === rule.id ? rule : existing) : [...base.rules, rule];
+    if (await saveAssetChanges(ASSET_KEYS.autoReplyConfigs, [base], [{ ...base, rules }])) setEditor(null);
+  }, [runtimeLocked, editor]);
 
   const handleToggleRule = useCallback((ruleId: string) => {
-    if (runtimeLocked) return;
+    if (!canEdit) return;
     setDeleteConfirmId(null);
     persistRules(rules.map(rule =>
       rule.id === ruleId ? { ...rule, enabled: !rule.enabled } : rule,
     ));
-  }, [runtimeLocked, rules, persistRules]);
+  }, [canEdit, rules, persistRules]);
 
   const handleSelectAllRules = useCallback(() => {
-    if (runtimeLocked) return;
+    if (!canEdit) return;
     const allEnabled = rules.length > 0 && rules.every(rule => rule.enabled);
     persistRules(rules.map(rule => ({ ...rule, enabled: !allEnabled })));
-  }, [runtimeLocked, rules, persistRules]);
+  }, [canEdit, rules, persistRules]);
 
   const confirmDeleteRule = useCallback(() => {
-    if (runtimeLocked || !deleteConfirmId) return;
+    if (!canEdit || !deleteConfirmId) return;
     persistRules(rules.filter(rule => rule.id !== deleteConfirmId));
     setDeleteConfirmId(null);
-  }, [runtimeLocked, deleteConfirmId, rules, persistRules]);
+  }, [canEdit, deleteConfirmId, rules, persistRules]);
 
   // ── 执行控制 ──
-  const handleStart = useCallback(async () => {
-    if (runtimeLocked || !isConnected) return;
-
-    const attempt = transitionAttemptRef.current + 1;
-    transitionAttemptRef.current = attempt;
-    setIsLoading(true);
-    onRunningChange?.(true);
-    setEditorOpen(false);
-    setEditingRule(null);
+  function handleStart() {
+    if (runtimeLocked || !isConnected || !activeConfig) return;
+    setEditor(null);
     setRenameOpen(false);
     setImportOpen(false);
     setImportData(null);
     setDeleteConfirmId(null);
     setConfigDeleteConfirm(false);
-
-    let started = false;
-    try {
-      const code: string = await invoke("rules_to_script", {
-        rules: rules.filter(rule => rule.enabled),
-        name: activeConfigName,
-        matchStrategy,
+    void run.start(() => {
+      setRunningConfig(activeConfig);
+      return invoke<string>("rules_to_script", {
+        rules, name: activeConfig.name, matchStrategy, framing: activeConfig.framing,
       });
-      if (transitionAttemptRef.current !== attempt) return;
+    });
+  }
 
-      await invoke("start_script_engine", { sessionId, code });
-      if (transitionAttemptRef.current !== attempt) {
-        void invoke("stop_script_engine", { sessionId }).catch(() => undefined);
-        return;
-      }
-
-      dispatch({ type: "SET_AUTO_REPLY_RUNNING", running: true });
-      started = true;
-    } catch (error) {
-      if (transitionAttemptRef.current === attempt) {
-        console.error("Failed to start auto-reply:", error);
-        showToast("error", `${t("sendBar.startFailed")}: ${String(error)}`);
-      }
-    } finally {
-      if (transitionAttemptRef.current === attempt) {
-        setIsLoading(false);
-        if (!started) onRunningChange?.(false);
-      }
-    }
-  }, [runtimeLocked, isConnected, rules, activeConfigName, matchStrategy, sessionId, dispatch, onRunningChange, showToast, t]);
-
-  const handleStop = useCallback(async () => {
-    if (!isRunning || isLoading) return;
-    const attempt = transitionAttemptRef.current + 1;
-    transitionAttemptRef.current = attempt;
-    setIsLoading(true);
-    try {
-      await invoke("stop_script_engine", { sessionId });
-      if (transitionAttemptRef.current !== attempt) return;
-      dispatch({ type: "SET_AUTO_REPLY_RUNNING", running: false });
-      setIsLoading(false);
-      onRunningChange?.(false);
-    } catch (error) {
-      if (transitionAttemptRef.current === attempt) {
-        setIsLoading(false);
-        console.error("Failed to stop auto-reply:", error);
-        showToast("error", `${t("sendBar.stopFailed")}: ${String(error)}`);
-      }
-    }
-  }, [sessionId, isRunning, isLoading, dispatch, onRunningChange, showToast, t]);
+  const handleStop = run.stop;
+  const runLabel = run.phase === "idle" && run.result ? {
+    completed: "sendBar.runCompleted",
+    failed: "sendBar.runFailed",
+    cancelled: "sendBar.runCancelled",
+    disconnected: "sendBar.disconnected",
+  }[run.result] : undefined;
 
   // ── 转换为脚本 ──
   const handleConvertToScript = useCallback(async () => {
-    if (runtimeLocked) return;
+    if (runtimeLocked || !activeConfig) return;
     try {
       const code: string = await invoke("rules_to_script", {
         rules: rules.filter(rule => rule.enabled),
-        name: activeConfigName,
+        name: activeConfig.name,
         matchStrategy,
+        framing: activeConfig.framing,
       });
       const newScript: ScriptRecord = {
         id: crypto.randomUUID(),
-        name: uniqueAssetName(activeConfigName || "Auto Reply", scripts.map(script => script.name), t("sendBar.imported")),
+        name: uniqueAssetName(activeConfig.name, scripts.map(script => script.name), t("sendBar.imported")),
         code,
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
       const updatedScripts = [...scripts, newScript];
-      if (!await persistAsset(ASSET_KEYS.scripts, updatedScripts)) return;
+      if (!await saveAssetChanges(ASSET_KEYS.scripts, scripts, updatedScripts)) return;
       if (!await persistAsset(ASSET_KEYS.activeScriptId, newScript.id)) return;
-      dispatch({ type: "SET_SCRIPTS", scripts: updatedScripts });
-      dispatch({ type: "SET_ACTIVE_SCRIPT", id: newScript.id });
-      dispatch({ type: "SET_SCRIPT_CODE", code });
-      dispatch({ type: "SET_MODE", mode: "script" });
+      dispatch({ type: "OPEN_CONVERTED_SCRIPT", id: newScript.id });
     } catch (error) {
       console.error("Failed to convert to script:", error);
       showToast("error", `${t("sendBar.convertFailed")}: ${String(error)}`);
     }
-  }, [runtimeLocked, rules, scripts, activeConfigName, matchStrategy, dispatch, showToast, t]);
+  }, [runtimeLocked, rules, scripts, activeConfig, matchStrategy, dispatch, showToast, t]);
 
   // ── 导入/导出 ──
   const handleExport = useCallback(() => {
@@ -386,42 +322,37 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
   }, [runtimeLocked, showToast, t]);
 
   const handleImportOverwrite = useCallback(async () => {
-    if (runtimeLocked || !importData || !activeConfig) return;
+    if (!canEdit || !importData || !personalConfig) return;
     const updated = configs.map(config =>
-      config.name === activeConfigName ? { ...importData, name: activeConfigName } : config,
+      config.id === personalConfig.id ? { ...importData, id: config.id, name: config.name } : config,
     );
     const saved = await persist(updated);
-    dispatch({ type: "SET_AUTO_REPLY_RULES", rules: importData.rules });
-    dispatch({ type: "SET_MATCH_STRATEGY", strategy: importData.matchStrategy });
+    if (!saved) return;
     setImportOpen(false);
     setImportData(null);
     if (saved) showToast("success", t("sendBar.importSuccess"));
-  }, [runtimeLocked, importData, activeConfig, activeConfigName, configs, persist, dispatch, showToast, t]);
+  }, [canEdit, importData, personalConfig, configs, persist, dispatch, showToast, t]);
 
   const handleImportAppend = useCallback(async () => {
     if (runtimeLocked || !importData) return;
     const newName = uniqueAssetName(importData.name, configs.map(config => config.name), t("sendBar.imported"));
-    const updated = [...configs, { ...importData, name: newName }];
+    const config = { ...importData, name: newName, id: makeId() };
+    const updated = [...configs, config];
     const savedConfigs = await persist(updated);
     if (!savedConfigs) return;
-    const savedActive = await persistActive(newName);
+    const savedActive = await persistActive(config.id);
     setImportOpen(false);
     setImportData(null);
     if (savedActive) showToast("success", t("sendBar.importSuccess"));
   }, [runtimeLocked, importData, configs, persist, persistActive, showToast, t]);
 
-  const handleLoadExamples = useCallback(async () => {
+  async function copyExample(template: AutoReplyConfig) {
     if (runtimeLocked) return;
-    const existingNames = new Set(configs.map(config => config.name));
-    const newBuiltins = BUILTIN_CONFIGS.filter(config => !existingNames.has(config.name));
-    if (newBuiltins.length === 0) {
-      showToast("info", t("sendBar.noNewExamples"));
-      return;
-    }
-    if (await persist([...configs, ...newBuiltins])) {
-      showToast("success", t("sendBar.examplesLoaded", { count: newBuiltins.length }));
-    }
-  }, [runtimeLocked, configs, persist, showToast, t]);
+    const name = uniqueAssetName(template.name, configs.map(config => config.name), t("sendBar.imported"));
+    const config = { ...template, name, id: makeId() };
+    if (!await persist([...configs, config])) return;
+    void persistActive(config.id);
+  }
 
   const enabledCount = rules.filter(rule => rule.enabled).length;
 
@@ -431,28 +362,30 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
         <div className={styles.configActions}>
           <select
             className={`${styles.configSelect} liquid-glass-input liquid-glass-select`}
-            value={activeConfigName}
+            value={activeConfig?.id ?? ""}
+            data-testid="automation-reply-selection"
             onChange={event => handleSelectConfig(event.target.value)}
             disabled={runtimeLocked}
           >
-            {configs.map(config => (
-              <option key={config.name} value={config.name}>{config.name}</option>
-            ))}
+            <AssetOptions examples={REPLY_EXAMPLES}>
+              {configs.length > 0 && configs.map(config => (
+                <option key={config.id} value={config.id}>{config.name}</option>
+              ))}
+            </AssetOptions>
           </select>
           <span className={styles.toolbarDivider} />
           <select
             className={`${styles.strategyDropdown} liquid-glass-input liquid-glass-select`}
             value={matchStrategy}
             onChange={event => {
-              if (runtimeLocked) return;
+              if (!canEdit || !personalConfig) return;
               const strategy = event.target.value as MatchStrategy;
-              dispatch({ type: "SET_MATCH_STRATEGY", strategy });
               void persist(configs.map(config =>
-                config.name === activeConfigName ? { ...config, matchStrategy: strategy } : config,
+                config.id === personalConfig.id ? { ...config, matchStrategy: strategy } : config,
               ));
             }}
             title={t("sendBar.matchStrategy")}
-            disabled={runtimeLocked}
+            disabled={!canEdit}
           >
             <option value="all">{t("sendBar.matchStrategyAll")}</option>
             <option value="first">{t("sendBar.matchStrategyFirst")}</option>
@@ -461,24 +394,36 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
           <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleNewConfig} title={t("sendBar.new")} disabled={runtimeLocked}>
             <Icon name="plus" size="sm" />
           </button>
-          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleRenameConfig} title={t("sendBar.rename")} disabled={runtimeLocked || !activeConfig}>
+          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleRenameConfig} title={t("sendBar.rename")} disabled={!canEdit}>
             <Icon name="edit" size="sm" />
           </button>
-          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={() => setConfigDeleteConfirm(true)} disabled={runtimeLocked || configs.length === 0} title={t("sendBar.delete")}>
+          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={() => setConfigDeleteConfirm(true)} disabled={!canEdit} title={t("sendBar.delete")}>
             <Icon name="trash" size="sm" />
           </button>
         </div>
         <div className={styles.toolbarActions}>
-          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={() => { void handleLoadExamples(); }} title={t("sendBar.loadBuiltinExamples")} disabled={runtimeLocked}>
-            {t("sendBar.loadBuiltinExamples")}
-          </button>
+          {builtin && <button data-testid="automation-reply-copy-example" className={styles.toolBtn + " liquid-glass-button"}
+            onClick={() => void copyExample(builtin)} disabled={runtimeLocked}>{t("sendBar.copyExample")}</button>}
+          <select className={styles.strategyDropdown + " liquid-glass-input liquid-glass-select"}
+            aria-label={t("sendBar.replyFraming")} value={activeConfig?.framing ?? "line"}
+            disabled={!canEdit}
+            onChange={event => {
+              if (!canEdit || !personalConfig) return;
+              const framing = event.target.value as ReplyFraming;
+              void persist(configs.map(config => config.id === personalConfig.id ? { ...config, framing } : config));
+            }}>
+            <option value="line">{t("sendBar.replyFramingLine")}</option>
+            <option value="chunk">{t("sendBar.replyFramingChunk")}</option>
+          </select>
+          <button data-testid="automation-reply-preview" className={styles.toolBtn + " liquid-glass-button"} onClick={() => setPreviewOpen(true)}
+            disabled={runtimeLocked || enabledCount === 0}>{t("sendBar.previewRules")}</button>
           <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleExport} disabled={runtimeLocked || !activeConfig} title={t("sendBar.exportConfig")}>
             {t("sendBar.exportConfig")}
           </button>
           <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleImport} title={t("sendBar.importConfig")} disabled={runtimeLocked}>
             {t("sendBar.importConfig")}
           </button>
-          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleAddRule} disabled={runtimeLocked}>
+          <button className={`${styles.toolBtn} liquid-glass-button`} onClick={handleAddRule} disabled={!canEdit}>
             + {t("sendBar.addRule")}
           </button>
           <button className={`${styles.toolBtn} liquid-glass-button`} onClick={() => { void handleConvertToScript(); }} disabled={runtimeLocked || enabledCount === 0}>
@@ -487,7 +432,7 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
         </div>
       </div>
 
-      {configs.length === 0 ? (
+      {!activeConfig ? (
         <div className={styles.ruleList}>
           <div className={styles.empty}>{t("sendBar.noConfigs")}</div>
         </div>
@@ -520,7 +465,7 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
 
                       checked={rule.enabled}
                       onChange={() => handleToggleRule(rule.id)}
-                      disabled={runtimeLocked}
+                      disabled={!canEdit}
                     />
 
                   </label>
@@ -571,10 +516,10 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
                   </code>
                   <div className={styles.ruleSpacer} />
                   <span className={styles.ruleLabelText}>{rule.label?.trim() || ""}</span>
-                  <button className={`${styles.editBtn} liquid-glass-button`} onClick={() => handleEditRule(rule)} title={t("sendBar.edit")} disabled={runtimeLocked}>
+                  <button className={`${styles.editBtn} liquid-glass-button`} onClick={() => handleEditRule(rule)} title={t("sendBar.edit")} disabled={!canEdit}>
                     <Icon name="edit" size="sm" />
                   </button>
-                  <button className={`${styles.deleteBtn} liquid-glass-button`} onClick={() => setDeleteConfirmId(rule.id)} title={t("sendBar.delete")} disabled={runtimeLocked}>
+                  <button className={`${styles.deleteBtn} liquid-glass-button`} onClick={() => setDeleteConfirmId(rule.id)} title={t("sendBar.delete")} disabled={!canEdit}>
                     <Icon name="trash" size="sm" />
                   </button>
                 </div>
@@ -615,9 +560,9 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
       </div>
 
       <div className={styles.controls}>
-        <span className={styles.status}>
+        <span className={styles.status} role="status">
           <Icon name={isRunning ? "status-connected" : "status-idle"} size={10} />
-          {isRunning
+          {runLabel ? t(runLabel) : isRunning
             ? `${t("sendBar.running")} · ${enabledCount} ${t("sendBar.rulesActive")}`
             : enabledCount > 0
               ? `${enabledCount} ${t("sendBar.rulesEnabled")}`
@@ -629,29 +574,31 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
 
             checked={rules.length > 0 && rules.every(rule => rule.enabled)}
             onChange={handleSelectAllRules}
-            disabled={runtimeLocked || rules.length === 0}
+            disabled={!canEdit || rules.length === 0}
           />
 
           <span>{t("commandPanel.selectAll")}</span>
         </label>
         <div className={styles.controlBtns}>
-          {!isRunning ? (
-            <button className={`${styles.startBtn} liquid-primary-button`} onClick={() => { void handleStart(); }} disabled={runtimeLocked || !isConnected || enabledCount === 0}>
+          {run.phase === "idle" ? (
+            <button data-testid="automation-reply-start" className={`${styles.startBtn} liquid-primary-button`} onClick={handleStart} disabled={runtimeLocked || !isConnected || enabledCount === 0}>
               <Icon name="play" size="xs" /> {t("commandPanel.start")}
             </button>
           ) : (
-            <button className={`${styles.startBtn} liquid-glass-danger-button`} onClick={() => { void handleStop(); }} disabled={isLoading}>
+            <button data-testid="automation-reply-stop" data-phase={run.phase} className={`${styles.startBtn} liquid-glass-danger-button`} onClick={() => { void handleStop(); }} disabled={run.phase === "stopping"}>
               <Icon name="stop" size="xs" /> {t("commandPanel.stopExecution")}
             </button>
           )}
         </div>
       </div>
 
-      {editorOpen && editingRule && !runtimeLocked && (
+      {previewOpen && activeConfig && <MatchTester config={activeConfig} onClose={() => setPreviewOpen(false)} />}
+
+      {editor && !runtimeLocked && (
         <AutoReplyRuleEditor
-          rule={editingRule}
+          rule={editor.rule}
           onSave={handleSaveRule}
-          onCancel={() => { setEditorOpen(false); setEditingRule(null); }}
+          onCancel={() => setEditor(null)}
         />
       )}
 
@@ -699,7 +646,7 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
               <button className={`${styles.renameSaveBtn} liquid-glass-button`} onClick={() => { void handleImportAppend(); }}>
                 {t("sendBar.importAppend")}
               </button>
-              <button className={`${styles.renameSaveBtn} liquid-primary-button`} onClick={() => { void handleImportOverwrite(); }} disabled={!activeConfig}>
+              <button className={`${styles.renameSaveBtn} liquid-primary-button`} onClick={() => { void handleImportOverwrite(); }} disabled={!canEdit}>
                 {t("sendBar.importOverwrite")}
               </button>
             </div>

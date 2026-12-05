@@ -260,16 +260,6 @@
   flex-shrink: 1;
 }
 
-.delayInput {
-  width: 80px;
-  height: 24px;
-  box-sizing: border-box;
-  padding: 2px 4px;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  text-align: center;
-}
-
 .delayUnit {
   font-size: 9px;
   color: var(--text-secondary);

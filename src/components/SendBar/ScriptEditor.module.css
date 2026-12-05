@@ -11,6 +11,7 @@
 /* ── 工具栏 ── */
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -27,9 +28,10 @@
 
 .toolbarActions {
   display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
   align-items: center;
   gap: 4px;
-  flex-shrink: 0;
 }
 
 .scriptSelect {
@@ -292,4 +294,15 @@
 
 .renameSaveBtn:disabled {
   cursor: not-allowed;
+}
+
+.lineNumbers .errorLine {
+  color: var(--color-error, var(--text-primary));
+  font-weight: 700;
+}
+
+.syntaxStatus {
+  padding: 4px 8px;
+  overflow-wrap: anywhere;
+  font-size: var(--text-xs);
 }

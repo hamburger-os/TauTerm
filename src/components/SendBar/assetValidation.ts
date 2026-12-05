@@ -7,6 +7,8 @@ import type {
   ReplyAction,
 } from "./types";
 
+import { buildSendPayload } from "./sendPayload.ts";
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -29,14 +31,17 @@ function isCommandItem(value: unknown): value is CommandItem {
     && typeof value.id === "string"
     && value.id.length > 0
     && typeof value.command === "string"
-    && value.command.trim().length > 0
+    && (value.format === "text" || value.format === "hex")
+    && (value.newline === "crlf" || value.newline === "lf" || value.newline === "cr" || value.newline === "none")
+    && buildSendPayload(value.command, value.format, value.newline) !== null
     && typeof value.note === "string"
     && isFiniteNonNegative(value.delay);
 }
 
 export function parseCommandConfig(value: unknown): CommandConfig {
   if (!isRecord(value)
-    || value.version !== 1
+    || value.version !== 2
+    || typeof value.id !== "string" || !value.id
     || typeof value.name !== "string"
     || !value.name.trim()
     || !isFiniteNonNegative(value.defaultDelay)
@@ -96,6 +101,8 @@ export function parseAutoReplyConfig(value: unknown): AutoReplyConfig {
   if (!isRecord(value)
     || typeof value.name !== "string"
     || !value.name.trim()
+    || typeof value.id !== "string" || !value.id
+    || (value.framing !== "line" && value.framing !== "chunk")
     || (value.matchStrategy !== "first" && value.matchStrategy !== "all")
     || !Array.isArray(value.rules)
     || !value.rules.every(isAutoReplyRule)

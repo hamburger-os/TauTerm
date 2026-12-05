@@ -11,7 +11,6 @@ import type {
   TriggerType,
   ReplyAction,
 } from "./types";
-import MatchTester from "./MatchTester";
 import ReplyActionEditor from "./ReplyActionEditor";
 import { clampNumber } from "./numInput";
 import styles from "./AutoReplyRuleEditor.module.css";
@@ -90,12 +89,12 @@ export default function AutoReplyRuleEditor({ rule, onSave, onCancel }: Props) {
 
   // 校验：定时器需动作；data 需至少一条有 pattern，且 hex 条件需合法
   const hexInvalid = conditions.some(
-    c => c.matchFormat === "hex" && c.pattern.trim().length > 0 && !isValidHex(c.pattern)
+    c => c.matchFormat === "hex" && c.pattern.length > 0 && !isValidHex(c.pattern)
   );
   const canSave = (() => {
     if (isTimer) return actions.length > 0;
     if (hexInvalid) return false;
-    return conditions.some(c => c.pattern.trim().length > 0);
+    return conditions.some(c => c.pattern.length > 0);
   })();
 
   const handleSave = () => {
@@ -123,8 +122,7 @@ export default function AutoReplyRuleEditor({ rule, onSave, onCancel }: Props) {
       triggerType: "data",
       timerIntervalMs,
       conditions: conditions
-        .filter(c => c.pattern.trim().length > 0)
-        .map(c => ({ ...c, pattern: c.pattern.trim() })),
+        .filter(c => c.pattern.length > 0),
       conditionLogic,
     });
   };
@@ -221,7 +219,7 @@ export default function AutoReplyRuleEditor({ rule, onSave, onCancel }: Props) {
                   <div className={styles.field}>
                     <label>{t("sendBar.conditions")}</label>
                     {conditions.map((c, idx) => {
-                      const cHexInvalid = c.matchFormat === "hex" && c.pattern.trim().length > 0 && !isValidHex(c.pattern);
+                      const cHexInvalid = c.matchFormat === "hex" && c.pattern.length > 0 && !isValidHex(c.pattern);
                       return (
                         <div key={idx} className={styles.conditionBlock}>
                           <div className={styles.conditionRow}>
@@ -255,7 +253,7 @@ export default function AutoReplyRuleEditor({ rule, onSave, onCancel }: Props) {
                                   : (t("sendBar.matchPattern"))
                               }
                             />
-                            {c.matchFormat !== "hex" && (
+                            {c.matchFormat !== "hex" && c.mode !== "lua_pattern" && (
                               <label className={styles.conditionCheck} title={t("sendBar.caseSensitive")}>
                                 <input
                                   type="checkbox"
@@ -307,21 +305,6 @@ export default function AutoReplyRuleEditor({ rule, onSave, onCancel }: Props) {
                     </button>
                   </div>
 
-                  {/* 匹配测试器：对首个有 pattern 的条件进行测试 */}
-                  {(() => {
-                    const firstCond = conditions.find(c => c.pattern.trim().length > 0);
-                    if (!firstCond) return (
-                      <div className={styles.matchTesterHint}>{t("sendBar.matchTesterHint")}</div>
-                    );
-                    return (
-                      <MatchTester
-                        pattern={firstCond.pattern}
-                        mode={firstCond.mode}
-                        caseSensitive={firstCond.caseSensitive}
-                        matchFormat={firstCond.matchFormat}
-                      />
-                    );
-                  })()}
                 </>
               )}
             </div>

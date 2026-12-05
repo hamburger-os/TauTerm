@@ -7,8 +7,8 @@ interface UseCommandRunnerOptions {
 
 interface UseCommandRunner {
   isRunning: boolean;
-  currentIndex: number | null;
-  /** Loop progress. null when not running. current=0-based, total=-1 for infinite. */
+  currentId: string | null;
+  /** Loop progress. null when not running. current is zero-based. */
   loopProgress: { current: number; total: number } | null;
   start: (commands: CommandItem[], loopCount: number) => void;
   stop: () => void;
@@ -43,7 +43,7 @@ function sleep(ms: number): { promise: Promise<void>; cancel: () => void } {
  */
 export default function useCommandRunner({ onSend }: UseCommandRunnerOptions): UseCommandRunner {
   const [isRunning, setIsRunning] = useState(false);
-  const [currentIndex, setCurrentIndex] = useState<number | null>(null);
+  const [currentId, setCurrentId] = useState<string | null>(null);
   const [loopProgress, setLoopProgress] = useState<{ current: number; total: number } | null>(null);
 
   const mountedRef = useRef(true);
@@ -75,7 +75,7 @@ export default function useCommandRunner({ onSend }: UseCommandRunnerOptions): U
     runningRef.current = true;
     stopFlagRef.current = false;
     if (mountedRef.current) setIsRunning(true);
-    const maxLoops = loopCount === 0 ? Infinity : Math.max(1, loopCount);
+    const maxLoops = Math.min(1000, Math.max(1, loopCount));
 
     try {
       let loopIndex = 0;
@@ -83,8 +83,8 @@ export default function useCommandRunner({ onSend }: UseCommandRunnerOptions): U
         for (let index = 0; index < commands.length; index++) {
           if (stopFlagRef.current) break;
           if (mountedRef.current) {
-            setCurrentIndex(index);
-            setLoopProgress({ current: loopIndex, total: loopCount === 0 ? -1 : loopCount });
+            setCurrentId(commands[index].id);
+            setLoopProgress({ current: loopIndex, total: maxLoops });
           }
 
           await onSend(commands[index]);
@@ -113,11 +113,11 @@ export default function useCommandRunner({ onSend }: UseCommandRunnerOptions): U
       cancelSleepRef.current = null;
       if (mountedRef.current) {
         setIsRunning(false);
-        setCurrentIndex(null);
+        setCurrentId(null);
         setLoopProgress(null);
       }
     }
   }, [onSend]);
 
-  return { isRunning, currentIndex, loopProgress, start, stop };
+  return { isRunning, currentId, loopProgress, start, stop };
 }

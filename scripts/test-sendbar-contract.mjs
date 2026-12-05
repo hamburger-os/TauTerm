@@ -43,25 +43,29 @@ assert.equal(buildSendPayload("AA 0", "hex", "none"), null);
 
 // Importers accept only the current canonical schema. No legacy compatibility layer is allowed.
 const commandSet = parseCommandConfig({
-  version: 1,
+  id: "smoke",
+  version: 2,
   name: "Smoke",
   defaultDelay: 100,
-  commands: [{ id: "1", command: "AT", note: "", delay: 50 }],
+  commands: [{ id: "1", command: "AT", format: "text", newline: "crlf", note: "", delay: 50 }],
 });
 assert.equal(commandSet.commands[0].command, "AT");
 assert.throws(() => parseCommandConfig({ version: 0, name: "legacy", defaultDelay: 0, commands: [] }));
 assert.throws(() => parseCommandConfig({ version: 1, name: "bad", defaultDelay: -1, commands: [] }));
 assert.throws(() => parseCommandConfig({
-  version: 1,
+  id: "dupe",
+  version: 2,
   name: "dupe",
   defaultDelay: 0,
   commands: [
-    { id: "same", command: "AT", note: "", delay: 0 },
-    { id: "same", command: "ATI", note: "", delay: 0 },
+    { id: "same", command: "AT", format: "text", newline: "crlf", note: "", delay: 0 },
+    { id: "same", command: "ATI", format: "text", newline: "crlf", note: "", delay: 0 },
   ],
 }));
 
 const autoReply = parseAutoReplyConfig({
+  id: "reply",
+  framing: "line",
   name: "Reply",
   matchStrategy: "all",
   rules: [{
@@ -77,6 +81,8 @@ const autoReply = parseAutoReplyConfig({
 });
 assert.equal(autoReply.rules.length, 1);
 assert.throws(() => parseAutoReplyConfig({
+  id: "bad",
+  framing: "line",
   name: "bad",
   matchStrategy: "all",
   rules: [{
@@ -91,6 +97,8 @@ assert.throws(() => parseAutoReplyConfig({
   }],
 }));
 assert.throws(() => parseAutoReplyConfig({
+  id: "bad-timer",
+  framing: "line",
   name: "bad timer",
   matchStrategy: "all",
   rules: [{
@@ -212,7 +220,7 @@ assert.ok(!basicSend.includes("setInterval("), "repeat sends must provide backpr
 // Common SendBar only resolves generic plugin contributions. Network target presentation,
 // visibility and backend synchronization stay inside the Network plugin.
 const sendBar = source("src/components/SendBar/SendBar.tsx");
-assert.ok(sendBar.includes("pluginRegistry.get(tab.pluginId)?.sendTarget"));
+assert.ok(sendBar.includes("plugin?.sendTarget"));
 assert.ok(!sendBar.includes("NetworkSendTarget"), "common SendBar must not import a built-in target implementation");
 assert.ok(!sendBar.includes("set_network_send_target"), "common SendBar must not own Network synchronization");
 const app = source("src/App.tsx");
@@ -278,11 +286,10 @@ assert.ok(!context.includes("subscribeAsset<string>(\n      ASSET_KEYS.activeAut
 assert.ok(context.includes('type: "SET_ACTIVE_COMMAND_CONFIG"'));
 assert.ok(context.includes('type: "SET_EXECUTION_MODE"'));
 assert.ok(context.includes("executionMode: SendBarMode | null"));
-assert.ok(context.includes("hasStoredConfigs ? storedConfigs : [...BUILTIN_CONFIGS]"));
-assert.ok(context.includes("hasStoredScripts ? storedScripts : [...BUILTIN_SCRIPTS]"));
-assert.ok(context.includes("const hasLocalDraft = previousActive != null && current.code !== previousActive.code"));
-assert.ok(context.includes('stateRef.current.executionMode === "auto-reply"'));
-assert.ok(context.includes('stateRef.current.executionMode === "script"'));
+assert.ok(context.includes("storedConfigs ?? []"));
+assert.ok(context.includes("storedScripts ?? []"));
+assert.ok(context.includes('type: "SET_SCRIPT_DRAFT"'));
+assert.ok(context.includes('type: "SCRIPT_DRAFT_SAVED"'));
 
 assert.ok(!sendBar.includes("wrapperHidden"), "inactive mode panels should not stay mounted");
 assert.ok(sendBar.includes("const { mode, executionMode } = state"));
@@ -323,7 +330,9 @@ assert.ok(!commandPanel.includes("subscribeAsset<string>(ACTIVE_CONFIG_STORE_KEY
 assert.ok(commandPanel.includes("sendBarState.command"));
 assert.ok(commandPanel.includes('sendBarState.executionMode === "command"'));
 assert.ok(commandPanel.includes("pendingConfigsRef"), "shared command assets must be deferred while executing");
-assert.ok(commandPanel.includes("hasStoredConfigs ? storedConfigs"));
+assert.ok(commandPanel.includes("storedConfigs ?? []"));
+assert.ok(commandPanel.includes("buildSendPayload(command.command"));
+assert.ok(commandPanel.includes("runner.currentId === command.id"));
 assert.ok(commandPanel.includes("<ConfirmDialog"));
 
 const commandRunner = source("src/components/SendBar/useCommandRunner.ts");
@@ -335,15 +344,23 @@ assert.ok(!stopBody.includes("setIsRunning(false)"), "stop must stay locked unti
 const autoReplyPanel = source("src/components/SendBar/AutoReplyPanel.tsx");
 assert.ok(autoReplyPanel.includes("parseAutoReplyConfig"));
 assert.ok(autoReplyPanel.includes("const runtimeLocked = isRunning || isLoading"));
-assert.ok(autoReplyPanel.includes("transitionAttemptRef"));
+assert.ok(autoReplyPanel.includes("useScriptRun("));
 assert.ok(autoReplyPanel.includes("disabled={runtimeLocked}"));
 assert.ok(autoReplyPanel.includes("<ConfirmDialog"));
 
 const scriptEditor = source("src/components/SendBar/ScriptEditor.tsx");
 assert.ok(scriptEditor.includes("parseScriptImport"));
 assert.ok(scriptEditor.includes("const runtimeLocked = isRunning || isTransitioning"));
-assert.ok(scriptEditor.includes("transitionAttemptRef"));
-assert.ok(scriptEditor.includes("readOnly={runtimeLocked}"));
+assert.ok(scriptEditor.includes("useScriptRun("));
+assert.ok(scriptEditor.includes("run.start(() => code)"));
+const scriptRun = source("src/components/SendBar/useScriptRun.ts");
+assert.ok(scriptRun.includes('listen<RunEvent>("script-run-state"'));
+assert.ok(scriptRun.includes("payload.runId !== runId.current"));
+assert.ok(scriptEditor.includes("readOnly={readOnly}"));
+for (const panel of [commandPanel, autoReplyPanel, scriptEditor]) {
+  assert.ok(panel.includes("useBuiltinExample("));
+  assert.ok(panel.includes("<AssetOptions"));
+}
 assert.ok(scriptEditor.includes("<ConfirmDialog"));
 
 const types = source("src/components/SendBar/types.ts");

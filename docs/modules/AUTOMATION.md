@@ -10,17 +10,21 @@ TauTerm 的发送能力既要支持人工调试，也要支持命令面板、自
 
 SendBar 的人工与自动化入口统一依赖协议无关的 `AutomationIo`。普通流式 Session 由 `SessionIo/DataPlane` 直接实现该能力：文本路径按 Session encoding 转码，HEX/raw 原样写入；Network Debug 保留 targeted send；RTT 这类多路 Container Session 则提供自己的 bounded automation source 与 Down target，而不伪造根 `DataPlane`。因此 Basic/Command/Auto Reply/Lua 能复用同一 SendBar，同时协议仍保留自己的真实 I/O 模型。
 
-基础发送的手动发送与重复发送共用同一 payload 编码入口：文本模式只在这里追加 CRLF/LF/CR/None，HEX 模式直接生成 raw bytes；重复发送采用串行背压，只有上一次底层写入完成后才安排下一次发送，避免定时器堆叠并发写入。
+基础发送和指令面板共享 payload 编码。文本采用会话字符集及所选 CRLF/LF/CR/无换行，HEX 按原始字节发送。指令面板支持单条与有限串行批次，按命令 ID 跟踪进度。重复发送和批次在底层写入返回后才调度下一条。需要根据远端结果继续的流程使用 Lua 或协议专用能力。
 
 SendBar 的四个模式不全部常驻 DOM，只挂载当前模式。真正需要跨模式保留的输入、选择和执行所有权由每个 Session 的 `SendBarContext` 保存；Command Set、Auto Reply Config 与 Lua Script 的定义则是跨 Session 复用的工程资产。
 
 SendBar 的垂直分割尺寸采用像素空间模型：用户调整的是主体高度，主体最小值直接由主题中的 `--sendbar-min-height` 解析，保证四个竖排模式按钮在启动状态和拖回最小状态具有完全相同的几何；`TargetBar` 是固定附加行，不参与主体比例换算。终端区域始终通过 flex 获取剩余高度，SendBar 总高度上限为主内容区的 80%，主内容区高度变化时重新钳制当前值。禁止把主体最小高度先换算为整数百分比再回算像素，以免产生不可逆的高度量化误差。
 
-Command Set、Auto Reply Config 与 Lua Script 不把浏览器本地存储作为权威来源，统一保存到 Rust ConfigStore 的 `assets.*` 命名空间；WebView 内 `assetStore` 是这些 global asset 的单一内存协调层。同一 key 的写入串行执行，持久化成功后才广播，失败时回滚到最近一次已确认快照并显式报告错误。内置示例只在对应资产存储从未初始化时播种一次；显式空数组是合法用户状态。
+命令集、规则集和 Lua 脚本由稳定 ID 标识。Rust ConfigStore 保存当前资产格式，WebView 中 assetStore 负责串行提交和广播。编辑按资产 ID 应用到最近一次成功快照。同一资产被其它会话更新时，需要重新基于最新版本修改，或将 Lua 草稿另存。当前格式启用独立命名空间，原有记录留在旧键位。发送栏的选择器分别列出个人资产与内置示例。没有个人资产时打开该模式的首个示例。内置示例直接用于查看和运行，编辑时复制为个人资产。发送栏从同一内置目录读取模板。
 
-工程资产的“当前选择”仍是会话态。每个 SendBar 可以选不同的命令集、自动回复配置或脚本；持久化 active key 只作为新挂载 SendBar 的默认值。Lua 编辑器代码是本会话草稿，共享脚本更新不能覆盖未保存的本地修改。
+「嵌入式 Linux 时钟同步」是脚本编辑器的 Lua 示例，使用当前会话连接的空闲 POSIX shell（例如 SSH）读取设备 Unix 秒，与电脑时钟比较。在测试设备上需要同步时，复制示例并将 `APPLY` 设为 `true`。写入使用当前 shell 用户的权限。检测到运行中的校时服务时跳过写入。校时状态未知时，核实设备离线且校时服务未运行后可启用 `OFFLINE_DEVICE`。脚本先检查 `date` 输入格式，再单次设置系统时钟并回读，时差估算与结果显示在脚本输出中。日期工具参考见 [Linux 系统时钟](../knowledge/TERMINAL_SERIAL_AUTOMATION.md#linux-系统时钟)。
 
-自动回复与 Lua Script 启动时使用不可变运行快照。SendBar 从启动请求发出开始占有执行权，直到启动失败、停止成功或会话断开后才释放；运行期间禁止切换会改变当前执行语义的状态。命令面板执行同样基于启动时选中命令的串行快照。 插件 TargetBar 也是该执行快照的一部分；执行锁存在时公共 SendBar 通过统一 `disabled` contract 禁用 Network/RTT 等目标控件，不能在运行中悄悄改写目标。
+资产选择、Lua 草稿和运行状态都属于当前会话。共享资产更新不会覆盖未保存草稿。运行、保存、导出读取显式选择的编辑快照，运行不写入工程资产。
+
+自动应答规则集明确使用 LF/CRLF 行分帧或原始接收块。按行缓冲有上限，并在超长行结束处恢复。顺序模式采用首条可触发规则，冷却中的规则允许后续规则继续匹配。预演、运行和转 Lua 共用规则编译与接收分帧，预演在隔离 VM 中采集命中和回复，文本输出为会话转码前的字节。延迟回复由一次性定时器续执行，同一回复内保持动作顺序。
+
+自动应答、Lua 和指令批次使用启动时的不可变快照。目标控件在运行期间锁定，运行事件由运行 ID 对应到发起的实例。Lua VM 在加载成功且有待处理工作时进入运行中，完成或失败时释放执行权。目标和运行状态不写入资产。
 
 Lua VM 可以长期驻留，但脚本加载、每个数据回调和每个定时回调分别获得独立指令预算；空闲驻留与 `sleep()` 等待不消耗总生命周期限额。执行控制由公共脚本运行时拥有，不由 Serial、Network、RTT 等插件各自实现。指令 hook 与受控 `pcall`/`xpcall`/coroutine 入口共同传播宿主中断，脚本不能吞掉预算或取消结果；原生库调用 Lua 回调时也检查同一预算。预算限制 Lua 指令计算，不能抢占正在执行的原生库或 Rust I/O 调用；这些调用仍遵循各自的超时/背压合同。
 
@@ -28,7 +32,7 @@ Lua VM 可以长期驻留，但脚本加载、每个数据回调和每个定时�
 
 错误处理器也属于受控执行范围；宿主先接住原始 Lua 错误值，再生成诊断，不通过用户错误对象的 `__tostring` 进行格式化，避免错误报告本身绕过预算。字符串错误与宿主 I/O 错误保留具体原因。
 
-每个 Session 的脚本命令队列、取消标志和线程由一个 `ScriptRuntime` 持有。取消独立于命令队列容量，不向可能已满的队列同步发送 Shutdown；热加载采用非阻塞准入，满队列明确失败。接收数据按有限批次调度，避免持续 RX 饿死取消与命令处理。停止操作先在 SessionStore 锁内取消并移出 cleanup owner，再在锁外 blocking worker 等待退出；`sleep()` 与发送入口检查同一取消状态。
+每次执行创建独立 Lua VM。每个 Session 的 ScriptRuntime 拥有运行 ID、取消状态和线程，上一实例退出后才可启动下一个实例。接收按有限批次调度，定时与冷却使用单调时钟。周期计时器等待完整间隔后首次触发，另有一次性定时器。Unix 墙钟用于显示与时间戳。停止绑定到当前运行 ID，断开时取出清理对象并在会话存储锁之外等待退出。
 
 Network Debug 与 RTT 的目标选择都由各自插件 runtime store 拥有；公共 SendBar 只通过 `sendTarget` / `sendData` contribution 挂载目标选择和发送策略。Network 目标同步只在已连接 runtime 上执行。RTT 将“当前 Up automation receive source”和“当前 Down send target”建模为两个独立选择，重连 generation 变化后重新同步，不能假设同 index 一定双向；有多个普通 Up Channel 时，两者统一在 TargetBar 中选择，不再把接收源控件塞进 RTT viewer header。AutomationRx 在启动时捕获 Up source，因此运行中的 Auto Reply/Lua 不会因为用户浏览其它 RTT Channel 而改变输入流。
 
