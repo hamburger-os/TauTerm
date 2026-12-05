@@ -14,9 +14,7 @@ import { buildSendPayload } from "./sendPayload";
 import { AssetOptions, COMMAND_EXAMPLES, hasBuiltinExample, useBuiltinExample } from "./examples";
 import {
   ASSET_KEYS,
-  clearAsset,
   loadAsset,
-  persistAsset,
   saveAssetChanges,
   subscribeAsset,
 } from "./assetStore";
@@ -32,13 +30,6 @@ interface CommandPanelProps {
 }
 
 const CONFIG_STORE_KEY = ASSET_KEYS.commandSets;
-const ACTIVE_CONFIG_STORE_KEY = ASSET_KEYS.activeCommandSet;
-
-function saveActiveConfig(name: string) {
-  return name
-    ? persistAsset(ACTIVE_CONFIG_STORE_KEY, name)
-    : clearAsset(ACTIVE_CONFIG_STORE_KEY);
-}
 
 export default function CommandPanel({ sessionId, isActive, onRunningChange }: CommandPanelProps) {
   const { t } = useTranslation();
@@ -95,18 +86,13 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
   // Command Set 是全局工程资产；当前命令集选择由 SendBarContext 按会话保留。
   useEffect(() => {
     let cancelled = false;
-    void Promise.all([
-      loadAsset<CommandConfig[]>(CONFIG_STORE_KEY).catch(() => null),
-      loadAsset<string>(ACTIVE_CONFIG_STORE_KEY).catch(() => null),
-    ]).then(([storedConfigs, storedActive]) => {
+    void loadAsset<CommandConfig[]>(CONFIG_STORE_KEY).catch(() => null).then(storedConfigs => {
       if (cancelled) return;
       const nextConfigs = storedConfigs ?? [];
       const sessionActive = activeConfigIdRef.current;
       const nextActive = sessionActive && (hasBuiltinExample(COMMAND_EXAMPLES, sessionActive) || nextConfigs.some(config => config.id === sessionActive))
         ? sessionActive
-        : storedActive && (hasBuiltinExample(COMMAND_EXAMPLES, storedActive) || nextConfigs.some(config => config.id === storedActive))
-          ? storedActive
-          : nextConfigs[0]?.id ?? "";
+        : nextConfigs[0]?.id ?? "";
 
       setConfigs(nextConfigs);
       setActiveConfigId(nextActive);
@@ -185,7 +171,6 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
   const handleConfigChange = useCallback((name: string) => {
     if (runner.isRunning) return;
     setActiveConfigId(name);
-    void saveActiveConfig(name);
     dispatch({ type: "CLEAR_COMMAND_SELECTION" });
     setDeleteConfirmId(null);
     setConfigDeleteConfirm(false);
@@ -223,7 +208,6 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
 
     const nextActive = remaining[0]?.id ?? "";
     setActiveConfigId(nextActive);
-    void saveActiveConfig(nextActive);
     dispatch({ type: "CLEAR_COMMAND_SELECTION" });
     setDeleteConfirmId(null);
     setConfigDeleteConfirm(false);
@@ -248,7 +232,6 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
     const updated = [...configs, newConfig];
     if (!await saveAssetChanges(CONFIG_STORE_KEY, configs, updated)) return;
     setActiveConfigId(newConfig.id);
-    void saveActiveConfig(newConfig.id);
     dispatch({ type: "CLEAR_COMMAND_SELECTION" });
     setConfigDeleteConfirm(false);
   }, [runner.isRunning, configs, dispatch, t, setActiveConfigId]);
@@ -332,7 +315,6 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
       const updated = [...configs, newConfig];
       if (!await saveAssetChanges(CONFIG_STORE_KEY, configs, updated)) return;
       setActiveConfigId(newConfig.id);
-      void saveActiveConfig(newConfig.id);
       dispatch({ type: "CLEAR_COMMAND_SELECTION" });
     } catch (error) {
       console.error("Import command set failed:", error);
@@ -346,7 +328,6 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
     const config = { ...template, name, id: crypto.randomUUID() };
     if (!await saveAssetChanges(CONFIG_STORE_KEY, configs, [...configs, config])) return;
     setActiveConfigId(config.id);
-    void saveActiveConfig(config.id);
     dispatch({ type: "CLEAR_COMMAND_SELECTION" });
   }
 

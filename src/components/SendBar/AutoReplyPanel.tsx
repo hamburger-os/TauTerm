@@ -13,7 +13,7 @@ import { useSendBar } from "./SendBarContext";
 import type { AutoReplyRule, AutoReplyConfig, MatchStrategy, ReplyFraming, ScriptRecord } from "./types";
 import { AssetOptions, REPLY_EXAMPLES, useBuiltinExample } from "./examples";
 import MatchTester from "./MatchTester";
-import { ASSET_KEYS, clearAsset, persistAsset, saveAssetChanges } from "./assetStore";
+import { ASSET_KEYS, saveAssetChanges } from "./assetStore";
 import { parseAutoReplyConfig, uniqueAssetName } from "./assetValidation";
 import styles from "./AutoReplyPanel.module.css";
 
@@ -104,11 +104,8 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
     return saveAssetChanges(ASSET_KEYS.autoReplyConfigs, configs, updated);
   }, [configs]);
 
-  const persistActive = useCallback((name: string) => {
+  const selectConfig = useCallback((name: string) => {
     dispatch({ type: "SET_ACTIVE_AUTO_REPLY_CONFIG", id: name });
-    return name
-      ? persistAsset(ASSET_KEYS.activeAutoReplyConfig, name)
-      : clearAsset(ASSET_KEYS.activeAutoReplyConfig);
   }, [dispatch]);
 
   const persistRules = useCallback((updated: AutoReplyRule[]) => {
@@ -135,8 +132,8 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
 
   // ── 配置管理 ──
   const handleSelectConfig = useCallback((name: string) => {
-    if (!runtimeLocked) void persistActive(name);
-  }, [runtimeLocked, persistActive]);
+    if (!runtimeLocked) selectConfig(name);
+  }, [runtimeLocked, selectConfig]);
 
   const handleNewConfig = useCallback(() => {
     if (runtimeLocked) return;
@@ -148,8 +145,8 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
       name = t("sendBar.newConfigName", { n: index });
     }
     const config = defaultConfig(name);
-    void persist([...configs, config]).then(saved => { if (saved) void persistActive(config.id); });
-  }, [runtimeLocked, configs, persist, persistActive, t]);
+    void persist([...configs, config]).then(saved => { if (saved) selectConfig(config.id); });
+  }, [runtimeLocked, configs, persist, selectConfig, t]);
 
   const handleRenameConfig = useCallback(() => {
     if (!canEdit || !activeConfig) return;
@@ -173,7 +170,7 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
     );
     void persist(updated);
     setRenameOpen(false);
-  }, [canEdit, renameValue, personalConfig, activeConfig, configs, persist, persistActive, showToast, t]);
+  }, [canEdit, renameValue, personalConfig, activeConfig, configs, persist, selectConfig, showToast, t]);
 
   const handleCancelRename = useCallback(() => setRenameOpen(false), []);
 
@@ -181,9 +178,9 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
     if (!canEdit || !personalConfig) return;
     const updated = configs.filter(config => config.id !== personalConfig.id);
     if (!await persist(updated)) return;
-    void persistActive(updated[0]?.id || "");
+    selectConfig(updated[0]?.id || "");
     setConfigDeleteConfirm(false);
-  }, [canEdit, personalConfig, configs, persist, persistActive]);
+  }, [canEdit, personalConfig, configs, persist, selectConfig]);
 
   // ── 规则管理 ──
   const handleAddRule = useCallback(() => {
@@ -280,7 +277,6 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
       };
       const updatedScripts = [...scripts, newScript];
       if (!await saveAssetChanges(ASSET_KEYS.scripts, scripts, updatedScripts)) return;
-      if (!await persistAsset(ASSET_KEYS.activeScriptId, newScript.id)) return;
       dispatch({ type: "OPEN_CONVERTED_SCRIPT", id: newScript.id });
     } catch (error) {
       console.error("Failed to convert to script:", error);
@@ -340,18 +336,18 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
     const updated = [...configs, config];
     const savedConfigs = await persist(updated);
     if (!savedConfigs) return;
-    const savedActive = await persistActive(config.id);
+    selectConfig(config.id);
     setImportOpen(false);
     setImportData(null);
-    if (savedActive) showToast("success", t("sendBar.importSuccess"));
-  }, [runtimeLocked, importData, configs, persist, persistActive, showToast, t]);
+    showToast("success", t("sendBar.importSuccess"));
+  }, [runtimeLocked, importData, configs, persist, selectConfig, showToast, t]);
 
   async function copyExample(template: AutoReplyConfig) {
     if (runtimeLocked) return;
     const name = uniqueAssetName(template.name, configs.map(config => config.name), t("sendBar.imported"));
     const config = { ...template, name, id: makeId() };
     if (!await persist([...configs, config])) return;
-    void persistActive(config.id);
+    selectConfig(config.id);
   }
 
   const enabledCount = rules.filter(rule => rule.enabled).length;

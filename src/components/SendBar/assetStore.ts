@@ -2,18 +2,15 @@ import { invoke } from "@tauri-apps/api/core";
 
 export const ASSET_KEYS = {
   commandSets: "assets.v2.command_sets",
-  activeCommandSet: "assets.v2.active_command_set",
   autoReplyConfigs: "assets.v2.auto_reply_configs",
-  activeAutoReplyConfig: "assets.v2.active_auto_reply_config",
   scripts: "assets.v2.scripts",
-  activeScriptId: "assets.v2.active_script_id",
 } as const;
 
 export const ASSET_PERSISTENCE_ERROR_EVENT = "tauterm-asset-persistence-error";
 
 export interface AssetPersistenceErrorDetail {
   key: string;
-  operation: "load" | "save" | "delete";
+  operation: "load" | "save";
   error: string;
 }
 
@@ -117,10 +114,6 @@ function writeAsset(key: string, change: (previous: unknown | null) => unknown):
   });
 }
 
-export function persistAsset(key: string, value: unknown): Promise<boolean> {
-  return writeAsset(key, () => value);
-}
-
 /** Rebase edits to separate IDs and reject a concurrent edit to the same snapshot. */
 export function saveAssetChanges<T extends { id: string }>(
   key: string, base: readonly T[], updated: readonly T[],
@@ -143,21 +136,6 @@ export function saveAssetChanges<T extends { id: string }>(
       else latest.delete(id);
     }
     return Array.from(latest.values());
-  });
-}
-
-export function clearAsset(key: string): Promise<boolean> {
-  return enqueueWrite(key, async () => {
-    await loadPromises.get(key)?.catch(() => null);
-    try {
-      await invoke("delete_config", { key });
-      cache.set(key, null);
-      notify(key, null);
-      return true;
-    } catch (error) {
-      reportPersistenceError(key, "delete", error);
-      return false;
-    }
   });
 }
 

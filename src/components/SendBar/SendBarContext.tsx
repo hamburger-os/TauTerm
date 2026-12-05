@@ -1,4 +1,3 @@
-import { hasBuiltinExample, REPLY_EXAMPLES, SCRIPT_EXAMPLES } from "./examples";
 import { createContext, useContext, useEffect, useReducer, useState, type ReactNode } from "react";
 import type { SendBarMode, NewlineMode, SendMode, AutoReplyConfig, ScriptRecord } from "./types";
 import { ASSET_KEYS, loadAsset, subscribeAsset } from "./assetStore";
@@ -236,28 +235,17 @@ export function SendBarProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     void Promise.all([
       loadAsset<AutoReplyConfig[]>(ASSET_KEYS.autoReplyConfigs).catch(() => null),
-      loadAsset<string>(ASSET_KEYS.activeAutoReplyConfig).catch(() => null),
       loadAsset<ScriptRecord[]>(ASSET_KEYS.scripts).catch(() => null),
-      loadAsset<string>(ASSET_KEYS.activeScriptId).catch(() => null),
-    ]).then(([storedConfigs, storedActiveConfig, storedScripts, storedActiveScript]) => {
+    ]).then(([storedConfigs, storedScripts]) => {
       if (cancelled) return;
 
       const autoReplyConfigs = storedConfigs ?? [];
-      const activeConfigId = storedActiveConfig
-        && (hasBuiltinExample(REPLY_EXAMPLES, storedActiveConfig) || autoReplyConfigs.some(config => config.id === storedActiveConfig))
-        ? storedActiveConfig
-        : autoReplyConfigs[0]?.id ?? "";
-
       const scripts = storedScripts ?? [];
-      const activeScriptId = storedActiveScript
-        && (hasBuiltinExample(SCRIPT_EXAMPLES, storedActiveScript) || scripts.some(script => script.id === storedActiveScript))
-        ? storedActiveScript
-        : null;
 
       dispatch({ type: "SET_AUTO_REPLY_CONFIGS", configs: autoReplyConfigs });
-      dispatch({ type: "SET_ACTIVE_AUTO_REPLY_CONFIG", id: activeConfigId });
+      dispatch({ type: "SET_ACTIVE_AUTO_REPLY_CONFIG", id: autoReplyConfigs[0]?.id ?? "" });
       dispatch({ type: "SET_SCRIPTS", scripts });
-      dispatch({ type: "SET_ACTIVE_SCRIPT", id: activeScriptId });
+      dispatch({ type: "SET_ACTIVE_SCRIPT", id: scripts[0]?.id ?? null });
       setAssetsReady(true);
     });
 

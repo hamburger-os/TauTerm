@@ -11,7 +11,7 @@ import LuaHelpModal from "./LuaHelpModal";
 import { useSendBar } from "./SendBarContext";
 import type { ScriptRecord } from "./types";
 import { AssetOptions, SCRIPT_EXAMPLES, useBuiltinExample } from "./examples";
-import { ASSET_KEYS, clearAsset, persistAsset, saveAssetChanges } from "./assetStore";
+import { ASSET_KEYS, saveAssetChanges } from "./assetStore";
 import { parseScriptImport, uniqueAssetName, type ScriptImport } from "./assetValidation";
 import styles from "./ScriptEditor.module.css";
 
@@ -89,19 +89,16 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
     return saveAssetChanges(ASSET_KEYS.scripts, scripts, updated);
   }, [scripts]);
 
-  // Active selection is session-local; this key is only the default for a newly mounted session.
-  const persistActive = useCallback((id: string | null) => {
+  // Active selection is session-local.
+  const selectScript = useCallback((id: string | null) => {
     dispatch({ type: "SET_ACTIVE_SCRIPT", id });
-    return id
-      ? persistAsset(ASSET_KEYS.activeScriptId, id)
-      : clearAsset(ASSET_KEYS.activeScriptId);
   }, [dispatch]);
 
   // ── 脚本管理 ──
   const handleSelectScript = useCallback((id: string) => {
     if (runtimeLocked) return;
-    void persistActive(id);
-  }, [runtimeLocked, persistActive]);
+    selectScript(id);
+  }, [runtimeLocked, selectScript]);
 
   const handleNewScript = useCallback(async () => {
     if (runtimeLocked) return;
@@ -114,8 +111,8 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
     }
 
     const script = defaultScript(name);
-    if (await persistScripts([...scripts, script])) void persistActive(script.id);
-  }, [runtimeLocked, scripts, persistScripts, persistActive, dispatch, t]);
+    if (await persistScripts([...scripts, script])) selectScript(script.id);
+  }, [runtimeLocked, scripts, persistScripts, selectScript, dispatch, t]);
 
   const handleRenameScript = useCallback(() => {
     if (runtimeLocked || !activeScript) return;
@@ -149,9 +146,9 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
     const updated = scripts.filter(script => script.id !== activeScriptId);
     if (!await persistScripts(updated)) return;
     dispatch({ type: "CLEAR_SCRIPT_DRAFT", id: activeScriptId });
-    void persistActive(updated[0]?.id ?? null);
+    selectScript(updated[0]?.id ?? null);
     setScriptDeleteConfirm(false);
-  }, [runtimeLocked, activeScriptId, scripts, persistScripts, persistActive, dispatch]);
+  }, [runtimeLocked, activeScriptId, scripts, persistScripts, selectScript, dispatch]);
 
   useEffect(() => {
     setScriptDeleteConfirm(false);
@@ -181,7 +178,7 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
     const script = { ...defaultScript(name), code };
     if (!await persistScripts([...scripts, script])) return;
     dispatch({ type: "SCRIPT_DRAFT_COPIED", previous: draft.base, copy: script });
-    void persistActive(script.id);
+    selectScript(script.id);
   }
 
   async function checkSyntax() {
@@ -257,7 +254,7 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
     const name = uniqueAssetName(template.name, scripts.map(script => script.name), t("sendBar.imported"));
     const script = { ...template, id: makeId(), name };
     if (!await persistScripts([...scripts, script])) return;
-    void persistActive(script.id);
+    selectScript(script.id);
   }
 
   const handleImport = useCallback(() => {
@@ -316,11 +313,11 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
     };
     const savedScripts = await persistScripts([...scripts, newScript]);
     if (!savedScripts) return;
-    const savedActive = await persistActive(newScript.id);
+    selectScript(newScript.id);
     setImportOpen(false);
     setImportData(null);
-    if (savedActive) showToast("success", t("sendBar.importScriptSuccess"));
-  }, [runtimeLocked, importData, scripts, persistScripts, persistActive, dispatch, showToast, t]);
+    showToast("success", t("sendBar.importScriptSuccess"));
+  }, [runtimeLocked, importData, scripts, persistScripts, selectScript, dispatch, showToast, t]);
 
   const lineCount = code.split("\n").length;
 
