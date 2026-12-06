@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Use the same rule compiler for automatic replies, previews, and Lua conversion. Match split or coalesced lines, and schedule delayed replies without blocking subsequent input.
 - Release SendBar controls when a Lua run fails, completes, or is cancelled. Keep unsaved script drafts separate from shared assets.
 - Keep SendBar asset selections in their owning Session instead of saving a global last-used selection. Shared command sets, auto-reply rules and Lua scripts remain intact; new Sessions start with the first personal asset or built-in example.
+- Stabilize Linux runtime smoke fixture text entry and retry the narrowly identified macOS DMG resource-busy packaging failure without rebuilding the application or relaxing release verification.
 
 ## [0.6.15] — 2026-12-03
 
