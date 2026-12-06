@@ -5,10 +5,16 @@ import { basename, join } from "node:path";
 
 const testId = id => $(`[data-testid="${id}"]`);
 async function fill(element, value) {
-  if (await element.getTagName() === "textarea" || (process.platform === "linux" && /[A-Z]/.test(value))) {
-    // Native clear may leave a controlled textarea's previous value in React.
-    // WebKitWebDriver can also lowercase fixture paths and names.
+  await element.waitForDisplayed();
+  await element.waitForEnabled();
+  await browser.releaseActions();
+  if (process.platform === "linux" || await element.getTagName() === "textarea") {
+    // Populate fixture data atomically: WebKitWebDriver's native typing can
+    // lowercase paths or stop midway, even for entirely lowercase values.
+    // Native clear can also leave stale React-controlled textarea values.
+    // Use the native setter so React observes the subsequent input event.
     await browser.execute((field, text) => {
+      field.focus();
       const prototype = field instanceof HTMLTextAreaElement
         ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       Object.getOwnPropertyDescriptor(prototype, "value").set.call(field, text);
@@ -873,7 +879,11 @@ describe("TauTerm runtime smoke", () => {
       await testId("new-session-button").click();
       await testId("connection-type-tftp").click();
       const dialog = testId("connect-dialog-overlay");
-      await fill(dialog.$('input[name="file_root"]'), root);
+      const rootInput = dialog.$('input[name="file_root"]');
+      const lowercasePath = join(root, "lowercase-fixture-path").toLowerCase();
+      await fill(rootInput, lowercasePath);
+      await expect(testId("session-name")).toHaveAttribute("placeholder", "TFTP @ lowercase-fixture-path");
+      await fill(rootInput, root);
       await expect(testId("session-name")).toHaveAttribute("placeholder", name);
       await fill(testId("session-name"), "TFTP @ " + root);
       await testId("save-session").click();
