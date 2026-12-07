@@ -96,6 +96,7 @@ Alpha, beta, and release-candidate versions are published as pre-releases and do
 The publish stage is fail-closed. If final validation fails before promotion completes, the release/tag created by that run is rolled back where the workflow owns them.
 
 - If a build/assembly job fails without source changes, re-run the failed jobs.
+- The macOS release job compiles the application once, then uses Tauri's standalone bundle command. The bundle script removes only generated bundle output before each attempt and retries the specific `bundle_dmg.sh` / `hdiutil: create failed - Resource busy` failure at most three times with 5/10/20-second backoff. Other failures and exhausted retries remain fatal; the complete signed updater archive and DMG must still pass normal staging and verification. CI exercises the retry policy with simulated command outcomes.
 - If Windows Runtime E2E is `blocked` by the narrowly recognized hosted-runner condition, keep the warning visible and let the same Release run continue; do not reinterpret the blocked run as a pass.
 - If source must change, merge the fix through normal CI and start a new release run from the new `master`.
 - Never move a tag that belongs to an already published release.
