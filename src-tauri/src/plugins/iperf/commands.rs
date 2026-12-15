@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::app_error::AppError;
 use crate::kernel::plugin_adapter::ProtocolAdapter;
 use crate::kernel::session_store::{ContainerSessionCreateOptions, ContainerSessionRuntime};
 use crate::plugin_application::{ConnectSessionRequest, SessionConnectFuture};
@@ -55,7 +56,7 @@ async fn connect_session(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ConnectSessionRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let ConnectSessionRequest {
         endpoint,
         params,
@@ -80,38 +81,49 @@ async fn connect_session(
             log::warn!("[iperf] 重连时旧服务端线程 join 超时");
         }
     }
-    let config: iperf::IperfConfig =
-        serde_json::from_value(params.clone()).map_err(|e| format!("iperf 配置解析失败: {}", e))?;
+    let config: iperf::IperfConfig = serde_json::from_value(params.clone()).map_err(|error| {
+        AppError::new(
+            "iperf_invalid_config",
+            format!("failed to parse iperf configuration: {error}"),
+        )
+    })?;
     let resolved_params = serde_json::to_value(&config).unwrap_or_else(|_| params.clone());
     let conn = state
         .plugin::<crate::plugins::iperf::IperfAdapter>(crate::plugins::iperf::PLUGIN_ID)
         .connect(&endpoint, &params)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| {
+            crate::plugin_application::session_error_to_app_error(error, "iperf_connect_failed")
+        })?;
     let session_name = name.unwrap_or_else(|| format!("iperf :{}", endpoint));
     let runtime_identity = {
-        let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-        store.create_container_session(
-            ContainerSessionCreateOptions {
-                name: session_name.clone(),
-                plugin_id: "iperf".into(),
-                endpoint: endpoint.clone(),
-                params: resolved_params.clone(),
-                transfer_enabled: false,
-                transfer_protocol: None,
-                send_bar_enabled: false,
-                id_override: session_id,
-            },
-            ContainerSessionRuntime {
-                service: conn.service,
-                file_transfer: conn.file_transfer,
-                channel_factory: conn.channel_factory,
-                io: None,
-                automation_io: None,
-                attachment: conn.on_attached,
-                teardown_delay: conn.teardown_delay,
-            },
-        )?
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store
+            .create_container_session(
+                ContainerSessionCreateOptions {
+                    name: session_name.clone(),
+                    plugin_id: "iperf".into(),
+                    endpoint: endpoint.clone(),
+                    params: resolved_params.clone(),
+                    transfer_enabled: false,
+                    transfer_protocol: None,
+                    send_bar_enabled: false,
+                    id_override: session_id,
+                },
+                ContainerSessionRuntime {
+                    service: conn.service,
+                    file_transfer: conn.file_transfer,
+                    channel_factory: conn.channel_factory,
+                    io: None,
+                    automation_io: None,
+                    attachment: conn.on_attached,
+                    teardown_delay: conn.teardown_delay,
+                },
+            )
+            .map_err(|error| AppError::new("iperf_session_create_failed", error))?
     };
     let sid = runtime_identity.session_id.clone();
     let runtime =
@@ -166,12 +178,19 @@ pub async fn iperf_server_start(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let runtime = state
         .plugin::<crate::plugins::iperf::IperfAdapter>(crate::plugins::iperf::PLUGIN_ID)
         .runtime(&session_id)
-        .ok_or_else(|| format!("会话 {} 不包含 iperf runtime", session_id))?;
-    iperf::try_start_server(&app, &runtime, &session_id).await?;
+        .ok_or_else(|| {
+            AppError::new(
+                "iperf_session_not_found",
+                format!("session {session_id} has no iperf runtime"),
+            )
+        })?;
+    iperf::try_start_server(&app, &runtime, &session_id)
+        .await
+        .map_err(|detail| AppError::new("iperf_start_failed", detail))?;
 
     Ok(())
 }
@@ -182,11 +201,16 @@ pub async fn iperf_server_stop(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let iperf_sc = state
         .plugin::<crate::plugins::iperf::IperfAdapter>(crate::plugins::iperf::PLUGIN_ID)
         .runtime(&session_id)
-        .ok_or_else(|| format!("会话 {} 不包含 iperf runtime", session_id))?;
+        .ok_or_else(|| {
+            AppError::new(
+                "iperf_session_not_found",
+                format!("session {session_id} has no iperf runtime"),
+            )
+        })?;
 
     // 与 try_start_server 互斥：Stop 不会落在 start 的 join/复位窗口内被
     // 覆盖（start 先完成则线程循环感知 abort；stop 先完成则 start 入口检查放弃）
@@ -222,9 +246,13 @@ pub async fn iperf_client_run(
     session_id: String,
     target_host: String,
     params: Value,
-) -> Result<(), String> {
-    let mut params: IperfDynamicParams =
-        serde_json::from_value(params).map_err(|e| format!("参数解析失败: {}", e))?;
+) -> Result<(), AppError> {
+    let mut params: IperfDynamicParams = serde_json::from_value(params).map_err(|error| {
+        AppError::new(
+            "iperf_invalid_config",
+            format!("failed to parse iperf dynamic params: {error}"),
+        )
+    })?;
     sanitize_iperf_params(&mut params);
 
     // 客户端自给自足（对齐 TFTP）：侧通道存在时复用其状态（停止按钮可中断）；
@@ -297,7 +325,10 @@ pub async fn iperf_client_run(
                 "[iperf] 上一轮客户端测速未在 10s 内收尾，拒绝重跑 (session={})",
                 session_id
             );
-            return Err("上一轮客户端测速仍在收尾，请稍后重试".into());
+            return Err(AppError::new(
+                "iperf_client_run_in_progress",
+                "the previous iperf client test is still finishing; retry later",
+            ));
         }
     }
     // 到达此处时上一轮已收尾（done 已发出，或从未运行）：复位中止标志安全。
@@ -367,7 +398,7 @@ fn sync_iperf_params(state: &AppState, session_id: &str, params: &IperfDynamicPa
 pub async fn iperf_client_stop(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     if let Some(runtime) = state
         .plugin::<crate::plugins::iperf::IperfAdapter>(crate::plugins::iperf::PLUGIN_ID)
         .runtime(&session_id)
@@ -389,9 +420,13 @@ pub async fn iperf_update_params(
     state: State<'_, AppState>,
     session_id: String,
     params: Value,
-) -> Result<(), String> {
-    let mut new_params: IperfDynamicParams =
-        serde_json::from_value(params).map_err(|e| format!("参数解析失败: {}", e))?;
+) -> Result<(), AppError> {
+    let mut new_params: IperfDynamicParams = serde_json::from_value(params).map_err(|error| {
+        AppError::new(
+            "iperf_invalid_config",
+            format!("failed to parse iperf dynamic params: {error}"),
+        )
+    })?;
     sanitize_iperf_params(&mut new_params);
     if let Some(runtime) = state
         .plugin::<crate::plugins::iperf::IperfAdapter>(crate::plugins::iperf::PLUGIN_ID)
@@ -410,7 +445,7 @@ pub async fn iperf_update_params(
 pub async fn iperf_get_status(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<IperfStatus, String> {
+) -> Result<IperfStatus, AppError> {
     // 全局锁只用于取 Arc：dynamic_params/last_summary 在侧通道自有锁下克隆，
     // 长摘要克隆不占用 session_store 锁（其他会话命令无谓排队）
     if let Some(iperf_sc) = state

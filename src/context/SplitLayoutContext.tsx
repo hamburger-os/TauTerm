@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { invoke } from "@tauri-apps/api/core";
 import { useSession } from "./SessionContext";
 import i18n from "../i18n";
+import { formatAppError } from "../utils/appError";
 import {
   MAX_WORKSPACE_PANES,
   activateSessionInLayout,
@@ -106,7 +107,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
         if (cancelled) return;
         setLayoutLoadStatus("error");
         console.warn("SplitLayoutContext: 读取 Workspace Layout 失败，已禁止自动保存:", error);
-        reportError(i18n.t("session.workspaceLoadFailed", { error: String(error) }));
+        reportError(i18n.t("session.workspaceLoadFailed", { error: formatAppError(error) }));
       });
 
     return () => { cancelled = true; };

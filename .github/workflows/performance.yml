@@ -1,18 +1,38 @@
 name: Performance Contract
 
 on:
+  # Rendering/throughput changes must run the real-WebView gate before merge, not only at
+  # release time. The path filter covers the E2E/perf harness and this workflow; the weekly
+  # schedule and Release workflow_call cover app-code drift on the hosted runner.
+  pull_request:
+    paths:
+      - "tests/e2e/**"
+      - "scripts/check-render-perf.mjs"
+      - "scripts/test-render-perf.mjs"
+      - "scripts/check-e2e-results.mjs"
+      - ".github/workflows/performance.yml"
   workflow_dispatch:
     inputs:
       ref:
         description: Commit or ref to validate
         required: false
         type: string
+      require_render_baseline:
+        description: Fail the real-WebView gate when no baseline is recorded for the hosted runner class
+        required: false
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       ref:
         description: Commit or ref to validate
         required: false
         type: string
+      require_render_baseline:
+        description: Fail the real-WebView gate when no baseline is recorded for the hosted runner class
+        required: false
+        type: boolean
+        default: false
   schedule:
     - cron: "17 3 * * 3"
 
@@ -77,4 +97,108 @@ jobs:
           path: |
             performance-contract.json
             performance-contract.log
+          retention-days: 30
+
+  render-perf:
+    name: Real-WebView render/throughput gate (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+
+      - name: Install application dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build debug application through Tauri CLI
+        run: npm run test:e2e:build
+
+      - name: Install pinned tauri-driver
+        run: cargo install tauri-driver --locked --version 2.0.6
+
+      - name: Install matching Windows Edge WebDriver
+        shell: pwsh
+        run: |
+          cargo install --git https://github.com/chippers/msedgedriver-tool --rev 8c4b34f51b45f5cf08013366d703de464ab871d1 --locked
+          & "$HOME/.cargo/bin/msedgedriver-tool.exe"
+          $PWD.Path | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if (-not (Test-Path (Join-Path $PWD "msedgedriver.exe"))) {
+            throw "matching Microsoft Edge WebDriver was not downloaded"
+          }
+
+      - name: Install pinned E2E tooling
+        working-directory: tests/e2e
+        run: npm ci --no-audit --no-fund
+
+      # The benchmark runs in the real E2E WebView against a loopback Telnet
+      # fixture. It writes render-perf-measurement.json; the gate below then
+      # enforces structural integrity, the absolute hard floors, and - when a
+      # baseline exists for the hosted Windows runner class - the relative
+      # regression limits. Neither the benchmark nor the gate is allowed to turn
+      # a missing/failed/short run into a pass.
+      - name: Run real-WebView render/throughput benchmark and gate
+        id: render-perf
+        shell: pwsh
+        env:
+          TAUTERM_PERF_RUNNER_CLASS: github-hosted-windows-2025
+          TAUTERM_PERF_OUTPUT: ${{ github.workspace }}\render-perf-measurement.json
+        run: |
+          # Record the WebView2 *runtime* version (not the driver version), same as Runtime E2E.
+          $runtimeKey = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $webview = (Get-ItemProperty -Path $runtimeKey -ErrorAction SilentlyContinue).pv
+          if (-not $webview) { $webview = 'unknown' }
+          "WebView2 runtime: $webview" | Out-File -FilePath render-perf.log -Encoding utf8
+
+          npm run test:e2e:perf 2>&1 | Tee-Object -FilePath render-perf.log -Append
+          $benchmark = $LASTEXITCODE
+          # Exit code alone is not evidence: require executed, non-skipped, non-failing tests.
+          node scripts/check-e2e-results.mjs render-perf.log
+          $results = $LASTEXITCODE
+
+          $gateArgs = @(
+            '--measurement', 'render-perf-measurement.json',
+            '--baseline-dir', 'tests/e2e/perf/baselines',
+            '--expected-environment-class', 'github-hosted-windows-2025',
+            '--report', 'render-perf-gate.json',
+            '--summary', 'render-perf-summary.md'
+          )
+          if ('${{ inputs.require_render_baseline }}' -eq 'true') { $gateArgs += '--require-baseline' }
+          node scripts/check-render-perf.mjs @gateArgs
+          $gate = $LASTEXITCODE
+
+          if (Test-Path render-perf-summary.md) {
+            Get-Content render-perf-summary.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+          "benchmark_exit=$benchmark results_gate_exit=$results render_gate_exit=$gate" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          if ($benchmark -ne 0 -or $results -ne 0 -or $gate -ne 0) { exit 1 }
+          exit 0
+
+      - name: Upload render/throughput evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: render-perf-${{ github.sha }}
+          path: |
+            render-perf.log
+            render-perf-measurement.json
+            render-perf-gate.json
+            render-perf-summary.md
+            .cache/e2e/artifacts/**
+            .cache/e2e/app/logs/**
+          if-no-files-found: warn
           retention-days: 30

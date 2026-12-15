@@ -105,6 +105,8 @@ Windows Authenticode 发布者签名当前尚未启用：开发阶段的 NSIS、
 
 Linux 调试探针权限通过安装包携带的 udev 规则交付：`src-tauri/tauri.linux.conf.json` 把 `src-tauri/linux/udev/70-tauterm-probes.rules` 映射到 `.deb`/`.rpm` 的 `/lib/udev/rules.d/70-tauterm-probes.rules`；AppImage 不写宿主机规则。规则只匹配 probe-rs 支持的探针 VID/PID 与一条精确的 CMSIS-DAP 产品串匹配，使用 `MODE="0660"`、`GROUP="dialout"` 与 `TAG+="uaccess"`，不授予 other 写权限，也不引入特权服务；由 `npm run check:linux-udev` 在 CI 中校验。探针权限失败的用户指引归 [RTT.md](RTT.md#探针设备权限)。
 
+更新通道显式分为 stable 与 prerelease：stable 构建内嵌 `/releases/latest/download/latest.json`，prerelease 构建通过 [tauri.prerelease.conf.json](../../src-tauri/tauri.prerelease.conf.json) 内嵌专用 `updater-prerelease` 通道的 `prerelease.json`；客户端不按 UA/请求头/环境切换通道，也不在通道间 fallback。`updater_policy.rs` 从编译进构建的 endpoints 推导 `channel`（`stable|prerelease|custom`），channel 与版本不匹配时 updater 进入 `unavailable`；因此 stable 用户不会收到 prerelease，prerelease 构建也不能悄悄退回 stable。alpha/beta/rc 发布只写 `prerelease.json`，绝不替换 stable `latest.json`；发布脚本拒绝同一资产集携带两个通道的清单，并在回滚时先恢复通道指针再删除版本发布。bridge 轮换规则对 prerelease 同样要求 `bridgeVersion` 精确匹配（含 `-rc.N`）。通道语义、升级/回滚与 opt-in 方式由 [RELEASING.md](../community/RELEASING.md) 拥有；`scripts/test-updater-release-channel.mjs` 与 `scripts/drill-updater-key-rotation.mjs` 锁定脚本行为。
+
 签名信任与发布状态：普通发布只信任 `src-tauri/tauri.conf.json` 中嵌入的 active updater 公钥。声明的桥接发布可在 `src-tauri/updater-bridge-pubkeys.json` 列出旧公钥（仅当 `bridgeVersion` 精确等于本次发布版本时生效），用于“新包内嵌新公钥、但由旧私钥签名”的轮换桥接；桥接发布后必须在下一个发布 PR 中移除旧公钥，否则信任窗口无法关闭。发布状态机、取消/回滚与密钥轮换步骤的唯一归口是 [RELEASING.md](../community/RELEASING.md)，此处只固定客户端与脚本的信任规则。macOS 发布门对真实构建出的 `.app` 运行 `codesign --verify --deep --strict`、`codesign -dv` 与 `spctl -a -vvv` 并上传证据；未签名构建只能以 `unsigned` 声明通过该门（证据必须显示 codesign 失败且 Gatekeeper 拒绝），`signed`/`notarized` 声明缺少对应证据即失败，不得把未签名包描述为已签名。
 
 具体平台支持矩阵和发布步骤属于社区工程文档，不在本文复制。

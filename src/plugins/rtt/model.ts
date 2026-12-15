@@ -1,3 +1,5 @@
+import type { AppErrorEnvelope } from "../../utils/appError";
+
 export type RttBackendKind = "probe_rs" | "jlink_existing";
 export type RttWireProtocol = "swd" | "jtag";
 export type RttLocatorMode = "auto" | "exact" | "ranges";
@@ -76,10 +78,11 @@ export interface RttBackendDescriptor {
   capabilities: RttBackendCapabilities;
 }
 
-export interface RttErrorSnapshot {
-  code: string;
-  message: string;
-}
+/**
+ * RTT runtime `last_error` is the shared AppError envelope (`{ code, params?, detail }`).
+ * The UI localizes it with `formatAppError`; `detail` is never rendered as the primary message.
+ */
+export type RttErrorSnapshot = AppErrorEnvelope;
 
 export interface RttHistoryLimits {
   /** Rust host history budget per channel (acquisition/replay authority). */

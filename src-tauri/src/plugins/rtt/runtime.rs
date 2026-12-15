@@ -329,7 +329,7 @@ impl RttShared {
     pub(super) fn set_error(&self, error: RttError) {
         if let Ok(mut snapshot) = self.snapshot.lock() {
             snapshot.phase = RttPhase::Faulted;
-            snapshot.last_error = Some(error);
+            snapshot.last_error = Some(error.into());
         }
     }
 
@@ -688,7 +688,10 @@ impl RttRuntime {
     ) -> Result<(), RttError> {
         let session_id = identity.session_id.as_str();
         if self.closed.load(Ordering::Acquire) {
-            return Err(RttError::new(RttErrorCode::Cancelled, "RTT 会话已关闭"));
+            return Err(RttError::new(
+                RttErrorCode::RttSessionUnavailable,
+                "RTT 会话已关闭",
+            ));
         }
         self.shutting_down.store(false, Ordering::Release);
         self.worker_exited.store(false, Ordering::Release);
@@ -789,7 +792,9 @@ impl RttRuntime {
             .lock()
             .map_err(|error| RttError::backend(error.to_string()))?
             .clone()
-            .ok_or_else(|| RttError::new(RttErrorCode::Cancelled, "RTT worker 未运行"))?;
+            .ok_or_else(|| {
+                RttError::new(RttErrorCode::RttSessionUnavailable, "RTT worker 未运行")
+            })?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         tx.try_send(WorkerCommand::Write {
             channel_index,
@@ -802,7 +807,7 @@ impl RttRuntime {
                 "RTT 写入队列繁忙，请降低发送速率",
             ),
             mpsc::TrySendError::Disconnected(_) => {
-                RttError::new(RttErrorCode::Cancelled, "RTT worker 已停止")
+                RttError::new(RttErrorCode::RttSessionUnavailable, "RTT worker 已停止")
             }
         })?;
         reply_rx
@@ -816,7 +821,9 @@ impl RttRuntime {
             .lock()
             .map_err(|error| RttError::backend(error.to_string()))?
             .clone()
-            .ok_or_else(|| RttError::new(RttErrorCode::Cancelled, "RTT worker 未运行"))?;
+            .ok_or_else(|| {
+                RttError::new(RttErrorCode::RttSessionUnavailable, "RTT worker 未运行")
+            })?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         tx.try_send(WorkerCommand::RefreshChannels { reply: reply_tx })
             .map_err(|error| RttError::backend(format!("RTT 命令队列不可用: {error}")))?;
@@ -993,7 +1000,12 @@ impl RttRuntime {
                 .lock()
                 .map_err(|error| RttError::backend(error.to_string()))?
                 .clone()
-                .ok_or_else(|| RttError::new(RttErrorCode::Cancelled, "RTT 观察器上下文不可用"))?;
+                .ok_or_else(|| {
+                    RttError::new(
+                        RttErrorCode::RttSessionUnavailable,
+                        "RTT 观察器上下文不可用",
+                    )
+                })?;
             worker::systemview_presenter(app, session_id)
         };
         #[cfg(test)]
@@ -1005,7 +1017,9 @@ impl RttRuntime {
             .map_err(|error| RttError::backend(error.to_string()))?
             .as_ref()
             .cloned()
-            .ok_or_else(|| RttError::new(RttErrorCode::Cancelled, "RTT worker 不可用"))?;
+            .ok_or_else(|| {
+                RttError::new(RttErrorCode::RttSessionUnavailable, "RTT worker 不可用")
+            })?;
         let control_shared = Arc::clone(&self.shared);
         let metadata_refresh = Arc::new(move || {
             let Some(control_channel) = control_shared.systemview_control_channel() else {

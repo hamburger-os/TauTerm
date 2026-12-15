@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import ConfirmDialog from "../../components/common/ConfirmDialog";
 import { useToast } from "../../context/ToastContext";
+import { formatAppError, toAppError } from "../../utils/appError";
 
 type HostTrustReason = "first_seen" | "additional_key";
 
@@ -88,12 +89,11 @@ export default function SshHostKeyGate() {
         showToast("success", t("ssh.hostTrustStoreResetDone"));
       }
     } catch (error) {
-      const message = String(error);
-      const stale = message.includes("未找到或已过期")
-        || message.includes("not found")
-        || message.includes("expired");
+      // A stale/expired prompt is expected when the request was already settled; classify by the
+      // backend code, never by localized message text.
+      const stale = toAppError(error).code === "ssh_host_key_request_stale";
       if (!stale) {
-        showToast("error", t("ssh.hostKeyError", { error: message }));
+        showToast("error", t("ssh.hostKeyError", { error: formatAppError(error) }));
       }
     } finally {
       settlingRef.current = false;

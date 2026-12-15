@@ -743,7 +743,12 @@ pub struct SshRuntime {
 #[serde(rename_all = "camelCase")]
 pub struct SftpAvailability {
     pub available: bool,
+    /// 探测失败的技术细节（日志/tooltip）；不是面向用户的主文案。
     pub reason: Option<String>,
+    /// 探测失败对应的稳定 `AppError.code`（例如 `sftp_unsupported` / `sftp_closed`）；
+    /// 可用时省略。前端按 code 取本地化文案。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
 }
 
 struct RuntimeAttach {
@@ -802,6 +807,7 @@ impl SshRuntime {
                 let availability = SftpAvailability {
                     available: true,
                     reason: None,
+                    code: None,
                 };
                 *cached = Some(availability.clone());
                 availability
@@ -810,7 +816,8 @@ impl SshRuntime {
                 *cached = None;
                 SftpAvailability {
                     available: false,
-                    reason: Some(error.to_string()),
+                    reason: Some(error.message.clone()),
+                    code: Some(error.code.app_code()),
                 }
             }
         }

@@ -11,6 +11,8 @@ import Icon from "../common/Icon";
 import GlassButton from "../common/GlassButton";
 import { useModalFocus } from "../common/useModalFocus";
 import { getConnectionTypeLabel } from "./sessionPresentation";
+import { formatAppError } from "../../utils/appError";
+import { frontendError } from "../../utils/localError";
 import styles from "./ConnectDialog.module.css";
 
 interface ConnectDialogProps {
@@ -205,14 +207,14 @@ export default function ConnectDialog({ isOpen, onClose, editSessionId }: Connec
       const prepared = await plugin.prepareConnectionParams?.(pluginParams) ?? pluginParams;
       const params = plugin.normalizeConnectionParams?.(prepared) ?? prepared;
       if (plugin.isConnectionConfigValid?.(params, endpoint, savedParams) === false) {
-        throw new Error(t("session.invalidConfiguration", { defaultValue: "Invalid session configuration" }));
+        throw frontendError("ui_session_invalid_configuration");
       }
 
       const resolvedEndpoint = String(
         await plugin.resolveEndpoint?.(params, endpoint) ?? endpoint,
       ).trim();
       if (!workspaceOwned && !resolvedEndpoint) {
-        throw new Error(t("session.endpointRequired", { defaultValue: "A connection endpoint is required" }));
+        throw frontendError("ui_session_endpoint_required");
       }
 
       const resolvedOptions = pluginRegistry.resolveSessionOptions(selectedMode, sessionOptions);
@@ -250,7 +252,7 @@ export default function ConnectDialog({ isOpen, onClose, editSessionId }: Connec
         onClose();
       }
     } catch (cause) {
-      setError(String(cause));
+      setError(formatAppError(cause));
     } finally {
       setConnecting(false);
     }

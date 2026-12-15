@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { formatAppError } from "../../utils/appError";
+import { frontendError } from "../../utils/localError";
 
 export const ASSET_KEYS = {
   commandSets: "assets.v2.command_sets",
@@ -35,7 +37,7 @@ function reportPersistenceError(
   const detail: AssetPersistenceErrorDetail = {
     key,
     operation,
-    error: String(error),
+    error: formatAppError(error),
   };
   console.error(`Engineering asset storage failed (${operation} · ${key}):`, error);
 
@@ -131,7 +133,7 @@ export function saveAssetChanges<T extends { id: string }>(
   return writeAsset(key, value => {
     const latest = new Map(((value ?? []) as T[]).map(item => [item.id, item]));
     for (const [id, { before, after }] of changes) {
-      if (latest.get(id) !== before) throw new Error("Asset was changed in another session");
+      if (latest.get(id) !== before) throw frontendError("ui_asset_conflict");
       if (after) latest.set(id, after);
       else latest.delete(id);
     }

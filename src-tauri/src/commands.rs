@@ -7,6 +7,7 @@ pub(crate) mod config;
 pub(crate) mod files;
 pub(crate) mod platform;
 
+use crate::app_error::AppError;
 use crate::kernel::log_engine::{
     try_send_system_event, LogConfigResponse, LogConfigUpdate, LogEntry, LogHealth, LogStatus,
 };
@@ -17,6 +18,7 @@ use crate::kernel::session_store::{SessionState, SessionStore};
 use crate::plugin_application::{
     ConnectSessionRequest, SessionConfigHandler, SessionConfigServices, SessionConnectHandler,
 };
+use crate::security::credential_store::CredentialStoreError;
 use crate::session::{DisconnectInfo, RuntimeId, RuntimeIdentity};
 use crate::AppState;
 use chrono::Local;
@@ -115,6 +117,16 @@ pub struct FileTransferReceiveRequest {
     pub destination_paths: Option<Vec<String>>,
     pub overwrite_policy: Option<String>,
 }
+
+/// Parse a plugin id supplied over IPC. The raw value is kept as a parameter for the localized
+/// "unknown plugin" sentence; the parser's own message stays technical detail.
+fn parse_plugin_id(raw: &str) -> Result<PluginId, AppError> {
+    PluginId::parse(raw).map_err(|error| {
+        AppError::new("plugin_invalid_id", format!("invalid plugin id: {error}"))
+            .param("plugin_id", raw)
+    })
+}
+
 // ── 命令：连接类型 ──────────────────────────────────
 
 #[tauri::command]
@@ -140,19 +152,30 @@ pub fn get_connection_types(state: State<'_, AppState>) -> Vec<ConnectionTypeInf
 pub async fn enumerate_endpoints(
     state: State<'_, AppState>,
     plugin_id: String,
-) -> Result<Vec<EndpointItem>, String> {
-    let plugin_id = PluginId::parse(plugin_id).map_err(|error| format!("无效插件 ID: {error}"))?;
-    let adapter = state
-        .plugins
-        .adapter(&plugin_id)
-        .ok_or_else(|| format!("插件 '{plugin_id}' 不提供 ProtocolAdapter"))?;
+) -> Result<Vec<EndpointItem>, AppError> {
+    let plugin_id = parse_plugin_id(&plugin_id)?;
+    let adapter = state.plugins.adapter(&plugin_id).ok_or_else(|| {
+        AppError::new(
+            "plugin_adapter_unavailable",
+            format!("plugin '{plugin_id}' does not provide a ProtocolAdapter"),
+        )
+        .param("plugin_id", plugin_id.to_string())
+    })?;
 
     // 端点发现可能触发驱动枚举、平台命令或未来的网络发现；统一放入 blocking worker，
     // 公共命令不再猜测哪些具体协议会阻塞。
     let endpoints = tauri::async_runtime::spawn_blocking(move || adapter.discover_endpoints())
         .await
-        .map_err(|error| format!("插件端点发现任务失败: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            AppError::internal(format!("endpoint discovery worker task failed: {error}"))
+        })?
+        .map_err(|error| {
+            crate::plugin_application::session_error_to_app_error(
+                error,
+                "plugin_endpoint_discovery_failed",
+            )
+            .param("plugin_id", plugin_id.to_string())
+        })?;
 
     Ok(endpoints
         .into_iter()
@@ -173,13 +196,18 @@ pub async fn connect_session(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ConnectSessionRequest,
-) -> Result<String, String> {
-    let plugin_id = PluginId::parse(request.plugin_id.clone())
-        .map_err(|error| format!("无效插件 ID: {error}"))?;
+) -> Result<String, AppError> {
+    let plugin_id = parse_plugin_id(&request.plugin_id)?;
     let handler = state
         .plugins
         .contribution::<SessionConnectHandler>(&plugin_id)
-        .ok_or_else(|| format!("插件 '{plugin_id}' 未注册 Session 连接 contribution"))?;
+        .ok_or_else(|| {
+            AppError::new(
+                "plugin_connector_unavailable",
+                format!("plugin '{plugin_id}' has no registered Session connect handler"),
+            )
+            .param("plugin_id", plugin_id.to_string())
+        })?;
 
     (handler.as_ref())(app, request).await
 }
@@ -191,16 +219,29 @@ pub async fn disconnect_session(
     state: State<'_, AppState>,
     session_id: String,
     runtime_id: crate::session::RuntimeId,
-) -> Result<crate::session::RuntimeIdentity, String> {
+) -> Result<crate::session::RuntimeIdentity, AppError> {
     let (session_name, plugin_id, identity, cleanup) = {
-        let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-        let handle = store
-            .get_session(&session_id)
-            .ok_or_else(|| store.session_not_found(&session_id))?;
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let handle = store.get_session(&session_id).ok_or_else(|| {
+            AppError::new("session_not_found", store.session_not_found(&session_id))
+        })?;
         let snapshot = (handle.name.clone(), handle.plugin_id.clone());
-        let cleanup = store.close_if_current(&crate::session::RuntimeIdentity {
+        let identity = crate::session::RuntimeIdentity {
             session_id: session_id.clone(),
             runtime_id,
+        };
+        let cleanup = store.close_if_current(&identity).map_err(|error| {
+            if store.matches_runtime(&identity) {
+                AppError::new("session_close_failed", error)
+            } else {
+                AppError::new(
+                    "session_runtime_changed",
+                    "session runtime has changed; refusing to close a stale connection",
+                )
+            }
         })?;
         let identity = cleanup.identity().clone();
         store.reset_child_counter(&session_id);
@@ -219,7 +260,7 @@ pub async fn disconnect_session(
             "disconnect_info": &info,
         }),
     );
-    cleanup_result?;
+    cleanup_result.map_err(|error| AppError::new("session_cleanup_failed", error))?;
     Ok(identity)
 }
 
@@ -229,9 +270,14 @@ pub fn switch_active_session(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<(), String> {
-    let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-    store.switch_active(&session_id)?;
+) -> Result<(), AppError> {
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    store
+        .switch_active(&session_id)
+        .map_err(|error| AppError::new("session_not_found", error))?;
     let _ = app.emit(
         "session-switched",
         serde_json::json!({
@@ -248,14 +294,15 @@ pub async fn rename_session(
     state: State<'_, AppState>,
     session_id: String,
     new_name: String,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     SessionStore::rename_config_on_disk_transactional(&app, &session_id, &new_name, || {
         let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
         if store.get_session(&session_id).is_some() {
             store.rename_session(&session_id, &new_name)?;
         }
         Ok(())
-    })?;
+    })
+    .map_err(|error| AppError::new("session_rename_failed", error))?;
 
     let _ = app.emit(
         "session-renamed",
@@ -269,16 +316,24 @@ pub async fn rename_session(
 
 /// 标签页重排序
 #[tauri::command]
-pub fn reorder_tabs(state: State<'_, AppState>, session_ids: Vec<String>) -> Result<(), String> {
-    let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-    store.reorder_tabs(session_ids)?;
+pub fn reorder_tabs(state: State<'_, AppState>, session_ids: Vec<String>) -> Result<(), AppError> {
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    store
+        .reorder_tabs(session_ids)
+        .map_err(|error| AppError::new("session_not_found", error))?;
     Ok(())
 }
 
 /// 获取所有标签页信息（含子连接）
 #[tauri::command]
-pub fn get_tabs(state: State<'_, AppState>) -> Result<Vec<TabInfo>, String> {
-    let store = state.session_store.lock().map_err(|e| e.to_string())?;
+pub fn get_tabs(state: State<'_, AppState>) -> Result<Vec<TabInfo>, AppError> {
+    let store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
     let mut tabs: Vec<TabInfo> = store
         .tab_ids()
         .iter()
@@ -350,27 +405,41 @@ pub async fn open_channel(
     session_id: String,
     runtime_id: crate::session::RuntimeId,
     elevated: Option<bool>,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let mode = if elevated.unwrap_or(false) {
         ChannelOpenMode::Elevated
     } else {
         ChannelOpenMode::Standard
     };
     let (factory, parent_identity) = {
-        let store = state.session_store.lock().map_err(|e| e.to_string())?;
-        let handle = store
-            .get_session(&session_id)
-            .ok_or_else(|| format!("会话 {} 不存在", session_id))?;
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let handle = store.get_session(&session_id).ok_or_else(|| {
+            AppError::new("session_not_found", store.session_not_found(&session_id))
+        })?;
         if handle.state != SessionState::Connected || handle.runtime_id != runtime_id {
-            return Err("父会话未连接".into());
+            return Err(AppError::new(
+                "session_not_connected",
+                "parent session is not connected to the requested runtime",
+            ));
         }
         let factory = handle
             .channel_factory
             .as_ref()
-            .ok_or("此会话不支持多个终端")?
+            .ok_or_else(|| {
+                AppError::new(
+                    "session_channels_unsupported",
+                    "this session does not support multiple terminal channels",
+                )
+            })?
             .clone();
         if !factory.supports_mode(mode) {
-            return Err("此 Shell 不支持管理员连接".into());
+            return Err(AppError::new(
+                "session_elevation_unsupported",
+                "this session's shell does not support elevated channels",
+            ));
         }
         (
             factory,
@@ -381,10 +450,9 @@ pub async fn open_channel(
         )
     };
 
-    let channel = factory
-        .open_channel(mode)
-        .await
-        .map_err(|error| format!("打开新终端失败: {error}"))?;
+    let channel = factory.open_channel(mode).await.map_err(|error| {
+        crate::plugin_application::session_error_to_app_error(error, "session_channel_open_failed")
+    })?;
     let channel_id = crate::plugin_application::create_terminal_sub_channel(
         &app,
         &state,
@@ -405,9 +473,11 @@ pub async fn open_channel(
 pub async fn load_sessions(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<Vec<SavedSessionInfo>, String> {
-    let path = SessionStore::sessions_file_path(&app)?;
-    let mut saved = SessionStore::load_from_disk(&path)?;
+) -> Result<Vec<SavedSessionInfo>, AppError> {
+    let path = SessionStore::sessions_file_path(&app)
+        .map_err(|error| AppError::new("session_load_failed", error))?;
+    let mut saved = SessionStore::load_from_disk(&path)
+        .map_err(|error| AppError::new("session_load_failed", error))?;
     let mut changed = false;
     for session in &mut saved {
         if let Some(handler) = state
@@ -415,12 +485,14 @@ pub async fn load_sessions(
             .contribution_by_str::<SessionConfigHandler>(&session.plugin_id)
         {
             if let Some(sanitize) = handler.sanitize_saved {
-                changed |= sanitize(session)?;
+                changed |= sanitize(session)
+                    .map_err(|error| AppError::new("session_load_failed", error))?;
             }
         }
     }
     if changed {
-        SessionStore::replace_saved_sessions(&path, &saved)?;
+        SessionStore::replace_saved_sessions(&path, &saved)
+            .map_err(|error| AppError::new("session_save_failed", error))?;
     }
 
     Ok(saved
@@ -446,16 +518,18 @@ pub async fn load_sessions(
 pub async fn save_session_config(
     app: AppHandle,
     request: SaveSessionConfigRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     tauri::async_runtime::spawn_blocking(move || save_session_config_blocking(&app, request))
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| {
+            AppError::internal(format!("save session config worker task failed: {error}"))
+        })?
 }
 
 fn save_session_config_blocking(
     app: &AppHandle,
     request: SaveSessionConfigRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let state = app.state::<AppState>();
     let SaveSessionConfigRequest {
         endpoint,
@@ -470,7 +544,10 @@ fn save_session_config_blocking(
     let pid = plugin_id;
     let id = if let Some(ref raw) = session_id {
         if uuid::Uuid::parse_str(raw).is_err() {
-            return Err(format!("无效的 session_id 格式: {}", raw));
+            return Err(AppError::new(
+                "session_invalid_id",
+                format!("invalid session_id format: {raw}"),
+            ));
         }
         raw.clone()
     } else {
@@ -481,22 +558,25 @@ fn save_session_config_blocking(
         .plugins
         .contribution_by_str::<SessionConfigHandler>(&pid);
     if let Some(validate) = handler.as_deref().and_then(|handler| handler.validate) {
-        validate(&params)?;
+        validate(&params).map_err(|error| AppError::new("session_config_invalid", error))?;
     }
     let services = SessionConfigServices {
         credential_store: &state.credential_store,
         session_store: &state.session_store,
     };
     let prepared = if let Some(handler) = handler.as_deref() {
-        (handler.prepare)(&services, &id, &mut params)?
+        (handler.prepare)(&services, &id, &mut params)
+            .map_err(|error| AppError::new("session_config_prepare_failed", error))?
     } else {
-        crate::plugin_application::unchanged_session_config(&services, &id, &mut params)?
+        crate::plugin_application::unchanged_session_config(&services, &id, &mut params)
+            .map_err(|error| AppError::new("session_config_prepare_failed", error))?
     };
 
     let session_name = if let Some(name) = name.filter(|value| !value.trim().is_empty()) {
         name
     } else if let Some(default_name) = handler.as_deref().and_then(|handler| handler.default_name) {
-        default_name(&params, &endpoint)?
+        default_name(&params, &endpoint)
+            .map_err(|error| AppError::new("session_config_invalid", error))?
     } else {
         format!("{} @ {}", pid, endpoint)
     };
@@ -513,7 +593,8 @@ fn save_session_config_blocking(
     };
     SessionStore::save_config_to_disk_transactional(app, saved, || {
         prepared.commit(&state.credential_store)
-    })?;
+    })
+    .map_err(|error| AppError::new("session_save_failed", error))?;
     Ok(id)
 }
 
@@ -523,7 +604,7 @@ pub async fn delete_session_config(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     SessionStore::delete_config_from_disk_transactional(&app, &session_id, |deleted_session| {
         if let Some(saved) = deleted_session {
             if let Some(handler) = state
@@ -537,6 +618,7 @@ pub async fn delete_session_config(
         }
         Ok(())
     })
+    .map_err(|error| AppError::new("session_delete_failed", error))
 }
 
 // ── 凭据存储状态 ────────────────────────────────────
@@ -544,7 +626,7 @@ pub async fn delete_session_config(
 #[tauri::command]
 pub async fn credential_storage_status(
     state: State<'_, AppState>,
-) -> Result<crate::security::credential_store::CredentialStorageStatus, String> {
+) -> Result<crate::security::credential_store::CredentialStorageStatus, AppError> {
     Ok(state.credential_store.status())
 }
 
@@ -552,16 +634,24 @@ pub async fn credential_storage_status(
 pub async fn unlock_credential_vault(
     state: State<'_, AppState>,
     master_password: String,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let master_password = zeroize::Zeroizing::new(master_password);
     state
         .credential_store
         .unlock_fallback(&master_password)
-        .map_err(|e| e.to_string())
+        .map_err(|error| match error {
+            CredentialStoreError::InvalidMasterPassword => {
+                AppError::new("credential_invalid_password", error.to_string())
+            }
+            CredentialStoreError::LockError => {
+                AppError::internal(format!("credential store lock poisoned: {error}"))
+            }
+            other => AppError::new("credential_unlock_failed", other.to_string()),
+        })
 }
 
 #[tauri::command]
-pub async fn lock_credential_vault(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn lock_credential_vault(state: State<'_, AppState>) -> Result<(), AppError> {
     state.credential_store.lock_fallback();
     Ok(())
 }
@@ -575,17 +665,20 @@ pub async fn lock_credential_vault(state: State<'_, AppState>) -> Result<(), Str
 pub async fn start_session_log(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     // 先锁定 session_store 读取会话信息（锁在块结束时释放）
     let (session_name, port_name, data_mode) = {
-        let store = state.session_store.lock().map_err(|e| e.to_string())?;
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         // 解析子连接 ID → 父会话（子连接不在 HashMap 中）
         let resolved_id = store
             .resolve_parent_id(&session_id)
             .unwrap_or(session_id.clone());
-        let handle = store
-            .get_session(&resolved_id)
-            .ok_or_else(|| store.session_not_found(&resolved_id))?;
+        let handle = store.get_session(&resolved_id).ok_or_else(|| {
+            AppError::new("session_not_found", store.session_not_found(&resolved_id))
+        })?;
         (
             handle.name.clone(),
             handle.endpoint.clone(),
@@ -600,9 +693,18 @@ pub async fn start_session_log(
 
     // 只在短临界区读取配置并克隆 sender；ACK 等待不得持有 LogEngine 锁。
     let log_sender = {
-        let log_engine = state.log_engine.lock().map_err(|e| e.to_string())?;
-        if !log_engine.get_config()?.session_enabled {
-            return Err("Session Data Log is disabled in Settings".to_string());
+        let log_engine = state
+            .log_engine
+            .lock()
+            .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
+        let config = log_engine
+            .get_config()
+            .map_err(|error| AppError::new("log_config_read_failed", error))?;
+        if !config.session_enabled {
+            return Err(AppError::new(
+                "log_session_disabled",
+                "Session Data Log is disabled in Settings",
+            ));
         }
         log_engine.sender()
     };
@@ -616,43 +718,72 @@ pub async fn start_session_log(
         response: response_tx,
     });
 
-    log_sender
-        .try_send(cmd)
-        .map_err(|e| format!("日志控制队列繁忙，启动请求未入队: {}", e))?;
+    log_sender.try_send(cmd).map_err(|error| {
+        AppError::new(
+            "log_control_busy",
+            format!("log control queue rejected the start request: {error}"),
+        )
+    })?;
 
     let result = tauri::async_runtime::spawn_blocking(move || {
         response_rx
             .recv_timeout(std::time::Duration::from_secs(3))
-            .map_err(|error| format!("等待日志启动确认失败: {}", error))
+            .map_err(|error| match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => AppError::new(
+                    "log_control_timeout",
+                    "timed out waiting for the log engine to confirm start",
+                )
+                .param("timeout_secs", "3"),
+                std::sync::mpsc::RecvTimeoutError::Disconnected => AppError::new(
+                    "log_control_unavailable",
+                    "log engine dropped the start confirmation channel",
+                ),
+            })
     })
     .await
-    .map_err(|error| format!("日志启动确认任务失败: {}", error))??;
+    .map_err(|error| {
+        AppError::internal(format!(
+            "log start confirmation worker task failed: {error}"
+        ))
+    })??;
 
     match result {
         Ok(_status) => Ok(session_id),
-        Err(error) => Err(error),
+        Err(error) => Err(AppError::new("log_start_failed", error)),
     }
 }
 
 /// 停止会话数据日志记录
 #[tauri::command]
-pub fn stop_session_log(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
-    let log_engine = state.log_engine.lock().map_err(|e| e.to_string())?;
+pub fn stop_session_log(state: State<'_, AppState>, session_id: String) -> Result<(), AppError> {
+    let log_engine = state
+        .log_engine
+        .lock()
+        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
 
     let cmd = LogEntry::Command(crate::kernel::log_engine::LogCommand::StopSession { session_id });
 
-    log_engine
-        .sender()
-        .try_send(cmd)
-        .map_err(|e| format!("日志控制队列繁忙，停止请求未入队: {}", e))?;
+    log_engine.sender().try_send(cmd).map_err(|error| {
+        AppError::new(
+            "log_control_busy",
+            format!("log control queue rejected the stop request: {error}"),
+        )
+    })?;
 
     Ok(())
 }
 
 /// 前端用户操作/事件日志
 #[tauri::command]
-pub fn log_event(state: State<'_, AppState>, level: String, message: String) -> Result<(), String> {
-    let log_engine = state.log_engine.lock().map_err(|e| e.to_string())?;
+pub fn log_event(
+    state: State<'_, AppState>,
+    level: String,
+    message: String,
+) -> Result<(), AppError> {
+    let log_engine = state
+        .log_engine
+        .lock()
+        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
 
     try_send_system_event(&log_engine.sender(), level, message, Local::now());
 
@@ -661,14 +792,20 @@ pub fn log_event(state: State<'_, AppState>, level: String, message: String) -> 
 
 /// 获取当前活跃日志状态
 #[tauri::command]
-pub fn get_log_status(state: State<'_, AppState>) -> Result<Vec<LogStatus>, String> {
-    let log_engine = state.log_engine.lock().map_err(|e| e.to_string())?;
+pub fn get_log_status(state: State<'_, AppState>) -> Result<Vec<LogStatus>, AppError> {
+    let log_engine = state
+        .log_engine
+        .lock()
+        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
     Ok(log_engine.get_active_logs())
 }
 
 #[tauri::command]
-pub fn get_log_health(state: State<'_, AppState>) -> Result<LogHealth, String> {
-    let log_engine = state.log_engine.lock().map_err(|e| e.to_string())?;
+pub fn get_log_health(state: State<'_, AppState>) -> Result<LogHealth, AppError> {
+    let log_engine = state
+        .log_engine
+        .lock()
+        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
     Ok(log_engine.get_health())
 }
 
@@ -678,17 +815,20 @@ pub async fn set_system_log_config(
     state: State<'_, AppState>,
     enabled: bool,
     level: String,
-) -> Result<(), String> {
-    let _log_engine = state.log_engine.lock().map_err(|e| e.to_string())?;
-    let (previous_enabled, previous_level) =
-        crate::kernel::log_engine::system_log_config_checked()?;
+) -> Result<(), AppError> {
+    let _log_engine = state
+        .log_engine
+        .lock()
+        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
+    let (previous_enabled, previous_level) = crate::kernel::log_engine::system_log_config_checked()
+        .map_err(|error| AppError::internal(format!("system log config lock poisoned: {error}")))?;
     state
         .config_store
         .set_batch(&[
             ("logging.system_enabled", serde_json::json!(enabled)),
             ("logging.system_level", serde_json::json!(level.clone())),
         ])
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| config::config_store_error(error, "config_write_failed"))?;
 
     if let Err(apply_error) = crate::kernel::log_engine::set_system_log_config(enabled, &level) {
         let rollback = state.config_store.set_batch(&[
@@ -698,22 +838,28 @@ pub async fn set_system_log_config(
             ),
             ("logging.system_level", serde_json::json!(previous_level)),
         ]);
-        return match rollback {
-            Ok(()) => Err(apply_error),
-            Err(rollback_error) => Err(format!(
+        let detail = match rollback {
+            Ok(()) => apply_error,
+            Err(rollback_error) => format!(
                 "{}; ConfigStore rollback failed: {}",
                 apply_error, rollback_error
-            )),
+            ),
         };
+        return Err(AppError::new("log_config_apply_failed", detail));
     }
     Ok(())
 }
 
 /// 获取日志目录路径
 #[tauri::command]
-pub fn get_log_dir(state: State<'_, AppState>) -> Result<String, String> {
-    let log_engine = state.log_engine.lock().map_err(|e| e.to_string())?;
-    let config = log_engine.get_config()?;
+pub fn get_log_dir(state: State<'_, AppState>) -> Result<String, AppError> {
+    let log_engine = state
+        .log_engine
+        .lock()
+        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
+    let config = log_engine
+        .get_config()
+        .map_err(|error| AppError::new("log_config_read_failed", error))?;
     Ok(config.log_dir.to_string_lossy().to_string())
 }
 
@@ -722,50 +868,90 @@ pub fn get_log_dir(state: State<'_, AppState>) -> Result<String, String> {
 /// 返回前端友好的 `LogConfigResponse`（PathBuf 已转为字符串）。
 /// 前端调用此命令获取 Rust 端的当前配置，确保 UI 显示与后端一致。
 #[tauri::command]
-pub fn get_log_config(state: State<'_, AppState>) -> Result<LogConfigResponse, String> {
+pub fn get_log_config(state: State<'_, AppState>) -> Result<LogConfigResponse, AppError> {
     if !state.config_store.persistence_ready() {
-        return Err("ConfigStore persistence is unavailable".to_string());
+        return Err(AppError::new(
+            "config_store_unavailable",
+            "ConfigStore persistence is unavailable",
+        ));
     }
-    let log_engine = state.log_engine.lock().map_err(|e| e.to_string())?;
-    log_engine.get_config_response()
+    let log_engine = state
+        .log_engine
+        .lock()
+        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
+    log_engine
+        .get_config_response()
+        .map_err(|error| AppError::new("log_config_read_failed", error))
 }
 
 /// 在系统文件管理器中打开日志目录
 #[tauri::command]
-pub async fn open_log_dir(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn open_log_dir(state: State<'_, AppState>) -> Result<(), AppError> {
     let path = {
-        let log_engine = state.log_engine.lock().map_err(|e| e.to_string())?;
-        log_engine.get_config()?.log_dir
+        let log_engine = state
+            .log_engine
+            .lock()
+            .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
+        log_engine
+            .get_config()
+            .map_err(|error| AppError::new("log_config_read_failed", error))?
+            .log_dir
     };
     tauri::async_runtime::spawn_blocking(move || {
-        std::fs::create_dir_all(&path)
-            .map_err(|error| format!("创建日志目录失败 {:?}: {}", path, error))?;
+        let path_label = path.display().to_string();
+        std::fs::create_dir_all(&path).map_err(|error| {
+            AppError::new(
+                "log_dir_create_failed",
+                format!("create log directory {path_label} failed: {error}"),
+            )
+            .param("path", path_label.clone())
+        })?;
 
         #[cfg(target_os = "windows")]
         {
             std::process::Command::new("explorer") // visible-launcher: the user asked to open a folder in the OS file manager
                 .arg(&path)
                 .spawn()
-                .map_err(|e| format!("打开目录失败: {}", e))?;
+                .map_err(|error| {
+                    AppError::new(
+                        "log_dir_open_failed",
+                        format!("open log directory {path_label} failed: {error}"),
+                    )
+                    .param("path", path_label.clone())
+                })?;
         }
         #[cfg(target_os = "macos")]
         {
             std::process::Command::new("open") // visible-launcher: the user asked to open a folder in the OS file manager
                 .arg(&path)
                 .spawn()
-                .map_err(|e| format!("打开目录失败: {}", e))?;
+                .map_err(|error| {
+                    AppError::new(
+                        "log_dir_open_failed",
+                        format!("open log directory {path_label} failed: {error}"),
+                    )
+                    .param("path", path_label.clone())
+                })?;
         }
         #[cfg(target_os = "linux")]
         {
             std::process::Command::new("xdg-open") // visible-launcher: the user asked to open a folder in the OS file manager
                 .arg(&path)
                 .spawn()
-                .map_err(|e| format!("打开目录失败: {}", e))?;
+                .map_err(|error| {
+                    AppError::new(
+                        "log_dir_open_failed",
+                        format!("open log directory {path_label} failed: {error}"),
+                    )
+                    .param("path", path_label.clone())
+                })?;
         }
-        Ok::<(), String>(())
+        Ok::<(), AppError>(())
     })
     .await
-    .map_err(|error| format!("打开日志目录任务失败: {error}"))?
+    .map_err(|error| {
+        AppError::internal(format!("open log directory worker task failed: {error}"))
+    })?
 }
 
 /// 更新日志引擎运行时配置（由前端设置页调用）
@@ -775,9 +961,14 @@ pub async fn open_log_dir(state: State<'_, AppState>) -> Result<(), String> {
 pub async fn update_log_config(
     state: State<'_, AppState>,
     config: LogConfigUpdate,
-) -> Result<(), String> {
-    let log_engine = state.log_engine.lock().map_err(|e| e.to_string())?;
-    let current = log_engine.get_config()?;
+) -> Result<(), AppError> {
+    let log_engine = state
+        .log_engine
+        .lock()
+        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
+    let current = log_engine
+        .get_config()
+        .map_err(|error| AppError::new("log_config_read_failed", error))?;
     let next_session_enabled = config.session_enabled.unwrap_or(current.session_enabled);
     let next_file_max_size = config.file_max_size.unwrap_or(current.file_max_size);
     let next_buffer_size = config.buffer_size.unwrap_or(current.buffer_size);
@@ -807,7 +998,7 @@ pub async fn update_log_config(
                 serde_json::json!(next_retention_days),
             ),
         ])
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| config::config_store_error(error, "config_write_failed"))?;
 
     if let Err(apply_error) = log_engine.update_config(config) {
         let rollback = state.config_store.set_batch(&[
@@ -832,22 +1023,26 @@ pub async fn update_log_config(
                 serde_json::json!(current.retention_days),
             ),
         ]);
-        return match rollback {
-            Ok(()) => Err(apply_error),
-            Err(rollback_error) => Err(format!(
+        let detail = match rollback {
+            Ok(()) => apply_error,
+            Err(rollback_error) => format!(
                 "{}; ConfigStore rollback failed: {}",
                 apply_error, rollback_error
-            )),
+            ),
         };
+        return Err(AppError::new("log_config_apply_failed", detail));
     }
     Ok(())
 }
 
 /// 清除所有日志文件
 #[tauri::command]
-pub async fn clear_all_logs(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn clear_all_logs(state: State<'_, AppState>) -> Result<(), AppError> {
     let log_sender = {
-        let log_engine = state.log_engine.lock().map_err(|e| e.to_string())?;
+        let log_engine = state
+            .log_engine
+            .lock()
+            .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
         log_engine.sender()
     };
     let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
@@ -857,15 +1052,35 @@ pub async fn clear_all_logs(state: State<'_, AppState>) -> Result<(), String> {
                 response: response_tx,
             },
         ))
-        .map_err(|e| format!("日志控制队列繁忙，清理请求未入队: {}", e))?;
+        .map_err(|error| {
+            AppError::new(
+                "log_control_busy",
+                format!("log control queue rejected the clear request: {error}"),
+            )
+        })?;
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         response_rx
             .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|error| format!("等待日志清理确认失败: {}", error))?
+            .map_err(|error| match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => AppError::new(
+                    "log_control_timeout",
+                    "timed out waiting for the log engine to confirm clear",
+                )
+                .param("timeout_secs", "5"),
+                std::sync::mpsc::RecvTimeoutError::Disconnected => AppError::new(
+                    "log_control_unavailable",
+                    "log engine dropped the clear confirmation channel",
+                ),
+            })
     })
     .await
-    .map_err(|error| format!("日志清理确认任务失败: {}", error))?
+    .map_err(|error| {
+        AppError::internal(format!(
+            "log clear confirmation worker task failed: {error}"
+        ))
+    })??;
+    result.map_err(|error| AppError::new("log_clear_failed", error))
 }
 
 // ── 脚本引擎命令 ────────────────────────────────────
@@ -879,16 +1094,24 @@ pub fn start_script_engine(
     runtime_id: crate::session::RuntimeId,
     run_id: String,
     code: String,
-) -> Result<(), String> {
-    let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
+) -> Result<(), AppError> {
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
     let identity = crate::session::RuntimeIdentity {
         session_id,
         runtime_id,
     };
     if !store.runtime_is_connected(&identity) {
-        return Err("会话运行时已变化或断开".into());
+        return Err(AppError::new(
+            "session_not_connected",
+            "session runtime has changed or disconnected",
+        ));
     }
-    store.start_script(&identity.session_id, run_id, code, app)
+    store
+        .start_script(&identity.session_id, run_id, code, app)
+        .map_err(|error| AppError::new("script_start_failed", error))
 }
 
 #[tauri::command]
@@ -896,9 +1119,14 @@ pub fn stop_script_engine(
     state: State<'_, AppState>,
     session_id: String,
     run_id: String,
-) -> Result<(), String> {
-    let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-    store.cancel_script(&session_id, &run_id)
+) -> Result<(), AppError> {
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    store
+        .cancel_script(&session_id, &run_id)
+        .map_err(|error| AppError::new("session_not_found", error))
 }
 
 /// 将自动应答规则列表编译为 Lua 脚本代码。
@@ -908,7 +1136,7 @@ pub async fn rules_to_script(
     name: String,
     match_strategy: String,
     framing: String,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     tauri::async_runtime::spawn_blocking(move || {
         crate::kernel::script_engine::codegen::compile_rules(
             &rules,
@@ -918,7 +1146,8 @@ pub async fn rules_to_script(
         )
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| AppError::internal(format!("rule compilation worker task failed: {error}")))?
+    .map_err(|error| AppError::new("script_invalid_rules", error))
 }
 
 #[tauri::command]
@@ -928,13 +1157,20 @@ pub async fn preview_auto_reply(
     framing: String,
     input: String,
     hex: bool,
-) -> Result<crate::kernel::script_engine::preview::ReplyPreview, String> {
+) -> Result<crate::kernel::script_engine::preview::ReplyPreview, AppError> {
     if input.len() > 65536 {
-        return Err("预演输入超出上限".into());
+        return Err(AppError::new(
+            "script_preview_too_large",
+            format!(
+                "auto-reply preview input is {} bytes; the limit is 65536",
+                input.len()
+            ),
+        )
+        .param("max_bytes", "65536"));
     }
     tauri::async_runtime::spawn_blocking(move || {
         let bytes = if hex {
-            hex_to_bytes(&input)?
+            hex_to_bytes(&input).map_err(|error| AppError::new("script_invalid_input", error))?
         } else {
             interpret_escape_sequences(&input).into_bytes()
         };
@@ -943,26 +1179,30 @@ pub async fn preview_auto_reply(
             "Preview",
             &match_strategy,
             &framing,
-        )?;
+        )
+        .map_err(|error| AppError::new("script_invalid_rules", error))?;
         crate::kernel::script_engine::preview::preview(&code, &[bytes])
-            .map_err(|error| error.to_string())
+            .map_err(|error| AppError::new("script_preview_failed", error.to_string()))
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| {
+        AppError::internal(format!("auto-reply preview worker task failed: {error}"))
+    })?
 }
 
 #[tauri::command]
-pub async fn check_lua_syntax(code: String) -> Result<(), String> {
+pub async fn check_lua_syntax(code: String) -> Result<(), AppError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let lua = create_sandboxed_lua().map_err(|error| error.to_string())?;
+        let lua = create_sandboxed_lua()
+            .map_err(|error| AppError::new("script_engine_unavailable", error.to_string()))?;
         lua.load(&code)
             .set_name("script")
             .into_function()
             .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| AppError::new("script_syntax_error", error.to_string()))
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| AppError::internal(format!("Lua syntax check worker task failed: {error}")))?
 }
 
 // ── 统一文件传输命令（协议无关）────────────────────────────
@@ -976,7 +1216,7 @@ pub async fn file_transfer_send(
     app: AppHandle,
     state: State<'_, AppState>,
     request: FileTransferSendRequest,
-) -> Result<crate::transfer::orchestrator::TransferStartAck, String> {
+) -> Result<crate::transfer::orchestrator::TransferStartAck, AppError> {
     let FileTransferSendRequest {
         session_id,
         runtime_id,
@@ -985,37 +1225,57 @@ pub async fn file_transfer_send(
         remote_dir,
         overwrite_policy,
     } = request;
-    protocol_options.validate()?;
+    protocol_options
+        .validate()
+        .map_err(|error| AppError::new("transfer_invalid_options", error))?;
     let protocol = protocol_options.protocol().to_string();
     // 解析子通道 ID → 父会话 ID（SSH 多连接支持）。
     let internal_id = {
-        let store = state.session_store.lock().map_err(|e| e.to_string())?;
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         if !store.runtime_is_connected(&RuntimeIdentity {
             session_id: session_id.clone(),
             runtime_id,
         }) {
-            return Err("传输所属会话运行时已变化或断开".into());
+            return Err(AppError::new(
+                "session_not_connected",
+                "the session that owns this transfer has changed runtime or disconnected",
+            ));
         }
-        store
-            .resolve_parent_id(&session_id)
-            .ok_or_else(|| store.session_not_found(&session_id))?
+        store.resolve_parent_id(&session_id).ok_or_else(|| {
+            AppError::new("session_not_found", store.session_not_found(&session_id))
+        })?
     };
 
-    let pt: TransferProtocolType = protocol
-        .parse()
-        .map_err(|_| format!("无效的传输协议: {}", protocol))?;
+    let pt: TransferProtocolType = protocol.parse().map_err(|error| {
+        AppError::new(
+            "transfer_unsupported_protocol",
+            format!("invalid transfer protocol: {error}"),
+        )
+        .param("protocol", protocol.clone())
+    })?;
 
     // 构建 FileInfo 列表。任一输入无效就拒绝整个批次，避免用户选择的目录/
     // 文件被静默丢弃后仍启动“部分上传”。
     let files: Vec<crate::transfer::types::FileInfo> = file_paths
         .iter()
         .map(|path| {
-            crate::transfer::types::FileInfo::from_path(path)
-                .map_err(|e| format!("无法读取传输源 '{}': {}", path, e))
+            crate::transfer::types::FileInfo::from_path(path).map_err(|error| {
+                AppError::new(
+                    "transfer_source_unreadable",
+                    format!("cannot read transfer source '{path}': {error}"),
+                )
+                .param("path", path.clone())
+            })
         })
         .collect::<Result<_, _>>()?;
     if files.is_empty() {
-        return Err("没有可传输的有效文件".into());
+        return Err(AppError::new(
+            "transfer_no_files",
+            "no readable files were selected for transfer",
+        ));
     }
 
     // 创建进度通道
@@ -1035,8 +1295,11 @@ pub async fn file_transfer_send(
         } else {
             None
         }),
-    )?;
-    let orch = crate::transfer::orchestrator::create_orchestrator(&pt)?;
+    )
+    .map_err(|error| AppError::new("transfer_invalid_options", error))?;
+    let orch = crate::transfer::orchestrator::create_orchestrator(&pt).map_err(|error| {
+        AppError::new("transfer_unsupported_protocol", error).param("protocol", protocol.clone())
+    })?;
     orch.execute_send(
         app,
         crate::transfer::orchestrator::SendContext {
@@ -1055,6 +1318,7 @@ pub async fn file_transfer_send(
         session_id, // client_session_id — 前端原始 ID，用于事件回传
     )
     .await
+    .map_err(|error| AppError::new("transfer_start_failed", error).param("protocol", protocol))
 }
 
 /// 统一文件传输接收命令（协议无关）
@@ -1066,7 +1330,7 @@ pub async fn file_transfer_receive(
     app: AppHandle,
     state: State<'_, AppState>,
     request: FileTransferReceiveRequest,
-) -> Result<crate::transfer::orchestrator::TransferStartAck, String> {
+) -> Result<crate::transfer::orchestrator::TransferStartAck, AppError> {
     let FileTransferReceiveRequest {
         session_id,
         runtime_id,
@@ -1079,21 +1343,31 @@ pub async fn file_transfer_receive(
     let protocol = protocol_options.protocol().to_string();
     // 解析子通道 ID → 父会话 ID（SSH 多连接支持）。
     let internal_id = {
-        let store = state.session_store.lock().map_err(|e| e.to_string())?;
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         if !store.runtime_is_connected(&RuntimeIdentity {
             session_id: session_id.clone(),
             runtime_id,
         }) {
-            return Err("传输所属会话运行时已变化或断开".into());
+            return Err(AppError::new(
+                "session_not_connected",
+                "the session that owns this transfer has changed runtime or disconnected",
+            ));
         }
-        store
-            .resolve_parent_id(&session_id)
-            .ok_or_else(|| store.session_not_found(&session_id))?
+        store.resolve_parent_id(&session_id).ok_or_else(|| {
+            AppError::new("session_not_found", store.session_not_found(&session_id))
+        })?
     };
 
-    let pt: TransferProtocolType = protocol
-        .parse()
-        .map_err(|_| format!("无效的传输协议: {}", protocol))?;
+    let pt: TransferProtocolType = protocol.parse().map_err(|error| {
+        AppError::new(
+            "transfer_unsupported_protocol",
+            format!("invalid transfer protocol: {error}"),
+        )
+        .param("protocol", protocol.clone())
+    })?;
 
     let (progress_tx, progress_rx) = mpsc::unbounded_channel();
 
@@ -1105,8 +1379,11 @@ pub async fn file_transfer_receive(
     );
 
     let overwrite_policy =
-        crate::kernel::file_transfer::OverwritePolicy::parse(overwrite_policy.as_deref())?;
-    let orch = crate::transfer::orchestrator::create_orchestrator(&pt)?;
+        crate::kernel::file_transfer::OverwritePolicy::parse(overwrite_policy.as_deref())
+            .map_err(|error| AppError::new("transfer_invalid_options", error))?;
+    let orch = crate::transfer::orchestrator::create_orchestrator(&pt).map_err(|error| {
+        AppError::new("transfer_unsupported_protocol", error).param("protocol", protocol.clone())
+    })?;
     orch.execute_receive(
         app,
         crate::transfer::orchestrator::ReceiveContext {
@@ -1125,6 +1402,7 @@ pub async fn file_transfer_receive(
         session_id, // client_session_id — 前端原始 ID，用于事件回传
     )
     .await
+    .map_err(|error| AppError::new("transfer_start_failed", error).param("protocol", protocol))
 }
 
 /// 统一文件传输取消命令（协议无关）
@@ -1133,12 +1411,15 @@ pub fn file_transfer_cancel(
     state: State<'_, AppState>,
     session_id: String,
     transfer_id: Option<String>,
-) -> Result<(), String> {
-    let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
+) -> Result<(), AppError> {
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
     // 解析子通道 ID → 父会话 ID（SSH 多连接支持）
     let resolved_id = store
         .resolve_parent_id(&session_id)
-        .ok_or_else(|| store.session_not_found(&session_id))?;
+        .ok_or_else(|| AppError::new("session_not_found", store.session_not_found(&session_id)))?;
 
     log::info!("请求取消传输: session={}", resolved_id);
     store
@@ -1146,7 +1427,29 @@ pub fn file_transfer_cancel(
         .map(|_| {
             log::info!("传输取消已接受: session={}", resolved_id);
         })
+        .map_err(|error| AppError::new("transfer_cancel_failed", error))
 }
 
 #[cfg(test)]
-mod command_security_tests {}
+mod command_security_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_plugin_id_is_a_coded_user_error() {
+        let error = parse_plugin_id("Bad Id").expect_err("invalid plugin id must be rejected");
+        assert_eq!(error.code, "plugin_invalid_id");
+        assert_eq!(
+            error.params.get("plugin_id").map(String::as_str),
+            Some("Bad Id")
+        );
+        assert!(error.detail.contains("Bad Id"));
+    }
+
+    #[test]
+    fn valid_plugin_id_parses_without_mutating_it() {
+        assert_eq!(
+            parse_plugin_id("local-shell").unwrap().as_str(),
+            "local-shell"
+        );
+    }
+}

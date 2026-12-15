@@ -13,9 +13,32 @@ This document is the repository source of truth for automated verification level
 | Protocol fixtures | Reusable Telnet/Serial/TRDP test peers and fixture self-tests | Every PR where practical | Keep deterministic simulated devices healthy |
 | Runtime E2E | Real TauTerm desktop app driven through Tauri WebDriver on Windows/Linux | Every PR + release exact SHA | Verify user-visible application paths in an actual WebView |
 | Package lifecycle | Real release installers built with the release commands, installed, launched, upgraded and uninstalled on hosted runners | Package Verification workflow (packaging-path PRs, master pushes, weekly, manual, release `workflow_call`) | Verify the shipped package, not just its raw artifacts |
-| Performance contract | Release-mode I/O dispatch and persistence benchmark with JSON artifact | Scheduled/manual + release exact SHA | Track performance trends and keep release evidence current |
+| Performance contract | Release-mode I/O dispatch and persistence benchmark plus the real-WebView render/throughput gate (recorded baseline, JSON artifact) | Scheduled/manual + release exact SHA + perf/E2E-path PRs | Track performance trends, catch rendering stalls/regressions and keep release evidence current |
 | Reliability soak | Repeated create/write/shutdown I/O lifecycle for configurable duration | Scheduled/manual + release exact SHA | Find leaks, hangs and lifecycle accumulation |
 | Dependency security | npm + RustSec advisory reports and Dependabot | Every PR + master push + scheduled/manual + release exact SHA | Keep dependency risk visible before release qualification |
+
+## Test strategy
+
+TauTerm uses a risk-based strategy: every failure class is assigned the cheapest layer that can actually observe it, and anything automation cannot reach is published as a residual risk instead of being hidden behind a green check.
+
+1. **Evidence is stronger than exit codes.** Runtime E2E, the render benchmark and package verification each have a result gate that inspects executed tests, assertions and artifacts; a zero-test or skipped run fails even when the runner exits 0. No gate is exempted by an environment variable.
+2. **Verify the real boundary.** Real WebView2/WebKitGTK for UI, real NSIS/deb/rpm/AppImage/DMG packages on hosted runners for install/upgrade/uninstall, real `codesign`/`spctl` output for macOS signing, real signed updater artifacts and manifests for update trust. Mocks are used for pure logic and failure injection only.
+3. **One behaviour, one owner gate.** The table below maps the main risk areas to the gate that owns them; the owning design document stays the source of truth for the contract.
+4. **Measured thresholds, declared limits.** Performance hard floors come from a recorded baseline with provenance; where no baseline (or no self-hosted runner) exists the gate says `hard-floor-only` and the gap is listed as uncovered. Windows Server-hosted package verification runs a documented reduced lifecycle because the Server `setupc`/baseline installer cannot complete the driver transaction.
+5. **Fail closed on drift.** Rust/TS dependency pairing, updater keys, target catalogues, platform matrix, install payload inventory, and the AppError code ↔ `appErrors.*` catalogue are all checked by executable contracts. Adding a code or target without its counterpart fails CI.
+6. **Tests are not relaxed to pass.** When hosted runs exposed real defects (Program Files log directory, uninstaller shell context, AppImage log directory, command-palette focus race), the product was fixed and the run repeated; coverage gaps were written into the uncovered lists rather than skipped silently.
+
+| Risk area | Primary evidence | Owning gate / workflow | Residual / owner |
+|---|---|---|---|
+| Startup/platform matrix, three-state health | Rust tests + real-WebView smoke + fault-injection invocation | `cargo test`, Runtime E2E | Older WebView/OS floors not measured — SUPPORTED_PLATFORMS |
+| IPC error contract (`AppError`) | `check:app-error-contract` (codes ↔ catalogs, raw-render ban, code-only classification), Rust mapping tests | CI hygiene + `cargo test` | Event-payload error fields not yet on the envelope — UI_FOUNDATION |
+| Install/upgrade/uninstall, service, data cleanup | Package Verification on hosted Windows/Linux/macOS; NSIS compile + runtime probes locally/CI | Package Verification + CI | Windows full driver scenarios require real Win10/11 — TESTING / SUPPORTED_PLATFORMS |
+| Updater trust, channels, key rotation, rollback | `check:updater-trust`, `check:updater-release-channel`, `check:release-publish`, `drill:updater-keys`, signature tests | CI + Release | No live prerelease/rotation run; channel release not yet created — RELEASING |
+| Privilege boundaries (Local Shell, virtual-port helpers) | Rust auth/policy tests, hosted install/service checks, NSIS helper probe | `cargo test`, Package Verification | Real UAC prompt and interactive elevation not automated |
+| Data isolation (dev/E2E/prod) | Rust identity/root tests, E2E identifier assertions, hosted package data roots | `cargo test`, Runtime E2E, Package Verification | Cross-user/standard-user paths not automated |
+| Terminal data plane, backlog, render/throughput | Rust/TS unit tests, real-WebView flood/echo benchmark | CI + Performance Contract | Self-hosted baseline and Linux/macOS render baseline open — TESTING |
+| Release artifacts/signing/attestation | staging checks, announce/publish state machine, macOS signing evidence | Release + CI | Release workflow not run on this branch; notarization/authenticode not enabled |
+| Dependency/supply-chain risk | npm audit + RustSec + Dependabot | Dependency Security | Advisory gates depend on upstream database freshness |
 
 ## Pull-request gate
 
@@ -23,6 +46,8 @@ The normal CI workflow remains the fast correctness gate. In addition to build/t
 
 - Tauri commands that perform potentially blocking filesystem/process/credential/driver work are not synchronous command handlers;
 - frontend ErrorBoundary/unhandled errors use the shared diagnostic path and localized public copy;
+- `check:app-error-contract` verifies every Rust-emitted `AppError` code has en-US/zh-CN copy, that placeholder sets match, that no raw `String(error)`/`error.message` rendering remains outside four diagnostic helpers, and that the Local Shell/journald/SFTP/host-key/RTT/etc. classification modules branch on `code`, not message text;
+- `check:render-perf` runs the 40 gate self-tests (fail-closed measurement integrity, hard floors, relative limits, environment/workload mismatch, `record` refusal rules);
 - terminal clipboard contracts verify configurable copy/paste shortcuts, terminal-reserved key invariants, capture-phase paste routing, xterm `paste()` ownership, Bracketed Paste Mode awareness, newline auto-submit protection and the 5 KiB large-paste threshold;
 - shortcut bindings must include Ctrl or Alt, and the matcher must refuse reserved and modifier-less chords even when persisted data was edited by hand (`check:shortcuts`);
 - the production frontend build ends with the terminal artifact gate (`check:terminal-bundle`): it loads the real minified `dist` xterm chunk and proves it still answers DECRQM, tolerates DECSCUSR and keeps rendering output. Source-level checks cannot see a miscompiled dependency; the root cause and correction are recorded in [CHANGELOG](../../CHANGELOG.md) under 0.6.12;
@@ -101,13 +126,52 @@ Evidence is layered: Rust unit tests cover token parsing and overrides; `npm run
 
 Performance results are measurements, not a synthetic TauTerm score.
 
-The current release-mode contract records:
+`.github/workflows/performance.yml` has two jobs. The `benchmark` job (ubuntu-22.04) is the release-mode Rust contract; it records:
 
 - 32 MiB in-memory Session I/O dispatch throughput;
 - 200 atomic 16 KiB persistence replacements;
 - elapsed time and derived throughput/rate.
 
 The workflow stores `performance-contract.json` and logs as artifacts. Hosted-runner measurements are trend data, not strict PR blockers. Release still runs the contract on its exact source SHA so the published version has current evidence. A numerical threshold should become a hard gate only after enough history exists to distinguish product regressions from runner variance.
+
+The `render-perf` job (windows-2025) is the real-WebView rendering/throughput gate described next.
+
+### Render/throughput performance gate (real WebView)
+
+`tests/e2e/specs/render-perf.spec.js` runs through `npm run test:e2e:perf` against the isolated E2E build and a loopback Telnet fixture. It is an env-gated selection (`TAUTERM_E2E_PERF=1` or `wdio.perf.conf.js`): the default Runtime E2E selection remains the 23 runtime tests, and the fault-injection selection remains its 2 tests.
+
+The benchmark pins the persisted visual preferences (`spectrum-flow`, quality mode, font 14, 10,000-line scrollback, and renderer `auto` for the first surface) and records them in the workload signature. It measures two surfaces: `auto` (the default policy: WebGL when available, DOM otherwise) and `cpu` (the user-visible CPU/DOM renderer, switched through Settings → Appearance). Each surface runs one discarded warm-up, then 7 measured floods and 9 measured echoes; the measurement JSON keeps the raw samples and min/p50/p95/max.
+
+- **Flood parse latency** (`flood.parseMs`): 10,000 deterministic terminal lines (about 450 KB, each shorter than the terminal width) are written over a real loopback Telnet connection. The stream ends with an xterm DSR query (`ESC[6n`); the timestamp at which the fixture receives xterm's `ESC[row;colR` reply proves every byte before the query was parsed by the real terminal. The reply cursor must be the bottom-left cell (row = terminal rows, col = 1), so dropped output or unintended line wrapping fails the run. Throughput is payload bytes divided by parse time.
+- **Flood paint latency** (`flood.paintMs`, CPU/DOM surface only): the animation-frame timestamp at which the final marker line is present in the rendered `.xterm-rows` DOM. The WebGL surface does not put terminal text in the DOM, so it records parse completion and compositor frame cadence instead of inventing a paint timestamp.
+- **Frame cadence** (`flood.frameGapP95Ms`, `flood.longestFrameGapMs`, `framesOver50Ms`): rAF frame gaps during the flood window (write → DSR reply + 250 ms). `longTaskCalibration` runs a deliberate 250 ms busy loop through `PerformanceObserver("longtask")`; WebView2 159.0.4402.55 lists `longtask` as a supported entry type but emits no entries for that block. The calibration is recorded as `usable: false`, and the gate uses frame gaps instead of fabricated long-task data.
+- **Input echo latency** (`echo.roundTripMs`, and `echo.paintMs` on DOM): the real SendBar input is filled and its send button clicked; the fixture echoes a unique marker plus a DSR query. Round-trip ends when the fixture receives the DSR reply (click → IPC → fixture → IPC → xterm parse); `echo.paintMs` ends when the echoed marker is visible in `.xterm-rows` on the DOM surface.
+
+The gate is `scripts/check-render-perf.mjs`; its self-tests are `npm run check:render-perf` (`scripts/test-render-perf.mjs`).
+
+- **Fail-closed integrity**: a missing, unreadable or malformed measurement, wrong workload/settings signature, missing surface, fewer runs than required (including zero runs), inconsistent or non-finite samples, non-empty benchmark errors, missing provenance (git SHA, E2E binary SHA-256, WebView, environment), a non-visible WebView or a missing long-task calibration all fail. The workflow additionally runs `scripts/check-e2e-results.mjs` on the WDIO log, so a zero-test invocation cannot pass.
+- **Environment class**: the measurement records its runner class (`TAUTERM_PERF_RUNNER_CLASS`; the workflow sets `github-hosted-windows-2025`, while a local run derives `local-<platform>-<os release>-<cpu slug>`), OS/arch, WebView version and major, device pixel ratio, renderer per surface, git SHA/dirty state and the E2E binary SHA-256/mtime. The gate requires the measured class to equal `--expected-environment-class`.
+- **Absolute hard floors** (always enforced; derived from the measured local baseline with a wide safety margin so shared-runner variance does not fail while pathological stalls do): flood parse p95 ≤ 3000 ms, flood throughput p50 ≥ 0.15 MiB/s, per-run frame-gap p95 (median across runs) ≤ 250 ms, longest single frame gap ≤ 2500 ms, DOM flood paint p95 ≤ 3000 ms, echo round-trip p95 ≤ 2500 ms, DOM echo paint p95 ≤ 2500 ms.
+- **Relative regression** (only when a baseline exists for the same environment class, OS, arch, WebView major, device pixel ratio, per-surface renderer and workload signature): latency p50/p95 ratios ≤ 3×, throughput ratio ≥ 1/3. A baseline that claims the same class but disagrees on one of those fields is an environment mismatch and fails.
+- **No baseline for the class**: the gate reports `hard-floor-only` and states explicitly that no relative-regression pass is claimed. `--require-baseline` (workflow input `require_render_baseline`, default `false`) turns a missing baseline into a failure.
+
+Recorded baseline: `tests/e2e/perf/baselines/local-win32-10.0.26300-amd-ryzen-7-8745hs.json`. Its recorded provenance (`recorded`) carries the measurement date, host, Windows release, CPU model and memory, WebView2 runtime version, display/device pixel ratio, git SHA and dirty state, E2E binary SHA-256/mtime and the exact workload signature; `metrics` holds both surfaces' sample arrays and percentiles. It was measured on 2026-12-15T04:34:07Z on a non-elevated Windows 11 Pro desktop (`10.0.26300`, host `HOME`, AMD Ryzen 7 8745HS, 32,085 MiB RAM, 16 logical CPUs, DPR 2, WebView2 `159.0.4402.55`), against the local E2E debug build (`.cache/e2e/app/tauterm.exe`, built 2026-12-15T04:26:13Z, SHA-256 `e218924d2fb1509f835edbda37f635cf92584f65620c87e648110545a73b1eac`), at git `47b578634106b741a8a6a8e4c1061a7b7e8134f0` with a dirty PR #240 worktree (124 uncommitted files from concurrent hardening tasks). Measured values (7 flood and 9 echo samples per surface): auto/WebGL flood parse p50/p95 153/163 ms and throughput p50 2.81 MiB/s, longest frame gap 33.9 ms, echo round-trip p95 148 ms; CPU/DOM flood parse 154/168 ms, flood paint p95 169.5 ms, echo round-trip p95 139.9 ms, echo paint p95 167.1 ms. A repeat local run against the same binary passed the relative gate at 1.02–1.43× the baseline across the gated latency metrics; repeats are not merged into the recorded baseline. This is a **developer Windows 11 desktop baseline**, not a self-hosted runner baseline: this repository has no self-hosted runner, and GitHub-hosted runners are the only CI. No baseline has been recorded on a GitHub-hosted runner yet and the hosted `render-perf` job has not been run; the self-hosted-runner baseline required by decision 18 remains open.
+
+Until a `github-hosted-windows-2025` baseline is recorded and committed, hosted runs enforce the hard floors only and report their measured values. To record a hosted baseline (or refresh the local one after a WebView major upgrade), download the measurement artifact and run:
+
+```bash
+node scripts/check-render-perf.mjs record \
+  --measurement render-perf-measurement.json \
+  --out tests/e2e/perf/baselines/github-hosted-windows-2025.json \
+  --expected-environment-class github-hosted-windows-2025 \
+  --notes "recorded by the Performance Contract workflow run <url>"
+```
+
+`record` refuses short measurements or measurements that fail the hard floors; review the recorded provenance, commit the file, and the next hosted run applies the relative checks as well. A WebView major upgrade changes the environment match and requires a fresh baseline.
+
+Locally: `npm run test:e2e:perf` runs the benchmark; `npm run perf:render` runs it and gates the default output; `node scripts/check-render-perf.mjs --measurement <file>` gates any measurement (a local run matches its own class baseline automatically). The workflow runs the gate on schedule, `workflow_dispatch` (optional `ref`, `require_render_baseline`) and `workflow_call` (Release calls the workflow and therefore runs the gate on its exact SHA before package builds). Evidence is uploaded even on failure as the `render-perf-<sha>` artifact: WDIO log, measurement JSON, gate report JSON, Markdown summary, failure screenshots and application logs; the GitHub step summary shows the verdict, environment and measured table.
+
+Still unverified: the hosted `render-perf` job has not run (workflow wiring is validated locally, not CI-proven), so there is no hosted baseline; self-hosted-runner baselines remain open; Linux/macOS WebKit rendering is not covered by this gate (Runtime E2E smoke covers the Linux runtime); WebGL paint itself is not directly observed beyond parse completion, compositor frame cadence and active-renderer detection; long tasks are recorded as calibrated-unusable on WebView2 159 rather than gated; GPU/driver and display-scaling diversity remain manual validation.
 
 ## Reliability soak
 
@@ -169,6 +233,8 @@ Baseline selection (`scripts/verify-installed-package.mjs resolve-baseline`) pic
 - **Log rules**: `[ERROR]` lines are recorded but do not fail (an offline auto-update check logs one); panics, `[FATAL]`/`[CRITICAL]`, `TauTerm failed to start.`, native-fault markers, a missing/mismatched startup banner or any crash artifact fail closed.
 
 `npm run check:package-verification` runs the 26 local self-tests (baseline selection, checksum/log/transcript logic, minisign verification, CLI commands); the PowerShell verifier also has a `-SelfTest` mode (14 pure checks). These do not replace a hosted run.
+
+Hosted evidence (2026-12-15, PR #240, run `49453318636`, commit `8e3b01e`): all jobs passed — Windows `windows-2022` hosted lifecycle 74 pass / 0 fail / 3 info against WebView2 131.0.2903.86, Linux 193 pass / 0 fail / 32 info, macOS 43 pass / 0 fail / 2 info. Earlier hosted iterations found four real defects that were fixed rather than waived: the elevated-run log directory was under Program Files and survived uninstall; the perMachine uninstaller's all-users shell context made the data walker miss the real user's vault/crash/WebView directories; AppImage logs were written into the temporary extraction directory; and the verifier itself needed Server-specific `setupc`/service-PID/async-uninstall handling (documented above as the hosted-mode limitation). The current hosted Windows result is therefore install → launch → uninstall cleanup of the current package, not the full three-scenario suite.
 
 Not covered by this workflow: the Windows full three-scenario suite (upgrade from the published baseline, third-party com0com preservation, owned-driver removal) on hosted runners — run `verify-installed-package.ps1` in full mode on a real Windows 10/11 host; interactive UAC prompts, SmartScreen and the NSIS wizard; the uninstaller's "service still running" ledger-preservation branch (the normal service-exited path is exercised; the branch is decided by `test-nsis-hooks-runtime.ps1` logic and the hook source); FUSE-mounted AppImage; rpm dependency resolution (the Ubuntu runner uses `rpm -Uvh --nodeps`, recorded as info); signed/notarized macOS acceptance until signing is enabled; and real GUI creation of vault/ledger data (canaries are planted after the real launches).
 

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use russh::ChannelMsg;
 
+use crate::app_error::AppError;
 use crate::plugins::ssh::exec::{self, ExecLimits, ExecOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -112,7 +113,7 @@ impl ActiveOperations {
         }
     }
 
-    fn register(self: &Arc<Self>, session_id: &str) -> Result<OperationGuard, String> {
+    fn register(self: &Arc<Self>, session_id: &str) -> Result<OperationGuard, AppError> {
         let mut operations = self.inner.lock().unwrap_or_else(|poisoned| {
             log::error!(
                 "[{}:{}] operation registry poisoned; recovering",
@@ -122,10 +123,19 @@ impl ActiveOperations {
             poisoned.into_inner()
         });
         if operations.closed {
-            return Err("SSH runtime is closed".into());
+            return Err(AppError::new(
+                "journald_connection_error",
+                format!("[{}:{}] SSH runtime is closed", self.label, session_id),
+            ));
         }
         match operations.operations.entry(session_id.to_string()) {
-            Entry::Occupied(_) => Err("operation_already_running".to_string()),
+            Entry::Occupied(_) => Err(AppError::new(
+                "journald_already_running",
+                format!(
+                    "[{}:{}] operation is already running",
+                    self.label, session_id
+                ),
+            )),
             Entry::Vacant(entry) => {
                 let state = Arc::new(OperationState::new());
                 entry.insert(state.clone());
@@ -298,41 +308,47 @@ pub struct JournaldQueryResponse {
     pub has_more: bool,
 }
 
-pub fn error_code_for_message(message: &str) -> &'static str {
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("operation_already_running") || lower.contains("already running") {
-        "already_running"
-    } else if lower.contains("command not found")
-        || lower.contains("journalctl: not found")
-        || lower.contains("no such file")
-    {
-        "command_unavailable"
-    } else if lower.contains("permission denied") || lower.contains("not permitted") {
-        "permission_denied"
-    } else if lower.contains("invalid regular expression")
-        || lower.contains("pcre2")
-        || lower.contains("invalid argument")
-    {
-        "invalid_filter"
-    } else if lower.contains("timed out") || lower.contains("timeout") {
-        "timeout"
-    } else if lower.contains("cancel") {
-        "cancelled"
-    } else if lower.contains("json") || lower.contains("parse") {
-        "parse_error"
-    } else if lower.contains("ssh") || lower.contains("channel") || lower.contains("connection") {
-        "connection_error"
-    } else {
-        "io_error"
-    }
+// ── Error classification ─────────────────────────────────────────────
+//
+// journald 的错误分类只来自结构化信号：journalctl 退出状态、exec 通道错误、本地导出
+// 文件 I/O 的 ErrorKind。这里不解析 stderr 文案（shell 的 "not found" / "not
+// permitted" 会随 locale 与 shell 变化）；stderr 只作为 `AppError.detail` 的技术上下文。
+
+/// journalctl 进程退出状态对应的稳定 code。
+///
+/// POSIX shell 约定：127 = 命令未找到（`journald_not_installed`），126 = 找到但不可执行
+/// （`journald_permission_denied`）。其余非零退出（包括 journalctl 自身的普通失败、
+/// 无效过滤条件）只能归为 `journald_failed`，具体 stderr 进入 detail。
+pub(crate) fn journalctl_exit_error(output: &ExecOutput) -> AppError {
+    let status = output.exit_status.unwrap_or(u32::MAX);
+    let code = match status {
+        127 => "journald_not_installed",
+        126 => "journald_permission_denied",
+        _ => "journald_failed",
+    };
+    AppError::new(code, output.failure_message("journalctl"))
 }
 
-fn error_payload(message: impl Into<String>) -> Value {
-    let message = message.into();
-    serde_json::json!({
-        "code": error_code_for_message(&message),
-        "message": message,
-    })
+/// exec 通道失败映射：超时与通道/请求失败保留各自语义，其余归为 journald 失败。
+fn exec_error(error: exec::ExecError) -> AppError {
+    let code = match &error {
+        exec::ExecError::Timeout => "journald_timeout",
+        exec::ExecError::ChannelOpen(_) | exec::ExecError::Request(_) => {
+            "journald_connection_error"
+        }
+        exec::ExecError::OutputTooLarge => "journald_failed",
+    };
+    AppError::new(code, error.to_string())
+}
+
+/// 本地导出文件 I/O 错误：只有 ErrorKind 决定分类，不读取系统错误文案。
+fn export_io_error(context: impl std::fmt::Display, error: &std::io::Error) -> AppError {
+    let code = if error.kind() == std::io::ErrorKind::PermissionDenied {
+        "journald_permission_denied"
+    } else {
+        "journald_export_failed"
+    };
+    AppError::new(code, format!("{context}: {error}"))
 }
 
 // ── Command construction and bounded runner ──────────────────────────
@@ -410,7 +426,7 @@ fn build_command(command: &str, args: &[String]) -> String {
 async fn run_journalctl(
     session: &Arc<russh::client::Handle<SshHandler>>,
     args: &[String],
-) -> Result<ExecOutput, String> {
+) -> Result<ExecOutput, AppError> {
     let command = build_command("journalctl", args);
     log::debug!("[journald] exec: {}", command);
     let limits = ExecLimits {
@@ -420,9 +436,9 @@ async fn run_journalctl(
     };
     let output = exec::run(session, &command, &limits)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(exec_error)?;
     if output.exit_status.unwrap_or(0) != 0 {
-        return Err(output.failure_message("journalctl"));
+        return Err(journalctl_exit_error(&output));
     }
     Ok(output)
 }
@@ -485,7 +501,7 @@ pub async fn journald_query_page(
     filters: &JournaldQueryFilters,
     cursor: Option<&str>,
     limit: usize,
-) -> Result<JournaldQueryResponse, String> {
+) -> Result<JournaldQueryResponse, AppError> {
     let limit = limit.clamp(1, MAX_QUERY_LIMIT);
     let output = run_journalctl(session, &build_history_args(filters, cursor, limit)).await?;
     Ok(finalize_page(
@@ -506,7 +522,7 @@ pub async fn journald_query(
     filters: &JournaldQueryFilters,
     cursor: Option<&str>,
     limit: usize,
-) -> Result<JournaldQueryResponse, String> {
+) -> Result<JournaldQueryResponse, AppError> {
     journald_query_page(session, filters, cursor, limit).await
 }
 
@@ -569,13 +585,14 @@ fn emit_stream_batch(app: &AppHandle, identity: &RuntimeIdentity, batch: &mut Ve
     );
 }
 
-fn emit_stream_error(app: &AppHandle, identity: &RuntimeIdentity, message: impl Into<String>) {
+/// 流式错误事件：`error` 字段与命令拒绝使用同一个 `AppError` 信封（`{code, params?, detail}`）。
+fn emit_stream_error(app: &AppHandle, identity: &RuntimeIdentity, error: &AppError) {
     let _ = app.emit(
         "journald:error",
         serde_json::json!({
             "session_id": identity.session_id,
             "runtime_id": identity.runtime_id,
-            "error": error_payload(message),
+            "error": error,
         }),
     );
 }
@@ -597,11 +614,8 @@ pub async fn start_journald_stream(
     app_handle: AppHandle,
     identity: RuntimeIdentity,
     filters: &JournaldQueryFilters,
-) -> Result<(), String> {
-    let guard = runtime
-        .streams
-        .register(&identity.session_id)
-        .map_err(|error| format!("journald stream: {error}"))?;
+) -> Result<(), AppError> {
+    let guard = runtime.streams.register(&identity.session_id)?;
     let operation = guard.state();
 
     let command = build_command("journalctl", &build_stream_args(filters));
@@ -609,7 +623,7 @@ pub async fn start_journald_stream(
         Ok(channel) => channel,
         Err(error) => {
             drop(guard);
-            return Err(error.to_string());
+            return Err(exec_error(error));
         }
     };
 
@@ -617,12 +631,15 @@ pub async fn start_journald_stream(
     // 否则远端会多跑一条 `journalctl -f`。
     if operation.is_cancelled() {
         let _ = channel.close().await;
-        return Err("journald stream cancelled".into());
+        return Err(AppError::new(
+            "journald_cancelled",
+            "journald stream was cancelled before the remote command started",
+        ));
     }
     if let Err(error) = exec::start(&mut channel, &command).await {
         let _ = channel.close().await;
         drop(guard);
-        return Err(error.to_string());
+        return Err(exec_error(error));
     }
     let sid = identity;
     tokio::spawn(async move {
@@ -656,7 +673,10 @@ pub async fn start_journald_stream(
                                 emit_stream_error(
                                     &app_handle,
                                     &sid,
-                                    "journalctl stream line exceeded 1 MiB safety limit",
+                                    &AppError::new(
+                                        "journald_failed",
+                                        "journalctl stream line exceeded 1 MiB safety limit",
+                                    ),
                                 );
                                 line_buffer.clear();
                             } else {
@@ -691,7 +711,7 @@ pub async fn start_journald_stream(
                                 emit_stream_error(
                                     &app_handle,
                                     &sid,
-                                    output.failure_message("journalctl"),
+                                    &journalctl_exit_error(&output),
                                 );
                                 emit_stream_ended(&app_handle, &sid, "error");
                             } else {
@@ -719,7 +739,7 @@ pub async fn stop_journald_stream_confirm(runtime: &JournaldRuntime, session_id:
 enum ExportOutcome {
     Complete { total: usize },
     Cancelled,
-    Error(String),
+    Error(AppError),
 }
 
 struct TempExportFile {
@@ -751,11 +771,11 @@ async fn run_journald_export_task(
     let mut file = match tokio::fs::File::create(&temporary_path).await {
         Ok(file) => file,
         Err(error) => {
-            return ExportOutcome::Error(format!("create export file failed: {error}"));
+            return ExportOutcome::Error(export_io_error("create export file failed", &error));
         }
     };
     if let Err(error) = file.write_all(b"[\n").await {
-        return ExportOutcome::Error(format!("write export file failed: {error}"));
+        return ExportOutcome::Error(export_io_error("write export file failed", &error));
     }
 
     let mut cursor: Option<String> = None;
@@ -774,7 +794,10 @@ async fn run_journald_export_task(
         {
             Ok(page) => page,
             Err(error) => {
-                return ExportOutcome::Error(format!("query failed: {error}"));
+                return ExportOutcome::Error(AppError::new(
+                    error.code,
+                    format!("query failed: {}", error.detail),
+                ));
             }
         };
 
@@ -784,18 +807,23 @@ async fn run_journald_export_task(
             }
             if !first {
                 if let Err(error) = file.write_all(b",\n").await {
-                    return ExportOutcome::Error(format!("write export file failed: {error}"));
+                    return ExportOutcome::Error(export_io_error(
+                        "write export file failed",
+                        &error,
+                    ));
                 }
             }
             first = false;
             let json = match serde_json::to_vec(entry) {
                 Ok(json) => json,
                 Err(error) => {
-                    return ExportOutcome::Error(format!("serialize log entry failed: {error}"));
+                    return ExportOutcome::Error(AppError::internal(format!(
+                        "serialize log entry failed: {error}"
+                    )));
                 }
             };
             if let Err(error) = file.write_all(&json).await {
-                return ExportOutcome::Error(format!("write export file failed: {error}"));
+                return ExportOutcome::Error(export_io_error("write export file failed", &error));
             }
         }
 
@@ -816,10 +844,10 @@ async fn run_journald_export_task(
     }
 
     if let Err(error) = file.write_all(b"\n]\n").await {
-        return ExportOutcome::Error(format!("write export file failed: {error}"));
+        return ExportOutcome::Error(export_io_error("write export file failed", &error));
     }
     if let Err(error) = file.flush().await {
-        return ExportOutcome::Error(format!("flush export file failed: {error}"));
+        return ExportOutcome::Error(export_io_error("flush export file failed", &error));
     }
     drop(file);
 
@@ -829,8 +857,9 @@ async fn run_journald_export_task(
     if let Err(first_error) = tokio::fs::rename(&temporary_path, target_path).await {
         let _ = tokio::fs::remove_file(target_path).await;
         if let Err(second_error) = tokio::fs::rename(&temporary_path, target_path).await {
-            return ExportOutcome::Error(format!(
-                "save export file failed: {second_error} (initial rename: {first_error})"
+            return ExportOutcome::Error(export_io_error(
+                format!("save export file failed (initial rename: {first_error})"),
+                &second_error,
             ));
         }
     }
@@ -845,11 +874,8 @@ pub async fn start_journald_export(
     identity: RuntimeIdentity,
     filters: &JournaldQueryFilters,
     file_path: String,
-) -> Result<(), String> {
-    let guard = runtime
-        .exports
-        .register(&identity.session_id)
-        .map_err(|error| format!("journald export: {error}"))?;
+) -> Result<(), AppError> {
+    let guard = runtime.exports.register(&identity.session_id)?;
     let operation = guard.state();
     let session = session.clone();
     let filters = filters.clone();
@@ -885,21 +911,33 @@ pub async fn start_journald_export(
                 );
             }
             ExportOutcome::Cancelled => emit_export_cancelled(&app_handle, &sid),
-            ExportOutcome::Error(message) => emit_export_error(&app_handle, &sid, message),
+            ExportOutcome::Error(error) => {
+                emit_export_error(&app_handle, &sid, error, &target_path)
+            }
         }
     });
     Ok(())
 }
 
-fn emit_export_error(app: &AppHandle, identity: &RuntimeIdentity, message: impl Into<String>) {
-    let message = message.into();
-    log::error!("[journald:export:{}] {}", identity.session_id, message);
+fn emit_export_error(
+    app: &AppHandle,
+    identity: &RuntimeIdentity,
+    error: AppError,
+    target_path: &str,
+) {
+    // 导出任务的所有失败都带上目标文件路径，供本地化句子插值；已带 path 的错误不覆盖。
+    let error = if error.params.contains_key("path") {
+        error
+    } else {
+        error.param("path", target_path.to_string())
+    };
+    log::error!("[journald:export:{}] {}", identity.session_id, error);
     let _ = app.emit(
         "journald:export-error",
         serde_json::json!({
             "session_id": identity.session_id,
             "runtime_id": identity.runtime_id,
-            "error": error_payload(message),
+            "error": error,
         }),
     );
 }
@@ -1041,5 +1079,85 @@ mod tests {
         assert_eq!(parsed.priority.as_deref(), Some("6"));
         assert_eq!(parsed.cursor.as_deref(), Some("c"));
         assert!(matches!(parsed.fields.get("BINARY"), Some(Value::Array(_))));
+    }
+
+    fn output(exit_status: Option<u32>, stderr: &str) -> ExecOutput {
+        ExecOutput {
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+            exit_status,
+        }
+    }
+
+    #[test]
+    fn journalctl_exit_status_classifies_without_reading_stderr_text() {
+        // 状态码是唯一分类依据；stderr 文案刻意与状态码相反，仍必须按状态码归类。
+        let missing = journalctl_exit_error(&output(Some(127), "Permission denied"));
+        assert_eq!(missing.code, "journald_not_installed");
+        assert!(missing.detail.contains("127"));
+        assert!(missing.detail.contains("Permission denied"));
+
+        let not_executable = journalctl_exit_error(&output(Some(126), "command not found"));
+        assert_eq!(not_executable.code, "journald_permission_denied");
+
+        let generic = journalctl_exit_error(&output(Some(1), "journalctl: not found"));
+        assert_eq!(generic.code, "journald_failed");
+        assert!(generic.detail.contains("journalctl: not found"));
+    }
+
+    #[test]
+    fn exec_failure_kinds_map_to_timeout_and_connection_codes() {
+        let timeout = exec_error(exec::ExecError::Timeout);
+        assert_eq!(timeout.code, "journald_timeout");
+
+        let channel = exec_error(exec::ExecError::ChannelOpen("reset".into()));
+        assert_eq!(channel.code, "journald_connection_error");
+        let request = exec_error(exec::ExecError::Request("denied".into()));
+        assert_eq!(request.code, "journald_connection_error");
+
+        let oversized = exec_error(exec::ExecError::OutputTooLarge);
+        assert_eq!(oversized.code, "journald_failed");
+    }
+
+    #[test]
+    fn export_file_io_is_classified_by_error_kind() {
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(
+            export_io_error("create export file failed", &denied).code,
+            "journald_permission_denied"
+        );
+        let full = std::io::Error::other("disk full");
+        let failed = export_io_error("write export file failed", &full);
+        assert_eq!(failed.code, "journald_export_failed");
+        assert!(failed.detail.contains("disk full"));
+    }
+
+    #[test]
+    fn operation_registry_conflicts_have_stable_codes() {
+        let runtime = JournaldRuntime::new();
+        let _first = runtime.streams.register("child").unwrap();
+        let conflict = match runtime.streams.register("child") {
+            Err(error) => error,
+            Ok(_) => panic!("second registration must fail"),
+        };
+        assert_eq!(conflict.code, "journald_already_running");
+        runtime.shutdown();
+        let closed = match runtime.streams.register("other") {
+            Err(error) => error,
+            Ok(_) => panic!("closed runtime must reject registration"),
+        };
+        assert_eq!(closed.code, "journald_connection_error");
+    }
+
+    #[test]
+    fn journald_errors_use_the_app_error_envelope() {
+        let error = journalctl_exit_error(&output(Some(127), "journalctl: not found"));
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            serde_json::json!({
+                "code": "journald_not_installed",
+                "detail": "journalctl exited with status 127: journalctl: not found",
+            })
+        );
     }
 }

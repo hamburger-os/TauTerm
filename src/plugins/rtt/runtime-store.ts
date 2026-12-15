@@ -2,6 +2,8 @@ import { AsyncRequestScope } from "../../core/session-lifecycle";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { PluginRuntimeStore, PluginSendContext } from "../../core/plugin-registry";
+import { formatAppError } from "../../utils/appError";
+import { frontendError } from "../../utils/localError";
 import {
   bytesToBase64,
   type RttChunk,
@@ -160,7 +162,7 @@ function applySnapshot(sessionId: string, snapshot: RttSnapshot): void {
     viewModes: prev.viewModes,
     buffers: generationChanged ? Object.freeze({}) : prev.buffers,
     systemview: generationChanged ? Object.freeze({}) : prev.systemview,
-    error: snapshot.last_error?.message ?? null,
+    error: snapshot.last_error ? formatAppError(snapshot.last_error) : null,
   });
 }
 
@@ -442,7 +444,7 @@ function ensureListeners(): Promise<void> {
       if (!prev) return;
       publish(event.payload.session_id, {
         ...prev,
-        error: prev.snapshot?.last_error?.message ?? prev.error,
+        error: prev.snapshot?.last_error ? formatAppError(prev.snapshot.last_error) : prev.error,
       });
     }));
     unlisteners = registered;
@@ -491,7 +493,7 @@ export async function refreshRttRuntime(sessionId: string): Promise<void> {
     const snapshot = await invoke<RttSnapshot>("rtt_snapshot", { sessionId });
     if (isCurrent()) applySnapshot(sessionId, snapshot);
   } catch (cause) {
-    if (isCurrent()) publish(sessionId, { ...current(sessionId), error: String(cause) });
+    if (isCurrent()) publish(sessionId, { ...current(sessionId), error: formatAppError(cause) });
   }
 }
 
@@ -526,7 +528,7 @@ export async function ensureRttHistory(sessionId: string, channelIndex: number):
     if (!isCurrent()) return;
     loaded.delete(channelIndex);
     const prev = current(sessionId);
-    publish(sessionId, { ...prev, error: String(cause) });
+    publish(sessionId, { ...prev, error: formatAppError(cause) });
   }
 }
 
@@ -550,7 +552,7 @@ export async function selectRttAutomationSource(
   } catch (cause) {
     if (!isCurrent()) return;
     const prev = current(sessionId);
-    publish(sessionId, { ...prev, error: String(cause) });
+    publish(sessionId, { ...prev, error: formatAppError(cause) });
   }
 }
 
@@ -571,7 +573,7 @@ export async function selectRttSendChannel(sessionId: string, channelIndex: numb
   } catch (cause) {
     if (!isCurrent()) return;
     const prev = current(sessionId);
-    publish(sessionId, { ...prev, error: String(cause) });
+    publish(sessionId, { ...prev, error: formatAppError(cause) });
   }
 }
 
@@ -582,7 +584,7 @@ async function ensureSendChannel(sessionId: string): Promise<number> {
     state = current(sessionId);
   }
   const channelIndex = state.snapshot?.send_channel ?? null;
-  if (channelIndex == null) throw new Error("当前 RTT 会话没有可写 Down Channel");
+  if (channelIndex == null) throw frontendError("ui_rtt_no_down_channel");
   return channelIndex;
 }
 
@@ -684,7 +686,7 @@ export async function ensureSystemViewHistory(
           snapshot: prev.systemview[channelIndex]?.snapshot ?? null,
           events: prev.systemview[channelIndex]?.events ?? Object.freeze([]),
           loaded: false,
-          error: String(cause),
+          error: formatAppError(cause),
           metadataSync: prev.systemview[channelIndex]?.metadataSync ?? EMPTY_METADATA_SYNC,
           presentationRecovery: prev.systemview[channelIndex]?.presentationRecovery
             ?? EMPTY_PRESENTATION_RECOVERY,
@@ -709,7 +711,7 @@ export async function attachSystemView(
   } catch (cause) {
     if (!isCurrent()) return false;
     const prev = current(sessionId);
-    publish(sessionId, { ...prev, error: String(cause) });
+    publish(sessionId, { ...prev, error: formatAppError(cause) });
     return false;
   }
 }
@@ -738,7 +740,7 @@ export async function detachSystemView(
   } catch (cause) {
     if (!isCurrent()) return false;
     const prev = current(sessionId);
-    publish(sessionId, { ...prev, error: String(cause) });
+    publish(sessionId, { ...prev, error: formatAppError(cause) });
     return false;
   }
 }
@@ -754,7 +756,7 @@ export async function controlSystemView(
   } catch (cause) {
     if (!isCurrent()) return;
     const prev = current(sessionId);
-    publish(sessionId, { ...prev, error: String(cause) });
+    publish(sessionId, { ...prev, error: formatAppError(cause) });
   }
 }
 
@@ -785,6 +787,6 @@ export async function clearSystemView(
   } catch (cause) {
     if (!isCurrent()) return;
     const prev = current(sessionId);
-    publish(sessionId, { ...prev, error: String(cause) });
+    publish(sessionId, { ...prev, error: formatAppError(cause) });
   }
 }

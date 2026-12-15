@@ -13,13 +13,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::app_error::{AppError, PERMISSION_DENIED};
 use crate::kernel::log_engine::{try_send_session_log, DataDirection, DataLogEntry, LogEntry};
 use crate::kernel::session_store::{
     SavedSession, SessionCreateOptions, SessionState, SessionStore,
 };
 use crate::security::credential_store::CredentialStore;
-use crate::session::{DisconnectInfo, RuntimeIdentity, SessionDataPlane, SessionIo};
-use crate::transport::DataPlaneRuntime;
+use crate::session::{DisconnectInfo, RuntimeIdentity, SessionDataPlane, SessionError, SessionIo};
+use crate::transport::{DataPlaneRuntime, TransportErrorKind};
 use crate::AppState;
 
 pub(crate) struct SessionConfigServices<'a> {
@@ -100,9 +101,81 @@ pub(crate) struct ConnectSessionRequest {
 }
 
 pub(crate) type SessionConnectFuture =
-    Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>>;
+    Pin<Box<dyn Future<Output = Result<String, AppError>> + Send + 'static>>;
 pub(crate) type SessionConnectHandler =
     fn(AppHandle, ConnectSessionRequest) -> SessionConnectFuture;
+
+/// Wrap an IPC error as an I/O cause so a [`SessionChannelFactory`] implementation, whose trait
+/// contract can only return [`SessionError`], can preserve its stable code instead of flattening
+/// it into a message string. `session_error_to_app_error` unwraps this cause unchanged.
+///
+/// [`SessionChannelFactory`]: crate::kernel::plugin_adapter::SessionChannelFactory
+pub(crate) fn session_io_error(error: AppError) -> std::io::Error {
+    std::io::Error::other(error)
+}
+
+fn embedded_app_error(error: &(dyn std::error::Error + 'static)) -> Option<AppError> {
+    if let Some(app) = error.downcast_ref::<AppError>() {
+        return Some(app.clone());
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        if let Some(inner) = io.get_ref() {
+            if let Some(app) = inner.downcast_ref::<AppError>() {
+                return Some(app.clone());
+            }
+        }
+    }
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(app) = embedded_app_error(cause) {
+            return Some(app);
+        }
+        source = cause.source();
+    }
+    None
+}
+
+/// Convert a plugin `SessionError` crossing the application boundary into the IPC envelope.
+///
+/// A code-carrying [`AppError`] wrapped with [`session_io_error`] wins over the generic
+/// classification; otherwise typed [`SessionError`] variants map to shared session codes and
+/// `fallback_code` names the operation that failed (for example `session_channel_open_failed`).
+pub(crate) fn session_error_to_app_error(
+    error: SessionError,
+    fallback_code: &'static str,
+) -> AppError {
+    if let Some(app) = embedded_app_error(&error) {
+        return app;
+    }
+    let detail = error.to_string();
+    match &error {
+        SessionError::Timeout => AppError::new("session_timeout", detail),
+        SessionError::Transport(transport) => match transport.kind {
+            TransportErrorKind::PermissionDenied => AppError::new(PERMISSION_DENIED, detail),
+            TransportErrorKind::Timeout => AppError::new("session_timeout", detail),
+            TransportErrorKind::Unsupported => AppError::new("session_unsupported", detail),
+            TransportErrorKind::Cancelled => AppError::new("session_cancelled", detail),
+            TransportErrorKind::DeviceBusy | TransportErrorKind::Busy => {
+                AppError::new("session_busy", detail)
+            }
+            _ => AppError::new(fallback_code, detail),
+        },
+        SessionError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
+            AppError::new(PERMISSION_DENIED, detail)
+        }
+        SessionError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => {
+            AppError::new("session_timeout", detail)
+        }
+        SessionError::AuthFailed { .. } => AppError::new("session_auth_failed", detail),
+        SessionError::CapabilityDenied { .. } => AppError::new("session_capability_denied", detail),
+        SessionError::InvalidParameter(_) | SessionError::Config(_) => {
+            AppError::new("session_invalid_input", detail)
+        }
+        SessionError::PluginNotFound(_) => AppError::new("plugin_not_found", detail),
+        SessionError::Serialization(_) => AppError::internal(detail),
+        _ => AppError::new(fallback_code, detail),
+    }
+}
 
 /// One publication boundary for plugin-produced connected metadata and Session-owned identity.
 /// Publish before releasing the root/child data gate; both operations share the store lock.
@@ -110,30 +183,40 @@ pub(crate) fn publish_session_connected(
     app: &AppHandle,
     identity: &RuntimeIdentity,
     mut payload: Value,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let state = app.state::<AppState>();
     let mut store = state
         .session_store
         .lock()
-        .map_err(|error| error.to_string())?;
-    let owner = store
-        .connected_runtime_owner(identity)
-        .ok_or("会话运行时已变化，拒绝发布旧连接")?;
-    let object = payload.as_object_mut().ok_or("连接事件必须是对象")?;
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    let owner = store.connected_runtime_owner(identity).ok_or_else(|| {
+        AppError::new(
+            "session_runtime_changed",
+            "session runtime is no longer current; refusing to publish a stale connection",
+        )
+    })?;
+    let object = payload.as_object_mut().ok_or_else(|| {
+        AppError::internal("session-connected event payload must be a JSON object")
+    })?;
     let plugin_id = Value::String(owner.plugin_id.clone());
     object.insert("plugin_id".into(), plugin_id.clone());
     object.insert("connection_type".into(), plugin_id);
     object.insert(
         "session_id".into(),
-        serde_json::to_value(&identity.session_id).map_err(|error| error.to_string())?,
+        serde_json::to_value(&identity.session_id)?,
     );
     object.insert(
         "runtime_id".into(),
-        serde_json::to_value(identity.runtime_id).map_err(|error| error.to_string())?,
+        serde_json::to_value(identity.runtime_id)?,
     );
-    app.emit("session-connected", payload)
-        .map_err(|error| error.to_string())?;
-    store.activate_data_plane(identity)
+    app.emit("session-connected", payload).map_err(|error| {
+        AppError::new(
+            "session_event_emit_failed",
+            format!("emit session-connected failed: {error}"),
+        )
+    })?;
+    let activation = store.activate_data_plane(identity);
+    activation.map_err(|error| AppError::new("session_runtime_changed", error))
 }
 
 /// Match and clone a plugin-owned runtime atomically with the SessionStore identity check.
@@ -142,15 +225,23 @@ pub(crate) fn capture_session_runtime<T>(
     state: &AppState,
     identity: &RuntimeIdentity,
     resolve: impl FnOnce() -> Option<Arc<T>>,
-) -> Result<Arc<T>, String> {
+) -> Result<Arc<T>, AppError> {
     let store = state
         .session_store
         .lock()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
     if !store.runtime_is_connected(identity) {
-        return Err("会话运行时已变化，拒绝操作旧连接".into());
+        return Err(AppError::new(
+            "session_runtime_changed",
+            "session runtime is no longer current; refusing to operate on a stale connection",
+        ));
     }
-    resolve().ok_or_else(|| "插件运行时未注册".into())
+    resolve().ok_or_else(|| {
+        AppError::new(
+            "session_runtime_unavailable",
+            "plugin runtime was not registered for the connected session",
+        )
+    })
 }
 
 /// 创建共享 on_data 回调（DataBatcher + 日志记录）。
@@ -208,7 +299,7 @@ pub(crate) fn connect_simple_terminal_session(
     display_name: &'static str,
     default_send_bar_enabled: bool,
     conn: crate::kernel::plugin_adapter::ProtocolConnection,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let ConnectSessionRequest {
         endpoint,
         params,
@@ -218,7 +309,11 @@ pub(crate) fn connect_simple_terminal_session(
         ..
     } = request;
     let session_name = name.unwrap_or_else(|| format!("{display_name} {endpoint}"));
-    let log_tx = state.log_engine.lock().map_err(|e| e.to_string())?.sender();
+    let log_tx = state
+        .log_engine
+        .lock()
+        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?
+        .sender();
     let data_mode = params
         .get("data_mode")
         .and_then(Value::as_str)
@@ -257,28 +352,36 @@ pub(crate) fn connect_simple_terminal_session(
 
     let send_bar_enabled = send_bar_enabled.unwrap_or(default_send_bar_enabled);
     let runtime_identity = {
-        let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-        store.create_session(
-            SessionCreateOptions {
-                name: session_name.clone(),
-                plugin_id: plugin_id.into(),
-                endpoint: endpoint.clone(),
-                params,
-                transfer_enabled: false,
-                transfer_protocol: None,
-                send_bar_enabled,
-                id_override: session_id,
-            },
-            conn,
-            on_data,
-            on_disconnect,
-            app.clone(),
-        )?
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store
+            .create_session(
+                SessionCreateOptions {
+                    name: session_name.clone(),
+                    plugin_id: plugin_id.into(),
+                    endpoint: endpoint.clone(),
+                    params,
+                    transfer_enabled: false,
+                    transfer_protocol: None,
+                    send_bar_enabled,
+                    id_override: session_id,
+                },
+                conn,
+                on_data,
+                on_disconnect,
+                app.clone(),
+            )
+            .map_err(|error| AppError::new("session_create_failed", error))?
     };
     let session_id = runtime_identity.session_id.clone();
 
     let (actual_name, actual_params, connected_at) = {
-        let store = state.session_store.lock().map_err(|e| e.to_string())?;
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         store
             .get_session(&session_id)
             .map(|handle| {
@@ -318,16 +421,26 @@ pub(crate) async fn create_terminal_sub_channel(
     runtime: DataPlaneRuntime,
     elevated: bool,
     announce_connected: bool,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let parent_id = parent_identity.session_id.as_str();
     let (endpoint, params, data_mode, encoding, send_bar_enabled_val) = {
-        let mut store = app_state.session_store.lock().map_err(|e| e.to_string())?;
-        let not_found = store.session_not_found(parent_id);
-        let handle = store.get_session_mut(parent_id).ok_or(not_found)?;
+        let mut store = app_state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let handle = store.get_session_mut(parent_id).ok_or_else(|| {
+            AppError::new(
+                "session_not_found",
+                format!("parent session {parent_id} does not exist"),
+            )
+        })?;
         if handle.state != SessionState::Connected
             || handle.runtime_id != parent_identity.runtime_id
         {
-            return Err("父会话已断开，无法创建子连接".to_string());
+            return Err(AppError::new(
+                "session_not_connected",
+                "parent session is disconnected or its runtime changed; cannot create a child channel",
+            ));
         }
         let active_children = handle
             .sub_connections
@@ -335,7 +448,11 @@ pub(crate) async fn create_terminal_sub_channel(
             .filter(|child| child.state != SessionState::Disconnected)
             .count();
         if active_children >= 32 {
-            return Err("每个父会话最多允许 32 个活动终端".to_string());
+            return Err(AppError::new(
+                "session_channel_limit_reached",
+                "parent session already has the maximum of 32 active terminal channels",
+            )
+            .param("max_channels", "32"));
         }
         (
             handle.endpoint.clone(),
@@ -361,7 +478,7 @@ pub(crate) async fn create_terminal_sub_channel(
     let log_tx = app_state
         .log_engine
         .lock()
-        .map_err(|e| e.to_string())?
+        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?
         .sender();
     let on_data = create_on_data_callback(app, log_tx, data_mode, encoding.clone());
 
@@ -440,7 +557,7 @@ pub(crate) async fn create_terminal_sub_channel(
     let io = Arc::new(SessionIo::new(Some(runtime.handle.clone()), None, encoding));
     let data_plane =
         SessionDataPlane::attach_paused(runtime, child_identity.clone(), on_data, on_disconnect)
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| AppError::new("session_channel_open_failed", error.to_string()))?;
     let stats_cancel_flag = Arc::new(AtomicBool::new(false));
     let connected_at = Some(
         std::time::SystemTime::now()
@@ -457,15 +574,25 @@ pub(crate) async fn create_terminal_sub_channel(
     );
 
     let (actual_index, channel_name) = {
-        let mut store = app_state.session_store.lock().map_err(|e| e.to_string())?;
-        let not_found = store.session_not_found(parent_id);
-        let handle = store.get_session_mut(parent_id).ok_or(not_found)?;
+        let mut store = app_state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let handle = store.get_session_mut(parent_id).ok_or_else(|| {
+            AppError::new(
+                "session_not_found",
+                format!("parent session {parent_id} does not exist"),
+            )
+        })?;
         if handle.state != SessionState::Connected
             || handle.runtime_id != parent_identity.runtime_id
         {
             stats_cancel_flag.store(true, Ordering::SeqCst);
             data_plane.request_shutdown();
-            return Err("父会话已断开，无法创建子连接".to_string());
+            return Err(AppError::new(
+                "session_not_connected",
+                "parent session is disconnected or its runtime changed; cannot create a child channel",
+            ));
         }
         let active_children = handle
             .sub_connections
@@ -475,7 +602,11 @@ pub(crate) async fn create_terminal_sub_channel(
         if active_children >= 32 {
             stats_cancel_flag.store(true, Ordering::SeqCst);
             data_plane.request_shutdown();
-            return Err("每个父会话最多允许 32 个活动终端".to_string());
+            return Err(AppError::new(
+                "session_channel_limit_reached",
+                "parent session already has the maximum of 32 active terminal channels",
+            )
+            .param("max_channels", "32"));
         }
         let actual_idx = handle.next_child_index;
         handle.next_child_index = handle.next_child_index.saturating_add(1);
@@ -523,20 +654,34 @@ pub(crate) fn terminal_sub_channel_connected_payload(
     app_state: &AppState,
     parent_id: &str,
     channel_id: &str,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, AppError> {
     let (endpoint, params, send_bar_enabled, channel_name, connected_at, channel_index, elevated) = {
-        let store = app_state.session_store.lock().map_err(|e| e.to_string())?;
-        let parent = store
-            .get_session(parent_id)
-            .ok_or_else(|| format!("父会话 {} 已在连接完成前关闭", parent_id))?;
+        let store = app_state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let parent = store.get_session(parent_id).ok_or_else(|| {
+            AppError::new(
+                "session_not_found",
+                format!("parent session {parent_id} closed before the connection completed"),
+            )
+        })?;
         if parent.state != SessionState::Connected {
-            return Err("父会话已在连接完成前断开".to_string());
+            return Err(AppError::new(
+                "session_not_connected",
+                "parent session disconnected before the connection completed",
+            ));
         }
         let child = parent
             .sub_connections
             .iter()
             .find(|child| child.id == channel_id && child.state == SessionState::Connected)
-            .ok_or_else(|| format!("终端子会话 {} 已在连接完成前关闭", channel_id))?;
+            .ok_or_else(|| {
+                AppError::new(
+                    "session_not_found",
+                    format!("terminal child {channel_id} closed before the connection completed"),
+                )
+            })?;
         (
             parent.endpoint.clone(),
             parent.params.clone(),
@@ -559,4 +704,55 @@ pub(crate) fn terminal_sub_channel_connected_payload(
         "channel_index": channel_index,
         "elevated": elevated,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coded_channel_factory_errors_survive_the_session_error_boundary() {
+        let coded = AppError::new(
+            "localshell_uac_cancelled",
+            "user cancelled the UAC elevation prompt",
+        )
+        .param("reason", "cancelled");
+        let error = SessionError::Io(session_io_error(coded.clone()));
+        assert_eq!(
+            session_error_to_app_error(error, "session_channel_open_failed"),
+            coded
+        );
+    }
+
+    #[test]
+    fn typed_session_errors_map_to_shared_codes() {
+        let timeout =
+            session_error_to_app_error(SessionError::Timeout, "session_channel_open_failed");
+        assert_eq!(timeout.code, "session_timeout");
+
+        let permission = session_error_to_app_error(
+            SessionError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
+            "session_channel_open_failed",
+        );
+        assert_eq!(permission.code, PERMISSION_DENIED);
+
+        let capability = session_error_to_app_error(
+            SessionError::CapabilityDenied {
+                capability: "elevated_shell".into(),
+            },
+            "session_channel_open_failed",
+        );
+        assert_eq!(capability.code, "session_capability_denied");
+        assert!(capability.detail.contains("elevated_shell"));
+
+        let fallback = session_error_to_app_error(
+            SessionError::Other("backend fault".into()),
+            "session_channel_open_failed",
+        );
+        assert_eq!(fallback.code, "session_channel_open_failed");
+        assert_eq!(fallback.detail, "backend fault");
+    }
 }

@@ -3,6 +3,7 @@
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::app_error::AppError;
 use crate::kernel::plugin_adapter::ProtocolAdapter;
 use crate::kernel::session_store::SessionCreateOptions;
 use crate::plugin_application::{
@@ -26,7 +27,7 @@ async fn connect_session(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ConnectSessionRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let ConnectSessionRequest {
         endpoint,
         params,
@@ -42,7 +43,7 @@ async fn connect_session(
     let conn = adapter
         .connect(&endpoint, &params)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| AppError::new("serial_connect_failed", error.to_string()))?;
 
     let session_name = name.unwrap_or_default();
     let data_mode = params
@@ -55,7 +56,11 @@ async fn connect_session(
         .and_then(Value::as_str)
         .unwrap_or("utf-8")
         .to_string();
-    let log_tx = state.log_engine.lock().map_err(|e| e.to_string())?.sender();
+    let log_tx = state
+        .log_engine
+        .lock()
+        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?
+        .sender();
     let on_data = create_on_data_callback(&app, log_tx, data_mode.clone(), encoding);
 
     let app_disconnect = app.clone();
@@ -86,23 +91,28 @@ async fn connect_session(
     let transfer_protocol = transfer_protocol.unwrap_or_else(|| "ymodem".into());
     let send_bar_enabled = send_bar_enabled.unwrap_or(true);
     let runtime_identity = {
-        let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-        store.create_session(
-            SessionCreateOptions {
-                name: session_name.clone(),
-                plugin_id: crate::plugins::serial::PLUGIN_ID.into(),
-                endpoint: endpoint.clone(),
-                params: params.clone(),
-                transfer_enabled,
-                transfer_protocol: Some(transfer_protocol.clone()),
-                send_bar_enabled,
-                id_override: session_id,
-            },
-            conn,
-            on_data,
-            on_disconnect,
-            app.clone(),
-        )?
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store
+            .create_session(
+                SessionCreateOptions {
+                    name: session_name.clone(),
+                    plugin_id: crate::plugins::serial::PLUGIN_ID.into(),
+                    endpoint: endpoint.clone(),
+                    params: params.clone(),
+                    transfer_enabled,
+                    transfer_protocol: Some(transfer_protocol.clone()),
+                    send_bar_enabled,
+                    id_override: session_id,
+                },
+                conn,
+                on_data,
+                on_disconnect,
+                app.clone(),
+            )
+            .map_err(|error| AppError::new("serial_session_create_failed", error))?
     };
     let sid = runtime_identity.session_id.clone();
 
@@ -127,7 +137,10 @@ async fn connect_session(
         });
 
     let (actual_name, actual_params, connected_at) = {
-        let store = state.session_store.lock().map_err(|e| e.to_string())?;
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         store
             .get_session(&sid)
             .map(|handle| {

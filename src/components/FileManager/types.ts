@@ -35,6 +35,8 @@ export interface SftpListing {
 export interface SftpAvailability {
   available: boolean;
   reason: string | null;
+  /** 不可用时后端给出的稳定 AppError code（例如 `sftp_unsupported`）；优先按它本地化。 */
+  code?: string | null;
 }
 
 export type PromptMode = 'newFile' | 'newFolder' | 'rename';

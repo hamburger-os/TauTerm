@@ -9,6 +9,7 @@ pub const PLUGIN_ID: &str = "network";
 
 pub(crate) mod commands;
 
+use crate::app_error::AppError;
 use crate::session::RuntimeIdentity;
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -351,13 +352,15 @@ impl NetworkRuntime {
         }
     }
 
-    pub fn start(&self, app: tauri::AppHandle, identity: &RuntimeIdentity) -> Result<(), String> {
+    pub fn start(&self, app: tauri::AppHandle, identity: &RuntimeIdentity) -> Result<(), AppError> {
         let mut spawned = 0usize;
 
         if let Some(driver) = self
             .tcp_client
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|error| {
+                AppError::internal(format!("network TCP client lock poisoned: {error}"))
+            })?
             .take()
         {
             register_tcp_peer(
@@ -368,14 +371,17 @@ impl NetworkRuntime {
                 self.data_mode.clone(),
                 self.core.clone(),
                 self.aggregate_tx.clone(),
-            )?;
+            )
+            .map_err(|detail| AppError::new("network_start_failed", detail))?;
             spawned += 1;
         }
 
         if let Some(listener) = self
             .tcp_listener
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|error| {
+                AppError::internal(format!("network TCP listener lock poisoned: {error}"))
+            })?
             .take()
         {
             let app = app.clone();
@@ -421,10 +427,17 @@ impl NetworkRuntime {
             .core
             .udp_socket
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|error| {
+                AppError::internal(format!("network UDP socket lock poisoned: {error}"))
+            })?
             .clone()
         {
-            let socket = Arc::new(socket.try_clone().map_err(|error| error.to_string())?);
+            let socket = Arc::new(socket.try_clone().map_err(|error| {
+                AppError::new(
+                    "network_start_failed",
+                    format!("clone UDP socket failed: {error}"),
+                )
+            })?);
             let app = app.clone();
             let identity = identity.clone();
             let running = self.running.clone();
@@ -458,7 +471,10 @@ impl NetworkRuntime {
         }
 
         if spawned == 0 {
-            return Err("网络调试会话未初始化任何传输通道".to_string());
+            return Err(AppError::new(
+                "network_start_failed",
+                "the network session did not initialize any transport channel",
+            ));
         }
         Ok(())
     }

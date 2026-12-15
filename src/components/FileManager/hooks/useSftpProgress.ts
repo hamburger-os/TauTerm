@@ -5,6 +5,7 @@ import {
   type ManagedTransferPhase,
   type ManagedTransferTask,
 } from "../../../context/TransferContext";
+import { formatAppError } from "../../../utils/appError";
 
 export type TransferPhase = ManagedTransferPhase;
 
@@ -225,7 +226,7 @@ export function useSftpProgress(sessionId: string, protocol: "ftp" | "sftp" = "s
     try {
       await cancelTask(sessionId, sftpTask.transferId);
     } catch (error) {
-      setLocalError(String(error));
+      setLocalError(formatAppError(error));
     }
   }, [cancelTask, clearAutoHideTimer, sessionId, sftpTask]);
 

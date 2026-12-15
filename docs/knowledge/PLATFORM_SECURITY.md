@@ -14,6 +14,14 @@
 
 TauTerm 的 IPC 能力、CSP、资源打包、sidecar/updater 等设计必须与当前 Tauri v2 文档一致。平台专属配置覆盖规则也要按 Tauri 配置合并语义核对，不能假设数组/资源一定自动合并。
 
+## Windows 安装/卸载、WebView2 分发与单实例
+
+- Tauri Windows installer / NSIS hooks：https://v2.tauri.app/distribute/windows-installer/ 。Tauri 生成的 NSIS 模板通过 `NSIS_HOOK_PREINSTALL` / `POSTINSTALL` / `PREUNINSTALL` / `POSTUNINSTALL` 扩展安装生命周期；hook 文件在模板靠前位置 `!include`，所以不能把 installer `Function` 或会固化头的指令放在 hook 顶层。模板在 perMachine 安装中通过 `SetShellVarContext all` 选择 all-users 上下文，只有它自己的“删除应用数据”分支会切回 `current`。TauTerm 替换该分支时必须自己恢复上下文，否则 `$APPDATA`/`$LOCALAPPDATA` 指向 all-users profile。
+- WebView2 Evergreen 与 Fixed Version 分发：https://learn.microsoft.com/microsoft-edge/webview2/concepts/evergreen-vs-fixed-version 。Evergreen 运行时由离线安装器或在线 bootstrapper 初次安装后自动更新；Fixed Version 需随应用打包。TauTerm 选择 Evergreen + `offlineInstaller`（无网安装仍可落地运行时），最低版本由支持矩阵声明，不能把“已安装”当作“版本满足地板”。
+- WebView2 浏览器参数与提升权限宿主：https://learn.microsoft.com/microsoft-edge/webview2/concepts/webview-features-flags 。提升权限的宿主会忽略通过本机环境变量设置的 WebView2 参数，必须在代码里通过 `AdditionalBrowserArguments` 传入；生产构建不应依赖 Chromium 调试旗标，E2E 专用配置的调试端口与 wry 默认开关由 `check:e2e-config` 锁定。
+- Windows reparse point / junction：https://learn.microsoft.com/windows/win32/fileio/reparse-point-tags 与 `FILE_ATTRIBUTE_REPARSE_POINT`（https://learn.microsoft.com/windows/win32/fileio/file-attribute-constants ）。对用户可写目录做递归删除/遍历时必须先识别 reparse point，只移除链接本身而不进入目标；`RmDir /r` / 普通递归 API 是否跟随链接不能想当然。
+- Tauri v2 single-instance 插件：https://v2.tauri.app/plugin/single-instance/ 。插件用应用 identifier 作用域的锁保证单实例，并把第二次启动的 args/cwd 交给首个实例的回调；回调应负责还原/聚焦已有窗口。Linux Snap/Flatpak 的沙箱会限制 D-Bus 名称，TauTerm 当前发布 deb/rpm/AppImage，不在此范围。
+
 ## Linux USB 调试探针权限（udev）
 
 RTT native backend 通过 `probe-rs` 访问 USB 调试探针；Linux 上普通用户访问 `/dev/bus/usb/*`、hidraw 等设备节点需要 udev 授权。相关规则、打包映射和用户指引必须以下列一手资料为准：

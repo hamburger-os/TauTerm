@@ -342,3 +342,11 @@ test("release scripts use the shared trust policy", () => {
 });
 
 console.log(`\n✅ ${passed} updater trust tests passed.`);
+
+// Release-channel tests and the runnable key-rotation drill belong to the same
+// updater trust suite. Importing them here means the existing
+// `node scripts/test-updater-trust.mjs` CI command exercises them without
+// needing a separate CI step (they can still be run directly).
+await import("./test-updater-release-channel.mjs");
+const { runUpdaterKeyRotationDrill } = await import("./drill-updater-key-rotation.mjs");
+await runUpdaterKeyRotationDrill();

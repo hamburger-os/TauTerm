@@ -6,6 +6,7 @@
 pub const PLUGIN_ID: &str = "local-shell";
 
 pub(crate) mod commands;
+pub(crate) mod error;
 
 pub(crate) fn session_config_handler() -> crate::plugin_application::SessionConfigHandler {
     crate::plugin_application::SessionConfigHandler {
@@ -18,8 +19,10 @@ pub(crate) fn session_config_handler() -> crate::plugin_application::SessionConf
 }
 
 #[tauri::command]
-pub fn resolve_local_shell_session_name(params: serde_json::Value) -> Result<String, String> {
-    LocalShellAdapter::default_session_name(&params)
+pub fn resolve_local_shell_session_name(
+    params: serde_json::Value,
+) -> Result<String, crate::app_error::AppError> {
+    LocalShellAdapter::default_session_name_typed(&params).map_err(Into::into)
 }
 
 #[cfg(windows)]
@@ -33,6 +36,7 @@ mod elevated_policy;
 use crate::kernel::plugin_adapter::{
     ChannelOpenMode, EndpointInfo, ProtocolAdapter, ProtocolConnection, SessionChannelFactory,
 };
+use crate::plugins::local_shell::error::LocalShellError;
 use crate::session::SessionError;
 use crate::transport::DataPlaneRuntime;
 use driver::LocalShellDriver;
@@ -102,24 +106,35 @@ impl Default for LocalShellConfig {
 }
 
 impl LocalShellConfig {
-    pub fn validate_for_save(&self) -> Result<(), String> {
+    pub(crate) fn validate_for_save(&self) -> Result<(), LocalShellError> {
         if !matches!(self.shell_mode.as_str(), "auto" | "path" | "custom") {
-            return Err("Local shell mode must be auto, path, or custom".into());
+            return Err(LocalShellError::new(
+                "localshell_invalid_mode",
+                format!("unsupported shell_mode: {}", self.shell_mode),
+            ));
         }
         if !matches!(self.shell_kind.as_str(), "native" | "wsl" | "custom") {
-            return Err("Local shell kind is invalid".into());
+            return Err(LocalShellError::new(
+                "localshell_invalid_kind",
+                format!("unsupported shell_kind: {}", self.shell_kind),
+            ));
         }
         if self.executable.contains('\0') || self.cwd.contains('\0') {
-            return Err("Shell executable and working directory cannot contain NUL".into());
+            return Err(LocalShellError::new(
+                "localshell_path_nul",
+                "shell executable or working directory contains NUL",
+            ));
         }
         if self.cwd.len() > MAX_CWD_LENGTH {
-            return Err(format!(
-                "Local shell working directory cannot exceed {MAX_CWD_LENGTH} bytes"
+            return Err(LocalShellError::new(
+                "localshell_cwd_too_long",
+                format!("working directory exceeds {MAX_CWD_LENGTH} bytes"),
             ));
         }
         if self.args.len() + self.preset_args.len() > MAX_ARGUMENTS {
-            return Err(format!(
-                "Too many shell arguments (maximum {MAX_ARGUMENTS})"
+            return Err(LocalShellError::new(
+                "localshell_too_many_args",
+                format!("too many shell arguments (maximum {MAX_ARGUMENTS})"),
             ));
         }
         if self
@@ -128,22 +143,30 @@ impl LocalShellConfig {
             .chain(self.preset_args.iter())
             .any(|arg| arg.contains('\0') || arg.len() > MAX_ARGUMENT_LENGTH)
         {
-            return Err(format!(
-                "Shell arguments cannot contain NUL or exceed {MAX_ARGUMENT_LENGTH} bytes"
+            return Err(LocalShellError::new(
+                "localshell_invalid_arg",
+                format!("shell argument contains NUL or exceeds {MAX_ARGUMENT_LENGTH} bytes"),
             ));
         }
 
         if self.wsl_distro.contains('\0') || self.wsl_distro.len() > MAX_ARGUMENT_LENGTH {
-            return Err("Linux subsystem distribution name is invalid".into());
+            return Err(LocalShellError::new(
+                "localshell_invalid_distro",
+                "Linux subsystem distribution name contains NUL or exceeds the length limit",
+            ));
         }
 
         if !self.env.is_empty() {
             if self.shell_kind == "wsl" {
-                return Err("Environment variables are not supported for WSL shells".into());
+                return Err(LocalShellError::new(
+                    "localshell_env_wsl_unsupported",
+                    "environment variables are not supported for WSL shells",
+                ));
             }
             if self.env.len() > MAX_ENV_VARS {
-                return Err(format!(
-                    "Too many environment variables (maximum {MAX_ENV_VARS})"
+                return Err(LocalShellError::new(
+                    "localshell_env_too_many",
+                    format!("too many environment variables (maximum {MAX_ENV_VARS})"),
                 ));
             }
             for entry in &self.env {
@@ -154,13 +177,17 @@ impl LocalShellConfig {
                         .chars()
                         .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
                 {
-                    return Err(
-                        "Environment variable names may only contain A-Z, a-z, 0-9 and _".into(),
-                    );
+                    return Err(LocalShellError::new(
+                        "localshell_env_key_invalid",
+                        "environment variable names may only contain A-Z, a-z, 0-9 and _",
+                    ));
                 }
                 if entry.value.contains('\0') || entry.value.len() > MAX_ENV_VAR_LENGTH {
-                    return Err(format!(
-                        "Environment variable values cannot contain NUL or exceed {MAX_ENV_VAR_LENGTH} bytes"
+                    return Err(LocalShellError::new(
+                        "localshell_env_value_invalid",
+                        format!(
+                            "environment variable values cannot contain NUL or exceed {MAX_ENV_VAR_LENGTH} bytes"
+                        ),
                     ));
                 }
             }
@@ -171,36 +198,51 @@ impl LocalShellConfig {
         } else if !self.cwd.trim().is_empty() {
             let cwd = Path::new(self.cwd.trim());
             if !cwd.exists() {
-                return Err("Local shell working directory does not exist".into());
+                return Err(LocalShellError::new(
+                    "localshell_cwd_missing",
+                    format!("working directory does not exist: {}", cwd.display()),
+                ));
             }
             if !cwd.is_dir() {
-                return Err("Local shell working directory is not a directory".into());
+                return Err(LocalShellError::new(
+                    "localshell_cwd_not_directory",
+                    format!("working directory is not a directory: {}", cwd.display()),
+                ));
             }
         }
 
         let executable = self.executable.trim();
         if matches!(self.shell_mode.as_str(), "path" | "custom") && executable.is_empty() {
-            return Err("A selected or custom shell executable is required".into());
+            return Err(LocalShellError::new(
+                "localshell_executable_required",
+                "shell_mode path/custom requires a shell executable",
+            ));
         }
         if !executable.is_empty() && resolve_executable(executable).is_none() {
-            return Err("Local shell executable was not found".into());
+            return Err(LocalShellError::new(
+                "localshell_executable_not_found",
+                format!("shell executable was not found: {executable}"),
+            ));
         }
         Ok(())
     }
 
-    fn resolve(&self) -> Result<ResolvedLocalShellConfig, SessionError> {
-        self.validate_for_save()
-            .map_err(SessionError::InvalidParameter)?;
+    fn resolve(&self) -> Result<ResolvedLocalShellConfig, LocalShellError> {
+        self.validate_for_save()?;
 
         let executable = if self.executable.trim().is_empty() {
-            detect_default_shell().ok_or_else(|| SessionError::ConnectionFailed {
-                reason: "No supported local shell was found".into(),
+            detect_default_shell().ok_or_else(|| {
+                LocalShellError::new(
+                    "localshell_no_shell_found",
+                    "no supported local shell was detected",
+                )
             })?
         } else {
             resolve_executable(self.executable.trim()).ok_or_else(|| {
-                SessionError::ConnectionFailed {
-                    reason: format!("Local shell executable was not found: {}", self.executable),
-                }
+                LocalShellError::new(
+                    "localshell_executable_not_found",
+                    format!("shell executable was not found: {}", self.executable),
+                )
             })?
         };
 
@@ -208,16 +250,20 @@ impl LocalShellConfig {
             directories::UserDirs::new()
                 .map(|dirs| dirs.home_dir().to_path_buf())
                 .or_else(|| std::env::current_dir().ok())
-                .ok_or_else(|| SessionError::ConnectionFailed {
-                    reason: "Unable to resolve the user home directory".into(),
+                .ok_or_else(|| {
+                    LocalShellError::new(
+                        "localshell_home_unavailable",
+                        "unable to resolve the user home directory",
+                    )
                 })
         };
 
         let (cwd, args, wsl_cwd_probe) = if self.shell_kind == "wsl" {
             #[cfg(not(windows))]
-            return Err(SessionError::ConnectionFailed {
-                reason: "Linux subsystem sessions are not available on this platform".into(),
-            });
+            return Err(LocalShellError::new(
+                "localshell_wsl_unavailable",
+                "Linux subsystem sessions are not available on this platform",
+            ));
 
             #[cfg(windows)]
             {
@@ -251,17 +297,18 @@ impl LocalShellConfig {
             (cwd, args, None)
         };
         if !cwd.is_dir() {
-            return Err(SessionError::ConnectionFailed {
-                reason: format!(
-                    "Local shell working directory does not exist: {}",
-                    cwd.display()
-                ),
-            });
+            return Err(LocalShellError::new(
+                "localshell_cwd_missing",
+                format!("working directory does not exist: {}", cwd.display()),
+            ));
         }
         // 始终把绝对路径交给驱动/helper：提权 helper 的进程工作目录与 GUI 不同，相对 cwd
         // 必须在两侧指向同一位置。`absolute` 只做路径规范化，不访问文件系统、不解析链接。
-        let cwd = std::path::absolute(&cwd).map_err(|error| SessionError::ConnectionFailed {
-            reason: format!("Unable to resolve local shell working directory: {error}"),
+        let cwd = std::path::absolute(&cwd).map_err(|error| {
+            LocalShellError::new(
+                "localshell_cwd_resolve_failed",
+                format!("unable to resolve local shell working directory: {error}"),
+            )
         })?;
 
         let label = if self.shell_label.trim().is_empty() {
@@ -336,28 +383,51 @@ impl LocalShellAdapter {
         Self
     }
 
+    /// Config-plugin validation keeps the shared `Result<_, String>` handler contract; the
+    /// typed helper below is the source of the stable error code.
     pub fn validate_params(params: &serde_json::Value) -> Result<(), String> {
-        let config: LocalShellConfig = serde_json::from_value(params.clone())
-            .map_err(|error| format!("Invalid local shell configuration: {error}"))?;
+        Self::validate_params_typed(params).map_err(|error| error.detail)
+    }
+
+    fn validate_params_typed(params: &serde_json::Value) -> Result<(), LocalShellError> {
+        let config: LocalShellConfig = serde_json::from_value(params.clone()).map_err(|error| {
+            LocalShellError::new(
+                "localshell_invalid_config",
+                format!("invalid local shell configuration: {error}"),
+            )
+        })?;
         config.validate_for_save()
     }
 
+    /// `SessionConfigHandler::default_name` keeps the shared `Result<String, String>` contract;
+    /// the IPC command calls [`Self::default_session_name_typed`] to preserve the error code.
     pub fn default_session_name(params: &serde_json::Value) -> Result<String, String> {
-        let config: LocalShellConfig = serde_json::from_value(params.clone())
-            .map_err(|error| format!("Invalid local shell configuration: {error}"))?;
-        let resolved = config.resolve().map_err(|error| error.to_string())?;
+        Self::default_session_name_typed(params).map_err(|error| error.detail)
+    }
+
+    pub(crate) fn default_session_name_typed(
+        params: &serde_json::Value,
+    ) -> Result<String, LocalShellError> {
+        let config: LocalShellConfig = serde_json::from_value(params.clone()).map_err(|error| {
+            LocalShellError::new(
+                "localshell_invalid_config",
+                format!("invalid local shell configuration: {error}"),
+            )
+        })?;
+        let resolved = config.resolve()?;
         Ok(format!("Shell @ {}", resolved.label))
     }
 
-    pub async fn connect_with_mode(
+    pub(crate) async fn connect_with_mode(
         &self,
         params: &serde_json::Value,
         mode: ChannelOpenMode,
-    ) -> Result<ProtocolConnection, SessionError> {
+    ) -> Result<ProtocolConnection, LocalShellError> {
         let config: LocalShellConfig = serde_json::from_value(params.clone()).map_err(|error| {
-            SessionError::ConnectionFailed {
-                reason: format!("Invalid local shell configuration: {error}"),
-            }
+            LocalShellError::new(
+                "localshell_invalid_config",
+                format!("invalid local shell configuration: {error}"),
+            )
         })?;
         let resolved = config.resolve()?;
         if let Some(probe) = resolved.wsl_cwd_probe.clone() {
@@ -366,11 +436,12 @@ impl LocalShellAdapter {
         let elevated = elevated_access(&config, &resolved);
         let factory = std::sync::Arc::new(LocalShellFactory { resolved, elevated });
         if !factory.supports_mode(mode) {
-            return Err(SessionError::CapabilityDenied {
-                capability: "elevated_shell".into(),
-            });
+            return Err(LocalShellError::new(
+                "localshell_shell_unsupported",
+                "elevated shell is not available for this shell configuration",
+            ));
         }
-        let data_plane = factory.open_channel(mode).await?;
+        let data_plane = factory.open_driver(mode).await?;
         Ok(ProtocolConnection {
             data_plane: Some(data_plane),
             service: None,
@@ -416,9 +487,13 @@ struct LocalShellFactory {
     elevated: elevated_policy::ElevatedAccess,
 }
 
-#[async_trait::async_trait]
-impl SessionChannelFactory for LocalShellFactory {
-    async fn open_channel(&self, mode: ChannelOpenMode) -> Result<DataPlaneRuntime, SessionError> {
+impl LocalShellFactory {
+    /// Open a terminal channel, keeping the failure classification typed so callers can carry the
+    /// stable code all the way to the IPC envelope.
+    async fn open_driver(
+        &self,
+        mode: ChannelOpenMode,
+    ) -> Result<DataPlaneRuntime, LocalShellError> {
         let executable = self.resolved.executable.to_string_lossy().to_string();
         match mode {
             ChannelOpenMode::Standard => {
@@ -428,7 +503,12 @@ impl SessionChannelFactory for LocalShellFactory {
                     &self.resolved.cwd,
                     &self.resolved.env,
                 )
-                .map_err(SessionError::Io)?;
+                .map_err(|error| {
+                    LocalShellError::new(
+                        "localshell_spawn_failed",
+                        format!("failed to start the local shell process: {error}"),
+                    )
+                })?;
                 Ok(DataPlaneRuntime::spawn(Box::new(channel)))
             }
             ChannelOpenMode::Elevated => {
@@ -436,41 +516,55 @@ impl SessionChannelFactory for LocalShellFactory {
                 {
                     match &self.elevated {
                         elevated_policy::ElevatedAccess::Allowed(shell) => {
-                            let driver = elevated::ElevatedShellDriver::spawn(
+                            match elevated::ElevatedShellDriver::spawn(
                                 *shell,
                                 &self.resolved.cwd,
                                 &self.resolved.env,
-                            )
-                            .map_err(SessionError::Io)?;
-                            Ok(DataPlaneRuntime::spawn(Box::new(driver)))
+                            ) {
+                                Ok(driver) => Ok(DataPlaneRuntime::spawn(Box::new(driver))),
+                                Err(elevated::ElevatedSpawnError::Cancelled) => {
+                                    Err(LocalShellError::new(
+                                        "localshell_uac_cancelled",
+                                        "user cancelled the UAC elevation prompt",
+                                    ))
+                                }
+                                Err(elevated::ElevatedSpawnError::Failed(detail)) => {
+                                    Err(LocalShellError::new("localshell_elevation_failed", detail))
+                                }
+                            }
                         }
-                        // 不合格的内置/自定义配置在发起 UAC 之前就以明确、可本地化的
-                        // 白名单错误拒绝（不是泛化的能力拒绝）。
-                        elevated_policy::ElevatedAccess::Rejected(reason) => {
-                            Err(SessionError::ConnectionFailed {
-                                reason: reason.clone(),
-                            })
-                        }
-                        elevated_policy::ElevatedAccess::Unavailable => {
-                            Err(SessionError::CapabilityDenied {
-                                capability: "elevated_shell".into(),
-                            })
-                        }
+                        // 不合格的内置/自定义配置在发起 UAC 之前就以稳定错误码拒绝（不是泛化
+                        // 的能力拒绝）。错误码由白名单层给出，命令/前端据此本地化。
+                        elevated_policy::ElevatedAccess::Rejected(error) => Err(error.clone()),
+                        elevated_policy::ElevatedAccess::Unavailable => Err(LocalShellError::new(
+                            "localshell_shell_unsupported",
+                            "elevated shell is not available for this shell configuration",
+                        )),
                     }
                 }
                 #[cfg(not(windows))]
                 {
-                    Err(SessionError::CapabilityDenied {
-                        capability: "elevated_shell".into(),
-                    })
+                    Err(LocalShellError::new(
+                        "localshell_shell_unsupported",
+                        "elevated shell is not available on this platform",
+                    ))
                 }
             }
         }
     }
+}
+
+#[async_trait::async_trait]
+impl SessionChannelFactory for LocalShellFactory {
+    async fn open_channel(&self, mode: ChannelOpenMode) -> Result<DataPlaneRuntime, SessionError> {
+        self.open_driver(mode)
+            .await
+            .map_err(LocalShellError::into_session_error)
+    }
 
     fn supports_mode(&self, mode: ChannelOpenMode) -> bool {
         // `Rejected` 仍在这一粗粒度检查中返回 true，让 `open_channel`（以及 `open_channel`
-        // 命令的预检查）走到 factory 内的白名单错误，而不是只看到泛化的能力拒绝文案。
+        // 命令的预检查）走到 factory 内的白名单错误码，而不是只看到泛化的能力拒绝。
         // 非 Windows 与 WSL 仍是 `Unavailable`。
         mode == ChannelOpenMode::Standard
             || (mode == ChannelOpenMode::Elevated
@@ -495,6 +589,7 @@ impl ProtocolAdapter for LocalShellAdapter {
     ) -> Result<ProtocolConnection, SessionError> {
         self.connect_with_mode(params, ChannelOpenMode::Standard)
             .await
+            .map_err(LocalShellError::into_session_error)
     }
 
     fn discover_endpoints(&self) -> Result<Vec<EndpointInfo>, SessionError> {
@@ -682,11 +777,14 @@ fn cygwin_bash_candidates() -> Vec<PathBuf> {
     ]
 }
 
-fn validate_wsl_path_syntax(path: &str) -> Result<(), String> {
+fn validate_wsl_path_syntax(path: &str) -> Result<(), LocalShellError> {
     if path.is_empty() || path == "~" || path.starts_with("~/") || path.starts_with('/') {
         return Ok(());
     }
-    Err("Linux subsystem working directory must be an absolute Linux path or start with ~/".into())
+    Err(LocalShellError::new(
+        "localshell_wsl_path_invalid",
+        "Linux subsystem working directory must be an absolute Linux path or start with ~/",
+    ))
 }
 
 #[cfg(windows)]
@@ -766,16 +864,19 @@ fn detect_wsl_distributions(wsl: &Path) -> Vec<String> {
 const WSL_CWD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[cfg(windows)]
-async fn check_wsl_working_directory_blocking(probe: WslCwdProbe) -> Result<(), SessionError> {
+async fn check_wsl_working_directory_blocking(probe: WslCwdProbe) -> Result<(), LocalShellError> {
     tauri::async_runtime::spawn_blocking(move || check_wsl_working_directory(&probe))
         .await
-        .map_err(|error| SessionError::ConnectionFailed {
-            reason: format!("Linux subsystem working directory check task failed: {error}"),
+        .map_err(|error| {
+            LocalShellError::new(
+                "localshell_wsl_check_failed",
+                format!("Linux subsystem working directory check task failed: {error}"),
+            )
         })?
 }
 
 #[cfg(not(windows))]
-async fn check_wsl_working_directory_blocking(_probe: WslCwdProbe) -> Result<(), SessionError> {
+async fn check_wsl_working_directory_blocking(_probe: WslCwdProbe) -> Result<(), LocalShellError> {
     Ok(())
 }
 
@@ -802,7 +903,7 @@ esac
 if cd "$p" 2>/dev/null; then printf %s "$PWD"; else exit 42; fi"#;
 
 #[cfg(windows)]
-fn check_wsl_working_directory(probe: &WslCwdProbe) -> Result<(), SessionError> {
+fn check_wsl_working_directory(probe: &WslCwdProbe) -> Result<(), LocalShellError> {
     let mut child = crate::kernel::process::hidden_command(&probe.executable)
         .args(&probe.preset_args)
         .args([
@@ -817,8 +918,11 @@ fn check_wsl_working_directory(probe: &WslCwdProbe) -> Result<(), SessionError> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| SessionError::ConnectionFailed {
-            reason: format!("Unable to validate Linux subsystem working directory: {error}"),
+        .map_err(|error| {
+            LocalShellError::new(
+                "localshell_wsl_check_failed",
+                format!("unable to validate Linux subsystem working directory: {error}"),
+            )
         })?;
 
     // 输出收集也必须有时限：`try_wait` 只证明 `wsl.exe` 退出了，若某个继承管道写端
@@ -840,8 +944,11 @@ fn check_wsl_working_directory(probe: &WslCwdProbe) -> Result<(), SessionError> 
             }
             let _ = pipe_tx.send((out, err));
         })
-        .map_err(|error| SessionError::ConnectionFailed {
-            reason: format!("Unable to start Linux subsystem working directory reader: {error}"),
+        .map_err(|error| {
+            LocalShellError::new(
+                "localshell_wsl_check_failed",
+                format!("unable to start Linux subsystem working directory reader: {error}"),
+            )
         })?;
 
     let deadline = std::time::Instant::now() + WSL_CWD_PROBE_TIMEOUT;
@@ -854,21 +961,21 @@ fn check_wsl_working_directory(probe: &WslCwdProbe) -> Result<(), SessionError> 
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(SessionError::ConnectionFailed {
-                    reason: format!(
+                return Err(LocalShellError::new(
+                    "localshell_wsl_check_failed",
+                    format!(
                         "Linux subsystem working directory check timed out after {:?}: {}",
                         WSL_CWD_PROBE_TIMEOUT, probe.cwd
                     ),
-                });
+                ));
             }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(SessionError::ConnectionFailed {
-                    reason: format!(
-                        "Unable to poll Linux subsystem working directory check: {error}"
-                    ),
-                });
+                return Err(LocalShellError::new(
+                    "localshell_wsl_check_failed",
+                    format!("unable to poll Linux subsystem working directory check: {error}"),
+                ));
             }
         }
     };
@@ -881,39 +988,42 @@ fn check_wsl_working_directory(probe: &WslCwdProbe) -> Result<(), SessionError> 
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(SessionError::ConnectionFailed {
-                reason: format!(
+            return Err(LocalShellError::new(
+                "localshell_wsl_check_failed",
+                format!(
                     "Linux subsystem working directory check did not finish within {:?}: {}",
                     WSL_CWD_PROBE_TIMEOUT, probe.cwd
                 ),
-            });
+            ));
         }
     };
 
     match wsl_cwd_probe_outcome(status.success(), status.code()) {
         WslCwdProbeOutcome::Reached => Ok(()),
-        WslCwdProbeOutcome::Unavailable => Err(SessionError::ConnectionFailed {
-            reason: format!(
+        WslCwdProbeOutcome::Unavailable => Err(LocalShellError::new(
+            "localshell_wsl_cwd_unavailable",
+            format!(
                 "Linux subsystem working directory is unavailable: {}",
                 probe.cwd
             ),
-        }),
+        )),
         WslCwdProbeOutcome::Failed => {
             let detail = decode_windows_output(&stderr);
-            Err(SessionError::ConnectionFailed {
-                reason: if detail.trim().is_empty() {
+            Err(LocalShellError::new(
+                "localshell_wsl_check_failed",
+                if detail.trim().is_empty() {
                     format!(
-                        "Unable to validate Linux subsystem working directory: {}",
+                        "unable to validate Linux subsystem working directory: {}",
                         probe.cwd
                     )
                 } else {
                     format!(
-                        "Unable to validate Linux subsystem working directory: {} ({})",
+                        "unable to validate Linux subsystem working directory: {} ({})",
                         probe.cwd,
                         detail.trim()
                     )
                 },
-            })
+            ))
         }
     }
 }
@@ -1085,14 +1195,74 @@ mod tests {
             shell_kind: "custom".into(),
             ..Default::default()
         };
-        assert!(invalid.validate_for_save().is_err());
+        assert_eq!(
+            invalid.validate_for_save().unwrap_err().code,
+            "localshell_path_nul"
+        );
 
         let too_many = LocalShellConfig {
             shell_mode: "auto".into(),
             args: vec!["x".into(); MAX_ARGUMENTS + 1],
             ..Default::default()
         };
-        assert!(too_many.validate_for_save().is_err());
+        assert_eq!(
+            too_many.validate_for_save().unwrap_err().code,
+            "localshell_too_many_args"
+        );
+    }
+
+    #[test]
+    fn environment_validation_failures_carry_stable_codes() {
+        let natively_invalid_key = LocalShellConfig {
+            env: vec![LocalShellEnvVar {
+                key: "BAD-KEY".into(),
+                value: "ok".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            natively_invalid_key.validate_for_save().unwrap_err().code,
+            "localshell_env_key_invalid"
+        );
+
+        let invalid_value = LocalShellConfig {
+            env: vec![LocalShellEnvVar {
+                key: "GOOD_KEY".into(),
+                value: "bad\0value".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            invalid_value.validate_for_save().unwrap_err().code,
+            "localshell_env_value_invalid"
+        );
+
+        let too_many = LocalShellConfig {
+            env: (0..=MAX_ENV_VARS)
+                .map(|index| LocalShellEnvVar {
+                    key: format!("KEY_{index}"),
+                    value: "value".into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            too_many.validate_for_save().unwrap_err().code,
+            "localshell_env_too_many"
+        );
+
+        let wsl_env = LocalShellConfig {
+            shell_kind: "wsl".into(),
+            env: vec![LocalShellEnvVar {
+                key: "GOOD_KEY".into(),
+                value: "value".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            wsl_env.validate_for_save().unwrap_err().code,
+            "localshell_env_wsl_unsupported"
+        );
     }
 
     #[test]
@@ -1130,11 +1300,17 @@ mod tests {
             shell_mode: "unknown".into(),
             ..Default::default()
         };
-        assert!(config.validate_for_save().is_err());
+        assert_eq!(
+            config.validate_for_save().unwrap_err().code,
+            "localshell_invalid_mode"
+        );
 
         config.shell_mode = "custom".into();
         config.shell_kind = "custom".into();
-        assert!(config.validate_for_save().is_err());
+        assert_eq!(
+            config.validate_for_save().unwrap_err().code,
+            "localshell_executable_required"
+        );
     }
 
     #[test]
@@ -1143,8 +1319,31 @@ mod tests {
         assert!(validate_wsl_path_syntax("~").is_ok());
         assert!(validate_wsl_path_syntax("~/project").is_ok());
         assert!(validate_wsl_path_syntax("/home/user/project").is_ok());
-        assert!(validate_wsl_path_syntax(r"C:\project").is_err());
-        assert!(validate_wsl_path_syntax("relative/project").is_err());
+        assert_eq!(
+            validate_wsl_path_syntax(r"C:\project").unwrap_err().code,
+            "localshell_wsl_path_invalid"
+        );
+        assert_eq!(
+            validate_wsl_path_syntax("relative/project")
+                .unwrap_err()
+                .code,
+            "localshell_wsl_path_invalid"
+        );
+    }
+
+    #[test]
+    fn command_errors_expose_typed_codes() {
+        let params = serde_json::json!({ "shell_mode": "auto", "env": [
+            { "key": "BAD-KEY", "value": "value" }
+        ] });
+        let error =
+            LocalShellAdapter::default_session_name_typed(&params).expect_err("invalid env key");
+        assert_eq!(error.code, "localshell_env_key_invalid");
+
+        let invalid_json = serde_json::json!({ "shell_mode": 42 });
+        let error = LocalShellAdapter::default_session_name_typed(&invalid_json)
+            .expect_err("invalid config shape");
+        assert_eq!(error.code, "localshell_invalid_config");
     }
 
     #[test]

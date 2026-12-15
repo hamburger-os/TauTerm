@@ -15,6 +15,7 @@ import { useTheme } from "../../context/ThemeContext";
 import { useToast } from "../../context/ToastContext";
 import { shortcutRegistry } from "../../shortcuts/registry";
 import { copyToClipboard, readClipboardText } from "../../utils/clipboard";
+import { appErrorDetail } from "../../utils/appError";
 import { analyzeTerminalPaste } from "../../utils/terminalClipboard";
 import {
   beginStallWatch,
@@ -633,7 +634,8 @@ const TerminalSurface = ({
                 } catch (error) {
                   queuedChunks = 0;
                   queuedBytes = 0;
-                  failPipeline(`terminal.write threw: ${String(error)}`);
+                  // Diagnostic reason only (reportFrontendError); the user sees i18n copy.
+                  failPipeline(`terminal.write threw: ${appErrorDetail(error) ?? "unknown"}`);
                 }
               });
             },

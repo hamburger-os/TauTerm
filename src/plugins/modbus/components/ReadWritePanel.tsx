@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { formatAppError } from "../../../utils/appError";
+import { frontendError } from "../../../utils/localError";
 import styles from "../Modbus.module.css";
 import {
   FUNCTION_LABELS,
@@ -70,23 +72,23 @@ export default function ReadWritePanel({ execute, connected, targetUnit, maxUnit
         request = { kind: "read_registers", area: registerArea(fc), address, quantity };
       } else if (fc === 5) {
         const values = parseCoils(value);
-        if (values.length !== 1) throw new Error(t("modbus.errorSingleCoil"));
+        if (values.length !== 1) throw frontendError("ui_modbus_single_coil_required");
         request = { kind: "write_single_coil", address, value: values[0] };
       } else if (fc === 6) {
         const values = parseU16List(value);
-        if (values.length !== 1) throw new Error(t("modbus.errorSingleRegister"));
+        if (values.length !== 1) throw frontendError("ui_modbus_single_register_required");
         request = { kind: "write_single_register", address, value: values[0] };
       } else if (fc === 15) {
         request = { kind: "write_multiple_coils", address, values: parseCoils(value) };
       } else if (fc === 16) {
         const values = parseU16List(value);
-        if (values.length === 0) throw new Error(t("modbus.errorMultipleRegisters"));
+        if (values.length === 0) throw frontendError("ui_modbus_multiple_registers_required");
         request = { kind: "write_multiple_registers", address, values };
       } else if (fc === 22) {
         request = { kind: "mask_write_register", address, and_mask: andMask, or_mask: orMask };
       } else {
         const values = parseU16List(value);
-        if (values.length === 0) throw new Error(t("modbus.errorReadWriteRegisters"));
+        if (values.length === 0) throw frontendError("ui_modbus_read_write_value_required");
         request = {
           kind: "read_write_multiple_registers",
           read_address: readAddress,
@@ -103,7 +105,7 @@ export default function ReadWritePanel({ execute, connected, targetUnit, maxUnit
         quantity: fc === 23 ? readQuantity : quantity,
       });
     } catch (cause) {
-      setError(String(cause));
+      setError(formatAppError(cause));
     } finally {
       setBusy(false);
     }

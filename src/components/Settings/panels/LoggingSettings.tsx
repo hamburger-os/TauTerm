@@ -7,6 +7,7 @@ import Icon from "../../common/Icon";
 import GlassButton from "../../common/GlassButton";
 import OptionButton from "../../common/OptionButton";
 import RangeInput from "../../common/RangeInput";
+import { formatAppError } from "../../../utils/appError";
 import styles from "../SettingsPage.module.css";
 
 const LOG_LEVELS = [
@@ -80,7 +81,7 @@ export default function LoggingSettings() {
       })
       .catch(error => {
         if (!cancelled) {
-          setLoadError(String(error));
+          setLoadError(formatAppError(error));
           // Fail closed: do not persist default UI values over a config that could not be read.
           setHydrated(false);
         }
@@ -109,7 +110,7 @@ export default function LoggingSettings() {
         }
       } catch (error) {
         if (revision !== systemRevisionRef.current) return;
-        setSystemConfigError(String(error));
+        setSystemConfigError(formatAppError(error));
         try {
           const config = await invoke<{
             system_enabled: boolean;
@@ -157,7 +158,7 @@ export default function LoggingSettings() {
         }
       } catch (error) {
         if (revision !== sessionRevisionRef.current) return;
-        setSessionConfigError(String(error));
+        setSessionConfigError(formatAppError(error));
         try {
           const config = await invoke<{
             session_enabled: boolean;
@@ -236,7 +237,10 @@ export default function LoggingSettings() {
       setClearConfirmOpen(false);
       showToast("success", t("logging.cleared") || "All log files cleared.");
     } catch (error) {
-      showToast("error", `${t("logging.clearError") || "Failed to clear logs"}: ${error}`);
+      showToast("error", t("logging.clearFailed", {
+        defaultValue: "Failed to clear logs: {{error}}",
+        error: formatAppError(error),
+      }));
     } finally {
       setClearingLogs(false);
     }

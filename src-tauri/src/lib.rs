@@ -36,6 +36,7 @@ mod runtime_health;
 mod security;
 mod session;
 pub mod setupc_runner;
+mod single_instance;
 mod transfer;
 mod transport;
 mod updater_policy;
@@ -122,6 +123,10 @@ pub fn run() {
     let plugin_runtime = plugins::catalog::build_runtime();
 
     tauri::Builder::default()
+        // Single-instance gate registered first: plugin setup hooks run in registration order
+        // during `Builder::build`, so a second launch is forwarded to this instance and exits
+        // before any other plugin setup or application setup/window creation runs.
+        .plugin(single_instance::plugin())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -631,6 +636,9 @@ pub fn run() {
             // created hidden in the Tauri configs so a fatal dialog cannot sit behind (or be
             // replaced by) a half-initialized application shell.
             window.show()?;
+            // Only after `show()` may a second-launch request restore/focus the window; a request
+            // that arrived during startup was deferred and is replayed here.
+            single_instance::mark_main_window_ready(app.handle());
             Ok(())
         })
         .manage(AppState {

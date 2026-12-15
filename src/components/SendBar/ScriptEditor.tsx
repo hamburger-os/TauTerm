@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useScriptRun } from "./useScriptRun";
 import { useSession } from "../../context/SessionContext";
 import { useToast } from "../../context/ToastContext";
+import { appErrorDetail, formatAppError, toAppError } from "../../utils/appError";
 import ConfirmDialog from "../common/ConfirmDialog";
 import Icon from "../common/Icon";
 import LuaHelpModal from "./LuaHelpModal";
@@ -12,7 +13,7 @@ import { useSendBar } from "./SendBarContext";
 import type { ScriptRecord } from "./types";
 import { AssetOptions, SCRIPT_EXAMPLES, useBuiltinExample } from "./examples";
 import { ASSET_KEYS, saveAssetChanges } from "./assetStore";
-import { parseScriptImport, uniqueAssetName, type ScriptImport } from "./assetValidation";
+import { parseImportedJson, parseScriptImport, uniqueAssetName, type ScriptImport } from "./assetValidation";
 import styles from "./ScriptEditor.module.css";
 
 interface ScriptEditorProps {
@@ -46,7 +47,7 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
   const { scripts, activeScriptId: selectedScriptId, drafts, isRunning } = sendBarState.script;
   const scriptLogs = sendBarState.scriptLogs;
 
-  const [syntax, setSyntax] = useState<{ code: string; issue: string | null } | null>(null);
+  const [syntax, setSyntax] = useState<{ code: string; issue: string | null; line: number } | null>(null);
   const [outputExpanded, setOutputExpanded] = useState(false);
   const [scriptDeleteConfirm, setScriptDeleteConfirm] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -79,7 +80,7 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
   const readOnly = runtimeLocked || Boolean(builtin);
   const isDirty = Boolean(draft);
   const hasConflict = Boolean(draft && draft.base !== activeScript);
-  const errorLine = syntax?.code === code ? Number(syntax.issue?.match(/:(\d+):/)?.[1] ?? 0) : 0;
+  const errorLine = syntax?.code === code ? syntax.line : 0;
 
   useEffect(() => {
     if (outputRef.current) outputRef.current.scrollTop = outputRef.current.scrollHeight;
@@ -184,9 +185,18 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
   async function checkSyntax() {
     try {
       await invoke("check_lua_syntax", { code });
-      setSyntax({ code, issue: null });
+      setSyntax({ code, issue: null, line: 0 });
     } catch (error) {
-      setSyntax({ code, issue: String(error) });
+      // The user-visible issue is the localized AppError sentence. The failing line is a technical
+      // hint for the gutter only: prefer the structured `line` param, fall back to `detail`.
+      const envelope = toAppError(error);
+      const lineParam = Number(envelope.params?.line ?? 0);
+      const detailLine = Number(appErrorDetail(error)?.match(/:(\d+):/)?.[1] ?? 0);
+      setSyntax({
+        code,
+        issue: formatAppError(error),
+        line: Number.isFinite(lineParam) && lineParam > 0 ? lineParam : detailLine,
+      });
     }
   }
 
@@ -269,14 +279,14 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
         const text = await file.text();
         const isJSON = file.name.toLowerCase().endsWith(".json") || text.trim().startsWith("{");
         if (isJSON) {
-          setImportData(parseScriptImport(JSON.parse(text)));
+          setImportData(parseScriptImport(parseImportedJson(text)));
         } else {
           const name = file.name.replace(/\.(lua|txt)$/i, "").trim() || "Imported Script";
           setImportData({ name, code: text });
         }
         setImportOpen(true);
       } catch (error) {
-        showToast("error", `${t("sendBar.importScriptFailed")}: ${String(error)}`);
+        showToast("error", `${t("sendBar.importScriptFailed")}: ${formatAppError(error)}`);
       }
     };
     input.click();

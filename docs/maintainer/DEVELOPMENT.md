@@ -23,12 +23,17 @@
 | `npm run build` | TypeScript 检查并生成前端生产资源 |
 | `npm run test:e2e:build` | 构建独立测试标识的桌面应用；流程与外部驱动准备见 [测试文档](../community/TESTING.md#runtime-e2e) |
 | `npm run test:e2e` | 执行真实 WebView 的会话创建、回环收发、异常断开与重连回归 |
+| `npm run test:e2e:perf` | 在真实 WebView 中运行渲染/吞吐基准（10,000 行终端 flood 的解析/绘制耗时、rAF 帧间隔、SendBar 输入回显），写出带环境溯源的 measurement JSON；不改变默认 23 项与故障注入 2 项 E2E 选择，规则见 [测试文档](../community/TESTING.md#renderthroughput-performance-gate-real-webview) |
+| `npm run perf:render` | 本地串联 `test:e2e:perf` 与 `scripts/check-render-perf.mjs`，对默认输出执行硬下限与同类环境基线相对回归门 |
+| `npm run check:render-perf` | 校验渲染/吞吐 gate 自身：缺失/过短/畸形/零样本测量、硬下限、相对回退、环境与 workload/基线不匹配、无基线类报告 `hard-floor-only` 以及 `record` 的拒绝规则 |
 | `npm run check:agents` | 校验根 `AGENTS.md`、`.agents/skills/*/SKILL.md` frontmatter、命名、行数与按需参考资料引用 |
 | `npm run check:updater` | 验证更新器权限投影、自动/手动检查并发、分离下载安装、失败恢复与资源生命周期 |
 | `npm run check:release-signatures` | 校验发布脚本的更新签名解析：拒绝未在 trusted comment 里记录 version/file、版本不符或文件名不符的签名 |
 | `npm run check:updater-trust` | 校验 updater 签名信任策略：普通发布只信 active key；仅声明的 bridge 版本可额外信任 bridge 文件列出的旧 key；过期/重复/畸形/未知 key 均 fail-closed |
 | `npm run check:release-publish` | 用模拟的 gh/git 结果测试发布状态机：部分上传或丢失响应的草稿回滚、tag 对象所有权、仅空草稿清理、非空草稿阻断、SIGINT/SIGTERM 回滚与退出码保持 |
 | `npm run check:macos-signing` | 用伪造 codesign/spctl 输出测试 macOS 签名证据门：unsigned/signed/notarized 声明与证据不符即失败，并生成证据与摘要（需 Linux/macOS/WSL 的 bash） |
+| `npm run check:updater-release-channel` | 校验 stable/prerelease 独立更新通道：stable 只写 `latest.json`，prerelease 只写 `prerelease.json` 并维护专用 `updater-prerelease` 通道；manifest 的 version/channel、端点白名单与 bridge 密钥窗口均 fail-closed（`check:updater-trust` 已一并执行） |
+| `npm run drill:updater-keys` | 离线演练 updater 密钥轮换：生成临时旧/新 key，经真实 assemble/verify/publish 状态机证明 bridge 只对声明版本生效、忘删 bridge 文件或旧 key 继续签名下一版本都会失败（`check:updater-trust` 已一并执行） |
 | `npm run check:nsis-hooks` | 用 `makensis` 编译真实安装器 hooks（含从 Rust 源码抓取互斥锁常量的校验）。本地无 NSIS 时可设 `TAUTERM_NSIS_OPTIONAL=1` 跳过；CI 不跳过 |
 | `npm run check:e2e-gate` | 校验 E2E 结果门自身：零用例、有跳过/挂起、有失败或未建立 WebDriver 会话的日志都必须被拒绝 |
 | `npm run check:package-verification` | 本地运行包级验证自测：版本/日志/发布基线解析、`SHA256SUMS` 校验、纯 Node minisign 验签与 `verify-logs`/`verify-artifacts` 等 CLI 夹具；不安装任何软件。真实安装/升级/卸载生命周期只在 GitHub 托管 runner 的 Package Verification workflow 中执行，见 [测试文档](../community/TESTING.md) |
@@ -63,6 +68,7 @@
 | `npm run check:shortcuts` | 检查快捷键绑定契约：无修饰键、终端保留键与冲突绑定被拒绝，匹配层对无修饰键 fail closed（持久化过滤与页面接线由 `check:terminal-clipboard` 锁定） |
 | `npm run test:terminal-theme` | 单元测试终端主题构造器：三主题背景恒为 `rgba(0, 0, 0, 0)`、16 色 ANSI 完整、缺失四色 token 必须抛错 |
 | `npm run check:i18n-usage` | 检查核心 UI 静态 i18n key 是否同时存在于 en-US / zh-CN（插件与运行时合并命名空间除外） |
+| `npm run check:app-error-contract` | 校验 `AppError` 前后端契约：Rust 发出的每个错误 code（含 `AppError::new` 字面量/常量与 `LocalShellError::new`、`RttErrorCode::as_str`、`SftpErrorCode::app_code` 等映射字面量）及每个 `frontendError("ui_*")` 在 en-US / zh-CN `appErrors` 都有文案且占位符/键集合一致；拒绝迁移面上的 `String(error)`、`${error}`、`error.message` 原始渲染（允许列表仅限信封实现与纯诊断 helper）以及分类站点中的错误/日志文案子串判断；附带通过/失败夹具自测 |
 | `npm run check:engineering-tools` | 检查 CRC 标准向量、严格数值/位运算转换以及 Modbus/AT 协议解析合同 |
 | `npm run check:sendbar` | 检查发送 payload、循环发送背压、SendBar 会话态/工程资产边界、运行快照与统一确认弹窗合同 |
 | `npm run check:status-bar` | 检查底部状态栏字节/速率格式化、会话切换生命周期与传输状态本地化合同 |

@@ -4,6 +4,8 @@ import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { useSession } from "../../context/SessionContext";
 import { useToast } from "../../context/ToastContext";
+import { formatAppError } from "../../utils/appError";
+import { frontendError } from "../../utils/localError";
 import { usePointerDragReorder } from "../../hooks/usePointerDragReorder";
 import ConfirmDialog from "../common/ConfirmDialog";
 import Icon from "../common/Icon";
@@ -18,7 +20,7 @@ import {
   saveAssetChanges,
   subscribeAsset,
 } from "./assetStore";
-import { parseCommandConfig, uniqueAssetName } from "./assetValidation";
+import { parseCommandConfig, parseImportedJson, uniqueAssetName } from "./assetValidation";
 import type { CommandItem, CommandConfig } from "./types";
 import ProgressBar from "../common/ProgressBar";
 import styles from "./CommandPanel.module.css";
@@ -62,13 +64,13 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
 
   const runner = useCommandRunner({
     onSend: useCallback(async (command: CommandItem) => {
-      if (!isConnected) throw new Error(t("sendBar.disconnected"));
+      if (!isConnected) throw frontendError("ui_sendbar_disconnected");
       try {
         const data = buildSendPayload(command.command, command.format, command.newline);
-        if (data === null) throw new Error(t("sendBar.invalidPayload"));
+        if (data === null) throw frontendError("ui_sendbar_invalid_payload");
         await sendToTarget(sessionId, data);
       } catch (error) {
-        showToast("error", String(error));
+        showToast("error", formatAppError(error));
         throw error;
       }
     }, [sessionId, sendToTarget, isConnected, showToast, t]),
@@ -305,7 +307,7 @@ export default function CommandPanel({ sessionId, isActive, onRunningChange }: C
     try {
       const content = await invoke<string | null>("import_command_set_file");
       if (!content) return;
-      const imported = parseCommandConfig(JSON.parse(content));
+      const imported = parseCommandConfig(parseImportedJson(content));
       const importName = uniqueAssetName(
         imported.name,
         configs.map(config => config.name),

@@ -9,6 +9,8 @@
     "build": "tsc && vite build && node scripts/check-terminal-bundle.mjs",
     "test:e2e:build": "node tests/e2e/build.mjs",
     "test:e2e": "npm --prefix tests/e2e test --",
+    "test:e2e:perf": "npm --prefix tests/e2e run test:perf",
+    "perf:render": "npm run test:e2e:perf && node scripts/check-render-perf.mjs",
     "check:agents": "node scripts/check-agent-config.mjs",
     "docs:check": "node scripts/check-docs.js",
     "license:check": "node scripts/check-third-party.js",
@@ -37,10 +39,13 @@
     "check:updater": "node --experimental-strip-types scripts/test-updater.mjs",
     "check:release-signatures": "node scripts/test-minisign-signature.mjs",
     "check:updater-trust": "node scripts/test-updater-trust.mjs",
+    "check:updater-release-channel": "node scripts/test-updater-release-channel.mjs",
+    "drill:updater-keys": "node scripts/drill-updater-key-rotation.mjs",
     "check:release-publish": "node scripts/test-release-publish.mjs",
     "check:macos-signing": "node scripts/test-verify-macos-signing.mjs",
     "check:nsis-hooks": "node scripts/test-nsis-hooks.mjs",
     "check:e2e-gate": "node scripts/test-e2e-result-gate.mjs",
+    "check:render-perf": "node scripts/test-render-perf.mjs",
     "check:package-verification": "node scripts/test-package-verification.mjs",
     "check:platform-matrix": "node scripts/platform-matrix.mjs",
     "check:linux-udev": "node scripts/check-linux-udev.mjs",
@@ -63,7 +68,8 @@
     "check:sendbar": "node --experimental-strip-types scripts/test-sendbar-contract.mjs",
     "check:status-bar": "node --experimental-strip-types scripts/test-status-bar-contract.mjs",
     "check:journald": "node scripts/test-journald-viewer.mjs",
-    "check:i18n-usage": "node scripts/check-i18n-usage.mjs"
+    "check:i18n-usage": "node scripts/check-i18n-usage.mjs",
+    "check:app-error-contract": "node scripts/check-app-error-contract.mjs && node scripts/test-app-error-contract.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

@@ -2,6 +2,7 @@
 
 use tauri::{AppHandle, Manager, State};
 
+use crate::app_error::AppError;
 use crate::kernel::plugin_adapter::ChannelOpenMode;
 use crate::kernel::session_store::{ContainerSessionCreateOptions, ContainerSessionRuntime};
 use crate::plugin_application::{
@@ -25,14 +26,16 @@ async fn connect_session(
     app: AppHandle,
     state: State<'_, AppState>,
     mut request: ConnectSessionRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     if request
         .name
         .as_deref()
         .is_none_or(|name| name.trim().is_empty())
     {
         request.name = Some(
-            crate::plugins::local_shell::LocalShellAdapter::default_session_name(&request.params)?,
+            crate::plugins::local_shell::LocalShellAdapter::default_session_name_typed(
+                &request.params,
+            )?,
         );
     }
     let initial_mode = if request.initial_elevated {
@@ -46,39 +49,42 @@ async fn connect_session(
         )
         .connect_with_mode(&request.params, initial_mode)
         .await
-        .map_err(|e| e.to_string())?;
-    let first_channel = conn
-        .data_plane
-        .take()
-        .ok_or("Local Shell 连接缺少 DataPlane")?;
-    let factory = conn
-        .channel_factory
-        .take()
-        .ok_or("Local Shell 连接缺少子终端工厂")?;
+        .map_err(|error| error.into_app_error())?;
+    let first_channel = conn.data_plane.take().ok_or_else(|| {
+        AppError::internal("Local Shell connection did not provide a DataPlane runtime")
+    })?;
+    let factory = conn.channel_factory.take().ok_or_else(|| {
+        AppError::internal("Local Shell connection did not provide a child terminal factory")
+    })?;
     let session_name = request.name.clone().unwrap_or_else(|| "Shell".into());
     let runtime_identity = {
-        let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-        store.create_container_session(
-            ContainerSessionCreateOptions {
-                name: session_name.clone(),
-                plugin_id: "local-shell".into(),
-                endpoint: request.endpoint.clone(),
-                params: request.params.clone(),
-                transfer_enabled: false,
-                transfer_protocol: None,
-                send_bar_enabled: request.send_bar_enabled.unwrap_or(false),
-                id_override: request.session_id.clone(),
-            },
-            ContainerSessionRuntime {
-                service: None,
-                file_transfer: None,
-                channel_factory: Some(factory),
-                io: None,
-                automation_io: None,
-                attachment: None,
-                teardown_delay: std::time::Duration::ZERO,
-            },
-        )?
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store
+            .create_container_session(
+                ContainerSessionCreateOptions {
+                    name: session_name.clone(),
+                    plugin_id: "local-shell".into(),
+                    endpoint: request.endpoint.clone(),
+                    params: request.params.clone(),
+                    transfer_enabled: false,
+                    transfer_protocol: None,
+                    send_bar_enabled: request.send_bar_enabled.unwrap_or(false),
+                    id_override: request.session_id.clone(),
+                },
+                ContainerSessionRuntime {
+                    service: None,
+                    file_transfer: None,
+                    channel_factory: Some(factory),
+                    io: None,
+                    automation_io: None,
+                    attachment: None,
+                    teardown_delay: std::time::Duration::ZERO,
+                },
+            )
+            .map_err(|error| AppError::new("localshell_session_create_failed", error))?
     };
     let parent_id = runtime_identity.session_id.clone();
 

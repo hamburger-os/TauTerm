@@ -1,4 +1,5 @@
-use probe_rs::probe::{list::Lister, DebugProbeSelector, WireProtocol};
+use probe_rs::probe::list::{Accessibility, Lister};
+use probe_rs::probe::{DebugProbeSelector, WireProtocol};
 use probe_rs::{Permissions, Session};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,7 +85,14 @@ impl DebugProbeRuntime {
             .selector
             .parse::<DebugProbeSelector>()
             .map_err(|error| DebugProbeOpenError::InvalidSelector(error.to_string()))?;
-        let mut probe = Lister::new().open(selector).map_err(map_open_error)?;
+        let lister = Lister::new();
+        let mut probe = lister.open(selector.clone()).map_err(|error| {
+            let device_inaccessible = lister
+                .list_with_access(Some(&selector))
+                .iter()
+                .any(|item| item.accessibility == Accessibility::PermissionDenied);
+            map_open_error(error, device_inaccessible)
+        })?;
 
         let wire_protocol = match config.wire_protocol {
             DebugWireProtocol::Swd => WireProtocol::Swd,
@@ -191,11 +199,13 @@ fn error_message_with_sources(error: &(dyn std::error::Error + 'static)) -> Stri
     parts.join(": ")
 }
 
-fn is_permission_error(error: &(dyn std::error::Error + 'static), message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("permission") || lower.contains("access") || lower.contains("not permitted") {
-        return true;
-    }
+/// Walk the typed source chain for an OS permission denial.
+///
+/// Rendered message text is deliberately never consulted: `probe-rs` backends format their own
+/// English (or localized) descriptions and some flatten the OS error into text, so wording is not
+/// a stable classification contract. A flattened permission failure is instead identified by
+/// `probe-rs`'s own typed device accessibility probe in [`DebugProbeRuntime::open_resolved`].
+fn has_permission_denied_source(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(err) = current {
         if err
@@ -209,12 +219,41 @@ fn is_permission_error(error: &(dyn std::error::Error + 'static), message: &str)
     false
 }
 
-fn map_open_error(error: probe_rs::probe::DebugProbeError) -> DebugProbeOpenError {
-    let message = error_message_with_sources(&error);
+/// Backends flatten "device busy" into driver text; typed OS busy kinds are checked first.
+fn has_busy_source(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(err) = current {
+        if err.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::ResourceBusy | std::io::ErrorKind::WouldBlock
+            )
+        }) {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+/// `probe-rs` has no busy error variant, so the backend's own diagnostic wording remains a hint
+/// for the diagnostics-only [`DebugProbeOpenError::Busy`] classification.
+fn has_busy_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    if is_permission_error(&error, &message) {
+    lower.contains("busy") || lower.contains("in use")
+}
+
+/// Classify an open failure from typed causes. `device_inaccessible` comes from
+/// `probe-rs`'s typed accessibility probe (`Accessibility::PermissionDenied`), which is the only
+/// reliable permission signal when a driver flattens the OS error into its message.
+fn map_open_error(
+    error: probe_rs::probe::DebugProbeError,
+    device_inaccessible: bool,
+) -> DebugProbeOpenError {
+    let message = error_message_with_sources(&error);
+    if device_inaccessible || has_permission_denied_source(&error) {
         DebugProbeOpenError::PermissionDenied(message)
-    } else if lower.contains("busy") || lower.contains("in use") {
+    } else if has_busy_source(&error) || has_busy_message(&message) {
         DebugProbeOpenError::Busy(message)
     } else {
         DebugProbeOpenError::Open(message)
@@ -260,7 +299,7 @@ mod tests {
                 "Permission denied (os error 13)",
             )),
         );
-        match map_open_error(error) {
+        match map_open_error(error, false) {
             DebugProbeOpenError::PermissionDenied(message) => {
                 assert!(
                     message.contains("Permission denied (os error 13)"),
@@ -276,7 +315,7 @@ mod tests {
         let error = probe_rs::probe::DebugProbeError::Usb(std::io::Error::other(
             "error while opening the USB device: No such device (os error 19)",
         ));
-        match map_open_error(error) {
+        match map_open_error(error, false) {
             DebugProbeOpenError::Open(message) => {
                 assert!(
                     message.contains("No such device (os error 19)"),
@@ -284,6 +323,47 @@ mod tests {
                 );
             }
             other => panic!("expected Open, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn permission_wording_without_a_typed_cause_stays_open() {
+        let error = probe_rs::probe::DebugProbeError::Usb(std::io::Error::other(
+            "Permission denied (os error 13): access is not permitted",
+        ));
+        match map_open_error(error, false) {
+            DebugProbeOpenError::Open(message) => {
+                assert!(
+                    message.contains("Permission denied (os error 13)"),
+                    "diagnostics must keep the raw cause, message was: {message}"
+                );
+            }
+            other => panic!("message text must not classify permission failures, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_accessibility_is_a_typed_permission_cause() {
+        let error = probe_rs::probe::DebugProbeError::Usb(std::io::Error::other(
+            "error while opening the USB device: No such device (os error 19)",
+        ));
+        match map_open_error(error, true) {
+            DebugProbeOpenError::PermissionDenied(message) => {
+                assert!(message.contains("No such device (os error 19)"));
+            }
+            other => panic!("expected PermissionDenied from accessibility, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn typed_os_busy_kind_maps_to_busy() {
+        let error = probe_rs::probe::DebugProbeError::Usb(std::io::Error::new(
+            std::io::ErrorKind::ResourceBusy,
+            "resource busy",
+        ));
+        match map_open_error(error, false) {
+            DebugProbeOpenError::Busy(message) => assert!(message.contains("resource busy")),
+            other => panic!("expected Busy, got {other:?}"),
         }
     }
 }

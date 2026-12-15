@@ -1,3 +1,5 @@
+import type { AppErrorEnvelope } from "../../utils/appError";
+
 /** Normalized journald record plus the complete raw field map. */
 export interface JournalEntry {
   monotonicTimestamp?: string | null;
@@ -43,10 +45,11 @@ export interface JournaldQueryResponse {
   has_more: boolean;
 }
 
-export interface JournaldErrorPayload {
-  code: string;
-  message: string;
-}
+/**
+ * Journald 失败统一为 AppError 信封（命令拒绝与 `journald:error` / `journald:export-error` 事件
+ * 的 `error` 字段同形）。UI 只按 `code` 取 `appErrors.*` 文案，不展示 `detail`。
+ */
+export type JournaldErrorPayload = AppErrorEnvelope;
 
 export const LOG_LEVELS: { value: LogLevel; priority: number }[] = [
   { value: "emerg", priority: 0 },

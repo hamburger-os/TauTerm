@@ -211,3 +211,106 @@ export function verifyUpdaterSignature({
     `Updater signature verification failed for ${label}: no trusted key verified the artifact (${failures.join("; ")}).`,
   );
 }
+
+// ---------------------------------------------------------------------------
+// Updater channels
+//
+// Stable and prerelease updates are explicit, separate channels:
+// - Stable releases publish `latest.json`; stable builds embed
+//   `/releases/latest/download/latest.json` and only ever see stable releases.
+// - Prerelease releases publish `prerelease.json`; prerelease builds embed the
+//   dedicated channel release `updater-prerelease`, whose `prerelease.json`
+//   asset is replaced by each successful prerelease publish. Prerelease builds
+//   only ever see prerelease releases.
+//
+// There is no request sniffing and no fallback between endpoints. A prerelease
+// build that was compiled with the stable profile must not silently move to
+// stable, and a stable build must never be offered a prerelease; both the
+// release workflow (build profile selection) and the native updater policy
+// enforce that.
+// ---------------------------------------------------------------------------
+
+export const STABLE_MANIFEST_FILE = "latest.json";
+export const PRERELEASE_MANIFEST_FILE = "prerelease.json";
+export const PRERELEASE_CHANNEL_TAG = "updater-prerelease";
+export const PRERELEASE_CHANNEL_MARKER = "<!-- tauterm-updater-channel: prerelease -->";
+
+/** Resolve the explicit updater channel for a release version. */
+export function resolveUpdaterChannel(version) {
+  const value = String(version ?? "");
+  if (!RELEASE_VERSION_PATTERN.test(value)) {
+    throw new Error(`Invalid release version for updater channel: ${version ?? "missing"}`);
+  }
+  const prerelease = value.includes("-");
+  return {
+    channel: prerelease ? "prerelease" : "stable",
+    version: value,
+    tag: `v${value}`,
+    manifestFile: prerelease ? PRERELEASE_MANIFEST_FILE : STABLE_MANIFEST_FILE,
+    otherManifestFile: prerelease ? STABLE_MANIFEST_FILE : PRERELEASE_MANIFEST_FILE,
+    channelTag: prerelease ? PRERELEASE_CHANNEL_TAG : null,
+  };
+}
+
+/**
+ * Build the updater manifest URL for a version.
+ * `endpoint: true` returns the channel endpoint a build embeds (stable latest
+ * alias or the dedicated prerelease channel release); otherwise the tag-scoped
+ * release asset URL is returned.
+ */
+export function updaterManifestUrl(repository, version, { endpoint = false } = {}) {
+  const repo = String(repository ?? "").trim();
+  if (!/^[^/\s]+\/[^/\s]+$/.test(repo)) {
+    throw new Error(`Invalid GITHUB_REPOSITORY for updater manifest URL: ${repository ?? "missing"}`);
+  }
+  const channel = resolveUpdaterChannel(version);
+  if (channel.channel === "stable") {
+    return endpoint
+      ? `https://github.com/${repo}/releases/latest/download/${STABLE_MANIFEST_FILE}`
+      : `https://github.com/${repo}/releases/download/${channel.tag}/${STABLE_MANIFEST_FILE}`;
+  }
+  return endpoint
+    ? `https://github.com/${repo}/releases/download/${PRERELEASE_CHANNEL_TAG}/${PRERELEASE_MANIFEST_FILE}`
+    : `https://github.com/${repo}/releases/download/${channel.tag}/${PRERELEASE_MANIFEST_FILE}`;
+}
+
+/** Fixed release notes/body for the dedicated prerelease channel release. */
+export function prereleaseChannelReleaseNotes() {
+  return [
+    "Machine-readable updater manifest for the TauTerm prerelease channel.",
+    "",
+    "This release is maintained by the TauTerm Release workflow. Its only updater asset is `prerelease.json`, which points at the newest published prerelease. Prerelease installs are built with the explicit prerelease updater profile and check this manifest only; stable builds check the stable `latest.json` endpoint and never upgrade to prereleases.",
+    "",
+    "Download installers from the versioned pre-release, not from this channel release. Do not delete, rename, or move this release or its tag: the Release workflow replaces the `prerelease.json` asset on each successful prerelease publish.",
+    "",
+    PRERELEASE_CHANNEL_MARKER,
+    "",
+  ].join("\n");
+}
+
+/** Validate the channel/version fields of an updater manifest. */
+export function assertUpdaterManifestChannel(manifest, { version, channel } = {}) {
+  const resolved = resolveUpdaterChannel(version);
+  if (channel !== undefined && channel !== resolved.channel) {
+    throw new Error(
+      `Updater manifest channel ${resolved.channel} does not match the expected ${channel} channel for ${version}.`,
+    );
+  }
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    throw new Error("Updater manifest must be a JSON object.");
+  }
+  if (manifest.version !== version) {
+    throw new Error(
+      `Updater manifest version ${String(manifest.version ?? "missing")} does not match expected version ${version}.`,
+    );
+  }
+  if (manifest.channel !== resolved.channel) {
+    throw new Error(
+      `Updater manifest channel ${String(manifest.channel ?? "missing")} does not match the ${resolved.channel} channel of ${version}.`,
+    );
+  }
+  if (!manifest.platforms || typeof manifest.platforms !== "object" || Array.isArray(manifest.platforms)) {
+    throw new Error("Updater manifest has no valid platforms object.");
+  }
+  return resolved;
+}

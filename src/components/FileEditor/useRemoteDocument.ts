@@ -15,6 +15,8 @@ import {
   decodeRemoteDocumentAs,
 } from "./documentCodec";
 import { sftpErrorMessage } from "../../services/sftpErrors";
+import { formatAppError } from "../../utils/appError";
+import { frontendError } from "../../utils/localError";
 
 export type RemoteDocumentMode = "text" | "hex";
 
@@ -183,7 +185,7 @@ export function useRemoteDocument(
     if (!force && !dirty) return true;
     if (!snapshot || !canEdit || !isConnected || saving) return false;
     if (snapshot.version.contentCrc32 === null) {
-      setError("Document version is unavailable; reload the full document before saving.");
+      setError(formatAppError(frontendError("ui_remote_document_version_unavailable")));
       return false;
     }
 
@@ -207,7 +209,7 @@ export function useRemoteDocument(
         return false;
       }
       if (!result.version) {
-        setError("Remote document save completed without a version.");
+        setError(formatAppError(frontendError("ui_remote_document_save_version_missing")));
         return false;
       }
 

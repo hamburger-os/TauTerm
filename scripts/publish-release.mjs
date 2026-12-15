@@ -21,7 +21,10 @@
 
 import { spawn } from "node:child_process";
 import {
+  existsSync,
+  mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   rmSync,
   statSync,
@@ -30,6 +33,14 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  PRERELEASE_CHANNEL_MARKER,
+  PRERELEASE_CHANNEL_TAG,
+  assertUpdaterManifestChannel,
+  prereleaseChannelReleaseNotes,
+  resolveUpdaterChannel,
+  updaterManifestUrl,
+} from "./lib/updater-trust.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const MARKER_PREFIX = "tauterm-release-run";
@@ -121,6 +132,13 @@ function readEnvironment(env) {
   if (env.PRERELEASE !== "true" && env.PRERELEASE !== "false") {
     throw new PublishError(`PRERELEASE must be "true" or "false", got: ${String(env.PRERELEASE)}`);
   }
+  const channel = resolveUpdaterChannel(version);
+  const prerelease = env.PRERELEASE === "true";
+  if ((channel.channel === "prerelease") !== prerelease) {
+    throw new PublishError(
+      `PRERELEASE=${env.PRERELEASE} disagrees with version ${version}, which belongs to the ${channel.channel} updater channel.`,
+    );
+  }
   const runToken = `${String(env.GITHUB_RUN_ID ?? "").trim() || "local"}-${String(env.GITHUB_RUN_ATTEMPT ?? "").trim() || "1"}`;
   if (!/^[A-Za-z0-9._-]+$/.test(runToken)) {
     throw new PublishError(`Unsupported release run token: ${runToken}`);
@@ -130,7 +148,12 @@ function readEnvironment(env) {
     tag,
     version,
     sourceSha,
-    prerelease: env.PRERELEASE === "true",
+    prerelease,
+    channel: channel.channel,
+    manifestFile: channel.manifestFile,
+    otherManifestFile: channel.otherManifestFile,
+    manifestUrl: updaterManifestUrl(repo, version),
+    endpointUrl: updaterManifestUrl(repo, version, { endpoint: true }),
     runToken,
     marker: `<!-- ${MARKER_PREFIX}: ${runToken} -->`,
   };
@@ -156,6 +179,33 @@ function readLocalAssets(releaseAssetsDir) {
     }
   }
   return names;
+}
+
+function readLocalChannelManifest(releaseAssetsDir, localAssets, config) {
+  if (!localAssets.includes(config.manifestFile)) {
+    throw new PublishError(
+      `Staged release assets are missing the ${config.channel} channel manifest ${config.manifestFile}.`,
+    );
+  }
+  if (localAssets.includes(config.otherManifestFile)) {
+    throw new PublishError(
+      `Staged release assets must not contain the other channel manifest ${config.otherManifestFile}.`,
+    );
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(join(releaseAssetsDir, config.manifestFile), "utf8"));
+  } catch (error) {
+    throw new PublishError(
+      `Local updater manifest ${config.manifestFile} is not valid JSON: ${error.message}`,
+    );
+  }
+  try {
+    assertUpdaterManifestChannel(manifest, { version: config.version, channel: config.channel });
+  } catch (error) {
+    throw new PublishError(`Local updater manifest ${config.manifestFile} is invalid: ${error.message}`);
+  }
+  return manifest;
 }
 
 function parseReleaseList(stdout) {
@@ -293,7 +343,14 @@ export async function publishRelease(options = {}) {
     status: "failed",
     exitCode: 1,
     error: null,
-    rollback: { attempted: false, removedReleaseIds: [], deletedTag: false, warnings: [] },
+    rollback: {
+      attempted: false,
+      removedReleaseIds: [],
+      deletedTag: false,
+      channelPointerRestored: false,
+      channelReleaseDeleted: false,
+      warnings: [],
+    },
   };
 
   let config;
@@ -311,7 +368,14 @@ export async function publishRelease(options = {}) {
     tagObjectSha: null,
     tagPushAttempted: false,
     releaseCreateAttempted: false,
+    // Prerelease channel pointer (dedicated `updater-prerelease` release).
+    channelReleaseExistedBefore: false,
+    channelPointerUpdateAttempted: false,
+    channelPreviousManifestExisted: false,
+    channelPreviousManifestPath: null,
   };
+
+  log(`Release channel: ${config.channel} (manifest ${config.manifestFile}).`);
 
   const abortController = new AbortController();
   const onSignal = (signal) => {
@@ -555,6 +619,131 @@ export async function publishRelease(options = {}) {
     return release;
   }
 
+  function isOwnedPrereleaseChannelRelease(release) {
+    return (
+      release.tag_name === PRERELEASE_CHANNEL_TAG &&
+      release.draft !== true &&
+      release.prerelease === true &&
+      typeof release.body === "string" &&
+      release.body.includes(PRERELEASE_CHANNEL_MARKER)
+    );
+  }
+
+  // Replace the manifest asset on the dedicated `updater-prerelease` channel
+  // release (creating that release on first use) and verify the public channel
+  // endpoint. The channel release is shared infrastructure, not a per-run
+  // object: rollback restores its previous manifest asset (or removes the
+  // release if this run created it) but never touches the channel tag/asset
+  // state in any other way.
+  async function updatePrereleaseChannel() {
+    const releases = await listReleases(exec);
+    const matches = releases.filter((release) => release.tag_name === PRERELEASE_CHANNEL_TAG);
+    if (matches.length > 1) {
+      throw new PublishError(
+        `Multiple GitHub Releases exist for the reserved prerelease channel tag ${PRERELEASE_CHANNEL_TAG}; refusing to update the channel.`,
+      );
+    }
+    let channelRelease = matches[0] ?? null;
+
+    if (channelRelease) {
+      if (!isOwnedPrereleaseChannelRelease(channelRelease)) {
+        throw new PublishError(
+          `The reserved prerelease channel release ${PRERELEASE_CHANNEL_TAG} is not in the expected published prerelease state with the channel marker; refusing to replace its manifest.`,
+        );
+      }
+      state.channelReleaseExistedBefore = true;
+    } else {
+      // Record the update attempt before creating anything: if creation's
+      // response is lost, rollback still finds the marker-owned channel
+      // release and removes it again.
+      state.channelPointerUpdateAttempted = true;
+      const channelNotesFile = join(tempDir, "prerelease-channel.md");
+      writeFileSync(channelNotesFile, prereleaseChannelReleaseNotes(), "utf8");
+      const created = await exec("gh", [
+        "release",
+        "create",
+        PRERELEASE_CHANNEL_TAG,
+        "--target",
+        config.sourceSha,
+        "--title",
+        "TauTerm prerelease updater channel",
+        "--notes-file",
+        channelNotesFile,
+        "--prerelease",
+        "--latest=false",
+      ]);
+      if (created.status !== 0) {
+        throw new PublishError(
+          `Creating prerelease channel release ${PRERELEASE_CHANNEL_TAG} failed with exit status ${created.status}${created.stderr?.trim() ? `:\n${summarize(created.stderr)}` : ""}`,
+          created.status || 1,
+        );
+      }
+      const afterCreate = await listReleases(exec);
+      const createdMatches = afterCreate.filter((release) => release.tag_name === PRERELEASE_CHANNEL_TAG);
+      if (createdMatches.length !== 1 || !isOwnedPrereleaseChannelRelease(createdMatches[0])) {
+        throw new PublishError(
+          `Prerelease channel release ${PRERELEASE_CHANNEL_TAG} was not created in the expected published prerelease state; refusing to upload a channel manifest.`,
+        );
+      }
+      channelRelease = createdMatches[0];
+    }
+
+    const channelAssets = Array.isArray(channelRelease.assets) ? channelRelease.assets : null;
+    if (!channelAssets) {
+      throw new PublishError(
+        `Prerelease channel release ${PRERELEASE_CHANNEL_TAG} has no readable assets list; refusing to replace its manifest.`,
+      );
+    }
+    const previousAsset = channelAssets.find((asset) => asset?.name === config.manifestFile) ?? null;
+    if (previousAsset) {
+      // Capture the previous manifest BEFORE replacing it so rollback can
+      // restore the channel pointer if this publish fails.
+      state.channelPreviousManifestExisted = true;
+      const downloadDir = join(tempDir, "previous-channel-manifest");
+      mkdirSync(downloadDir, { recursive: true });
+      const previousPath = join(downloadDir, config.manifestFile);
+      const downloaded = await exec("gh", [
+        "release",
+        "download",
+        PRERELEASE_CHANNEL_TAG,
+        "--pattern",
+        config.manifestFile,
+        "--dir",
+        downloadDir,
+        "--clobber",
+      ]);
+      if (downloaded.status !== 0 || !existsSync(previousPath) || statSync(previousPath).size <= 0) {
+        throw new PublishError(
+          `Could not capture the existing prerelease channel manifest before replacing it${downloaded.status ? ` (exit ${downloaded.status})` : ""}.`,
+          downloaded.status || 1,
+        );
+      }
+      state.channelPreviousManifestPath = previousPath;
+    }
+
+    // From here on the channel asset may be mutated.
+    state.channelPointerUpdateAttempted = true;
+    const upload = await exec("gh", [
+      "release",
+      "upload",
+      PRERELEASE_CHANNEL_TAG,
+      join(releaseAssetsDir, config.manifestFile),
+      "--clobber",
+    ]);
+    if (upload.status !== 0) {
+      throw new PublishError(
+        `Uploading ${config.manifestFile} to the prerelease channel failed with exit status ${upload.status}${upload.stderr?.trim() ? `:\n${summarize(upload.stderr)}` : ""}`,
+        upload.status || 1,
+      );
+    }
+
+    await mustRun(
+      "node",
+      ["scripts/verify-published-updater.js", config.endpointUrl, config.version, config.tag],
+      "Verifying the prerelease channel updater endpoint",
+    );
+  }
+
   async function promoteRelease(release) {
     const releaseEndpoint = `repos/${config.repo}/releases/${encodeURIComponent(String(release.id))}`;
     if (config.prerelease) {
@@ -574,6 +763,16 @@ export async function publishRelease(options = {}) {
         ],
         `Publishing pre-release ${config.tag}`,
       );
+
+      // Publish + verify the tag-scoped prerelease manifest first, then update
+      // and verify the dedicated prerelease channel pointer. The release is
+      // not finalized until both endpoints verify.
+      await mustRun(
+        "node",
+        ["scripts/verify-published-updater.js", config.manifestUrl, config.version, config.tag],
+        "Verifying the tag-scoped public prerelease updater endpoint",
+      );
+      await updatePrereleaseChannel();
       state.finalized = true;
       return;
     }
@@ -590,7 +789,7 @@ export async function publishRelease(options = {}) {
       "node",
       [
         "scripts/verify-published-updater.js",
-        `https://github.com/${config.repo}/releases/download/${config.tag}/latest.json`,
+        config.manifestUrl,
         config.version,
         config.tag,
       ],
@@ -621,7 +820,7 @@ export async function publishRelease(options = {}) {
       "node",
       [
         "scripts/verify-published-updater.js",
-        `https://github.com/${config.repo}/releases/latest/download/latest.json`,
+        config.endpointUrl,
         config.version,
         config.tag,
       ],
@@ -655,11 +854,171 @@ export async function publishRelease(options = {}) {
   }
 
   async function rollbackOwnedObjects() {
-    const rollback = { attempted: true, removedReleaseIds: [], deletedTag: false, warnings: [] };
+    const rollback = {
+      attempted: true,
+      removedReleaseIds: [],
+      deletedTag: false,
+      channelPointerRestored: false,
+      channelReleaseDeleted: false,
+      warnings: [],
+    };
     const warn = (message) => {
       rollback.warnings.push(message);
     };
     let ownedReleaseCleanupFailed = false;
+    let channelCleanupFailed = false;
+
+    // 0. Restore the shared prerelease channel pointer before removing the
+    //    release it points at. The channel release is shared infrastructure:
+    //    if this run created it, rollback deletes that owned release and its
+    //    channel tag; otherwise it restores the previous manifest asset (or
+    //    removes the asset it added if there was no previous manifest). If the
+    //    pointer cannot be restored, the version release/tag is kept in place
+    //    so clients never see a channel manifest pointing at deleted assets.
+    if (state.channelPointerUpdateAttempted) {
+      let channelReleases = null;
+      try {
+        channelReleases = await listReleases(rawExec);
+      } catch (error) {
+        channelCleanupFailed = true;
+        warn(`Could not list GitHub Releases while rolling back the prerelease channel: ${error.message}`);
+      }
+      if (channelReleases) {
+        const channelMatches = channelReleases.filter(
+          (release) => release.tag_name === PRERELEASE_CHANNEL_TAG,
+        );
+        if (channelMatches.length > 1) {
+          channelCleanupFailed = true;
+          warn(
+            `Multiple releases exist for the reserved prerelease channel tag ${PRERELEASE_CHANNEL_TAG}; leaving the channel untouched for manual recovery.`,
+          );
+        } else if (!state.channelReleaseExistedBefore) {
+          // The channel release did not exist before this run; if it exists now
+          // with the channel marker, this run created it (even if the create
+          // response was lost). Delete the owned release and its channel tag.
+          const channelRelease = channelMatches[0];
+          if (channelRelease) {
+            if (!isOwnedPrereleaseChannelRelease(channelRelease)) {
+              channelCleanupFailed = true;
+              warn(
+                `Reserved prerelease channel release ${PRERELEASE_CHANNEL_TAG} exists without this workflow's channel marker; leaving it untouched.`,
+              );
+            } else {
+              const deleted = await retryRollback(
+                `delete prerelease channel release ${PRERELEASE_CHANNEL_TAG}`,
+                async () => {
+                  const result = await rawExec("gh", [
+                    "release",
+                    "delete",
+                    PRERELEASE_CHANNEL_TAG,
+                    "--yes",
+                    "--cleanup-tag",
+                  ]);
+                  if (result.status === 0) return;
+                  const after = await listReleases(rawExec);
+                  if (!after.some((release) => release.tag_name === PRERELEASE_CHANNEL_TAG)) return;
+                  throw new PublishError(
+                    `gh release delete ${PRERELEASE_CHANNEL_TAG} failed with exit status ${result.status}${result.stderr?.trim() ? `: ${summarize(result.stderr)}` : ""}`,
+                    result.status || 1,
+                  );
+                },
+              );
+              if (deleted.ok) {
+                rollback.channelReleaseDeleted = true;
+                rollback.channelPointerRestored = true;
+                log(
+                  `Rolled back prerelease channel release ${PRERELEASE_CHANNEL_TAG} created by this run.`,
+                );
+              } else {
+                channelCleanupFailed = true;
+                warn(
+                  `Failed to delete prerelease channel release ${PRERELEASE_CHANNEL_TAG} created by this run: ${deleted.error.message}`,
+                );
+              }
+            }
+          }
+        } else {
+          // The channel release existed before this run: restore its previous
+          // manifest asset (or remove the one this run added).
+          const channelRelease = channelMatches[0];
+          if (!channelRelease) {
+            channelCleanupFailed = true;
+            warn(
+              `Prerelease channel release ${PRERELEASE_CHANNEL_TAG} disappeared during rollback; could not restore its manifest asset.`,
+            );
+          } else if (state.channelPreviousManifestExisted) {
+            if (!state.channelPreviousManifestPath) {
+              channelCleanupFailed = true;
+              warn(
+                `The previous prerelease channel manifest was not captured before the channel update; leaving ${config.tag} in place so the channel does not point at deleted assets.`,
+              );
+            } else {
+              const previousManifestPath = state.channelPreviousManifestPath;
+              const restored = await retryRollback("restore previous prerelease channel manifest", async () => {
+                const result = await rawExec("gh", [
+                  "release",
+                  "upload",
+                  PRERELEASE_CHANNEL_TAG,
+                  previousManifestPath,
+                  "--clobber",
+                ]);
+                if (result.status !== 0) {
+                  throw new PublishError(
+                    `gh release upload (restore) failed with exit status ${result.status}${result.stderr?.trim() ? `: ${summarize(result.stderr)}` : ""}`,
+                    result.status || 1,
+                  );
+                }
+              });
+              if (restored.ok) {
+                rollback.channelPointerRestored = true;
+                log(
+                  `Restored the previous ${config.manifestFile} asset on the prerelease channel after the failed ${config.tag} publish.`,
+                );
+              } else {
+                channelCleanupFailed = true;
+                warn(
+                  `Failed to restore the previous prerelease channel manifest: ${restored.error.message}`,
+                );
+              }
+            }
+          } else {
+            const removed = await retryRollback("remove prerelease channel manifest", async () => {
+              const result = await rawExec("gh", [
+                "release",
+                "delete-asset",
+                PRERELEASE_CHANNEL_TAG,
+                config.manifestFile,
+                "--yes",
+              ]);
+              if (result.status === 0) return;
+              if (/not found|HTTP 404\b/i.test(`${result.stderr ?? ""}\n${result.stdout ?? ""}`)) return;
+              throw new PublishError(
+                `gh release delete-asset failed with exit status ${result.status}${result.stderr?.trim() ? `: ${summarize(result.stderr)}` : ""}`,
+                result.status || 1,
+              );
+            });
+            if (removed.ok) {
+              rollback.channelPointerRestored = true;
+              log(
+                `Removed ${config.manifestFile} from the prerelease channel; the channel had no manifest before this run.`,
+              );
+            } else {
+              channelCleanupFailed = true;
+              warn(
+                `Failed to remove ${config.manifestFile} from the prerelease channel: ${removed.error.message}`,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    if (channelCleanupFailed) {
+      warn(
+        `Skipped cleanup of release ${config.tag} and tag ${config.tag} because the prerelease channel pointer could not be restored; the published prerelease was kept so the channel stays consistent. Fix the channel release manually, then remove the leftover version release/tag if needed.`,
+      );
+      return rollback;
+    }
 
     // 1. Delete releases owned by this run; the marker is in the body, so even
     //    a release created by a `gh release create` call that exited non-zero
@@ -754,6 +1113,7 @@ export async function publishRelease(options = {}) {
   try {
     // Local validation before any remote mutation.
     const localAssets = readLocalAssets(releaseAssetsDir);
+    readLocalChannelManifest(releaseAssetsDir, localAssets, config);
     const notesResult = await mustRun(
       "node",
       ["scripts/release-notes.js", config.version],
@@ -825,7 +1185,7 @@ export async function publishRelease(options = {}) {
       outcome.rollback = rollback;
       for (const warning of rollback.warnings) log(`::warning::${warning}`);
       log(
-        `Rollback finished: removed release(s) [${rollback.removedReleaseIds.join(", ") || "none"}], deleted tag=${rollback.deletedTag}, warnings=${rollback.warnings.length}.`,
+        `Rollback finished: removed release(s) [${rollback.removedReleaseIds.join(", ") || "none"}], deleted tag=${rollback.deletedTag}, channelPointerRestored=${rollback.channelPointerRestored}, channelReleaseDeleted=${rollback.channelReleaseDeleted}, warnings=${rollback.warnings.length}.`,
       );
     } else if (!state.finalized) {
       log("Nothing created by this run to roll back.");

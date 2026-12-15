@@ -5,6 +5,7 @@ import { StatusBarBadge } from "../../components/Layout/StatusBarPrimitives";
 import { definePlugin, type PluginManifest } from "../../core/plugin-registry";
 import i18n from "../../i18n";
 import manifestJson from "../../plugin-manifests/local-shell.json";
+import { formatAppError, toAppError } from "../../utils/appError";
 import LocalShellConnectForm from "./LocalShellConnectForm";
 
 const DEFAULT_LOCAL_SHELL_PARAMS: Record<string, unknown> = {
@@ -46,33 +47,24 @@ function normalizeEnvironmentRows(
     .filter(entry => entry.key.length > 0);
 }
 
+/**
+ * Local Shell code -> existing feature copy. These seven preconditions have dedicated UI wording
+ * in `localShell.*`; every other failure (including generic session/transport codes) uses the
+ * shared `appErrors.*` catalog. Classification is by `AppError.code` only — never message text.
+ */
+const LOCAL_SHELL_ERROR_KEYS: Readonly<Record<string, string>> = {
+  localshell_uac_cancelled: "localShell.elevationCancelled",
+  localshell_args_unsupported: "localShell.elevationArgsUnsupported",
+  localshell_shell_unsupported: "localShell.elevationUnsupportedShell",
+  localshell_env_key_invalid: "localShell.envKeyInvalid",
+  localshell_env_value_invalid: "localShell.envValueInvalid",
+  localshell_env_too_many: "localShell.envTooMany",
+  localshell_env_wsl_unsupported: "localShell.envWslUnsupported",
+};
+
 function formatLocalShellError(error: unknown): string {
-  const raw = String(error);
-  if (raw.includes("User cancelled the UAC elevation prompt")) {
-    return i18n.t("localShell.elevationCancelled");
-  }
-  if (raw.includes("Elevated Local Shell does not accept custom startup arguments")) {
-    return i18n.t("localShell.elevationArgsUnsupported");
-  }
-  if (
-    raw.includes("Elevated Local Shell only supports")
-    || raw.includes("Elevated Local Shell only allows trusted system installations")
-  ) {
-    return i18n.t("localShell.elevationUnsupportedShell");
-  }
-  if (raw.includes("Environment variable names may only contain")) {
-    return i18n.t("localShell.envKeyInvalid");
-  }
-  if (raw.includes("Environment variable values cannot contain NUL")) {
-    return i18n.t("localShell.envValueInvalid");
-  }
-  if (raw.includes("Too many environment variables")) {
-    return i18n.t("localShell.envTooMany");
-  }
-  if (raw.includes("Environment variables are not supported for WSL shells")) {
-    return i18n.t("localShell.envWslUnsupported");
-  }
-  return raw;
+  const key = LOCAL_SHELL_ERROR_KEYS[toAppError(error).code];
+  return key ? i18n.t(key) : formatAppError(error);
 }
 
 export const localShellPlugin = definePlugin({

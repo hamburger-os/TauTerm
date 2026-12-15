@@ -4,11 +4,14 @@ use chrono::Local;
 use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
+use crate::app_error::{AppError, PERMISSION_DENIED};
 use crate::kernel::charset::transcode_utf8_to_encoding;
 use crate::kernel::log_engine::{try_send_session_log, DataDirection, DataLogEntry};
 use crate::kernel::plugin_adapter::ProtocolAdapter;
 use crate::kernel::session_store::SessionCreateOptions;
 use crate::plugin_application::{ConnectSessionRequest, SessionConnectFuture};
+use crate::session::SessionError;
+use crate::transport::TransportErrorKind;
 use crate::AppState;
 
 pub(crate) fn session_connector(
@@ -34,11 +37,11 @@ pub struct NetworkPeerSnapshot {
 pub fn list_network_peers(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<Option<NetworkPeerSnapshot>, String> {
+) -> Result<Option<NetworkPeerSnapshot>, AppError> {
     let store = state
         .session_store
         .lock()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
     let Some(identity) = store
         .runtime_identity(&session_id)
         .filter(|identity| store.runtime_is_connected(identity))
@@ -61,21 +64,34 @@ pub fn list_network_peers(
 pub async fn close_network_peer(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     // 两段式：锁内信号 + 移除，锁外 join（同 close_channel）。
     // Network 插件自己的 peer 历史在 I/O 自然断开后继续保留；只有显式
     // 关闭/清除命令完成资源回收后才删除元数据。
     let (parent_id, cleanup) = {
-        let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-        let parent_id = store
-            .find_parent_of_channel(&session_id)
-            .ok_or_else(|| format!("对端 {} 未找到", session_id))?;
-        let (_is_last, cleanup) = store.close_sub_connection(&parent_id, &session_id)?;
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let parent_id = store.find_parent_of_channel(&session_id).ok_or_else(|| {
+            AppError::new(
+                "network_peer_not_found",
+                format!("network peer {session_id} was not found"),
+            )
+        })?;
+        let (_is_last, cleanup) = store
+            .close_sub_connection(&parent_id, &session_id)
+            .map_err(|detail| AppError::new("network_peer_close_failed", detail))?;
         (parent_id, cleanup)
     };
     tauri::async_runtime::spawn_blocking(move || cleanup.join())
         .await
-        .map_err(|error| format!("等待网络对端资源清理失败: {error}"))?;
+        .map_err(|error| {
+            AppError::new(
+                "network_peer_close_failed",
+                format!("waiting for network peer cleanup failed: {error}"),
+            )
+        })?;
     if let Some(runtime) = state
         .plugin::<crate::plugins::network::NetworkAdapter>(crate::plugins::network::PLUGIN_ID)
         .runtime(&parent_id)
@@ -83,6 +99,55 @@ pub async fn close_network_peer(
         runtime.remove_peer(&session_id);
     }
     Ok(())
+}
+
+/// Attach the endpoint that the localized sentence interpolates. `local` selects the listener
+/// endpoint (bind failures); remote resolve/connect failures use the configured remote endpoint.
+fn with_network_endpoint(error: AppError, params: &Value, local: bool) -> AppError {
+    let (host_key, default_host, port_key) = if local {
+        ("local_host", "0.0.0.0", "local_port")
+    } else {
+        ("remote_host", "127.0.0.1", "remote_port")
+    };
+    let host = params
+        .get(host_key)
+        .and_then(Value::as_str)
+        .unwrap_or(default_host);
+    let port = params.get(port_key).and_then(Value::as_u64).unwrap_or(0);
+    error.with_params([("host", host.to_string()), ("port", port.to_string())])
+}
+
+/// Classify a network connect failure by its structured cause (never by message text). Transport
+/// operation/kind come from `TransportError`; the remaining fallback maps shared session errors.
+fn network_connect_error(error: SessionError, params: &Value) -> AppError {
+    if let SessionError::Transport(transport) = &error {
+        let detail = error.to_string();
+        let bind = matches!(transport.operation, "tcp_bind" | "udp_bind");
+        if transport.kind == TransportErrorKind::PermissionDenied {
+            return AppError::new(PERMISSION_DENIED, detail);
+        }
+        let code = if bind {
+            "network_bind_failed"
+        } else if transport.kind == TransportErrorKind::Resolve
+            || matches!(transport.operation, "tcp_resolve" | "udp_resolve")
+        {
+            "network_resolve_failed"
+        } else if transport.kind == TransportErrorKind::Timeout {
+            "network_connect_timeout"
+        } else {
+            "network_connect_failed"
+        };
+        return with_network_endpoint(AppError::new(code, detail), params, bind);
+    }
+    if let SessionError::InvalidParameter(detail) = &error {
+        return AppError::new("network_invalid_config", detail.clone());
+    }
+    if let SessionError::Io(io) = &error {
+        if io.kind() == std::io::ErrorKind::PermissionDenied {
+            return AppError::new(PERMISSION_DENIED, error.to_string());
+        }
+    }
+    crate::plugin_application::session_error_to_app_error(error, "network_connect_failed")
 }
 
 fn rollback_startup_session(
@@ -125,7 +190,7 @@ async fn connect_session(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ConnectSessionRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let ConnectSessionRequest {
         endpoint,
         params,
@@ -140,26 +205,31 @@ async fn connect_session(
         .plugin::<crate::plugins::network::NetworkAdapter>(crate::plugins::network::PLUGIN_ID)
         .connect(&endpoint, &params)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| network_connect_error(error, &params))?;
 
     let runtime_identity = {
-        let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-        store.create_session(
-            SessionCreateOptions {
-                name: name.unwrap_or_else(|| "网络调试".to_string()),
-                plugin_id: "network".into(),
-                endpoint: endpoint.clone(),
-                params: params.clone(),
-                transfer_enabled: transfer_enabled.unwrap_or(false),
-                transfer_protocol,
-                send_bar_enabled: send_bar_enabled.unwrap_or(true),
-                id_override: session_id,
-            },
-            conn,
-            Box::new(|_, _| {}),
-            Box::new(|_, _| {}),
-            app.clone(),
-        )?
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store
+            .create_session(
+                SessionCreateOptions {
+                    name: name.unwrap_or_else(|| "网络调试".to_string()),
+                    plugin_id: "network".into(),
+                    endpoint: endpoint.clone(),
+                    params: params.clone(),
+                    transfer_enabled: transfer_enabled.unwrap_or(false),
+                    transfer_protocol,
+                    send_bar_enabled: send_bar_enabled.unwrap_or(true),
+                    id_override: session_id,
+                },
+                conn,
+                Box::new(|_, _| {}),
+                Box::new(|_, _| {}),
+                app.clone(),
+            )
+            .map_err(|error| AppError::new("network_session_create_failed", error))?
     };
     let sid = runtime_identity.session_id.clone();
 
@@ -174,23 +244,29 @@ async fn connect_session(
         }) {
             Ok(runtime) => runtime,
             Err(error) => {
-                rollback_startup_session(&state, &runtime_identity, &error);
+                rollback_startup_session(&state, &runtime_identity, &error.to_string());
                 return Err(error);
             }
         };
     if let Err(error) = network_runtime.start(app.clone(), &runtime_identity) {
-        let error = error.to_string();
-        rollback_startup_session(&state, &runtime_identity, &error);
+        let cause = error.to_string();
+        rollback_startup_session(&state, &runtime_identity, &cause);
         return Err(error);
     }
 
     // 与其它协议一致：emit session-connected（网络调试容器会话本身是根标签页）。
     // 前端据此把 tab 状态从 connecting 置为 connected 并回填配置。
     let (actual_name, connected_at) = {
-        let store = state.session_store.lock().map_err(|e| e.to_string())?;
-        let handle = store
-            .get_session(&sid)
-            .ok_or_else(|| "网络调试会话创建失败".to_string())?;
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let handle = store.get_session(&sid).ok_or_else(|| {
+            AppError::new(
+                "network_session_create_failed",
+                format!("network session {sid} was not found after creation"),
+            )
+        })?;
         (handle.name.clone(), handle.connected_at)
     };
     // UDP Client 本地绑定地址（前端展示本机 ip:port 用；其它角色为 null）
@@ -226,20 +302,31 @@ fn udp_send_impl(
     data: Vec<u8>,
     target: Option<&str>,
     transcode: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, AppError> {
     // 锁内：取侧通道 Arc + 会话编码/数据模式（转码 + TX 日志用），随后立即释放锁
     let (encoding, data_mode, net) = {
-        let store = state.session_store.lock().map_err(|e| e.to_string())?;
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         if !store.runtime_is_connected(&crate::session::RuntimeIdentity {
             session_id: session_id.clone(),
             runtime_id,
         }) {
-            return Err("网络会话运行时已变化或断开".into());
+            return Err(AppError::new(
+                "network_session_unavailable",
+                "the network session runtime has changed or disconnected",
+            ));
         }
         let net = state
             .plugin::<crate::plugins::network::NetworkAdapter>(crate::plugins::network::PLUGIN_ID)
             .runtime(&session_id)
-            .ok_or("会话不是网络调试会话")?;
+            .ok_or_else(|| {
+                AppError::new(
+                    "network_session_unavailable",
+                    format!("session {session_id} is not a network-debug session"),
+                )
+            })?;
         let handle = store.get_session(&session_id);
         let encoding = handle
             .and_then(|h| h.params.get("encoding"))
@@ -265,8 +352,12 @@ fn udp_send_impl(
         data
     };
     match target {
-        Some(addr) => net.udp_send_to(addr, &out)?,
-        None => net.udp_send(&out)?,
+        Some(addr) => net
+            .udp_send_to(addr, &out)
+            .map_err(|detail| AppError::new("network_udp_send_failed", detail))?,
+        None => net
+            .udp_send(&out)
+            .map_err(|detail| AppError::new("network_udp_send_failed", detail))?,
     }
     // TX 数据日志（非阻塞，best-effort：失败不影响主流程），
     // 记录实际写入设备的字节（转码后），与 send_data 命令的 TX 记账保持同一模式
@@ -296,7 +387,7 @@ pub fn network_udp_send_to(
     target_addr: String,
     data: Vec<u8>,
     transcode: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, AppError> {
     udp_send_impl(
         &state,
         session_id,
@@ -315,7 +406,7 @@ pub fn network_udp_send(
     runtime_id: crate::session::RuntimeId,
     data: Vec<u8>,
     transcode: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, AppError> {
     udp_send_impl(&state, session_id, runtime_id, data, None, transcode)
 }
 
@@ -328,11 +419,90 @@ pub fn set_network_send_target(
     state: State<'_, AppState>,
     session_id: String,
     target: Option<String>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let net = state
         .plugin::<crate::plugins::network::NetworkAdapter>(crate::plugins::network::PLUGIN_ID)
         .runtime(&session_id)
-        .ok_or("会话不是网络调试会话".to_string())?;
+        .ok_or_else(|| {
+            AppError::new(
+                "network_session_unavailable",
+                format!("session {session_id} is not a network-debug session"),
+            )
+        })?;
     net.set_send_target(target);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::TransportError;
+
+    fn transport_error(kind: TransportErrorKind, operation: &'static str) -> SessionError {
+        SessionError::Transport(TransportError::new(
+            kind,
+            operation,
+            "simulated transport failure",
+        ))
+    }
+
+    #[test]
+    fn bind_failures_map_to_network_bind_failed_with_local_endpoint_params() {
+        let params = serde_json::json!({
+            "transport": "tcp",
+            "role": "server",
+            "local_host": "127.0.0.1",
+            "local_port": 9000,
+        });
+        let error =
+            network_connect_error(transport_error(TransportErrorKind::Io, "tcp_bind"), &params);
+        assert_eq!(error.code, "network_bind_failed");
+        assert_eq!(
+            error.params.get("host").map(String::as_str),
+            Some("127.0.0.1")
+        );
+        assert_eq!(error.params.get("port").map(String::as_str), Some("9000"));
+    }
+
+    #[test]
+    fn connect_and_resolve_failures_use_remote_endpoint_params() {
+        let params = serde_json::json!({
+            "transport": "tcp",
+            "role": "client",
+            "remote_host": "example.invalid",
+            "remote_port": 502,
+        });
+        let connect = network_connect_error(
+            transport_error(TransportErrorKind::Io, "tcp_connect"),
+            &params,
+        );
+        assert_eq!(connect.code, "network_connect_failed");
+        assert_eq!(
+            connect.params.get("host").map(String::as_str),
+            Some("example.invalid")
+        );
+        assert_eq!(connect.params.get("port").map(String::as_str), Some("502"));
+
+        let resolve = network_connect_error(
+            transport_error(TransportErrorKind::Resolve, "tcp_resolve"),
+            &params,
+        );
+        assert_eq!(resolve.code, "network_resolve_failed");
+    }
+
+    #[test]
+    fn permission_and_invalid_configuration_keep_shared_or_config_codes() {
+        let params = serde_json::json!({});
+        let denied = network_connect_error(
+            transport_error(TransportErrorKind::PermissionDenied, "udp_bind"),
+            &params,
+        );
+        assert_eq!(denied.code, PERMISSION_DENIED);
+
+        let invalid = network_connect_error(
+            SessionError::InvalidParameter("unsupported transport/role".into()),
+            &params,
+        );
+        assert_eq!(invalid.code, "network_invalid_config");
+    }
 }

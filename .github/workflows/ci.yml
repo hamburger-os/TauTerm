@@ -160,6 +160,8 @@ jobs:
           node scripts/test-e2e-result-gate.mjs
           node --check scripts/publish-release.mjs
           node --check scripts/lib/updater-trust.js
+          node --check scripts/drill-updater-key-rotation.mjs
+          node --check scripts/test-updater-release-channel.mjs
           node scripts/test-updater-trust.mjs
           node scripts/test-release-publish.mjs
           bash -n scripts/bundle-macos-release.sh
@@ -238,6 +240,12 @@ jobs:
 
       - name: Frontend runtime error contract
         run: npm run check:runtime-errors
+
+      - name: AppError IPC contract
+        run: npm run check:app-error-contract
+
+      - name: Render/throughput gate self-tests
+        run: npm run check:render-perf
 
       - name: Terminal clipboard and paste safety contract
         run: npm run check:terminal-clipboard

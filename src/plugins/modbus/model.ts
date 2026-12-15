@@ -1,3 +1,5 @@
+import { frontendError } from "../../utils/localError";
+
 export type ModbusMode = "rtu" | "ascii" | "tcp";
 export type ModbusRole = "client" | "server";
 
@@ -310,31 +312,33 @@ export function parseHex(text: string): number[] {
   if (!normalized) return [];
   const tokens = normalized.split(/\s+/).flatMap(token => {
     if (!/^[0-9a-fA-F]+$/.test(token) || token.length % 2 !== 0) {
-      throw new Error("十六进制输入必须由完整的两位字节组成");
+      throw frontendError("ui_modbus_hex_input_invalid");
     }
     return token.match(/.{2}/g) ?? [];
   });
   const bytes = tokens.map(token => Number.parseInt(token, 16));
   if (bytes.some(byte => !Number.isInteger(byte) || byte < 0 || byte > 255)) {
-    throw new Error("无效十六进制字节");
+    throw frontendError("ui_modbus_hex_byte_invalid");
   }
   return bytes;
 }
 
 export function parseU16List(text: string): number[] {
   const values = text.split(/[\s,;]+/).filter(Boolean).map(token => token.toLowerCase().startsWith("0x") ? Number.parseInt(token.slice(2), 16) : Number(token));
-  if (values.some(value => !Number.isInteger(value) || value < 0 || value > 0xffff)) throw new Error("寄存器值必须是 0..65535");
+  if (values.some(value => !Number.isInteger(value) || value < 0 || value > 0xffff)) {
+    throw frontendError("ui_modbus_register_value_invalid");
+  }
   return values;
 }
 
 export function parseCoils(text: string): boolean[] {
   const tokens = text.split(/[\s,;]+/).filter(Boolean);
-  if (tokens.length === 0) throw new Error("至少需要一个线圈值");
+  if (tokens.length === 0) throw frontendError("ui_modbus_coil_value_required");
   return tokens.map(token => {
     const normalized = token.toLowerCase();
     if (normalized === "1" || normalized === "true") return true;
     if (normalized === "0" || normalized === "false") return false;
-    throw new Error(`无效线圈值：${token}；仅支持 0/1/true/false`);
+    throw frontendError("ui_modbus_coil_value_invalid", { value: token });
   });
 }
 

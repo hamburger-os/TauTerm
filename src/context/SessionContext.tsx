@@ -2,6 +2,8 @@ import { createContext, useContext, useCallback, useEffect, useRef, useState, ty
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { pluginRegistry } from "../core/plugin-registry";
+import { formatAppError } from "../utils/appError";
+import { frontendError } from "../utils/localError";
 import { releaseSessionStore } from "../hooks/usePluginSessionStore";
 import i18n from "../i18n";
 import { AsyncRequestScope } from "../core/session-lifecycle";
@@ -96,7 +98,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setLogStatuses(new Map(statuses.map(s => [s.session_id, { fileName: s.file_name, bytesWritten: s.bytes_written }])));
       return sessionId;
     } catch (e) {
-      dispatch({ type: "SET_ERROR", error: `启动日志失败: ${e}` });
+      dispatch({
+        type: "SET_ERROR",
+        error: i18n.t("session.startLogFailed", { error: formatAppError(e) }),
+      });
       throw e;
     }
   }, []);
@@ -115,7 +120,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         return next;
       });
     } catch (e) {
-      dispatch({ type: "SET_ERROR", error: `停止日志失败: ${e}` });
+      dispatch({
+        type: "SET_ERROR",
+        error: i18n.t("session.stopLogFailed", { error: formatAppError(e) }),
+      });
     }
   }, []);
 
@@ -124,7 +132,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const types = await invoke<ConnectionTypeInfo[]>("get_connection_types");
       dispatch({ type: "SET_CONNECTION_TYPES", types });
     } catch (e) {
-      dispatch({ type: "SET_ERROR", error: `${e}` });
+      dispatch({ type: "SET_ERROR", error: formatAppError(e) });
     }
   }, []);
 
@@ -182,7 +190,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       });
     } catch (e) {
       if (isCurrent() && (!sessionId || tabsRef.current.find(tab => tab.id === sessionId)?.state === "connecting")) {
-        const error = plugin?.formatSessionError?.(e, "connect") ?? String(e);
+        const error = plugin?.formatSessionError?.(e, "connect") ?? formatAppError(e);
         dispatch({ type: "SET_ERROR", error });
         if (sessionId) dispatch({ type: "SET_TAB_STATE", id: sessionId, state: "disconnected" });
       }
@@ -276,7 +284,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       });
       return sessionId;
     } catch (e) {
-      dispatch({ type: "SET_ERROR", error: `创建会话失败: ${e}` });
+      dispatch({
+        type: "SET_ERROR",
+        error: i18n.t("session.createFailed", { error: formatAppError(e) }),
+      });
       return null;
     }
   }, []);
@@ -304,7 +315,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           else if (current.runtimeId === tab.runtimeId && current.state === "connected") dispatch({ type: "SET_TAB_STATE", id: sessionId, state: "connected" });
         }
       } catch { /* Preserve the pending state when runtime authority cannot be reached. */ }
-      if (isCurrent()) dispatch({ type: "SET_ERROR", error: `断开失败: ${error}` });
+      if (isCurrent()) dispatch({
+        type: "SET_ERROR",
+        error: i18n.t("session.disconnectFailed", { error: formatAppError(error) }),
+      });
       return false;
     } finally {
       if (isCurrent()) pendingOperations.current.delete(sessionId);
@@ -324,7 +338,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         type: "SET_ERROR",
         error: i18n.t("session.deletePersistFailed", {
           defaultValue: "Failed to delete the saved session: {{error}}. The session remains in the list so you can retry.",
-          error: String(e),
+          error: formatAppError(e),
         }),
       });
       if (isCurrent()) pendingOperations.current.delete(sessionId);
@@ -341,7 +355,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const writeData = useCallback(async (sessionId: string, data: string | Uint8Array, owner: TabInfo) => {
     const identity = owner.runtimeId;
-    if (!identity) throw new Error("Session runtime is not connected");
+    if (!identity) throw frontendError("ui_session_runtime_not_connected");
     const isText = typeof data === "string";
     const bytes = isText ? new TextEncoder().encode(data) : data;
     // Base64 instead of a JSON number array: the array form is ~5x larger and blocked the
@@ -370,7 +384,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         await writeData(sessionId, data, tab);
       })
       .catch((error) => {
-        dispatch({ type: "SET_ERROR", error: `发送失败: ${error}` });
+        dispatch({
+          type: "SET_ERROR",
+          error: i18n.t("session.sendFailed", { error: formatAppError(error) }),
+        });
         throw error;
       });
     // Keep the chain alive after a rejection; the caller still observes its own failure.
@@ -419,7 +436,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         type: "SET_ERROR",
         error: i18n.t("session.renamePersistFailed", {
           defaultValue: "Failed to rename the saved session: {{error}}. The previous name was restored.",
-          error: String(e),
+          error: formatAppError(e),
         }),
       });
     }
@@ -460,12 +477,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
     const effectivePluginId = pluginId || tab?.pluginId;
     if (!effectivePluginId) {
-      dispatch({ type: "SET_ERROR", error: "无法确定会话的协议类型 (pluginId)" });
+      dispatch({ type: "SET_ERROR", error: i18n.t("session.pluginUnknown") });
       return;
     }
     const effectiveName = name?.trim() || tab?.name;
     if (!effectiveName) {
-      dispatch({ type: "SET_ERROR", error: "无法确定会话名称" });
+      dispatch({ type: "SET_ERROR", error: i18n.t("session.nameRequired") });
       return;
     }
     const plugin = pluginRegistry.get(effectivePluginId);
@@ -490,7 +507,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         },
       });
     } catch (e) {
-      dispatch({ type: "SET_ERROR", error: `保存配置失败: ${e}` });
+      dispatch({
+        type: "SET_ERROR",
+        error: i18n.t("session.saveConfigFailed", { error: formatAppError(e) }),
+      });
       return;
     } finally {
       if (isCurrent()) pendingOperations.current.delete(sessionId);
@@ -529,7 +549,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     } catch (e) {
       const parent = tabsRef.current.find(tab => tab.id === parentSessionId);
       const plugin = parent ? pluginRegistry.get(parent.pluginId) : undefined;
-      const error = plugin?.formatSessionError?.(e, "open_channel") ?? String(e);
+      const error = plugin?.formatSessionError?.(e, "open_channel") ?? formatAppError(e);
       dispatch({ type: "SET_ERROR", error });
       return null;
     }
@@ -543,7 +563,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       await invoke("close_channel", { sessionId: channelId, runtimeId, parentId, resetCounter });
       if (tabsRef.current.find(tab => tab.id === parentId)?.runtimeId === runtimeId) dispatch({ type: "REMOVE_CHILD", id: channelId, parentId });
     } catch (e) {
-      dispatch({ type: "SET_ERROR", error: `关闭终端失败: ${e}` });
+      dispatch({
+        type: "SET_ERROR",
+        error: i18n.t("session.closeChannelFailed", { error: formatAppError(e) }),
+      });
     }
   }, []);
 
@@ -584,7 +607,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         type: "CATALOG_FAILED",
         error: i18n.t("session.loadPersistFailed", {
           defaultValue: "Failed to load saved sessions: {{error}}. The on-disk library was left untouched.",
-          error: String(e),
+          error: formatAppError(e),
         }),
       });
     }
@@ -641,7 +664,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         await writeData(sessionId, data, tab);
       }
     } catch (error) {
-      dispatch({ type: "SET_ERROR", error: `发送失败: ${error}` });
+      dispatch({
+        type: "SET_ERROR",
+        error: i18n.t("session.sendFailed", { error: formatAppError(error) }),
+      });
       throw error;
     }
   }, [writeData]);

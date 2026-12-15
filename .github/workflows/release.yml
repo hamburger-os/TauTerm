@@ -212,7 +212,16 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri -- build --bundles nsis
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        # alpha/beta/rc builds compile with the explicit prerelease updater
+        # profile (dedicated prerelease channel endpoint); stable builds keep
+        # the stable latest.json endpoint. There is no runtime fallback.
+        run: |
+          if ($env:PRERELEASE -eq 'true') {
+            npm run tauri -- build --bundles nsis --config src-tauri/tauri.prerelease.conf.json
+          } else {
+            npm run tauri -- build --bundles nsis
+          }
       - name: Stage and smoke-test Windows release files
         run: node scripts/stage-release.js windows release-stage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -271,7 +280,17 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri -- build --bundles deb,rpm,appimage
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        # alpha/beta/rc builds compile with the explicit prerelease updater
+        # profile (dedicated prerelease channel endpoint); stable builds keep
+        # the stable latest.json endpoint. There is no runtime fallback.
+        run: |
+          set -euo pipefail
+          if [ "$PRERELEASE" = "true" ]; then
+            npm run tauri -- build --bundles deb,rpm,appimage --config src-tauri/tauri.prerelease.conf.json
+          else
+            npm run tauri -- build --bundles deb,rpm,appimage
+          fi
       - name: Stage Linux release files and updater signatures
         run: node scripts/stage-release.js linux release-stage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -324,7 +343,18 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: test -n "${TAURI_SIGNING_PRIVATE_KEY:-}"
       - name: Compile macOS application
-        run: npm run tauri -- build --no-bundle
+        env:
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        # The compile step embeds the updater endpoints in the binary; the
+        # bundle step only packages that binary. Prerelease versions therefore
+        # get the explicit prerelease profile here, stable versions the default.
+        run: |
+          set -euo pipefail
+          if [ "$PRERELEASE" = "true" ]; then
+            npm run tauri -- build --no-bundle --config src-tauri/tauri.prerelease.conf.json
+          else
+            npm run tauri -- build --no-bundle
+          fi
       - name: Build macOS bundles
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

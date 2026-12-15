@@ -71,6 +71,9 @@ portable-pty = "0.9.0"
 quick-xml = "0.41"
 probe-rs = { version = "=0.32.0", features = ["object"] }
 tauri-plugin-clipboard-manager = "2"
+# Single-instance gate: identifier-scoped lock plus restore/focus of the existing main window
+# (see `src/single_instance.rs`).
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

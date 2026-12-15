@@ -8,6 +8,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use super::error::LocalShellError;
+
 /// 允许以管理员身份启动的固定 Shell 安装。
 ///
 /// 序列化名称是跨提权管道的协议值；未知值在反序列化时直接失败（fail closed）。
@@ -89,8 +91,8 @@ impl ElevatedShellKind {
     }
 }
 
-/// 父进程拒绝提权配置的原因。错误文案是稳定的英文短语，前端 `formatLocalShellError`
-/// 据此映射到本地化文案；判定的其余细节（路径、参数）不进入用户可见文本。
+/// 父进程拒绝提权配置的原因。`code` 是稳定的 IPC 错误码，前端据此选择本地化文案；`detail`
+/// 只作为技术上下文（日志/tooltip），不进入主文案。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ElevatedShellRejection {
     /// 不是内置 native 预设（自定义可执行文件、WSL 等）。
@@ -102,18 +104,32 @@ pub(crate) enum ElevatedShellRejection {
 }
 
 impl ElevatedShellRejection {
-    pub(crate) fn message(self) -> String {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::UnsupportedKind | Self::UntrustedExecutable => "localshell_shell_unsupported",
+            Self::ArgumentsNotAllowed => "localshell_args_unsupported",
+        }
+    }
+
+    /// Technical detail for logs/tooltips; the user-facing sentence comes from frontend i18n.
+    pub(crate) fn detail(self) -> &'static str {
         match self {
             Self::UnsupportedKind => {
-                "Elevated Local Shell only supports the built-in Command Prompt, Windows PowerShell, and PowerShell 7 presets; custom shells, WSL, Git Bash, MSYS2, Cygwin, and Nushell cannot be elevated".into()
+                "elevated shell requires a built-in native preset (Command Prompt, Windows PowerShell, or PowerShell 7); custom shells, WSL, Git Bash, MSYS2, Cygwin, and Nushell are not eligible"
             }
             Self::ArgumentsNotAllowed => {
-                "Elevated Local Shell does not accept custom startup arguments; remove the arguments to open it as administrator".into()
+                "elevated shell does not accept custom startup arguments"
             }
             Self::UntrustedExecutable => {
-                "Elevated Local Shell only allows trusted system installations: System32 cmd.exe, System32 Windows PowerShell, or Program Files PowerShell 7".into()
+                "shell executable is not a trusted system installation under System32 or Program Files"
             }
         }
+    }
+}
+
+impl From<ElevatedShellRejection> for LocalShellError {
+    fn from(rejection: ElevatedShellRejection) -> Self {
+        Self::new(rejection.code(), rejection.detail())
     }
 }
 
@@ -122,8 +138,8 @@ impl ElevatedShellRejection {
 pub(crate) enum ElevatedAccess {
     /// 通过白名单；helper 只被允许以该固定 Shell 类型启动。
     Allowed(ElevatedShellKind),
-    /// Windows 原生配置但不满足白名单，携带给用户的明确错误。
-    Rejected(String),
+    /// Windows 原生配置但不满足白名单，携带稳定的错误码与技术细节。
+    Rejected(LocalShellError),
     /// 当前平台或该 Shell 类型没有提权路径（非 Windows / WSL）。
     Unavailable,
 }
@@ -377,16 +393,34 @@ mod tests {
     }
 
     #[test]
-    fn error_messages_are_stable_localizable_phrases() {
+    fn rejections_map_to_stable_codes_with_technical_details() {
+        assert_eq!(
+            ElevatedShellRejection::UnsupportedKind.code(),
+            "localshell_shell_unsupported"
+        );
+        assert_eq!(
+            ElevatedShellRejection::ArgumentsNotAllowed.code(),
+            "localshell_args_unsupported"
+        );
+        assert_eq!(
+            ElevatedShellRejection::UntrustedExecutable.code(),
+            "localshell_shell_unsupported"
+        );
         assert!(ElevatedShellRejection::UnsupportedKind
-            .message()
-            .starts_with("Elevated Local Shell only supports"));
+            .detail()
+            .contains("built-in native preset"));
         assert!(ElevatedShellRejection::ArgumentsNotAllowed
-            .message()
-            .starts_with("Elevated Local Shell does not accept custom startup arguments"));
+            .detail()
+            .contains("does not accept custom startup arguments"));
         assert!(ElevatedShellRejection::UntrustedExecutable
-            .message()
-            .starts_with("Elevated Local Shell only allows trusted system installations"));
+            .detail()
+            .contains("not a trusted system installation"));
+        let error = LocalShellError::from(ElevatedShellRejection::ArgumentsNotAllowed);
+        assert_eq!(error.code, "localshell_args_unsupported");
+        assert_eq!(
+            error.detail,
+            ElevatedShellRejection::ArgumentsNotAllowed.detail()
+        );
     }
 
     #[test]

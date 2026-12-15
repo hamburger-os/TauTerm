@@ -7,6 +7,7 @@
 //! the startup three-state report, the updater installation identity and the log directory path.
 //! Log *contents* and crash dump bodies stay out; the paths tell support where to look.
 
+use crate::app_error::AppError;
 use crate::kernel::session_store::SessionState;
 use crate::AppState;
 use serde::Serialize;
@@ -83,7 +84,7 @@ struct DiagnosticBundle {
 pub async fn export_diagnostics(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<bool, String> {
+) -> Result<bool, AppError> {
     let plugins = {
         let mut plugins = state
             .plugins
@@ -103,7 +104,7 @@ pub async fn export_diagnostics(
         let store = state
             .session_store
             .lock()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         let mut aggregates = BTreeMap::<String, SessionAggregate>::new();
         for id in store.tab_ids() {
             let Some(session) = store.get_session(&id) else {
@@ -145,7 +146,10 @@ pub async fn export_diagnostics(
     };
 
     let logging = {
-        let log_engine = state.log_engine.lock().map_err(|error| error.to_string())?;
+        let log_engine = state
+            .log_engine
+            .lock()
+            .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
         let health = log_engine.get_health();
         LogDiagnostic {
             dropped_system_entries: health.dropped_system_entries,
@@ -155,10 +159,9 @@ pub async fn export_diagnostics(
 
     // This command is async, so platform probing cannot block the WebView/main command path.
     let virtual_port = {
-        let vpm = state
-            .virtual_port_manager
-            .lock()
-            .map_err(|error| error.to_string())?;
+        let vpm = state.virtual_port_manager.lock().map_err(|error| {
+            AppError::internal(format!("virtual-port manager lock poisoned: {error}"))
+        })?;
         VirtualPortDiagnostic {
             resources_present: vpm.are_files_present(),
             backend_available: vpm.detect_driver(),
@@ -223,15 +226,29 @@ pub async fn export_diagnostics(
             return Ok(false);
         };
 
-        let destination = selected
-            .into_path()
-            .map_err(|error| format!("selected file is not a local path: {error}"))?;
-        let json = serde_json::to_vec_pretty(&bundle)
-            .map_err(|error| format!("serialize diagnostics failed: {error}"))?;
-        crate::kernel::persistence::atomic_write(&destination, &json)
-            .map_err(|error| format!("write diagnostics failed: {error}"))?;
+        let destination = selected.into_path().map_err(|error| {
+            AppError::new(
+                "diagnostics_export_failed",
+                format!("selected file is not a local path: {error}"),
+            )
+        })?;
+        let json = serde_json::to_vec_pretty(&bundle).map_err(|error| {
+            AppError::internal(format!("serialize diagnostics failed: {error}"))
+        })?;
+        crate::kernel::persistence::atomic_write(&destination, &json).map_err(|error| {
+            AppError::new(
+                "diagnostics_export_failed",
+                format!(
+                    "write diagnostics bundle {} failed: {error}",
+                    destination.display()
+                ),
+            )
+            .param("path", destination.display().to_string())
+        })?;
         Ok(true)
     })
     .await
-    .map_err(|error| format!("diagnostics worker failed: {error}"))?
+    .map_err(|error| {
+        AppError::internal(format!("diagnostics export worker task failed: {error}"))
+    })?
 }

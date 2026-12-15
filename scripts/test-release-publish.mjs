@@ -20,6 +20,27 @@ const FOREIGN_TAG_SHA = "b".repeat(40);
 const PREVIOUS_LATEST = "v1.0.0";
 const ASSET_NAMES = ["TauTerm_9.9.9_x64-setup.exe", "latest.json"];
 const MARKER = "<!-- tauterm-release-run: 4242-1 -->";
+const PRERELEASE_VERSION = "9.9.10-rc.1";
+const PRERELEASE_TAG = `v${PRERELEASE_VERSION}`;
+const PRERELEASE_ASSET_NAMES = [`TauTerm_${PRERELEASE_VERSION}_x64-setup.exe`, "prerelease.json"];
+const CHANNEL_TAG = "updater-prerelease";
+const CHANNEL_MARKER = "<!-- tauterm-updater-channel: prerelease -->";
+
+function manifestContent(version, channel) {
+  return JSON.stringify({
+    version,
+    channel,
+    notes: `fake ${channel} manifest`,
+    pub_date: "2026-01-01T00:00:00Z",
+    platforms: {},
+  });
+}
+
+function assetContent(name, version, channel) {
+  if (name === "latest.json") return manifestContent(version, "stable");
+  if (name === "prerelease.json") return manifestContent(version, "prerelease");
+  return `content of ${name}`;
+}
 
 function ok(stdout = "", stderr = "") {
   return { status: 0, stdout, stderr };
@@ -72,8 +93,24 @@ function publishedRelease(overrides = {}) {
   };
 }
 
+function assetFromPath(path) {
+  const asset = { name: basename(path), size: statSync(path).size };
+  // The simulated release API exposes name/size like GitHub does; manifest
+  // bytes are kept for the fake channel download/verify commands only.
+  Object.defineProperty(asset, "content", {
+    value: readFileSync(path, "utf8"),
+    enumerable: false,
+    writable: true,
+    configurable: true,
+  });
+  return asset;
+}
+
 function createWorld(initial = {}) {
   const world = {
+    version: initial.version ?? VERSION,
+    tag: initial.tag ?? (initial.version ? `v${initial.version}` : TAG),
+    assetNames: initial.assetNames ?? (initial.version ? PRERELEASE_ASSET_NAMES : ASSET_NAMES),
     masterSha: initial.masterSha ?? SOURCE_SHA,
     previousLatestTag: initial.latestTag ?? PREVIOUS_LATEST,
     latestTag: initial.latestTag ?? PREVIOUS_LATEST,
@@ -88,6 +125,8 @@ function createWorld(initial = {}) {
     deletes: [],
     tagDeletes: [],
     creates: [],
+    uploads: [],
+    channelDeletes: [],
     emitSignal: () => {},
   };
 
@@ -98,7 +137,7 @@ function createWorld(initial = {}) {
         if (pattern === "refs/heads/master") {
           return ok(`${world.masterSha}\trefs/heads/master\n`);
         }
-        if (pattern === `refs/tags/${TAG}`) {
+        if (pattern === `refs/tags/${world.tag}`) {
           const tag = world.remoteTags.get(pattern);
           if (!tag) return ok("");
           return ok(`${tag.objectSha}\t${pattern}\n${tag.peeledSha}\t${pattern}^{}\n`);
@@ -125,23 +164,23 @@ function createWorld(initial = {}) {
       }
       if (args[0] === "push") {
         const target = args[2];
-        if (target === `refs/tags/${TAG}`) {
+        if (target === `refs/tags/${world.tag}`) {
           if (world.remoteTags.has(target)) {
-            return fail(1, `! [rejected] ${TAG} -> ${TAG} (already exists)\nerror: failed to push some refs`);
+            return fail(1, `! [rejected] ${world.tag} -> ${world.tag} (already exists)\nerror: failed to push some refs`);
           }
-          const local = world.localTags.get(TAG);
+          const local = world.localTags.get(world.tag);
           if (!local) return fail(1, "fake git: no local tag to push");
           world.remoteTags.set(target, { ...local });
-          return ok(`To github.com/${REPO}.git\n * [new tag] ${TAG} -> ${TAG}\n`);
+          return ok(`To github.com/${REPO}.git\n * [new tag] ${world.tag} -> ${world.tag}\n`);
         }
-        if (target === `:refs/tags/${TAG}`) {
-          const ref = `refs/tags/${TAG}`;
+        if (target === `:refs/tags/${world.tag}`) {
+          const ref = `refs/tags/${world.tag}`;
           if (!world.remoteTags.has(ref)) {
             return ok("remote: warning: deleting a non-existent ref\n");
           }
           world.remoteTags.delete(ref);
-          world.tagDeletes.push(TAG);
-          return ok(`To github.com/${REPO}.git\n - [deleted] ${TAG}\n`);
+          world.tagDeletes.push(world.tag);
+          return ok(`To github.com/${REPO}.git\n - [deleted] ${world.tag}\n`);
         }
         return fail(1, `fake git: unsupported push ${target}`);
       }
@@ -224,6 +263,7 @@ function createWorld(initial = {}) {
           else if (arg === "--notes-file") options.notesFile = args[index++];
           else if (arg === "--draft") options.draft = true;
           else if (arg === "--prerelease") options.prerelease = true;
+          else if (arg.startsWith("--latest=")) options.latest = arg.endsWith("=true");
           else assetPaths.push(arg);
         }
         if (world.releases.some((release) => release.tag_name === tag)) {
@@ -231,10 +271,7 @@ function createWorld(initial = {}) {
         }
         if (!options.notesFile) return fail(1, "fake gh release create: missing --notes-file");
         const body = readFileSync(options.notesFile, "utf8");
-        const assets = assetPaths.map((path) => ({
-          name: basename(path),
-          size: statSync(path).size,
-        }));
+        const assets = assetPaths.map(assetFromPath);
         const release = {
           id: world.nextReleaseId++,
           tag_name: tag,
@@ -245,9 +282,94 @@ function createWorld(initial = {}) {
           target_commitish: options.target,
           assets,
         };
+        if (tag === CHANNEL_TAG) {
+          // `gh release create` also creates the channel tag when it does not
+          // exist yet; the channel tag never moves afterwards.
+          world.remoteTags.set(`refs/tags/${tag}`, {
+            objectSha: createHash("sha1").update(`channel-tag:${tag}`).digest("hex"),
+            peeledSha: options.target ?? SOURCE_SHA,
+          });
+        }
         world.releases.push(release);
         world.creates.push(release);
         return ok(`https://github.com/${REPO}/releases/tag/${tag}\n`);
+      }
+
+      if (args[0] === "release" && args[1] === "upload") {
+        const tag = args[2];
+        const paths = [];
+        let clobber = false;
+        for (const arg of args.slice(3)) {
+          if (arg === "--clobber") clobber = true;
+          else if (arg.startsWith("--")) return fail(1, `fake gh release upload: unsupported flag ${arg}`);
+          else paths.push(arg);
+        }
+        if (paths.length === 0) return fail(1, "fake gh release upload: no assets given");
+        const release = world.releases.find((entry) => entry.tag_name === tag);
+        if (!release) return fail(1, "gh: Not Found (HTTP 404)");
+        release.assets = Array.isArray(release.assets) ? release.assets : [];
+        for (const path of paths) {
+          const asset = assetFromPath(path);
+          const existing = release.assets.findIndex((entry) => entry.name === asset.name);
+          if (existing >= 0 && !clobber) {
+            return fail(1, `gh: asset ${asset.name} already exists (use --clobber)`);
+          }
+          if (existing >= 0) release.assets.splice(existing, 1);
+          release.assets.push(asset);
+          world.uploads.push({ tag, name: asset.name, size: asset.size });
+        }
+        return ok(`https://github.com/${REPO}/releases/download/${tag}/${basename(paths[0])}\n`);
+      }
+
+      if (args[0] === "release" && args[1] === "download") {
+        const tag = args[2];
+        let directory = ".";
+        let pattern = null;
+        for (let index = 3; index < args.length; index += 1) {
+          const arg = args[index];
+          if (arg === "--pattern") pattern = args[(index += 1)];
+          else if (arg === "--dir") directory = args[(index += 1)];
+          else if (arg === "--clobber" || arg === "--skip-existing") continue;
+          else return fail(1, `fake gh release download: unsupported flag ${arg}`);
+        }
+        const release = world.releases.find((entry) => entry.tag_name === tag);
+        if (!release) return fail(1, "gh: Not Found (HTTP 404)");
+        const matching = (release.assets ?? []).filter(
+          (asset) => !pattern || asset.name === pattern || asset.name.endsWith(pattern.replace(/^\*/, "")),
+        );
+        if (matching.length === 0) return fail(1, `gh: no assets match the pattern: ${pattern}`);
+        mkdirSync(directory, { recursive: true });
+        for (const asset of matching) {
+          writeFileSync(join(directory, asset.name), asset.content ?? "");
+        }
+        return ok();
+      }
+
+      if (args[0] === "release" && args[1] === "delete-asset") {
+        const tag = args[2];
+        const name = args[3];
+        const release = world.releases.find((entry) => entry.tag_name === tag);
+        if (!release) return fail(1, "gh: Not Found (HTTP 404)");
+        const index = (release.assets ?? []).findIndex((asset) => asset.name === name);
+        if (index < 0) return fail(1, `gh: asset ${name} not found on release ${tag} (HTTP 404)`);
+        release.assets.splice(index, 1);
+        return ok();
+      }
+
+      if (args[0] === "release" && args[1] === "delete") {
+        const tag = args[2];
+        let cleanupTag = false;
+        for (const arg of args.slice(3)) {
+          if (arg === "--yes" || arg === "-y") continue;
+          if (arg === "--cleanup-tag") cleanupTag = true;
+          else return fail(1, `fake gh release delete: unsupported flag ${arg}`);
+        }
+        const index = world.releases.findIndex((entry) => entry.tag_name === tag);
+        if (index < 0) return fail(1, "gh: Not Found (HTTP 404)");
+        world.releases.splice(index, 1);
+        if (cleanupTag) world.remoteTags.delete(`refs/tags/${tag}`);
+        world.channelDeletes.push(tag);
+        return ok();
       }
       return fail(1, `fake gh: unexpected args ${args.join(" ")}`);
     }
@@ -258,9 +380,50 @@ function createWorld(initial = {}) {
       }
       if (args[0] === "scripts/verify-published-updater.js") {
         const url = args[1];
-        const kind = url.includes("/releases/latest/download/") ? "latest" : "tag";
+        const version = args[2];
+        const tag = args[3];
+        const prerelease = version.includes("-");
+        const kind = prerelease
+          ? url.includes(`/releases/download/${CHANNEL_TAG}/prerelease.json`)
+            ? "prerelease-channel"
+            : "prerelease-tag"
+          : url.includes("/releases/latest/download/")
+            ? "latest"
+            : "tag";
         if (world.verificationFailures.has(kind)) {
           return fail(3, `fake verifier: ${kind} endpoint not ready (exit 3)`);
+        }
+        const release = world.releases.find((entry) => entry.tag_name === tag);
+        if (prerelease) {
+          if (kind === "prerelease-tag") {
+            if (!release || release.draft === true) {
+              return fail(3, "fake verifier: tag-scoped prerelease manifest is not public");
+            }
+          } else {
+            const channelRelease = world.releases.find((entry) => entry.tag_name === CHANNEL_TAG);
+            const manifestAsset = channelRelease?.assets?.find((asset) => asset.name === "prerelease.json");
+            let manifest = null;
+            try {
+              manifest = JSON.parse(manifestAsset?.content ?? "");
+            } catch {
+              manifest = null;
+            }
+            if (
+              !channelRelease ||
+              channelRelease.prerelease !== true ||
+              channelRelease.draft === true ||
+              !manifestAsset ||
+              manifest?.version !== version ||
+              manifest?.channel !== "prerelease"
+            ) {
+              return fail(
+                3,
+                `fake verifier: prerelease channel manifest is not published for ${version} (got ${manifest?.version ?? "missing"}/${manifest?.channel ?? "missing"})`,
+              );
+            }
+          }
+        } else if (kind === "latest" && world.latestTag !== tag) {
+          return fail(3, `fake verifier: /releases/latest is ${world.latestTag}, expected ${tag}`);
         }
         return ok(`OK ${kind}\n`);
       }
@@ -290,10 +453,10 @@ async function runPublish(world, root, { env = {}, ...rest } = {}) {
   const result = await publishRelease({
     env: {
       GITHUB_REPOSITORY: REPO,
-      TAG,
-      VERSION,
+      TAG: world.tag,
+      VERSION: world.version,
       SOURCE_SHA,
-      PRERELEASE: "false",
+      PRERELEASE: world.version.includes("-") ? "true" : "false",
       GITHUB_RUN_ID: "4242",
       GITHUB_RUN_ATTEMPT: "1",
       ...env,
@@ -314,7 +477,13 @@ async function withSetup(initial, fn) {
   const root = mkdtempSync(join(tmpdir(), "tauterm-publish-test-"));
   const assets = join(root, "release-assets");
   mkdirSync(assets, { recursive: true });
-  for (const name of ASSET_NAMES) writeFileSync(join(assets, name), `content of ${name}`);
+  const version = initial.version ?? VERSION;
+  const channel = version.includes("-") ? "prerelease" : "stable";
+  const assetNames =
+    initial.assetNames ?? (version === VERSION ? ASSET_NAMES : version === PRERELEASE_VERSION ? PRERELEASE_ASSET_NAMES : []);
+  for (const name of assetNames) {
+    writeFileSync(join(assets, name), assetContent(name, version, channel));
+  }
   try {
     const world = createWorld(initial);
     await fn({ world, root, assets });
@@ -410,25 +579,70 @@ scenario("stable release is published, verified and promoted to latest", async (
   });
 });
 
-scenario("pre-release is published without touching the stable latest channel", async () => {
-  await withSetup({}, async ({ world, root }) => {
-    const { result, logs } = await runPublish(world, root, { env: { PRERELEASE: "true" } });
+scenario("prerelease publishes prerelease.json and a dedicated channel pointer without touching stable latest", async () => {
+  await withSetup({ version: PRERELEASE_VERSION }, async ({ world, root }) => {
+    const { result, logs } = await runPublish(world, root);
     assert.equal(result.status, "published", logs.join("\n"));
     assert.equal(result.exitCode, 0);
-    assert.equal(world.releases.length, 1);
-    const release = world.releases[0];
+    // One versioned prerelease plus the shared channel-pointer release.
+    assert.equal(world.releases.length, 2);
+    const release = world.releases.find((entry) => entry.tag_name === PRERELEASE_TAG);
+    const channelRelease = world.releases.find((entry) => entry.tag_name === CHANNEL_TAG);
+    assert.ok(release && channelRelease);
+
     assert.equal(release.draft, false);
     assert.equal(release.prerelease, true);
+    assert.equal(release.name, PRERELEASE_TAG);
+    assert.ok(release.body.includes("## TauTerm " + PRERELEASE_VERSION));
+    assert.ok(release.body.includes("<!-- tauterm-release-run: 4242-1 -->"));
+    assert.deepEqual(
+      release.assets.map((asset) => asset.name).sort(),
+      [...PRERELEASE_ASSET_NAMES].sort(),
+    );
+    assert.equal(release.assets.some((asset) => asset.name === "latest.json"), false);
+
+    assert.equal(channelRelease.draft, false);
+    assert.equal(channelRelease.prerelease, true);
+    assert.ok(channelRelease.body.includes(CHANNEL_MARKER));
+    const channelManifest = JSON.parse(
+      channelRelease.assets.find((asset) => asset.name === "prerelease.json").content,
+    );
+    assert.equal(channelManifest.version, PRERELEASE_VERSION);
+    assert.equal(channelManifest.channel, "prerelease");
+
+    // Stable channel untouched: latest stays on the previous stable release and
+    // there is no latest.json / make_latest=true anywhere in this run.
     assert.equal(world.latestTag, PREVIOUS_LATEST);
-    assert.ok(world.creates[0].prerelease === true);
-    const createCall = world.calls.find(isReleaseCreate);
-    assert.ok(createCall.args.includes("--prerelease"));
-    assert.equal(countCalls(world, isVerify), 0);
+    assert.equal(world.releases.some((entry) => entry.tag_name === TAG), false);
     const patches = world.calls.filter(
       (call) => call.command === "gh" && call.args[0] === "api" && call.args[2] === "PATCH",
     );
     assert.equal(patches.length, 1);
     assert.ok(patches[0].args.includes("make_latest=false"));
+    assert.ok(patches[0].args.includes("prerelease=true"));
+
+    const createCalls = world.calls.filter(isReleaseCreate);
+    assert.equal(createCalls.length, 2);
+    assert.ok(createCalls[0].args.includes("--draft"));
+    assert.ok(createCalls[0].args.includes("--prerelease"));
+    assert.ok(createCalls[1].args.includes(CHANNEL_TAG));
+    assert.ok(createCalls[1].args.includes("--prerelease"));
+    assert.ok(createCalls[1].args.includes("--latest=false"));
+
+    const verifyCalls = world.calls.filter(isVerify);
+    assert.equal(verifyCalls.length, 2);
+    assert.ok(verifyCalls[0].args[1].endsWith(`/releases/download/${PRERELEASE_TAG}/prerelease.json`));
+    assert.ok(verifyCalls[1].args[1].endsWith(`/releases/download/${CHANNEL_TAG}/prerelease.json`));
+    assert.equal(verifyCalls.some((call) => call.args[1].includes("latest.json")), false);
+
+    assert.deepEqual(
+      world.remoteTags.has(`refs/tags/${PRERELEASE_TAG}`) &&
+        world.remoteTags.has(`refs/tags/${CHANNEL_TAG}`),
+      true,
+    );
+    assert.equal(world.deletes.length, 0);
+    assert.equal(world.tagDeletes.length, 0);
+    assert.equal(world.channelDeletes.length, 0);
   });
 });
 
@@ -965,6 +1179,315 @@ scenario("a rolled-back version is not burned: the next run attempt publishes wi
     assert.equal(release.body.includes(MARKER), false, "a later attempt must not reuse the previous attempt's marker");
     assert.equal(world.remoteTags.has(`refs/tags/${TAG}`), true);
   });
+});
+
+// ---------------------------------------------------------------------------
+// Prerelease channel (decision 23): prerelease.json + dedicated channel release
+// ---------------------------------------------------------------------------
+
+function channelReleaseFixture({ version = "9.9.9-rc.9", body, prerelease = true, draft = false } = {}) {
+  const manifest = manifestContent(version, "prerelease");
+  return {
+    id: 300,
+    tag_name: CHANNEL_TAG,
+    name: "TauTerm prerelease updater channel",
+    body: body ?? `TauTerm prerelease updater channel\n\n${CHANNEL_MARKER}\n`,
+    draft,
+    prerelease,
+    target_commitish: SOURCE_SHA,
+    assets: [{ name: "prerelease.json", size: manifest.length, content: manifest }],
+  };
+}
+
+function assertNoVersionState(world, tag) {
+  assert.equal(
+    world.releases.some((release) => release.tag_name === tag),
+    false,
+    `release ${tag} should be rolled back`,
+  );
+  assert.equal(
+    world.remoteTags.has(`refs/tags/${tag}`),
+    false,
+    `version tag ${tag} should be rolled back`,
+  );
+}
+
+const isTagDeleteOf = (tag) => (call) =>
+  call.command === "git" && call.args[0] === "push" && call.args[2] === `:refs/tags/${tag}`;
+const isChannelUpload = (call) =>
+  call.command === "gh" &&
+  call.args[0] === "release" &&
+  call.args[1] === "upload" &&
+  call.args[2] === CHANNEL_TAG;
+const isChannelDownload = (call) =>
+  call.command === "gh" &&
+  call.args[0] === "release" &&
+  call.args[1] === "download" &&
+  call.args[2] === CHANNEL_TAG;
+const isChannelDelete = (call) =>
+  call.command === "gh" &&
+  call.args[0] === "release" &&
+  call.args[1] === "delete" &&
+  call.args[2] === CHANNEL_TAG;
+
+scenario("second prerelease replaces the existing channel manifest without recreating the channel release", async () => {
+  const channel = channelReleaseFixture();
+  await withSetup({ version: PRERELEASE_VERSION, releases: [channel] }, async ({ world, root }) => {
+    const { result, logs } = await runPublish(world, root);
+    assert.equal(result.status, "published", logs.join("\n"));
+    assert.equal(result.exitCode, 0);
+    const channelRelease = world.releases.find((release) => release.tag_name === CHANNEL_TAG);
+    assert.ok(channelRelease);
+    assert.equal(channelRelease.id, 300, "the existing channel release must be reused, not recreated");
+    assert.deepEqual(
+      channelRelease.assets.map((asset) => asset.name),
+      ["prerelease.json"],
+    );
+    const manifest = JSON.parse(channelRelease.assets[0].content);
+    assert.equal(manifest.version, PRERELEASE_VERSION);
+    assert.equal(manifest.channel, "prerelease");
+    assert.equal(world.creates.some((release) => release.tag_name === CHANNEL_TAG), false);
+    assert.equal(countCalls(world, isChannelDownload), 1);
+    assert.equal(countCalls(world, isChannelUpload), 1);
+    assert.equal(countCalls(world, isChannelDelete), 0);
+    assert.equal(world.channelDeletes.length, 0);
+    // The channel release was not the version release: only the new version
+    // release was created and published.
+    assert.equal(world.releases.length, 2);
+    assertNoVersionState(world, TAG);
+    const versionRelease = world.releases.find((release) => release.tag_name === PRERELEASE_TAG);
+    assert.equal(versionRelease.draft, false);
+    assert.equal(versionRelease.prerelease, true);
+    assert.equal(world.latestTag, PREVIOUS_LATEST);
+  });
+});
+
+scenario("channel endpoint verification failure restores the previous channel manifest and rolls back the prerelease", async () => {
+  const channel = channelReleaseFixture({ version: "9.9.9-rc.9" });
+  await withSetup(
+    { version: PRERELEASE_VERSION, releases: [channel], verificationFailures: ["prerelease-channel"] },
+    async ({ world, root }) => {
+      const { result, logs } = await runPublish(world, root);
+      assert.equal(result.status, "failed");
+      assert.equal(result.exitCode, 3);
+      assert.equal(world.releases.length, 1);
+      assert.equal(world.releases[0].tag_name, CHANNEL_TAG);
+      assertNoVersionState(world, PRERELEASE_TAG);
+      const restored = JSON.parse(
+        world.releases[0].assets.find((asset) => asset.name === "prerelease.json").content,
+      );
+      assert.equal(restored.version, "9.9.9-rc.9", "the previous channel manifest must be back in place");
+      assert.equal(countCalls(world, isChannelDownload), 1);
+      assert.equal(countCalls(world, isChannelUpload), 2, "new manifest upload + restore upload");
+      assert.equal(countCalls(world, isChannelDelete), 0);
+      assert.equal(result.rollback.channelPointerRestored, true);
+      assert.equal(result.rollback.channelReleaseDeleted, false);
+      assert.deepEqual(result.rollback.warnings, []);
+      assert.equal(countCalls(world, isTagDeleteOf(PRERELEASE_TAG)), 1);
+      assert.equal(world.latestTag, PREVIOUS_LATEST);
+      assert.ok(logs.some((line) => line.includes("Restored the previous")));
+    },
+  );
+});
+
+scenario("channel failure on the first prerelease deletes the channel release created by this run and rolls back", async () => {
+  await withSetup(
+    { version: PRERELEASE_VERSION, verificationFailures: ["prerelease-channel"] },
+    async ({ world, root }) => {
+      const { result, logs } = await runPublish(world, root);
+      assert.equal(result.status, "failed");
+      assert.equal(result.exitCode, 3);
+      assert.equal(world.releases.length, 0, "channel release and version release must both be removed");
+      assert.equal(world.remoteTags.size, 0, "channel tag and version tag must both be removed");
+      assert.deepEqual(world.channelDeletes, [CHANNEL_TAG]);
+      assert.equal(countCalls(world, isChannelUpload), 1);
+      assert.equal(result.rollback.channelReleaseDeleted, true);
+      assert.equal(result.rollback.channelPointerRestored, true);
+      assert.deepEqual(result.rollback.warnings, []);
+      assert.equal(countCalls(world, isTagDeleteOf(PRERELEASE_TAG)), 1);
+      assert.equal(world.latestTag, PREVIOUS_LATEST);
+      assert.ok(logs.some((line) => line.includes("Rolled back prerelease channel release")));
+    },
+  );
+});
+
+scenario("failure before the channel update leaves the existing channel untouched", async () => {
+  const channel = channelReleaseFixture({ version: "9.9.9-rc.9" });
+  await withSetup(
+    { version: PRERELEASE_VERSION, releases: [channel], verificationFailures: ["prerelease-tag"] },
+    async ({ world, root }) => {
+      const { result } = await runPublish(world, root);
+      assert.equal(result.status, "failed");
+      assert.equal(result.exitCode, 3);
+      assertNoVersionState(world, PRERELEASE_TAG);
+      assert.equal(world.releases.length, 1);
+      assert.equal(world.releases[0].tag_name, CHANNEL_TAG);
+      const unchanged = JSON.parse(world.releases[0].assets[0].content);
+      assert.equal(unchanged.version, "9.9.9-rc.9");
+      assert.equal(countCalls(world, isChannelDownload), 0);
+      assert.equal(countCalls(world, isChannelUpload), 0);
+      assert.equal(countCalls(world, isChannelDelete), 0);
+      assert.equal(result.rollback.channelPointerRestored, false);
+      assert.equal(result.rollback.channelReleaseDeleted, false);
+      assert.deepEqual(result.rollback.warnings, []);
+    },
+  );
+});
+
+scenario("channel restore failure keeps the published prerelease in place and preserves the exit status", async () => {
+  const channel = channelReleaseFixture({ version: "9.9.9-rc.9" });
+  await withSetup(
+    {
+      version: PRERELEASE_VERSION,
+      releases: [channel],
+      verificationFailures: ["prerelease-channel"],
+      onCall: async ({ call }) => {
+        if (
+          call.command === "gh" &&
+          call.args[0] === "release" &&
+          call.args[1] === "upload" &&
+          call.args[2] === CHANNEL_TAG &&
+          String(call.args[3]).includes("previous-channel-manifest")
+        ) {
+          return fail(1, "gh: HTTP 502 Bad Gateway");
+        }
+        return undefined;
+      },
+    },
+    async ({ world, root }) => {
+      const { result, logs } = await runPublish(world, root);
+      assert.equal(result.status, "failed");
+      assert.equal(result.exitCode, 3, "rollback failure must not overwrite the original status");
+      assert.equal(result.rollback.channelPointerRestored, false);
+      assert.ok(result.rollback.warnings.some((line) => line.includes("Failed to restore")));
+      assert.ok(result.rollback.warnings.some((line) => line.includes("Skipped cleanup of release")));
+      // The version release and tag are deliberately kept: the channel still
+      // points at this version, so deleting it would leave a dangling manifest.
+      const versionRelease = world.releases.find((release) => release.tag_name === PRERELEASE_TAG);
+      assert.ok(versionRelease);
+      assert.equal(versionRelease.draft, false);
+      assert.equal(versionRelease.prerelease, true);
+      assert.equal(world.remoteTags.has(`refs/tags/${PRERELEASE_TAG}`), true);
+      assert.equal(countCalls(world, isChannelUpload), 4, "1 new upload + 3 restore retries");
+      assert.equal(countCalls(world, isTagDeleteOf(PRERELEASE_TAG)), 0);
+      assert.equal(countCalls(world, isChannelDelete), 0);
+      assert.equal(world.latestTag, PREVIOUS_LATEST);
+      assert.ok(logs.some((line) => line.includes("original exit status 3 is preserved")));
+    },
+  );
+});
+
+scenario("reserved channel release with unexpected state is never overwritten", async () => {
+  const foreign = {
+    id: 310,
+    tag_name: CHANNEL_TAG,
+    name: "Not our channel",
+    body: "Maintained by someone else; no channel marker here.",
+    draft: false,
+    prerelease: true,
+    target_commitish: SOURCE_SHA,
+    assets: [{ name: "prerelease.json", size: 2, content: "{}" }],
+  };
+  await withSetup({ version: PRERELEASE_VERSION, releases: [foreign] }, async ({ world, root }) => {
+    const { result } = await runPublish(world, root);
+    assert.equal(result.status, "failed");
+    assert.equal(result.exitCode, 1);
+    assert.match(result.error, /reserved prerelease channel release .* is not in the expected published prerelease state/);
+    assert.deepEqual(world.releases, [foreign], "foreign channel release must be untouched");
+    assertNoVersionState(world, PRERELEASE_TAG);
+    assert.equal(countCalls(world, isChannelUpload), 0);
+    assert.equal(countCalls(world, isChannelDownload), 0);
+    assert.equal(countCalls(world, isChannelDelete), 0);
+    assert.equal(world.channelDeletes.length, 0);
+    assert.equal(countCalls(world, isTagDeleteOf(PRERELEASE_TAG)), 1);
+    assert.deepEqual(result.rollback.warnings, []);
+  });
+});
+
+scenario("stable publish never reads or updates the prerelease channel", async () => {
+  const channel = channelReleaseFixture({ version: "9.9.10-rc.9" });
+  await withSetup({ releases: [channel] }, async ({ world, root }) => {
+    const { result, logs } = await runPublish(world, root);
+    assert.equal(result.status, "published", logs.join("\n"));
+    assert.equal(result.exitCode, 0);
+    assert.equal(world.latestTag, TAG);
+    const channelAfter = world.releases.find((release) => release.tag_name === CHANNEL_TAG);
+    assert.equal(JSON.parse(channelAfter.assets[0].content).version, "9.9.10-rc.9");
+    assert.equal(countCalls(world, isChannelUpload), 0);
+    assert.equal(countCalls(world, isChannelDownload), 0);
+    assert.equal(countCalls(world, isChannelDelete), 0);
+    assert.equal(world.releases.length, 2);
+    const verifyCalls = world.calls.filter(isVerify);
+    assert.equal(verifyCalls.length, 2);
+    assert.equal(verifyCalls.every((call) => call.args[1].endsWith("/latest.json")), true);
+    assert.equal(world.creates.some((release) => release.tag_name === CHANNEL_TAG), false);
+  });
+});
+
+scenario("prerelease assets carrying stable latest.json are rejected before any mutation", async () => {
+  await withSetup(
+    {
+      version: PRERELEASE_VERSION,
+      assetNames: [`TauTerm_${PRERELEASE_VERSION}_x64-setup.exe`, "latest.json"],
+    },
+    async ({ world, root }) => {
+      const { result, logs } = await runPublish(world, root);
+      assert.equal(result.status, "failed");
+      assert.equal(result.exitCode, 1);
+      assert.match(result.error, /missing the prerelease channel manifest prerelease\.json/);
+      assert.equal(world.calls.length, 0, "local channel validation must fail before any command");
+      assert.equal(world.releases.length, 0);
+      assert.equal(world.localTags.size, 0);
+      assert.equal(result.rollback.attempted, false);
+      assert.ok(logs.some((line) => line.includes("Release channel: prerelease")));
+    },
+  );
+});
+
+scenario("PRERELEASE flag disagreeing with the version channel fails before any command", async () => {
+  await withSetup({}, async ({ world, root }) => {
+    const { result, logs } = await runPublish(world, root, { env: { PRERELEASE: "true" } });
+    assert.equal(result.status, "failed");
+    assert.equal(result.exitCode, 1);
+    assert.match(result.error, /disagrees with version 9\.9\.9/);
+    assert.equal(world.calls.length, 0);
+    assert.equal(result.rollback.attempted, false);
+    assert.ok(logs.some((line) => line.includes("::error::PRERELEASE=true disagrees")));
+  });
+});
+
+scenario("SIGINT during prerelease channel verification restores the channel manifest and exits 130", async () => {
+  const channel = channelReleaseFixture({ version: "9.9.9-rc.9" });
+  await withSetup(
+    {
+      version: PRERELEASE_VERSION,
+      releases: [channel],
+      onCall: async ({ call, world }) => {
+        if (
+          isVerify(call) &&
+          call.args[1].includes(`/releases/download/${CHANNEL_TAG}/prerelease.json`)
+        ) {
+          world.emitSignal("SIGINT");
+          return fail(130, "interrupted");
+        }
+        return undefined;
+      },
+    },
+    async ({ world, root }) => {
+      const { result, logs } = await runPublish(world, root);
+      assert.equal(result.status, "cancelled");
+      assert.equal(result.exitCode, 130);
+      assert.equal(world.releases.length, 1);
+      assert.equal(world.releases[0].tag_name, CHANNEL_TAG);
+      const restored = JSON.parse(world.releases[0].assets[0].content);
+      assert.equal(restored.version, "9.9.9-rc.9");
+      assertNoVersionState(world, PRERELEASE_TAG);
+      assert.equal(countCalls(world, isChannelUpload), 2);
+      assert.equal(result.rollback.channelPointerRestored, true);
+      assert.ok(logs.some((line) => line.includes("cancelled by SIGINT")));
+      assert.equal(world.latestTag, PREVIOUS_LATEST);
+    },
+  );
 });
 
 let passed = 0;

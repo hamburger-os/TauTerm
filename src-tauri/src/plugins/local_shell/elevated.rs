@@ -16,6 +16,7 @@ use super::driver::LocalShellDriver;
 use super::elevated_policy::{
     self, ElevatedShellKind, ElevatedShellRejection, ProtectedShellRoots,
 };
+use super::error::LocalShellError;
 use crate::session::DisconnectInfo;
 use crate::transport::{BlockingByteStream, ReadStatus, StreamCloseMetadata, TransportError};
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,15 @@ enum ReaderEvent {
     Error(String),
 }
 
+/// Why launching or authenticating the elevated helper failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ElevatedSpawnError {
+    /// The user dismissed the UAC elevation prompt.
+    Cancelled,
+    /// Any other helper startup/authentication failure; technical detail only.
+    Failed(String),
+}
+
 pub struct ElevatedShellDriver {
     writer: Arc<Mutex<std::fs::File>>,
     reader_rx: mpsc::Receiver<ReaderEvent>,
@@ -112,7 +122,7 @@ impl ElevatedShellDriver {
         shell: ElevatedShellKind,
         cwd: &Path,
         env: &[super::LocalShellEnvVar],
-    ) -> std::io::Result<Self> {
+    ) -> Result<Self, ElevatedSpawnError> {
         let pipe_base = format!(
             r"\\.\pipe\TauTermElevatedShell-{}",
             uuid::Uuid::new_v4().simple()
@@ -120,14 +130,18 @@ impl ElevatedShellDriver {
         // The handles are deliberately duplex-capable even though traffic is
         // logically one-way. SetNamedPipeHandleState needs write-attributes
         // access when switching PIPE_NOWAIT back to PIPE_WAIT after connect.
-        let command_pipe =
-            create_server_pipe(&format!("{pipe_base}-commands"), PIPE_ACCESS_DUPLEX)?;
+        let command_pipe = create_server_pipe(&format!("{pipe_base}-commands"), PIPE_ACCESS_DUPLEX)
+            .map_err(|error| {
+                ElevatedSpawnError::Failed(format!("create elevated command pipe failed: {error}"))
+            })?;
         let event_pipe =
             match create_server_pipe(&format!("{pipe_base}-events"), PIPE_ACCESS_DUPLEX) {
                 Ok(pipe) => pipe,
                 Err(error) => {
                     unsafe { CloseHandle(command_pipe) };
-                    return Err(error);
+                    return Err(ElevatedSpawnError::Failed(format!(
+                        "create elevated event pipe failed: {error}"
+                    )));
                 }
             };
 
@@ -155,7 +169,9 @@ impl ElevatedShellDriver {
                 CloseHandle(command_pipe);
                 CloseHandle(event_pipe);
             }
-            return Err(error);
+            return Err(ElevatedSpawnError::Failed(format!(
+                "elevated helper authentication failed: {error}"
+            )));
         }
 
         let mut writer = unsafe { std::fs::File::from_raw_handle(command_pipe as RawHandle) };
@@ -172,7 +188,9 @@ impl ElevatedShellDriver {
                     TerminateProcess(helper_process, 1);
                     CloseHandle(helper_process);
                 }
-                return Err(io_other(format!("管理员 Shell 配置序列化失败: {error}")));
+                return Err(ElevatedSpawnError::Failed(format!(
+                    "serialize elevated shell configuration failed: {error}"
+                )));
             }
         };
         if let Err(error) = write_frame(&mut writer, FRAME_CONFIG, &payload) {
@@ -180,7 +198,9 @@ impl ElevatedShellDriver {
                 TerminateProcess(helper_process, 1);
                 CloseHandle(helper_process);
             }
-            return Err(error);
+            return Err(ElevatedSpawnError::Failed(format!(
+                "send elevated shell configuration failed: {error}"
+            )));
         }
 
         let writer = Arc::new(Mutex::new(writer));
@@ -191,7 +211,12 @@ impl ElevatedShellDriver {
         let exit_reader = exit.clone();
         std::thread::Builder::new()
             .name("elevated-shell-pipe-reader".into())
-            .spawn(move || read_helper_frames(reader, reader_tx, running_reader, exit_reader))?;
+            .spawn(move || read_helper_frames(reader, reader_tx, running_reader, exit_reader))
+            .map_err(|error| {
+                ElevatedSpawnError::Failed(format!(
+                    "start elevated shell reader thread failed: {error}"
+                ))
+            })?;
 
         Ok(Self {
             writer,
@@ -748,31 +773,35 @@ fn known_folder(id: &GUID) -> std::io::Result<PathBuf> {
 }
 
 /// 父进程侧提权白名单判定。仅当配置是内置 native 预设、无任何参数，且规范化后的可执行
-/// 文件等于受保护系统目录里的白名单 Shell 时返回固定 Shell 类型；错误文案可直接展示，
-/// 也可由前端映射为本地化文案。
+/// 文件等于受保护系统目录里的白名单 Shell 时返回固定 Shell 类型；拒绝原因携带稳定错误码，
+/// 前端据此选择本地化文案。
 pub(super) fn classify_shell_config(
     shell_kind: &str,
     executable: &Path,
     resolved_args: &[String],
-) -> Result<ElevatedShellKind, String> {
+) -> Result<ElevatedShellKind, LocalShellError> {
     // Cheap, Win32-independent rejections first so unsupported presets always get the
     // policy message even if known-folder resolution were unavailable.
     if shell_kind != "native" {
-        return Err(ElevatedShellRejection::UnsupportedKind.message());
+        return Err(ElevatedShellRejection::UnsupportedKind.into());
     }
     if !resolved_args.is_empty() {
-        return Err(ElevatedShellRejection::ArgumentsNotAllowed.message());
+        return Err(ElevatedShellRejection::ArgumentsNotAllowed.into());
     }
-    let roots = trusted_shell_roots()
-        .map_err(|error| format!("无法解析受保护系统目录以校验管理员 Shell: {error}"))?;
-    match elevated_policy::classify_elevated_shell(shell_kind, executable, resolved_args, &roots) {
-        Ok(kind) => Ok(kind),
-        Err(rejection) => Err(rejection.message()),
-    }
+    let roots = trusted_shell_roots().map_err(|error| {
+        LocalShellError::new(
+            "localshell_elevation_failed",
+            format!("unable to resolve protected shell roots: {error}"),
+        )
+    })?;
+    elevated_policy::classify_elevated_shell(shell_kind, executable, resolved_args, &roots)
+        .map_err(LocalShellError::from)
 }
 
-fn launch_helper(pipe_name: &str) -> std::io::Result<HANDLE> {
-    let executable = std::env::current_exe()?;
+fn launch_helper(pipe_name: &str) -> Result<HANDLE, ElevatedSpawnError> {
+    let executable = std::env::current_exe().map_err(|error| {
+        ElevatedSpawnError::Failed(format!("resolve current executable failed: {error}"))
+    })?;
     let verb = wide("runas");
     let file = wide(&executable.to_string_lossy());
     let params = wide(&format!(
@@ -789,12 +818,16 @@ fn launch_helper(pipe_name: &str) -> std::io::Result<HANDLE> {
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let error = unsafe { GetLastError() };
         if error == ERROR_CANCELLED {
-            return Err(io_other("User cancelled the UAC elevation prompt"));
+            return Err(ElevatedSpawnError::Cancelled);
         }
-        return Err(io_other(format!("管理员 helper 启动失败 (Win32 {error})")));
+        return Err(ElevatedSpawnError::Failed(format!(
+            "elevated helper launch failed (Win32 {error})"
+        )));
     }
     if info.hProcess.is_null() {
-        return Err(io_other("管理员 helper 未返回进程句柄"));
+        return Err(ElevatedSpawnError::Failed(
+            "elevated helper did not return a process handle".into(),
+        ));
     }
     Ok(info.hProcess)
 }
@@ -1102,8 +1135,8 @@ mod tests {
             shell_kind: shell_kind.into(),
             ..Default::default()
         };
-        let rejected_message = |access: elevated_policy::ElevatedAccess| match access {
-            elevated_policy::ElevatedAccess::Rejected(message) => message,
+        let rejected_error = |access: elevated_policy::ElevatedAccess| match access {
+            elevated_policy::ElevatedAccess::Rejected(error) => error,
             other => panic!("expected allowlist rejection, got {other:?}"),
         };
 
@@ -1125,32 +1158,39 @@ mod tests {
             elevated_policy::ElevatedAccess::Allowed(ElevatedShellKind::WindowsPowerShell)
         );
 
-        // Any custom argument (even a harmless-looking one) is rejected with the localized
-        // arguments message, never forwarded to the elevated helper.
+        // Any custom argument (even a harmless-looking one) is rejected with the stable
+        // arguments code, never forwarded to the elevated helper.
         let with_args = vec!["-NoLogo".to_string()];
-        let arguments_rejection = rejected_message(elevated_access(
+        let arguments_rejection = rejected_error(elevated_access(
             &config("native", &cmd, with_args.clone()),
             &resolved(cmd.clone(), with_args),
         ));
-        assert!(arguments_rejection.contains("does not accept custom startup arguments"));
+        assert_eq!(arguments_rejection.code, "localshell_args_unsupported");
+        assert!(arguments_rejection
+            .detail
+            .contains("does not accept custom startup arguments"));
 
-        // Custom kinds are rejected with the allowlist message.
-        let rejection = rejected_message(elevated_access(
+        // Custom kinds are rejected with the allowlist code.
+        let rejection = rejected_error(elevated_access(
             &config("custom", &cmd, vec![]),
             &resolved(cmd.clone(), vec![]),
         ));
-        assert!(rejection.contains("only supports the built-in Command Prompt"));
+        assert_eq!(rejection.code, "localshell_shell_unsupported");
+        assert!(rejection.detail.contains("built-in native preset"));
 
-        // A user-writable same-named executable is rejected with the trusted-installations
-        // message; the helper would also refuse to run it because it derives its own path.
+        // A user-writable same-named executable is rejected with the same unsupported-shell
+        // code; the helper would also refuse to run it because it derives its own path.
         let user_dir = tempfile::tempdir().unwrap();
         let user_cmd = user_dir.path().join("cmd.exe");
         std::fs::write(&user_cmd, b"not really cmd").unwrap();
-        let location_rejection = rejected_message(elevated_access(
+        let location_rejection = rejected_error(elevated_access(
             &config("native", &user_cmd, vec![]),
             &resolved(user_cmd.clone(), vec![]),
         ));
-        assert!(location_rejection.contains("only allows trusted system installations"));
+        assert_eq!(location_rejection.code, "localshell_shell_unsupported");
+        assert!(location_rejection
+            .detail
+            .contains("not a trusted system installation"));
 
         // WSL never enters the Windows elevation path even if a config claimed the kind.
         let wsl_config = LocalShellConfig {

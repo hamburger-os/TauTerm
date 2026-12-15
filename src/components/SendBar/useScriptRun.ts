@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useSession } from "../../context/SessionContext";
+import { formatAppError } from "../../utils/appError";
 
 type RunPhase = "idle" | "starting" | "running" | "stopping";
 type RunResult = "completed" | "failed" | "cancelled" | "disconnected";
@@ -90,7 +91,7 @@ export function useScriptRun(
       runId.current = null;
       setResult("failed");
       update("idle");
-      callbacks.current.onError(String(error));
+      callbacks.current.onError(formatAppError(error));
     }
   }
 
@@ -110,7 +111,7 @@ export function useScriptRun(
     } catch (error) {
       if (runId.current !== id) return;
       update(previous);
-      callbacks.current.onError(String(error));
+      callbacks.current.onError(formatAppError(error));
     }
   }
 

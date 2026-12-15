@@ -5,6 +5,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../context/SessionContext";
 import Icon from "../../components/common/Icon";
+import { formatAppError } from "../../utils/appError";
 import styles from "./TrdpSessionView.module.css";
 import { TrdpAnalysisTables, TrdpPacketInspector } from "./TrdpPanels";
 
@@ -461,7 +462,7 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
     try {
       return await invoke<T>("trdp_command", { sessionId, command: { command: name, ...payload } });
     } catch (cause) {
-      setError(String(cause));
+      setError(formatAppError(cause));
       throw cause;
     }
   }
@@ -731,12 +732,12 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
 
   async function openStructuredEditor(obj: TrdpObject) {
     if (!xmlImport) {
-      setError("先导入 TRDP XML 才能使用 Dataset structured editor。");
+      setError(t("trdp.errors.xmlRequired"));
       return;
     }
     const datasetId = datasetByComId.get(obj.comId);
     if (!datasetId) {
-      setError(`ComID ${obj.comId} 没有 XML Dataset 映射。`);
+      setError(t("trdp.errors.datasetMappingMissing", { comId: obj.comId }));
       return;
     }
     if (obj.payloadHex) {
@@ -763,7 +764,7 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
     if (!structuredEditor || !xmlImport) return;
     const obj = objects.find(item => item.id === structuredEditor.objectId);
     if (!obj || !obj.payloadHex) {
-      setError("当前对象没有可解码的 Payload HEX。");
+      setError(t("trdp.errors.payloadHexMissing"));
       return;
     }
     try {
@@ -787,8 +788,8 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
       for (const [name, draft] of Object.entries(structuredEditor.drafts)) {
         values[name] = JSON.parse(draft);
       }
-    } catch (cause) {
-      setError(`Structured field 必须是合法 JSON 值: ${String(cause)}`);
+    } catch {
+      setError(t("trdp.errors.structuredJsonInvalid"));
       return;
     }
     try {
@@ -856,7 +857,7 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
       if (items.length === 0) setError(t("trdp.captureInterfaces.empty"));
     } catch (cause) {
       setCaptureInterfaces([]);
-      setError(`${t("trdp.captureInterfaces.error")}: ${String(cause)}`);
+      setError(t("trdp.captureInterfaces.error", { error: formatAppError(cause) }));
     } finally {
       setCaptureInterfacesLoading(false);
     }

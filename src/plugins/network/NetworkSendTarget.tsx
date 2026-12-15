@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../context/SessionContext";
 import { useToast } from "../../context/ToastContext";
+import { formatAppError } from "../../utils/appError";
 import { usePluginRuntime } from "../../core/usePluginRuntime";
 import {
   selectNetworkPeer,
@@ -40,7 +41,10 @@ export default function NetworkSendTarget({ sessionId, disabled = false }: { ses
         if (!active) return;
         showToast(
           "error",
-          `${t("network.targetSyncFailed", { defaultValue: "Failed to synchronize send target" })}: ${String(error)}`,
+          t("network.targetSyncFailed", {
+            defaultValue: "Failed to synchronize send target: {{error}}",
+            error: formatAppError(error),
+          }),
         );
       });
     }, transport === "udp" ? 120 : 0);

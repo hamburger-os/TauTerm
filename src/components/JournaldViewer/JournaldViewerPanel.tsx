@@ -10,6 +10,7 @@ import { useSession } from "../../context/SessionContext";
 import RightSidebarPanel from "../RightSidebar/RightSidebarPanel";
 import Icon from "../common/Icon";
 import { useJournaldViewer } from "./hooks/useJournaldViewer";
+import { formatAppError } from "../../utils/appError";
 import type { JournalEntry } from "./types";
 import {
   LOG_LEVELS,
@@ -425,11 +426,11 @@ function JournaldViewerContent({
 
   const renderError = () => {
     if (!jvd.error) return null;
-    const unavailable = jvd.error.code === "command_unavailable";
+    const unavailable = jvd.error.code === "journald_not_installed";
     return (
       <div className={`${styles.errorBanner} liquid-glass-mini-card`}>
         <span className="liquid-glass-dot dot-error" />
-        <span>{unavailable ? t("journald.notAvailable") : jvd.error.message}</span>
+        <span>{unavailable ? t("journald.notAvailable") : formatAppError(jvd.error)}</span>
         {!unavailable && (
           <button
             className={`${styles.errorRetryBtn} liquid-glass-button`}

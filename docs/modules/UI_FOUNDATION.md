@@ -75,6 +75,8 @@ React 应用由全局上下文和通用组件组成：
 
 IPC 错误统一为 `AppError { code, params, detail }` 信封（`src-tauri/src/app_error.rs`）：`code` 是稳定、与语言无关的分类，前端 `formatAppError` 只按 code 取前端 i18n 文案并把 `params` 插值进去，**不把 `detail` 拼进主文案**；`detail` 仅作辅助技术提示（例如状态栏项的 `title`/tooltip）与日志上下文，通过 `appErrorDetail` 读取。`params` 为空时不出现在 wire 上，因此没有动态值的 code 仍是 `{code, detail}`。迁移逐模块进行：尚未迁移的命令经 `From<String>` 归为 `unknown`（UI 仍显示通用句）；新命令与已迁移模块（平台/虚拟串口管理、AppError 迁移模块）在出错点给明确 code。禁止新增 `Result<_, String>` 命令；禁止在前端用错误文案子串分类（用 code）。错误文案只存在于 `src/i18n/locales/*.json` 的 `appErrors.*` 或各功能自己的 `i18n` key。
 
+前端消费约定（`npm run check:app-error-contract` 校验）：面向用户的命令拒绝一律经 `formatAppError(error)` 渲染本地化整句，或作为功能模板的 `{{error}}` 参数；技术提示才用 `appErrorDetail`，不得 `String(error)`、插值 `${error}` 或直接展示 `error.message`，公共错误页（`ErrorBoundary`）只消费 `runtimeErrors.*`。前端自己的校验/守卫失败抛 `frontendError("ui_*", params?)` 信封，文案同样在 `appErrors.*`；分类只按 code：Local Shell 只把 7 个 `localshell_*` 提权/参数/环境 code 映射到既有 `localShell.*` 文案，其余回落 `formatAppError`；`sftpErrors.ts` 把 `sftp_*` 归一化为无前缀语义类别（`unsupported` 进入不可用态、`not_found` 回退上次成功目录），`SftpAvailability.code` 优先于原始 `reason`；journald 命令拒绝与 `journald:error`/`journald:export-error` 事件、RTT 快照 `last_error` 都是 AppError 信封（`JournaldErrorPayload`、`RttErrorSnapshot`），不可用态只认 `journald_not_installed`；SSH 主机密钥确认只把 `ssh_host_key_request_stale` 视为过期；RTT 探针权限只认 `probe_permission_denied`；自动回复的脚本日志不再按“失败/错误/Error”文案子串弹错误提示，运行失败只经 `useScriptRun` 的结构化错误回调呈现。仍是原始字符串的错误出口——`file-transfer:*` 事件的 `payload.error`/`file_error`、`iperf-server-status`/`iperf-test-done`/`iperf-test-started` 的 `error`、`trdp-event` 的 `payload.error`、`script-run-state` 的 `error`——尚未包成 AppError 信封；前端仅在对应事件消费者（传输历史/按文件列表、iperf 服务端与记录错误、TRDP 错误横幅、脚本日志/错误提示）暂按原样显示，属于后续迁移项，不得再新增同类原始出口。契约检查要求每个 Rust `AppError` code（`AppError::new` 字面量/常量、模块前缀字面量，以及 `LocalShellError::new`、`RttErrorCode::as_str`、`SftpErrorCode::app_code` 等映射字面量）与每个 `frontendError("ui_*")` 都在 en-US/zh-CN `appErrors` 有非空文案、两份 locale 的 `appErrors` 键集合与 `{{param}}` 集合一致，拒绝迁移面上的原始错误转换，并拒绝分类站点中的错误/日志文案子串判断；允许列表仅限信封实现与纯诊断/日志 helper。
+
 ## 关键关系
 
 ```mermaid
@@ -108,6 +110,19 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 右侧只放应用级状态，例如版本与更新器。协议模块在类型层面没有右侧状态项入口。
 
 插件 `statusBarItems` 必须保持低交互、低噪声：它们声明可见性、priority、overflow policy 与内容节点；内容优先由共享 primitive 组成。`preserve` 只用于不能丢失的核心身份或应用状态，插件辅助指标不得滥用它阻止响应式收缩。
+
+## 单实例与窗口恢复
+
+每个 Tauri 应用标识同时只允许一个 TauTerm 主实例（用户决策 15）：再次启动时，新进程把启动参数交给已运行的实例后立即退出，不创建第二个主窗口；已运行实例恢复其主窗口（取消最小化、显示、聚焦）。实例归属由 `tauri-plugin-single-instance` v2 的标识作用域锁决定：生产标识 `com.tauterm.desktop`、开发标识 `com.tauterm.desktop.dev` 与 E2E 标识 `com.tauterm.e2e` 各自拥有独立的单实例域。因此开发实例不会唤醒或占用生产实例，E2E 也不会被正在运行的开发或生产实例拦截；同一标识下的多个进程才互相折叠。单实例锁在进程存活期间一直持有，正常退出时释放。第二次启动不携带工程或会话语义，前端不感知实例归属，也不提供“在新实例中打开”的入口。
+
+这是应用壳行为，不是某个页面、业务插件或会话状态的一部分。它只拥有“只有一个主窗口”和“唤醒既有窗口”两件事，不参与启动健康分级，也不改动更新器、日志或持久化流程；新进程在应用 setup、窗口创建和持久化配置之前就退出。
+
+它与启动三态（定义见 [PLATFORM_SECURITY.md](PLATFORM_SECURITY.md)）的交互是硬边界：
+
+- 主窗口在启动健康结论产生之前保持隐藏。单实例回调在启动完成前不调用任何窗口操作：若回调在启动期间到达，只记录待聚焦请求，该请求仅在主窗口已通过健康检查并由启动流程显示后消费一次。Fatal 启动会在显示主窗口前写入报告、显示原生对话框并退出，待聚焦请求不会被执行；Fatal 对话框等待期间首个实例不处理聚焦回调，新进程的转发等待有界并自行退出，期间主窗口始终不可见。第二次启动因此不能提前露出半初始化窗口，也不能让 Fatal 状态的界面被其它进程恢复，用户看到的仍然只是首个实例的 Fatal 对话框。
+- Degraded 启动照常显示主窗口与降级横幅；此后的第二次启动与正常启动相同，恢复并聚焦该窗口。单实例机制不提升、不降低健康等级，也不作为启动健康项出现在横幅或诊断报告中。
+- 启动完成前不探测或操作窗口；启动完成后来请求聚焦时若主窗口已不存在，只记录告警并忽略本次请求，不 panic、不创建替代窗口，也不影响新进程退出。
+- 主窗口的显示仍只有启动流程这一个入口；单实例回调不是第二个显示入口，只能在窗口已允许显示之后恢复（取消最小化、显示、聚焦）它。
 
 ## 更新器交互与生命周期
 
@@ -169,7 +184,9 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 - `src/shortcuts/`
 - `src/styles/controls.css` 和 `src/styles/data-display.css`
 - `src/components/common/`
+- `src-tauri/src/single_instance.rs`（单实例接入与主窗口恢复）
+- `src-tauri/src/lib.rs`（单实例插件注册、启动完成后标记主窗口就绪）
 
 ## 何时更新本文
 
-修改应用壳、内容适配模型、renderer 类型/实例身份、Terminal/xterm 生命周期与 TerminalSurface 渲染所有权、终端渲染器策略、终端焦点所有权、终端命令目标/命令分发所有权、设置架构、i18n 组织、共享选择控件、插件 locale/status-bar/session-presentation 扩展、底边状态栏信息职责、快捷键/命令注册或公共 UI 所有权时，必须同步更新本文。
+修改应用壳、单实例与窗口恢复行为及其与启动三态的交互、内容适配模型、renderer 类型/实例身份、Terminal/xterm 生命周期与 TerminalSurface 渲染所有权、终端渲染器策略、终端焦点所有权、终端命令目标/命令分发所有权、设置架构、i18n 组织、共享选择控件、插件 locale/status-bar/session-presentation 扩展、底边状态栏信息职责、快捷键/命令注册或公共 UI 所有权时，必须同步更新本文。

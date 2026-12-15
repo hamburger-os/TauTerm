@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { useSession } from "../../context/SessionContext";
+import { frontendError } from "../../utils/localError";
 import styles from "./Modbus.module.css";
 import {
   normalizeModbusSessionParams,
@@ -75,7 +76,7 @@ export default function ModbusSessionView({ sessionId }: { sessionId: string }) 
   }, [generatedEndpoint, generatedTitle, params, reconfigureSession, sessionId, tab]);
 
   const execute = async (action: ClientAction) => {
-    if (!connected) throw new Error(t("modbus.connectToExecute"));
+    if (!connected) throw frontendError("ui_modbus_not_connected");
     const operation: ModbusOperation = action.kind === "raw_adu"
       ? action
       : requestOperation(targetUnit, action);

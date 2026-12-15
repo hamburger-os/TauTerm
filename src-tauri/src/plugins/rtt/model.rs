@@ -1,4 +1,4 @@
-use super::error::RttError;
+use crate::app_error::AppError;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +81,7 @@ pub struct RttHistoryLimits {
     pub per_session_bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RttSnapshot {
     /// Monotonic process-local runtime identity. Every reconnect gets a new generation.
     pub generation: u64,
@@ -111,7 +111,8 @@ pub struct RttSnapshot {
     pub dropped_presentation_chunks: u64,
     /// Retryable shared-target scheduler pressure observed while the session stayed connected.
     pub runtime_pressure_events: u64,
-    pub last_error: Option<RttError>,
+    /// Last runtime fault in the unified IPC error envelope (`{code, params?, detail}`).
+    pub last_error: Option<AppError>,
 }
 
 impl Default for RttSnapshot {

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import Icon from "../../common/Icon";
 import GlassButton from "../../common/GlassButton";
 import ConfirmDialog from "../../common/ConfirmDialog";
+import { formatAppError } from "../../../utils/appError";
 import settingsStyles from "../SettingsPage.module.css";
 import styles from "./SecuritySettings.module.css";
 
@@ -85,7 +86,7 @@ function TrustedHostManager() {
     } catch (invokeError) {
       if (!isCurrent()) return false;
       setHosts([]);
-      setError(String(invokeError));
+      setError(formatAppError(invokeError));
       if (!keepBusy) setState("error");
       return false;
     }
@@ -123,7 +124,7 @@ function TrustedHostManager() {
       if (mountedRef.current) setState(refreshed ? "ready" : "error");
     } catch (invokeError) {
       if (!mountedRef.current) return;
-      setError(String(invokeError));
+      setError(formatAppError(invokeError));
       setState("error");
     }
   }, [confirmation, refreshHosts]);

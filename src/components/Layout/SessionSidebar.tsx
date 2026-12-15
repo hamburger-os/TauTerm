@@ -15,6 +15,7 @@ import type { PaneId } from "../../core/split-layout";
 import { usePluginRuntimeRevision } from "../../core/usePluginRuntime";
 import { ACTION_IDS } from "../../shortcuts/actionIds";
 import { shortcutTitle, useShortcuts } from "../../shortcuts/useShortcuts";
+import { formatAppError } from "../../utils/appError";
 import styles from "./SessionSidebar.module.css";
 
 /** 树节点（扁平 TabInfo 渲染时推导；网络对端为 peerChildren，非标签页） */
@@ -293,7 +294,7 @@ export default function SessionSidebar({ onSelectSession, onEditSession, onSetti
         try {
           await actions.setConnected({ sessionId, reconnectSession, getSessionRuntimeId }, itemId === "connect");
         } catch (failure) {
-          reportError(String(failure));
+          reportError(formatAppError(failure));
         }
         return;
       }

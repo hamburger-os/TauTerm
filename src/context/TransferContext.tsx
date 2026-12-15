@@ -16,6 +16,9 @@ import {
 } from "../services/transferService";
 import type { BatchFileEntry, FileTransferReceiveRequest, FileTransferSendRequest, ReceiveProtocolOptions, SendProtocolOptions, TransferConfig, TransferDirection, TransferFinishedPayload, TransferHistoryItem, TransferStartedPayload, TransferStartAck, TransferStatus, UnifiedTransferProgressPayload } from "../types/transfer";
 import { PROTOCOL_REGISTRY } from "../types/transfer";
+import i18n from "../i18n";
+import { formatAppError } from "../utils/appError";
+import { frontendError } from "../utils/localError";
 
 export type {
   BatchFileEntry,
@@ -112,7 +115,11 @@ export function TransferProvider({ children }: { children: ReactNode }) {
       const buffered = early.get(transferId);
       if (buffered) settle(buffered);
       const payload = await finished;
-      if (!payload?.success) throw new Error(payload?.error ?? (payload?.cancelled ? "Transfer cancelled" : "Transfer interrupted"));
+      // `payload.error` is a raw backend string from the file-transfer:finished event; it stays
+      // untouched until event payloads carry AppError envelopes (tracked in UI_FOUNDATION.md).
+      if (!payload?.success) {
+        throw new Error(payload?.error ?? (payload?.cancelled ? i18n.t("transfer.cancelled") : i18n.t("transfer.failed")));
+      }
       return payload;
     } finally {
       onFinishSet.delete(onFinished);
@@ -132,9 +139,11 @@ export function TransferProvider({ children }: { children: ReactNode }) {
       const requestedRuntimeId = getSessionRuntimeId(sessionId);
 
       try {
-        if (!listenerReady.current) throw new Error("Transfer listeners are not ready");
+        if (!listenerReady.current) throw frontendError("ui_transfer_listeners_not_ready");
         await listenerReady.current;
-        if (!requestedRuntimeId || !isSessionRuntimeCurrent(sessionId, requestedRuntimeId)) throw new Error("Session runtime is no longer connected");
+        if (!requestedRuntimeId || !isSessionRuntimeCurrent(sessionId, requestedRuntimeId)) {
+          throw frontendError("ui_session_runtime_not_connected");
+        }
         let ack: TransferStartAck;
         if (direction === "send") {
           const request: FileTransferSendRequest = {
@@ -173,7 +182,7 @@ export function TransferProvider({ children }: { children: ReactNode }) {
         });
         return ack;
       } catch (error) {
-        const message = String(error);
+        const message = formatAppError(error);
         if (requestedRuntimeId && isSessionRuntimeCurrent(sessionId, requestedRuntimeId)) {
           dispatch({ type: "TASK_START_FAILED", sessionId, error: message });
         }
@@ -211,7 +220,7 @@ export function TransferProvider({ children }: { children: ReactNode }) {
   const cancelTask = useCallback(async (sessionId: string, transferId: string) => {
     const current = state.tasksById[transferId];
     if (!current || current.sessionId !== sessionId) {
-      throw new Error("Transfer task is no longer active");
+      throw frontendError("ui_transfer_task_inactive");
     }
     if (isManagedTransferTerminalPhase(current.phase) || current.phase === "cancelling") {
       return;
@@ -227,7 +236,7 @@ export function TransferProvider({ children }: { children: ReactNode }) {
         sessionId,
         transferId,
         previousPhase,
-        error: String(error),
+        error: formatAppError(error),
       });
       throw error;
     }
