@@ -11,7 +11,7 @@
       "minOs": { "kind": "windows-build", "version": "19045" },
       "minWebview": { "kind": "webview2", "version": "131.0.2903.86" },
       "runtimeDeps": "Microsoft Edge WebView2 Evergreen Runtime（随安装包的离线安装器安装）；实时抓包另需用户自备 Npcap",
-      "notes": "WebView2 地板 131.0.2903.86 是当前声明值；自动化 E2E 全部断言通过的运行时记录为 159.0.4402.55（本地非提升主机）与 158.0.4370.61（GitHub windows-2025 提升主机），均为 2026-12-15；131 附近的旧运行时尚未实测，列入公开未覆盖清单。前端 JS 目标 chrome110 被该地板覆盖。"
+      "notes": "WebView2 地板 131.0.2903.86 是当前声明值：2026-12-15 的 hosted windows-2022 安装包验证在 WebView2 131.0.2903.86 上真实启动 TauTerm、显示主窗口并得到干净启动日志（升级/卸载断言仍在收敛，见未覆盖清单）。全量真实 WebView E2E 断言通过的运行时记录为 159.0.4402.55（本地非提升主机）与 158.0.4370.61（GitHub windows-2025 提升主机）。前端 JS 目标 chrome110 被该地板覆盖。"
     },
     {
       "id": "linux-x86_64",

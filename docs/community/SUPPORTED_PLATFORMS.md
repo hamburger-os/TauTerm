@@ -39,9 +39,11 @@ manual release checklist are owned by [TESTING.md](TESTING.md).
 
 - **WebView versions at the declared floors.** Automated real-WebView E2E has run against
   WebView2 158.0.4370.61 (hosted elevated runner) and 159.0.4402.55 (local non-elevated host), and
-  on the hosted Ubuntu 22.04 runner with its current WebKitGTK. WebView2 131.0.2903.86,
-  WebKitGTK 2.36.0 and WKWebView on macOS 12 are declared compatibility floors, not measured
-  passes.
+  on the hosted Ubuntu 22.04 runner with its current WebKitGTK. The hosted Windows package
+  verification additionally launched TauTerm with a visible main window and clean startup logs on
+  WebView2 131.0.2903.86 (Server 2022, 2026-12-15); it does not replace the full E2E assertion
+  suite on that runtime. WebKitGTK 2.36.0 and WKWebView on macOS 12 remain declared floors without
+  measured passes.
 - **Windows standard-user install/update/uninstall and UAC prompts.** The real-WebView smoke now
   runs on the hosted elevated Windows runner and hosted package verification covers installing,
   launching and uninstalling the current package on a Server image. Upgrading from the published

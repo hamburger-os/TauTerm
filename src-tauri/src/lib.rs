@@ -306,7 +306,28 @@ pub fn run() {
                 // Windows/macOS builds keep the exe-adjacent directory.
                 let appimage = std::env::var_os("APPIMAGE").is_some()
                     || std::env::var_os("APPDIR").is_some();
-                let exe_candidate = if appimage {
+                // Running the installed app from an elevated process (e.g. "Run as
+                // administrator", or a hosted CI runner) makes Program Files writable for that
+                // process; writing `<install dir>\logs` there would survive the NSIS uninstaller
+                // (it removes its own files and an empty install dir, not unknown subdirectories).
+                // The installed layout therefore always uses the app-data log directory.
+                let exe_under_program_files = if cfg!(windows) {
+                    std::env::current_exe().ok().is_some_and(|exe| {
+                        let exe = exe.to_string_lossy().to_lowercase();
+                        ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+                            .iter()
+                            .any(|key| {
+                                std::env::var_os(key).is_some_and(|root| {
+                                    let root =
+                                        root.to_string_lossy().trim_end_matches('\\').to_lowercase();
+                                    !root.is_empty() && exe.starts_with(&format!("{root}\\"))
+                                })
+                            })
+                    })
+                } else {
+                    false
+                };
+                let exe_candidate = if appimage || exe_under_program_files {
                     None
                 } else {
                     std::env::current_exe()
