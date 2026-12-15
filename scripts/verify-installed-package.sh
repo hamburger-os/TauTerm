@@ -527,10 +527,29 @@ launch_and_verify_app() {
 
   expect "TauTerm process is still alive after startup verification ($label)" "pid=$APP_PID" kill -0 "$APP_PID"
 
-  kill -TERM "$APP_PID"
+  if [[ "$label" == "appimage" ]]; then
+    # The AppImage runtime/AppRun wrapper is not the process that owns the window; SIGTERM to the
+    # wrapper alone left the real tauterm child running. Signal the window owner instead, and
+    # fall back to the process name when _NET_WM_PID is unavailable.
+    local wm_pid=""
+    wm_pid="$(xprop -id "$window_id" _NET_WM_PID 2>/dev/null | sed -n 's/.*= //p' | tr -d ' ' || true)"
+    if [[ "$wm_pid" =~ ^[0-9]+$ ]] && kill -0 "$wm_pid" 2>/dev/null; then
+      info "AppImage: window-owner process" "pid=$wm_pid (launcher pid=$APP_PID)"
+      kill -TERM "$wm_pid" 2>/dev/null || true
+    else
+      info "AppImage: window-owner PID unavailable" "sending SIGTERM to all tauterm processes"
+      pkill -TERM -x tauterm 2>/dev/null || true
+    fi
+  else
+    kill -TERM "$APP_PID"
+  fi
   local stopped=0
   for _ in $(seq 1 40); do
     if process_exited "$APP_PID"; then
+      stopped=1
+      break
+    fi
+    if [[ "$label" == "appimage" ]] && ! pgrep -x tauterm >/dev/null 2>&1; then
       stopped=1
       break
     fi
@@ -538,6 +557,14 @@ launch_and_verify_app() {
   done
   if [[ "$stopped" -eq 0 ]]; then
     fail "TauTerm exits within 20s of SIGTERM ($label)" "pid=$APP_PID still alive"
+  fi
+  if [[ "$label" == "appimage" ]] && ! process_exited "$APP_PID"; then
+    # The app is gone; give the launcher wrapper a moment to observe it, then stop the wrapper.
+    for _ in $(seq 1 10); do
+      process_exited "$APP_PID" && break
+      sleep 0.2
+    done
+    process_exited "$APP_PID" || kill -TERM "$APP_PID" 2>/dev/null || true
   fi
   local exit_status=0
   wait "$APP_PID" || exit_status=$?

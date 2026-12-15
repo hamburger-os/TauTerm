@@ -467,7 +467,9 @@ function Assert-TauTermService {
     param([string]$Label, [string]$InstallDir)
     $service = Wait-Until {
         $snapshot = Get-ServiceSnapshot 'TauTermService'
-        if ($snapshot.Exists -and $snapshot.Status -eq 'RUNNING') { $snapshot } else { $null }
+        # sc.exe can briefly report RUNNING with PID 0 while the SCM is still publishing the
+        # process id; wait for both before resolving the image path.
+        if ($snapshot.Exists -and $snapshot.Status -eq 'RUNNING' -and $snapshot.ProcessId -gt 0) { $snapshot } else { $null }
     } -TimeoutSeconds 45
     Assert-That ($null -ne $service) "TauTermService is registered and running ($Label)"
     $expectedBinary = Normalize-PathText (Join-Path $InstallDir 'tauterm-service.exe')
