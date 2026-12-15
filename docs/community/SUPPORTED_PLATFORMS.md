@@ -57,12 +57,14 @@ manual release checklist are owned by [TESTING.md](TESTING.md).
   ledger and bundle-id data of the user profile running the uninstall (`SetShellVarContext current`);
   other local users' profiles on the same machine are intentionally not enumerated or deleted.
 - **Rendering/throughput baselines on self-hosted runners and non-Windows WebViews.** The
-  real-WebView render gate has a recorded developer Windows 11 baseline (WebView2 159.0.4402.55)
-  and a recorded `windows-2025` hosted baseline (WebView2 158.0.4370.61, recorded from a
-  hard-floor-only run and enforced relatively by later runs); no self-hosted runner exists in this repository, so the self-hosted-runner
-  baseline required by decision 18 remains open. Linux/macOS WebKit rendering performance, direct
-  WebGL paint observation, and GPU/display-scaling diversity are not covered by this gate and
-  remain manual validation.
+  real-WebView render gate has recorded baselines for the developer Windows 11 host (WebView2
+  159.0.4402.55), the `windows-2025` hosted runner (WebView2 158.0.4370.61, recorded from a
+  hard-floor-only run and enforced relatively by later runs) and the `selfhosted-windows-x64`
+  class measured on the maintainers' self-managed Windows 11 host. The workflow supports a
+  self-hosted Windows runner labelled `tauterm-render-perf`, but no GitHub-registered self-hosted
+  runner has executed it in this environment, and other self-hosted hosts need their own
+  baseline/class. Linux/macOS WebKit rendering performance, direct WebGL paint observation, and
+  GPU/display-scaling diversity are not covered by this gate and remain manual validation.
 - **macOS Gatekeeper/notarization on real hardware.** Current packages are unsigned and
   unnotarized; the release gate records the real `codesign` / `spctl` outcome instead of
   claiming a signed build.

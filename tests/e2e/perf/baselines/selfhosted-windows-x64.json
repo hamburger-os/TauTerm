@@ -1,0 +1,522 @@
+{
+  "schemaVersion": 1,
+  "kind": "tauterm-render-perf-baseline",
+  "environmentClass": "selfhosted-windows-x64",
+  "recorded": {
+    "at": "2026-12-15T06:47:59.709Z",
+    "git": {
+      "sha": "2062712ebb57fb99eb189b456945ca1486f9b6a1",
+      "branch": "codex/runtime-platform-hardening",
+      "dirty": true,
+      "dirtyFileCount": 1
+    },
+    "host": "HOME",
+    "os": "win32",
+    "osRelease": "10.0.26300",
+    "osVersion": "Windows 11 Pro",
+    "arch": "x64",
+    "cpuModel": "AMD Ryzen 7 8745HS w/ Radeon 780M Graphics",
+    "cpuCount": 16,
+    "totalMemoryMiB": 32085,
+    "webviewVersion": "159.0.4402.55",
+    "webviewMajor": 159,
+    "display": {
+      "availHeight": 912,
+      "availWidth": 1536,
+      "height": 960,
+      "width": 1536
+    },
+    "viewport": {
+      "devicePixelRatio": 2,
+      "height": 900,
+      "width": 1440
+    },
+    "node": "v24.22.1",
+    "build": {
+      "binaryPath": ".cache/e2e/app/tauterm.exe",
+      "binarySha256": "1bf93bc36cf0e62cbebaf38ca5403572f3ed773e82ccae021fd65d56853580cf",
+      "binaryMtime": "2026-12-15T06:27:37.786Z"
+    },
+    "command": "npm run test:e2e:perf",
+    "notes": "Recorded by the TauTerm maintainers on the self-managed Windows 11 benchmark host (AMD Ryzen 7 8745HS, WebView2 159.0.4402.55) with TAUTERM_PERF_RUNNER_CLASS=selfhosted-windows-x64; intended host class for the Performance Contract selfhosted runner option. Not a GitHub-registered self-hosted runner run."
+  },
+  "workload": {
+    "id": "telnet-flood-and-ui-echo/v1",
+    "transport": "telnet-loopback",
+    "floodLines": 10000,
+    "floodFiller": "0123456789abcdefghij",
+    "floodEndMarker": " END",
+    "floodPayloadBytes": 450019,
+    "warmupRuns": 1,
+    "floodRuns": 7,
+    "echoRuns": 9,
+    "surfaces": [
+      "auto",
+      "cpu"
+    ],
+    "echoRequestPrefix": "ECHO-REQ-",
+    "visual": {
+      "theme": "spectrum-flow",
+      "performanceMode": "quality",
+      "fontSize": 14,
+      "bufferLines": 10000
+    },
+    "signature": "64948af1614abee8cbfee46c7b1dd09f8a7ffa923e80fc4a39ff079bf0d31b55"
+  },
+  "metrics": {
+    "auto": {
+      "renderer": "webgl",
+      "geometry": {
+        "rows": 40,
+        "screenWidth": 872,
+        "screenHeight": 640,
+        "cellHeight": 16
+      },
+      "flood": {
+        "runs": 7,
+        "payloadBytes": 450019,
+        "parseMs": {
+          "n": 7,
+          "min": 137,
+          "p50": 156,
+          "p95": 230,
+          "max": 230,
+          "samples": [
+            137,
+            153,
+            155,
+            156,
+            165,
+            171,
+            230
+          ]
+        },
+        "throughputMiBPerSec": {
+          "n": 7,
+          "min": 1.87,
+          "p50": 2.75,
+          "p95": 3.13,
+          "max": 3.13,
+          "samples": [
+            1.87,
+            2.51,
+            2.6,
+            2.75,
+            2.77,
+            2.81,
+            3.13
+          ]
+        },
+        "frameCount": {
+          "n": 7,
+          "min": 12,
+          "p50": 13,
+          "p95": 15,
+          "max": 15,
+          "samples": [
+            12,
+            12,
+            13,
+            13,
+            13,
+            14,
+            15
+          ]
+        },
+        "frameGapP50Ms": {
+          "n": 7,
+          "min": 31.2,
+          "p50": 31.3,
+          "p95": 31.4,
+          "max": 31.4,
+          "samples": [
+            31.2,
+            31.2,
+            31.2,
+            31.3,
+            31.3,
+            31.3,
+            31.4
+          ]
+        },
+        "frameGapP95Ms": {
+          "n": 7,
+          "min": 31.4,
+          "p50": 34,
+          "p95": 62.8,
+          "max": 62.8,
+          "samples": [
+            31.4,
+            31.7,
+            31.8,
+            34,
+            52,
+            62.3,
+            62.8
+          ]
+        },
+        "longestFrameGapMs": {
+          "n": 7,
+          "min": 31.4,
+          "p50": 34,
+          "p95": 62.8,
+          "max": 62.8,
+          "samples": [
+            31.4,
+            31.7,
+            31.8,
+            34,
+            52,
+            62.3,
+            62.8
+          ]
+        },
+        "framesOver50Ms": {
+          "n": 7,
+          "min": 0,
+          "p50": 0,
+          "p95": 1,
+          "max": 1,
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+            1
+          ]
+        },
+        "framesOver100Ms": {
+          "n": 7,
+          "min": 0,
+          "p50": 0,
+          "p95": 0,
+          "max": 0,
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        "cursor": {
+          "endRow": 40,
+          "endCol": 1,
+          "dsrVerified": true
+        }
+      },
+      "echo": {
+        "runs": 9,
+        "clickToFixtureMs": {
+          "n": 9,
+          "min": 1.8,
+          "p50": 5.5,
+          "p95": 51.3,
+          "max": 51.3,
+          "samples": [
+            1.8,
+            2.3,
+            2.4,
+            3.5,
+            5.5,
+            7.5,
+            8.4,
+            9.4,
+            51.3
+          ]
+        },
+        "roundTripMs": {
+          "n": 9,
+          "min": 77.3,
+          "p50": 82.5,
+          "p95": 130.3,
+          "max": 130.3,
+          "samples": [
+            77.3,
+            78.4,
+            80.8,
+            82.5,
+            82.5,
+            85.4,
+            86.4,
+            87.5,
+            130.3
+          ]
+        }
+      },
+      "longTasks": {
+        "busyLoopMs": 250,
+        "observerError": null,
+        "supportedEntryTypes": [
+          "element",
+          "event",
+          "first-input",
+          "interaction-contentful-paint",
+          "largest-contentful-paint",
+          "layout-shift",
+          "long-animation-frame",
+          "longtask",
+          "mark",
+          "measure",
+          "navigation",
+          "paint",
+          "resource",
+          "soft-navigation",
+          "visibility-state"
+        ],
+        "entriesAfterBusyLoop": 0,
+        "usable": false,
+        "observedInFlood": 0,
+        "maxObservedDurationMs": null
+      }
+    },
+    "cpu": {
+      "renderer": "dom",
+      "geometry": {
+        "rows": 40,
+        "screenWidth": 894,
+        "screenHeight": 640,
+        "cellHeight": 16
+      },
+      "flood": {
+        "runs": 7,
+        "payloadBytes": 450019,
+        "parseMs": {
+          "n": 7,
+          "min": 153,
+          "p50": 166,
+          "p95": 171,
+          "max": 171,
+          "samples": [
+            153,
+            154,
+            165,
+            166,
+            166,
+            169,
+            171
+          ]
+        },
+        "throughputMiBPerSec": {
+          "n": 7,
+          "min": 2.51,
+          "p50": 2.59,
+          "p95": 2.81,
+          "max": 2.81,
+          "samples": [
+            2.51,
+            2.54,
+            2.59,
+            2.59,
+            2.6,
+            2.79,
+            2.81
+          ]
+        },
+        "frameCount": {
+          "n": 7,
+          "min": 12,
+          "p50": 13,
+          "p95": 14,
+          "max": 14,
+          "samples": [
+            12,
+            13,
+            13,
+            13,
+            13,
+            14,
+            14
+          ]
+        },
+        "frameGapP50Ms": {
+          "n": 7,
+          "min": 31.2,
+          "p50": 31.2,
+          "p95": 31.4,
+          "max": 31.4,
+          "samples": [
+            31.2,
+            31.2,
+            31.2,
+            31.2,
+            31.2,
+            31.3,
+            31.4
+          ]
+        },
+        "frameGapP95Ms": {
+          "n": 7,
+          "min": 31.6,
+          "p50": 31.7,
+          "p95": 62.4,
+          "max": 62.4,
+          "samples": [
+            31.6,
+            31.6,
+            31.6,
+            31.7,
+            31.9,
+            34.2,
+            62.4
+          ]
+        },
+        "longestFrameGapMs": {
+          "n": 7,
+          "min": 31.6,
+          "p50": 31.7,
+          "p95": 62.4,
+          "max": 62.4,
+          "samples": [
+            31.6,
+            31.6,
+            31.6,
+            31.7,
+            31.9,
+            34.2,
+            62.4
+          ]
+        },
+        "framesOver50Ms": {
+          "n": 7,
+          "min": 0,
+          "p50": 0,
+          "p95": 1,
+          "max": 1,
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1
+          ]
+        },
+        "framesOver100Ms": {
+          "n": 7,
+          "min": 0,
+          "p50": 0,
+          "p95": 0,
+          "max": 0,
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        "cursor": {
+          "endRow": 40,
+          "endCol": 1,
+          "dsrVerified": true
+        },
+        "paintMs": {
+          "n": 7,
+          "min": 151.8,
+          "p50": 175.3,
+          "p95": 188.9,
+          "max": 188.9,
+          "samples": [
+            151.8,
+            167.7,
+            170.2,
+            175.3,
+            180.3,
+            188.8,
+            188.9
+          ]
+        }
+      },
+      "echo": {
+        "runs": 9,
+        "clickToFixtureMs": {
+          "n": 9,
+          "min": 1.6,
+          "p50": 40,
+          "p95": 60.1,
+          "max": 60.1,
+          "samples": [
+            1.6,
+            36.7,
+            37.9,
+            37.9,
+            40,
+            41.7,
+            42.1,
+            45.6,
+            60.1
+          ]
+        },
+        "roundTripMs": {
+          "n": 9,
+          "min": 80.6,
+          "p50": 119.1,
+          "p95": 177.9,
+          "max": 177.9,
+          "samples": [
+            80.6,
+            114.7,
+            117.9,
+            118,
+            119.1,
+            120.7,
+            122.6,
+            139.1,
+            177.9
+          ]
+        },
+        "paintMs": {
+          "n": 9,
+          "min": 129.2,
+          "p50": 168,
+          "p95": 179.6,
+          "max": 179.6,
+          "samples": [
+            129.2,
+            151.9,
+            153.8,
+            165.9,
+            168,
+            172.7,
+            177.6,
+            178.1,
+            179.6
+          ]
+        }
+      },
+      "longTasks": {
+        "busyLoopMs": 250,
+        "observerError": null,
+        "supportedEntryTypes": [
+          "element",
+          "event",
+          "first-input",
+          "interaction-contentful-paint",
+          "largest-contentful-paint",
+          "layout-shift",
+          "long-animation-frame",
+          "longtask",
+          "mark",
+          "measure",
+          "navigation",
+          "paint",
+          "resource",
+          "soft-navigation",
+          "visibility-state"
+        ],
+        "entriesAfterBusyLoop": 0,
+        "usable": false,
+        "observedInFlood": 0,
+        "maxObservedDurationMs": null
+      }
+    }
+  }
+}

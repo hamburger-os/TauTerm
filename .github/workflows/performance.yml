@@ -17,8 +17,21 @@ on:
         description: Commit or ref to validate
         required: false
         type: string
+      render_runner:
+        description: Runner for the real-WebView render gate ("hosted" = windows-2025; "selfhosted" = Windows runner with label tauterm-render-perf)
+        required: false
+        type: choice
+        options:
+          - hosted
+          - selfhosted
+        default: hosted
+      render_runner_class:
+        description: Override the render measurement/baseline class (default github-hosted-windows-2025 or selfhosted-windows-x64)
+        required: false
+        type: string
+        default: ""
       require_render_baseline:
-        description: Fail the real-WebView gate when no baseline is recorded for the hosted runner class
+        description: Fail the real-WebView gate when no baseline is recorded for the selected runner class
         required: false
         type: boolean
         default: false
@@ -28,8 +41,18 @@ on:
         description: Commit or ref to validate
         required: false
         type: string
+      render_runner:
+        description: Runner for the real-WebView render gate ("hosted" = windows-2025; "selfhosted" = Windows runner with label tauterm-render-perf)
+        required: false
+        type: string
+        default: hosted
+      render_runner_class:
+        description: Override the render measurement/baseline class (default github-hosted-windows-2025 or selfhosted-windows-x64)
+        required: false
+        type: string
+        default: ""
       require_render_baseline:
-        description: Fail the real-WebView gate when no baseline is recorded for the hosted runner class
+        description: Fail the real-WebView gate when no baseline is recorded for the selected runner class
         required: false
         type: boolean
         default: false
@@ -100,8 +123,13 @@ jobs:
           retention-days: 30
 
   render-perf:
-    name: Real-WebView render/throughput gate (windows-2025)
-    runs-on: windows-2025
+    name: Real-WebView render/throughput gate
+    # Hosted by default (pull_request, schedule, Release). A manually dispatched or called run may
+    # select a self-hosted Windows runner labelled `tauterm-render-perf`; that runner must run the
+    # agent interactively in a logged-in desktop session (service-mode Session 0 cannot show the
+    # WebView window). The environment class is part of the baseline contract, so a different
+    # self-hosted host must use its own render_runner_class and recorded baseline.
+    runs-on: ${{ inputs.render_runner == 'selfhosted' && fromJSON('["self-hosted","Windows","X64","tauterm-render-perf"]') || 'windows-2025' }}
     timeout-minutes: 60
 
     steps:
@@ -155,13 +183,14 @@ jobs:
         id: render-perf
         shell: pwsh
         env:
-          TAUTERM_PERF_RUNNER_CLASS: github-hosted-windows-2025
+          TAUTERM_PERF_RUNNER_CLASS: ${{ inputs.render_runner_class != '' && inputs.render_runner_class || (inputs.render_runner == 'selfhosted' && 'selfhosted-windows-x64' || 'github-hosted-windows-2025') }}
           TAUTERM_PERF_OUTPUT: ${{ github.workspace }}\render-perf-measurement.json
         run: |
           # Record the WebView2 *runtime* version (not the driver version), same as Runtime E2E.
           $runtimeKey = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
           $webview = (Get-ItemProperty -Path $runtimeKey -ErrorAction SilentlyContinue).pv
           if (-not $webview) { $webview = 'unknown' }
+          "Render runner class: $env:TAUTERM_PERF_RUNNER_CLASS" | Out-File -FilePath render-perf.log -Encoding utf8
           "WebView2 runtime: $webview" | Out-File -FilePath render-perf.log -Encoding utf8
 
           npm run test:e2e:perf 2>&1 | Tee-Object -FilePath render-perf.log -Append
@@ -173,7 +202,7 @@ jobs:
           $gateArgs = @(
             '--measurement', 'render-perf-measurement.json',
             '--baseline-dir', 'tests/e2e/perf/baselines',
-            '--expected-environment-class', 'github-hosted-windows-2025',
+            '--expected-environment-class', $env:TAUTERM_PERF_RUNNER_CLASS,
             '--report', 'render-perf-gate.json',
             '--summary', 'render-perf-summary.md'
           )

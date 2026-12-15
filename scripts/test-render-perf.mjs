@@ -8,13 +8,14 @@
 // built from the same policy module the real benchmark uses.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
+  BASELINE_KIND,
   MEASUREMENT_KIND,
   SCHEMA_VERSION,
   WORKLOAD,
@@ -411,6 +412,85 @@ check("record: baseline carries provenance and workload", recordedBaseline?.envi
 }
 
 rmSync(work, { recursive: true, force: true });
+
+// ── 8. Shipped baselines are structurally valid and belong to their file's class. ──
+// A new self-hosted runner class must commit its own baseline; the hosted workflow only exercises
+// the hosted class, so this check keeps every recorded baseline honest (class, workload signature,
+// provenance and both surfaces' metrics) even when that class is not run by hosted CI.
+{
+  const baselineDir = fileURLToPath(new URL("../tests/e2e/perf/baselines/", import.meta.url));
+  const baselineFiles = readdirSync(baselineDir).filter(file => file.endsWith(".json")).sort();
+  check(
+    "shipped baselines cover local, hosted and self-hosted classes",
+    baselineFiles.includes("github-hosted-windows-2025.json")
+      && baselineFiles.includes("selfhosted-windows-x64.json")
+      && baselineFiles.some(file => file.startsWith("local-")),
+    baselineFiles.join(", "),
+  );
+  for (const file of baselineFiles) {
+    let baseline = null;
+    try {
+      baseline = JSON.parse(readFileSync(join(baselineDir, file), "utf8"));
+    } catch (error) {
+      check(`shipped baseline ${file}: parses as JSON`, false, error.message);
+      continue;
+    }
+    const expectedClass = file.replace(/\.json$/, "");
+    const provenance = baseline.recorded ?? {};
+    check(
+      `shipped baseline ${file}: kind, schema, class and workload signature`,
+      baseline.kind === BASELINE_KIND
+        && baseline.schemaVersion === SCHEMA_VERSION
+        && baseline.environmentClass === expectedClass
+        && baseline.workload?.signature === workloadSignature()
+        && baseline.workload?.floodLines === WORKLOAD.flood.lines,
+      JSON.stringify({
+        kind: baseline.kind,
+        schemaVersion: baseline.schemaVersion,
+        environmentClass: baseline.environmentClass,
+        workload: baseline.workload?.signature,
+      }),
+    );
+    check(
+      `shipped baseline ${file}: provenance carries host, OS, WebView, git and E2E binary identity`,
+      [provenance.at, provenance.host, provenance.os, provenance.osRelease, provenance.arch, provenance.webviewVersion, provenance.git?.sha]
+        .every(value => typeof value === "string" && value.length > 0)
+        && /^[0-9a-f]{64}$/.test(provenance.build?.binarySha256 ?? ""),
+      JSON.stringify({ at: provenance.at, host: provenance.host, os: provenance.os, webview: provenance.webviewVersion, git: provenance.git?.sha }),
+    );
+    check(
+      `shipped baseline ${file}: both surfaces carry flood/echo metrics (and CPU paint)`,
+      baseline.metrics?.auto?.flood?.parseMs?.p95 != null
+        && baseline.metrics?.auto?.echo?.roundTripMs?.p95 != null
+        && baseline.metrics?.cpu?.flood?.parseMs?.p95 != null
+        && baseline.metrics?.cpu?.flood?.paintMs?.p95 != null
+        && baseline.metrics?.cpu?.echo?.paintMs?.p95 != null,
+      Object.keys(baseline.metrics ?? {}).join(", "),
+    );
+  }
+}
+
+// ── 9. Workflow wiring keeps the hosted default and the opt-in self-hosted runner class. ──
+{
+  const workflow = readFileSync(
+    fileURLToPath(new URL("../.github/workflows/performance.yml", import.meta.url)),
+    "utf8",
+  );
+  check(
+    "workflow: render job defaults to windows-2025 and supports the tauterm-render-perf self-hosted runner with its own class baseline",
+    workflow.includes("|| 'windows-2025'")
+      && workflow.includes('"self-hosted","Windows","X64","tauterm-render-perf"')
+      && workflow.includes("render_runner:")
+      && workflow.includes("render_runner_class:")
+      && workflow.includes("selfhosted-windows-x64")
+      && workflow.includes("github-hosted-windows-2025")
+      && workflow.includes("--expected-environment-class', $env:TAUTERM_PERF_RUNNER_CLASS")
+      && workflow.includes("require_render_baseline")
+      && workflow.includes("node scripts/check-e2e-results.mjs render-perf.log"),
+    "performance.yml is missing the hosted/self-hosted runner or environment-class wiring",
+  );
+}
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} render/throughput gate check(s) failed:`);
   for (const failure of failures) console.error(`  - ${failure}`);
