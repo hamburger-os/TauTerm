@@ -293,6 +293,14 @@ Var TauTermDeleteAppData    ; 1 = remove Tauri app data, done with the reparse-s
 ; so those two locations are removed unconditionally on a real uninstall.
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
+    ; The template's un.onInit runs SetContext, which selects the all-users shell context for a
+    ; perMachine install. Its own data-deletion block switches back to `current` right before
+    ; using $APPDATA/$LOCALAPPDATA — but we disable that block (DeleteAppDataCheckboxState=0) and
+    ; do the deletion here. Without this switch $LOCALAPPDATA/$APPDATA resolve to the all-users
+    ; profile: the real user's vault/crash/WebView data would survive, and the walker could touch
+    ; a same-named directory under the all-users profile instead. Restore `all` afterwards so
+    ; any template code after this hook keeps its original context.
+    SetShellVarContext current
     DetailPrint "TauTerm: Removing local credentials and crash artifacts..."
     !insertmacro RemoveUserDataTree "$LOCALAPPDATA\TauTerm"
     ${If} $TauTermDeleteAppData == 1
@@ -311,6 +319,7 @@ Var TauTermDeleteAppData    ; 1 = remove Tauri app data, done with the reparse-s
     ${EndIf}
     ; Locked files can survive the template's plain RMDir; ask for a reboot-time retry.
     RMDir /REBOOTOK "$INSTDIR"
+    SetShellVarContext all
   ${EndIf}
 !macroend
 
