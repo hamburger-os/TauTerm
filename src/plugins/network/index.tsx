@@ -17,6 +17,7 @@ import { usePluginRuntime } from "../../core/usePluginRuntime";
 import i18n from "../../i18n";
 import manifestJson from "../../plugin-manifests/network.json";
 import { formatBytes } from "../../utils/format";
+import { formatAppError } from "../../utils/appError";
 import NetworkConnectForm, {
   DEFAULT_NETWORK_PARAMS,
   isNetworkConnectionConfigValid,
@@ -171,7 +172,7 @@ export const networkPlugin = definePlugin({
   runtimeStore: networkRuntimeStore,
   reconnectGuard: async ({ sessionId }) => {
     try { await prepareNetworkRuntime(sessionId); return { ok: true }; }
-    catch (error) { return { ok: false, message: String(error) }; }
+    catch (error) { return { ok: false, message: formatAppError(error) }; }
   },
   sendData: sendNetworkData,
   sendTarget: NetworkSendTarget,

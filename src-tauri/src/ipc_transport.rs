@@ -4,33 +4,88 @@
 //! commands execute on the application main thread, so WebView-facing write/resize paths live here
 //! as async commands. SessionStore locks are released before awaiting transport acknowledgements.
 
+use crate::app_error::AppError;
 use crate::kernel::log_engine::{
     session_log_is_active, try_send_session_log, DataDirection, DataLogEntry,
 };
-use crate::session::{DisconnectInfo, RuntimeId, RuntimeIdentity};
+use crate::session::{DisconnectInfo, RuntimeId, RuntimeIdentity, SessionIoError};
 use crate::AppState;
+use base64::Engine as _;
 use chrono::Local;
 use tauri::{AppHandle, Emitter, State};
+
+fn send_error(error: SessionIoError) -> AppError {
+    match error {
+        SessionIoError::NoPrimaryDataPlane => {
+            AppError::new("session_io_unavailable", error.to_string())
+        }
+        other => AppError::new("session_write_failed", other.to_string()),
+    }
+}
+
+fn resize_error(error: SessionIoError) -> AppError {
+    match error {
+        SessionIoError::NoPrimaryDataPlane => {
+            AppError::new("session_io_unavailable", error.to_string())
+        }
+        other => AppError::new("session_resize_failed", other.to_string()),
+    }
+}
+
+fn session_not_connected() -> AppError {
+    AppError::new(
+        "session_not_connected",
+        "session runtime has changed or disconnected",
+    )
+}
+
+/// Resolve the current I/O capability of a connected runtime, distinguishing a stale session from
+/// a connected session that simply has no data plane.
+fn current_io(
+    store: &crate::kernel::session_store::SessionStore,
+    identity: &RuntimeIdentity,
+) -> Result<std::sync::Arc<crate::session::SessionIo>, AppError> {
+    if !store.runtime_is_connected(identity) {
+        return Err(session_not_connected());
+    }
+    store
+        .io_for_runtime(identity)
+        .map_err(|error| AppError::new("session_io_unavailable", error))
+}
 
 /// Write bytes to a session and resolve only after the transport actor confirms the physical write.
 ///
 /// Text payloads are encoded by SessionIo before dispatch. The exact wire bytes are returned so TX
 /// rendering and logging remain truthful while the ACK wait stays off the Tauri main thread.
+///
+/// Both directions use base64 rather than a JSON number array: a number array is ~5 bytes of JSON
+/// per payload byte and blocked the WebView main thread for seconds on multi-megabyte pastes.
 #[tauri::command]
 pub async fn write_data(
     state: State<'_, AppState>,
     session_id: String,
     runtime_id: RuntimeId,
-    data: Vec<u8>,
+    data: String,
     transcode: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<String, AppError> {
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(data.as_bytes())
+        .map_err(|error| {
+            AppError::new(
+                "ipc_invalid_base64",
+                format!("invalid base64 payload: {error}"),
+            )
+        })?;
     let identity = RuntimeIdentity {
         session_id: session_id.clone(),
         runtime_id,
     };
     let (encoding, data_mode, io) = {
-        let store = state.session_store.lock().map_err(|e| e.to_string())?;
-        let io = store.io_for_runtime(&identity)?;
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let io = current_io(&store, &identity)?;
         let resolved_id = store
             .resolve_parent_id(&session_id)
             .unwrap_or_else(|| session_id.clone());
@@ -49,13 +104,9 @@ pub async fn write_data(
     };
 
     let data_out = if transcode {
-        io.send_text_async(&data)
-            .await
-            .map_err(|error| error.to_string())?
+        io.send_text_async(&data).await.map_err(send_error)?
     } else {
-        io.send_async(data.clone())
-            .await
-            .map_err(|error| error.to_string())?;
+        io.send_async(data.clone()).await.map_err(send_error)?;
         data
     };
 
@@ -65,7 +116,7 @@ pub async fn write_data(
     let current = state
         .session_store
         .lock()
-        .map_err(|e| e.to_string())?
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?
         .runtime_is_connected(&identity);
     if current && session_log_is_active(&session_id) {
         if let Ok(log_engine) = state.log_engine.lock() {
@@ -83,7 +134,7 @@ pub async fn write_data(
             );
         }
     }
-    Ok(data_out)
+    Ok(base64::engine::general_purpose::STANDARD.encode(&data_out))
 }
 
 /// Resize a terminal-capable DataPlane without blocking the application main thread.
@@ -98,20 +149,26 @@ pub async fn resize_pty(
     runtime_id: RuntimeId,
     cols: u32,
     rows: u32,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let io = {
-        let store = state.session_store.lock().map_err(|e| e.to_string())?;
-        store.io_for_runtime(&RuntimeIdentity {
-            session_id,
-            runtime_id,
-        })?
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        current_io(
+            &store,
+            &RuntimeIdentity {
+                session_id,
+                runtime_id,
+            },
+        )?
     };
     if !io.supports_terminal_control() {
         return Ok(());
     }
     io.resize_terminal_async(cols, rows)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(resize_error)
 }
 
 /// Close one terminal child. Blocking thread joins are explicitly offloaded after the SessionStore
@@ -124,16 +181,32 @@ pub async fn close_channel(
     runtime_id: crate::session::RuntimeId,
     parent_id: Option<String>,
     reset_counter: Option<bool>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let (parent_id, identity, is_last, retain_history, cleanup, parent_cleanup) = {
-        let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         let pid = store
             .find_parent_of_channel(&session_id)
             .or(parent_id)
-            .ok_or_else(|| format!("子连接 {} 未找到", session_id))?;
-        let identity = store.runtime_identity(&pid).ok_or("父会话不存在")?;
+            .ok_or_else(|| {
+                AppError::new(
+                    "session_not_found",
+                    format!("child channel {session_id} was not found"),
+                )
+            })?;
+        let identity = store.runtime_identity(&pid).ok_or_else(|| {
+            AppError::new(
+                "session_not_found",
+                format!("parent session {pid} does not exist"),
+            )
+        })?;
         if identity.runtime_id != runtime_id {
-            return Err("会话运行时已变化，拒绝关闭旧子连接".into());
+            return Err(AppError::new(
+                "session_runtime_changed",
+                "session runtime has changed; refusing to close a stale child channel",
+            ));
         }
         let result = store.close_sub_connection(&pid, &session_id);
         let (last, cleanup) = match result {
@@ -155,7 +228,9 @@ pub async fn close_channel(
             })
             .unwrap_or(false);
         let parent_cleanup = if last {
-            let cleanup = store.close_session(&pid)?;
+            let cleanup = store
+                .close_session(&pid)
+                .map_err(|error| AppError::new("session_close_failed", error))?;
             if reset_counter.unwrap_or(false) {
                 store.reset_child_counter(&pid);
             }
@@ -168,9 +243,17 @@ pub async fn close_channel(
 
     tauri::async_runtime::spawn_blocking(move || cleanup.join())
         .await
-        .map_err(|error| format!("等待终端子连接资源清理失败: {error}"))?;
+        .map_err(|error| {
+            AppError::new(
+                "session_cleanup_failed",
+                format!("terminal child channel cleanup worker failed: {error}"),
+            )
+        })?;
     if let Some(cleanup) = parent_cleanup {
-        cleanup.finish().await?;
+        cleanup
+            .finish()
+            .await
+            .map_err(|error| AppError::new("session_cleanup_failed", error))?;
     }
 
     if is_last {
@@ -192,4 +275,30 @@ pub async fn close_channel(
 
     log::info!("终端子连接已关闭: {}", session_id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_failures_map_to_session_write_codes() {
+        let unavailable = send_error(SessionIoError::NoPrimaryDataPlane);
+        assert_eq!(unavailable.code, "session_io_unavailable");
+
+        let failed = send_error(SessionIoError::Send("broken pipe".into()));
+        assert_eq!(failed.code, "session_write_failed");
+        assert!(failed.detail.contains("broken pipe"));
+        assert!(failed.params.is_empty());
+    }
+
+    #[test]
+    fn resize_failures_map_to_session_resize_codes() {
+        let unavailable = resize_error(SessionIoError::NoPrimaryDataPlane);
+        assert_eq!(unavailable.code, "session_io_unavailable");
+
+        let failed = resize_error(SessionIoError::Send("not a terminal".into()));
+        assert_eq!(failed.code, "session_resize_failed");
+        assert!(failed.detail.contains("not a terminal"));
+    }
 }

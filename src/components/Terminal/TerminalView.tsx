@@ -58,7 +58,18 @@ function concatBytes(chunks: Uint8Array[]): Uint8Array {
 interface TextFrameBuffer {
   asBytes: boolean;
   chunks: (Uint8Array | string)[];
+  /** Approximate size of `chunks`, used to bound the backlog while presentation is paused. */
+  bytes: number;
+  /** Bytes dropped because the backlog exceeded the cap; surfaced explicitly in the terminal. */
+  dropped: number;
 }
+
+import {
+  MAX_PENDING_TEXT_BYTES,
+  backlogMarker,
+  chunkBytesForFlush,
+  chunkTextForFlush,
+} from "../../core/terminal-backlog";
 
 /** 将原始字节数据转换为 DualLine 基础结构（id 由调用方分配以保证单调递增） */
 function dataToDualLine(data: Uint8Array, direction: "RX" | "TX"): Omit<DualLine, "id"> {
@@ -261,17 +272,22 @@ export default function TerminalView({
     if (pending.size === 0) return;
     const snapshot = new Map(pending);
     pending.clear();
+    const encoder = new TextEncoder();
 
     for (const [sessionId, frame] of snapshot) {
       const writeFn = writeRefs.current.get(sessionId);
-      if (!writeFn || frame.chunks.length === 0) continue;
+      if (!writeFn) continue;
       if (frame.asBytes) {
-        writeFn(concatBytes(frame.chunks as Uint8Array[]));
+        if (frame.chunks.length > 0) {
+          const merged = concatBytes(frame.chunks as Uint8Array[]);
+          for (const slice of chunkBytesForFlush(merged)) writeFn(slice);
+        }
+        if (frame.dropped > 0) writeFn(encoder.encode(backlogMarker(frame.dropped)));
         continue;
       }
       const merged = (frame.chunks as string[]).join("");
-      if (merged.length === 0) continue;
-      writeFn(merged);
+      for (const slice of chunkTextForFlush(merged)) writeFn(slice);
+      if (frame.dropped > 0) writeFn(backlogMarker(frame.dropped));
     }
   }, []);
 
@@ -368,10 +384,21 @@ export default function TerminalView({
         const pending = pendingTextRef.current;
         let frame = pending.get(sessionId);
         if (!frame || frame.asBytes !== asBytes) {
-          frame = { asBytes, chunks: [] };
+          frame = { asBytes, chunks: [], bytes: 0, dropped: 0 };
           pending.set(sessionId, frame);
         }
-        frame.chunks.push(asBytes ? data : decoder.decode(data, { stream: true }));
+        const chunk: Uint8Array | string = asBytes ? data : decoder.decode(data, { stream: true });
+        // The cap and the dropped-bytes marker are about wire bytes, not UTF-16 code units:
+        // a CJK payload would otherwise count up to three times less than it occupies.
+        const chunkBytes = data.byteLength;
+        if (frame.bytes + chunkBytes > MAX_PENDING_TEXT_BYTES) {
+          // Backpressure while the renderer is paused: keep what already arrived, account for
+          // what could not be stored, and tell the user in the terminal once output resumes.
+          frame.dropped += chunkBytes;
+        } else {
+          frame.chunks.push(chunk);
+          frame.bytes += chunkBytes;
+        }
         if (textRafIdRef.current === null) textRafIdRef.current = requestAnimationFrame(flushTextBuffers);
       }
     };

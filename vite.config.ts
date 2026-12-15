@@ -66,6 +66,10 @@ export default defineConfig(async () => ({
      * Windows, WebKitGTK from the Ubuntu 22.04 build baseline on Linux, and WKWebView
      * on macOS. Declaring it is a contract, not a tuning knob.
      *
+     * The target must stay identical to `frontendTargets` in src-tauri/platform-matrix.json
+     * (validated by `npm run check:platform-matrix`): chrome110 is covered by the WebView2
+     * floor, and safari15 is the JS level of macOS 12's WKWebView / WebKitGTK 2.36.
+     *
      * The default `modules` target silently downlevels to es2020, and that minifier
      * path once compiled xterm's DECRQM handler into an undeclared identifier: every
      * terminal that received `CSI Ps $ p` (vim, less) threw inside xterm's write loop
@@ -73,7 +77,7 @@ export default defineConfig(async () => ({
      * artifact gate is what proves the result, so change this target or the toolchain
      * only with `npm run check:terminal-bundle` green.
      */
-    target: ["chrome110", "safari16"],
+    target: ["chrome110", "safari15"],
     rollupOptions: {
       output: {
         // Split dependency families while keeping the strongly-connected application UI

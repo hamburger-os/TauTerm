@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "linux": {
+      "deb": {
+        "files": {
+          "/lib/udev/rules.d/70-tauterm-probes.rules": "linux/udev/70-tauterm-probes.rules"
+        }
+      },
+      "rpm": {
+        "files": {
+          "/lib/udev/rules.d/70-tauterm-probes.rules": "linux/udev/70-tauterm-probes.rules"
+        }
+      }
+    }
+  }
+}

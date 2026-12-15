@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import type { ConnectFormProps } from "../../core/plugin-registry";
 import Icon from "../../components/common/Icon";
+import { formatAppError } from "../../utils/appError";
 import styles from "./TrdpConnectForm.module.css";
 import {
   STANDARD_CAPTURE_FILTER,
@@ -88,7 +89,9 @@ export default function TrdpConnectForm({ params, onChange }: ConnectFormProps) 
       }
     } catch (cause) {
       setCaptureInterfaces([]);
-      setCaptureInterfacesError(`${t("trdp.captureInterfaces.error")}: ${String(cause)}`);
+      setCaptureInterfacesError(
+        t("trdp.captureInterfaces.error", { error: formatAppError(cause) }),
+      );
     } finally {
       setCaptureInterfacesLoading(false);
     }

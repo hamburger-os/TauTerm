@@ -9,6 +9,7 @@ pub mod worker;
 
 pub const PLUGIN_ID: &str = "rtt";
 
+use crate::app_error::AppError;
 use crate::kernel::plugin_adapter::{SessionAttach, SessionService};
 use crate::kernel::plugin_runtime::SessionRuntimeRegistry;
 use crate::kernel::session_store::{ContainerSessionCreateOptions, ContainerSessionRuntime};
@@ -93,7 +94,7 @@ async fn connect_session(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ConnectSessionRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let ConnectSessionRequest {
         endpoint,
         params,
@@ -103,12 +104,12 @@ async fn connect_session(
     } = request;
     let config = config::RttConfig::from_params(&params).map_err(|error| {
         log::error!(
-            "RTT connect rejected: session={}, code={}, message={}",
+            "RTT connect rejected: session={}, code={}, detail={}",
             session_id.as_deref().unwrap_or("<new>"),
             error.code.as_str(),
             error.message
         );
-        error.to_string()
+        rtt_connect_error(error)
     })?;
     let backend = config.backend;
     let plugin = state.plugin::<RttPlugin>(PLUGIN_ID);
@@ -122,31 +123,33 @@ async fn connect_session(
         let mut store = state
             .session_store
             .lock()
-            .map_err(|error| error.to_string())?;
-        store.create_container_session(
-            ContainerSessionCreateOptions {
-                name: session_name.clone(),
-                plugin_id: PLUGIN_ID.into(),
-                endpoint: endpoint.clone(),
-                params: params.clone(),
-                transfer_enabled: false,
-                transfer_protocol: None,
-                send_bar_enabled: true,
-                id_override: session_id,
-            },
-            ContainerSessionRuntime {
-                service: Some(runtime.clone() as Arc<dyn SessionService>),
-                file_transfer: None,
-                channel_factory: None,
-                io: None,
-                automation_io: Some(runtime.clone() as Arc<dyn AutomationIo>),
-                attachment: Some(Arc::new(RuntimeAttach {
-                    runtime: runtime.clone(),
-                    runtimes: plugin.runtimes.clone(),
-                })),
-                teardown_delay: std::time::Duration::ZERO,
-            },
-        )?
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store
+            .create_container_session(
+                ContainerSessionCreateOptions {
+                    name: session_name.clone(),
+                    plugin_id: PLUGIN_ID.into(),
+                    endpoint: endpoint.clone(),
+                    params: params.clone(),
+                    transfer_enabled: false,
+                    transfer_protocol: None,
+                    send_bar_enabled: true,
+                    id_override: session_id,
+                },
+                ContainerSessionRuntime {
+                    service: Some(runtime.clone() as Arc<dyn SessionService>),
+                    file_transfer: None,
+                    channel_factory: None,
+                    io: None,
+                    automation_io: Some(runtime.clone() as Arc<dyn AutomationIo>),
+                    attachment: Some(Arc::new(RuntimeAttach {
+                        runtime: runtime.clone(),
+                        runtimes: plugin.runtimes.clone(),
+                    })),
+                    teardown_delay: std::time::Duration::ZERO,
+                },
+            )
+            .map_err(|error| AppError::new("rtt_open_failed", error))?
     };
     let new_session_id = runtime_identity.session_id.clone();
 
@@ -160,26 +163,29 @@ async fn connect_session(
             Ok(result) => result,
             Err(error) => {
                 cleanup_failed_session(app.clone(), runtime_identity.clone()).await;
-                return Err(format!("RTT worker 启动任务失败: {error}"));
+                return Err(AppError::new(
+                    "rtt_open_failed",
+                    format!("RTT worker start task failed: {error}"),
+                ));
             }
         };
 
     if let Err(error) = start_result {
         log::error!(
-            "RTT connect failed: session={}, code={}, message={}",
+            "RTT connect failed: session={}, code={}, detail={}",
             new_session_id,
             error.code.as_str(),
             error.message
         );
         cleanup_failed_session(app.clone(), runtime_identity.clone()).await;
-        return Err(format_rtt_connect_error(error));
+        return Err(rtt_connect_error(error));
     }
 
     let connected_at = {
         let store = state
             .session_store
             .lock()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         store
             .get_session(&new_session_id)
             .and_then(|handle| handle.connected_at)
@@ -213,6 +219,73 @@ async fn cleanup_failed_session(app: AppHandle, identity: crate::session::Runtim
     }
 }
 
-fn format_rtt_connect_error(error: RttError) -> String {
-    format!("{}: {}", error.code.as_str(), error.message)
+/// RTT 连接期错误：保留具体的探针/目标/固件/J-Link 类别；仅把编排阶段或泛化的
+/// backend 失败归并为模块前缀的 `rtt_open_failed`。
+fn rtt_connect_error(error: RttError) -> AppError {
+    use error::RttErrorCode;
+    let specific = matches!(
+        error.code,
+        RttErrorCode::ProbeNotFound
+            | RttErrorCode::ProbeAmbiguous
+            | RttErrorCode::ProbeBusy
+            | RttErrorCode::ProbePermissionDenied
+            | RttErrorCode::TargetNotFound
+            | RttErrorCode::TargetAttachFailed
+            | RttErrorCode::UnsupportedWireProtocol
+            | RttErrorCode::CoreNotFound
+            | RttErrorCode::FirmwareFileUnavailable
+            | RttErrorCode::FirmwareArtifactInvalid
+            | RttErrorCode::RttNotInitialized
+            | RttErrorCode::RttControlBlockNotFound
+            | RttErrorCode::RttMultipleControlBlocks
+            | RttErrorCode::RttInvalidControlBlock
+            | RttErrorCode::JlinkServerUnavailable
+            | RttErrorCode::JlinkChannelConfigFailed
+            | RttErrorCode::SchedulerBusy
+            | RttErrorCode::OperationTimeout
+            | RttErrorCode::OperationOutcomeUnknown
+            | RttErrorCode::InvalidConfig
+    );
+    if specific {
+        AppError::from(error)
+    } else {
+        AppError::new("rtt_open_failed", error.message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::rtt::error::RttErrorCode;
+
+    #[test]
+    fn connect_errors_preserve_specific_probe_categories() {
+        let denied: AppError =
+            rtt_connect_error(RttError::new(RttErrorCode::ProbePermissionDenied, "denied"));
+        assert_eq!(denied.code, "probe_permission_denied");
+        assert_eq!(denied.detail, "denied");
+
+        let attached = rtt_connect_error(RttError::new(
+            RttErrorCode::TargetAttachFailed,
+            "attach failed",
+        ));
+        assert_eq!(attached.code, "target_attach_failed");
+
+        let config = rtt_connect_error(RttError::invalid_config("bad address"));
+        assert_eq!(config.code, "invalid_config");
+    }
+
+    #[test]
+    fn generic_connect_orchestration_failures_use_rtt_open_failed() {
+        let backend = rtt_connect_error(RttError::backend("worker exited before startup"));
+        assert_eq!(backend.code, "rtt_open_failed");
+        assert_eq!(backend.detail, "worker exited before startup");
+
+        let closed = rtt_connect_error(RttError::new(
+            RttErrorCode::RttSessionUnavailable,
+            "runtime released",
+        ));
+        assert_eq!(closed.code, "rtt_open_failed");
+        assert_eq!(closed.detail, "runtime released");
+    }
 }

@@ -15,20 +15,28 @@
 //! - **Theme Engine**: CSS 变量主题切换（`kernel/theme_engine`）
 //! - **Content Renderers**: content_type 驱动的渲染器系统（前端 `renderers/`）
 
+mod app_error;
+mod app_identity;
 #[cfg(test)]
 mod architecture_contract;
 mod commands;
 mod crash_diagnostics;
 mod diagnostics;
 mod embedded_debug;
+#[cfg(debug_assertions)]
+mod fault_injection;
 mod ipc_transport;
 mod kernel;
 #[cfg(test)]
 mod performance_contract;
+mod platform_profile;
 mod plugin_application;
 mod plugins;
+mod runtime_health;
 mod security;
 mod session;
+pub mod setupc_runner;
+mod single_instance;
 mod transfer;
 mod transport;
 mod updater_policy;
@@ -50,7 +58,6 @@ use kernel::theme_engine::ThemeEngine;
 use security::CredentialStore;
 use std::any::Any;
 use std::sync::{Arc, Mutex};
-use tauri::image::Image;
 use tauri::{Emitter, Manager};
 use virtual_port::backend::VirtualPortBackend;
 #[cfg(target_os = "windows")]
@@ -69,6 +76,8 @@ pub struct AppState {
     pub log_engine: Mutex<LogEngine>,
     pub(crate) embedded_debug: Arc<EmbeddedDebugManager>,
     pub virtual_port_manager: Mutex<Box<dyn VirtualPortBackend>>,
+    /// Startup three-state report (ok / degraded / fatal); see `runtime_health`.
+    pub startup_health: Mutex<runtime_health::StartupHealth>,
 }
 
 impl AppState {
@@ -94,11 +103,30 @@ pub fn run() {
         .map(|()| log::set_max_level(log::LevelFilter::Info))
         .ok();
 
+    // The runtime identifier is only known from the merged Tauri configuration, so it is read
+    // from the generated context before any data-root consumer runs. `npm run tauri dev` merges
+    // tauri.dev.conf.json (com.tauterm.desktop.dev); the E2E build passes its own config
+    // (com.tauterm.e2e); release builds accept only com.tauterm.desktop. A mismatch is routed to
+    // an isolated temporary root here and aborts in setup (Fatal `identity` item).
+    let context = tauri::generate_context!();
+    let identity = app_identity::initialize(context.config().identifier.as_str());
+    log::info!(
+        "应用身份: identifier={} kind={:?} vault={} crash={}",
+        identity.identifier,
+        identity.kind,
+        identity.vault_dir.display(),
+        identity.crash_dir.display()
+    );
+
     crash_diagnostics::install();
 
     let plugin_runtime = plugins::catalog::build_runtime();
 
     tauri::Builder::default()
+        // Single-instance gate registered first: plugin setup hooks run in registration order
+        // during `Builder::build`, so a second launch is forwarded to this instance and exits
+        // before any other plugin setup or application setup/window creation runs.
+        .plugin(single_instance::plugin())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -107,13 +135,41 @@ pub fn run() {
         // so the renderer uses the capability-scoped native clipboard plugin.
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
+            let mut startup_health = runtime_health::StartupHealth::default();
+            // Identity is already resolved before crash diagnostics or the credential store were
+            // constructed. A rejected identifier has redirected their roots to a unique temp
+            // directory; stop before setup can resolve config, log or plugin persistence from
+            // the same (possibly production-derived) Tauri identifier, and let the shared Fatal
+            // path write startup-fatal.txt, show the native dialog and exit.
+            let identity_problem = match app_identity::current() {
+                Some(identity) => identity.rejection_detail(),
+                None => Some(
+                    "application identity was not resolved before startup; refusing to derive \
+                     data roots"
+                        .to_string(),
+                ),
+            };
+            if let Some(detail) = identity_problem {
+                startup_health.record("identity", runtime_health::HealthLevel::Fatal, detail);
+                runtime_health::abort_if_fatal(app.handle(), &startup_health);
+                return Ok(());
+            }
+            #[cfg(debug_assertions)]
+            let injected_faults = match fault_injection::Faults::from_env() {
+                Ok(faults) => faults,
+                Err(error) => {
+                    startup_health.record(
+                        "fault_injection",
+                        runtime_health::HealthLevel::Fatal,
+                        error,
+                    );
+                    fault_injection::Faults::default()
+                }
+            };
             updater_policy::UpdaterPolicy::configure(app)?;
             let window = app
                 .get_webview_window("main")
                 .expect("main window not found");
-            if let Ok(icon) = Image::from_path("icons/icon.png") {
-                let _ = window.set_icon(icon);
-            }
             #[cfg(target_os = "windows")]
             let _ = window.set_shadow(true);
 
@@ -160,9 +216,19 @@ pub fn run() {
             if let Some(state) = app.try_state::<AppState>() {
                 match app.path().app_config_dir() {
                     Ok(config_dir) => {
+                        startup_health.record(
+                            "config",
+                            runtime_health::HealthLevel::Ok,
+                            config_dir.display().to_string(),
+                        );
                         let settings_path = config_dir.join("settings.json");
                         if let Err(error) = state.config_store.configure_persistence(settings_path) {
                             log::warn!("配置存储初始化失败: {}", error);
+                            startup_health.record(
+                                "config_persistence",
+                                runtime_health::HealthLevel::Degraded,
+                                format!("settings could not be persisted: {error}"),
+                            );
                         } else {
                             let system_enabled = state
                                 .config_store
@@ -207,9 +273,19 @@ pub fn run() {
                             plugins::catalog::configure_persistence(&state.plugins, &config_dir)
                         {
                             log::warn!("插件持久化资源初始化失败: {}", error);
+                            startup_health.record(
+                                "plugin_persistence",
+                                runtime_health::HealthLevel::Degraded,
+                                format!("plugin storage could not be initialized: {error}"),
+                            );
                         }
                     }
                     Err(error) => {
+                        startup_health.record(
+                            "config",
+                            runtime_health::HealthLevel::Fatal,
+                            format!("application config directory is unavailable: {error}"),
+                        );
                         log::warn!(
                             "应用配置目录不可用；ConfigStore 与插件持久化资源保持 fail-closed: {}",
                             error
@@ -227,9 +303,42 @@ pub fn run() {
                     Some(dir)
                 };
 
-                let exe_candidate = std::env::current_exe()
-                    .ok()
-                    .and_then(|path| path.parent().map(|dir| dir.join("logs")));
+                // An AppImage runs from a throwaway extraction directory (`APPIMAGE`/`APPDIR` are
+                // set by the runtime). Writing logs next to that executable would make every log
+                // vanish with the extraction dir, so AppImage always uses the durable app-data
+                // directory. Installed deb/rpm builds already fall back there because the
+                // system-wide install directory is not writable for a normal user; portable
+                // Windows/macOS builds keep the exe-adjacent directory.
+                let appimage = std::env::var_os("APPIMAGE").is_some()
+                    || std::env::var_os("APPDIR").is_some();
+                // Running the installed app from an elevated process (e.g. "Run as
+                // administrator", or a hosted CI runner) makes Program Files writable for that
+                // process; writing `<install dir>\logs` there would survive the NSIS uninstaller
+                // (it removes its own files and an empty install dir, not unknown subdirectories).
+                // The installed layout therefore always uses the app-data log directory.
+                let exe_under_program_files = if cfg!(windows) {
+                    std::env::current_exe().ok().is_some_and(|exe| {
+                        let exe = exe.to_string_lossy().to_lowercase();
+                        ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+                            .iter()
+                            .any(|key| {
+                                std::env::var_os(key).is_some_and(|root| {
+                                    let root =
+                                        root.to_string_lossy().trim_end_matches('\\').to_lowercase();
+                                    !root.is_empty() && exe.starts_with(&format!("{root}\\"))
+                                })
+                            })
+                    })
+                } else {
+                    false
+                };
+                let exe_candidate = if appimage || exe_under_program_files {
+                    None
+                } else {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|path| path.parent().map(|dir| dir.join("logs")))
+                };
                 if let Some(dir) = exe_candidate.and_then(&writable) {
                     dir
                 } else {
@@ -271,6 +380,19 @@ pub fn run() {
                     log_dir, error
                 );
             }
+            // The log directory falls back to the temp directory only when neither the
+            // executable-adjacent nor the app-data location is writable. That is a degraded
+            // state the user must be able to see, not a silent relocation.
+            let log_dir_in_temp = log_dir.starts_with(std::env::temp_dir().join("TauTerm"));
+            startup_health.record(
+                "logging",
+                if log_dir_in_temp {
+                    runtime_health::HealthLevel::Degraded
+                } else {
+                    runtime_health::HealthLevel::Ok
+                },
+                format!("log directory: {}", log_dir.display()),
+            );
             log::info!("TauTerm v{} 已启动", env!("CARGO_PKG_VERSION"));
             log::info!("日志目录: {:?}", log_dir);
 
@@ -280,40 +402,70 @@ pub fn run() {
                 crash_diagnostics::native_minidump_enabled()
             );
 
+            // Platform support is a startup gate, not a hint: an unsupported OS/architecture or
+            // a WebView below the declared floor means the application cannot be trusted to run.
+            let platform_profile = platform_profile::PlatformProfile::build();
+            #[cfg(debug_assertions)]
+            let platform_profile = {
+                let mut profile = platform_profile;
+                injected_faults.apply_platform_overrides(&mut profile);
+                profile
+            };
+            if !platform_profile.os_supported {
+                startup_health.record(
+                    "platform",
+                    runtime_health::HealthLevel::Fatal,
+                    platform_profile
+                        .os_support_note
+                        .clone()
+                        .unwrap_or_else(|| "unsupported operating system".into()),
+                );
+            } else if platform_profile.webview_supported == Some(false) {
+                startup_health.record(
+                    "platform",
+                    runtime_health::HealthLevel::Fatal,
+                    platform_profile
+                        .webview_support_note
+                        .clone()
+                        .unwrap_or_else(|| "WebView version below the supported floor".into()),
+                );
+            } else {
+                startup_health.record(
+                    "platform",
+                    runtime_health::HealthLevel::Ok,
+                    format!(
+                        "{} {} / {} {}",
+                        platform_profile.os,
+                        platform_profile.os_version.as_deref().unwrap_or("?"),
+                        platform_profile.webview.kind,
+                        platform_profile.webview.version.as_deref().unwrap_or("unknown")
+                    ),
+                );
+            }
+
             if let Some(state) = app.try_state::<AppState>() {
                 plugins::catalog::attach_app_handle(&state.plugins, app.handle().clone());
                 if let Ok(mut vpm) = state.virtual_port_manager.lock() {
                     #[cfg(target_os = "windows")]
                     {
-                        let resource_dir = match app.path().resource_dir() {
-                            Ok(path) => path,
+                        let state_dir = virtual_port::windows_state::ownership_state_dir();
+                        // The build stages the com0com payload into the Tauri resource directory;
+                        // there is no second, working-directory-relative copy and no temporary
+                        // placeholder path. An unresolvable resource directory is an explicit
+                        // degraded state and the manager is pointed at the protected state
+                        // directory, which cannot contain a setupc.exe.
+                        let vpm_dir = match app.path().resource_dir() {
+                            Ok(dir) => dir,
                             Err(error) => {
-                                let fallback = std::env::temp_dir()
-                                    .join("TauTerm")
-                                    .join("missing-resources");
                                 log::warn!(
-                                    "应用资源目录不可用，虚拟串口驱动资源保持不可用状态: {} ({:?})",
-                                    error,
-                                    fallback
+                                    "应用资源目录不可用，虚拟串口驱动资源保持不可用状态: {error}"
                                 );
-                                fallback
-                            }
-                        };
-                        let vpm_dir = if resource_dir.join("setupc.exe").exists() {
-                            resource_dir
-                        } else {
-                            let dev_path = resource_dir.join("../resources/com0com");
-                            if dev_path.join("setupc.exe").exists() {
-                                log::info!(
-                                    "开发模式: com0com 驱动文件位于 {:?}",
-                                    dev_path
-                                        .canonicalize()
-                                        .unwrap_or_else(|_| dev_path.clone())
+                                startup_health.record(
+                                    "virtual_port_resources",
+                                    runtime_health::HealthLevel::Degraded,
+                                    format!("application resource directory is unavailable: {error}"),
                                 );
-                                dev_path
-                            } else {
-                                log::warn!("com0com 驱动文件未找到（resource_dir 和 dev_path 均无 setupc.exe）");
-                                resource_dir
+                                state_dir.clone()
                             }
                         };
                         #[cfg(debug_assertions)]
@@ -324,7 +476,11 @@ pub fn run() {
                             log::info!(
                                 "虚拟串口管理后端: development-direct-uac（debug build）"
                             );
-                            let state_dir = virtual_port::windows_state::ownership_state_dir();
+                            startup_health.record(
+                                "virtual_port_privilege",
+                                runtime_health::HealthLevel::Ok,
+                                "development-direct-uac (debug build)".to_string(),
+                            );
                             *vpm = Box::new(VirtualPortManager::new_direct_uac(vpm_dir, state_dir));
                         }
 
@@ -335,6 +491,11 @@ pub fn run() {
                             match service_backend.connect() {
                                 Ok(()) => {
                                     log::info!("虚拟串口管理后端: privileged-service");
+                                    startup_health.record(
+                                        "virtual_port_privilege",
+                                        runtime_health::HealthLevel::Ok,
+                                        "privileged-service".to_string(),
+                                    );
                                     *vpm = Box::new(service_backend);
                                     match vpm.cleanup_orphans() {
                                         Ok(orphan_count) if orphan_count > 0 => {
@@ -343,10 +504,20 @@ pub fn run() {
                                         Ok(_) => {}
                                         Err(error) => {
                                             log::warn!("虚拟串口启动恢复失败: {error}");
+                                            startup_health.record(
+                                                "virtual_port_orphans",
+                                                runtime_health::HealthLevel::Degraded,
+                                                format!("leftover virtual ports could not be reconciled: {error}"),
+                                            );
                                         }
                                     }
                                 }
                                 Err(error) => {
+                                    startup_health.record(
+                                        "virtual_port_privilege",
+                                        runtime_health::HealthLevel::Degraded,
+                                        format!("privileged service unavailable: {error}"),
+                                    );
                                     log::warn!(
                                         "虚拟串口管理后端: direct-uac-on-demand（特权服务不可用: {}）",
                                         error
@@ -355,22 +526,39 @@ pub fn run() {
                                     // ordinary startup never enumerates or cleans setupc resources.
                                     // The elevated helper itself rejects user-writable portable
                                     // release locations instead of trusting their setupc.exe.
-                                    let state_dir = virtual_port::windows_state::ownership_state_dir();
                                     *vpm = Box::new(VirtualPortManager::new_direct_uac(vpm_dir, state_dir));
                                 }
                             }
                         }
 
                         let files_present = vpm.are_files_present();
+                        #[cfg(debug_assertions)]
+                        let files_present = files_present
+                            && !injected_faults.contains(fault_injection::Fault::DriverMissing);
                         let driver_installed = files_present
                             && virtual_port::windows_driver::is_com0com_driver_installed();
                         if !files_present {
                             log::warn!("com0com 驱动文件状态: missing；虚拟串口功能不可用");
+                            startup_health.record(
+                                "virtual_port_driver",
+                                runtime_health::HealthLevel::Degraded,
+                                "com0com driver files are missing from the installation".to_string(),
+                            );
                         } else if driver_installed {
                             log::info!("com0com 驱动状态: installed");
+                            startup_health.record(
+                                "virtual_port_driver",
+                                runtime_health::HealthLevel::Ok,
+                                "com0com driver installed".to_string(),
+                            );
                         } else {
                             log::info!(
                                 "com0com 驱动状态: not-installed；首次使用时需要安装或管理员权限"
+                            );
+                            startup_health.record(
+                                "virtual_port_driver",
+                                runtime_health::HealthLevel::Degraded,
+                                "com0com driver not installed yet; it is installed on first use".to_string(),
                             );
                         }
 
@@ -397,12 +585,22 @@ pub fn run() {
                             Ok(_) => {}
                             Err(error) => {
                                 log::warn!("虚拟端点启动清理失败: {error}");
+                                startup_health.record(
+                                    "virtual_port_orphans",
+                                    runtime_health::HealthLevel::Degraded,
+                                    format!("leftover virtual endpoints could not be reconciled: {error}"),
+                                );
                             }
                         }
                         if vpm.are_files_present() {
                             log::info!("原生 PTY 后端已就绪，虚拟串口功能可用");
                         } else {
                             log::warn!("原生 PTY 后端不可用");
+                            startup_health.record(
+                                "virtual_serial",
+                                runtime_health::HealthLevel::Degraded,
+                                "native PTY backend unavailable".to_string(),
+                            );
                             let _ = app.handle().emit("com0com-driver-missing", serde_json::json!({
                                 "reason": "Native PTY backend unavailable",
                                 "can_install": false,
@@ -421,6 +619,26 @@ pub fn run() {
                     }
                 }
             }
+            // Fault-injection overrides are applied before the report is published so the
+            // banner, diagnostics export and fatal check all read the same state.
+            #[cfg(debug_assertions)]
+            injected_faults.apply_health_overrides(&mut startup_health);
+            if let Some(state) = app.try_state::<AppState>() {
+                match state.startup_health.lock() {
+                    Ok(mut slot) => *slot = startup_health.clone(),
+                    Err(error) => {
+                        log::error!("启动健康状态锁已污染，无法保存启动报告: {error}");
+                    }
+                }
+            }
+            runtime_health::abort_if_fatal(app.handle(), &startup_health);
+            // Fatal startup exits above, before the window is ever shown; the main window is
+            // created hidden in the Tauri configs so a fatal dialog cannot sit behind (or be
+            // replaced by) a half-initialized application shell.
+            window.show()?;
+            // Only after `show()` may a second-launch request restore/focus the window; a request
+            // that arrived during startup was deferred and is replayed here.
+            single_instance::mark_main_window_ready(app.handle());
             Ok(())
         })
         .manage(AppState {
@@ -433,11 +651,12 @@ pub fn run() {
             embedded_debug: Arc::new(EmbeddedDebugManager::new()),
             #[cfg(target_os = "windows")]
             virtual_port_manager: Mutex::new(Box::new(VirtualPortManager::new_direct_uac(
-                std::env::temp_dir().join("TauTerm").join("missing-resources"),
+                virtual_port::windows_state::ownership_state_dir(),
                 virtual_port::windows_state::ownership_state_dir(),
             ))),
             #[cfg(not(target_os = "windows"))]
             virtual_port_manager: Mutex::new(Box::new(PtyBackend::new())),
+            startup_health: Mutex::new(runtime_health::StartupHealth::default()),
         })
         .invoke_handler(crate::tauterm_invoke_handler![
             commands::get_connection_types,
@@ -482,6 +701,8 @@ pub fn run() {
             commands::platform::install_virtual_port_driver,
             commands::platform::check_virtual_port_driver,
             commands::platform::cleanup_virtual_ports,
+            platform_profile::get_platform_profile,
+            runtime_health::get_startup_health,
             commands::start_script_engine,
             commands::stop_script_engine,
             commands::rules_to_script,
@@ -491,7 +712,7 @@ pub fn run() {
             diagnostics::export_diagnostics,
             updater_policy::get_updater_policy,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("启动 TauTerm 时发生错误")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {

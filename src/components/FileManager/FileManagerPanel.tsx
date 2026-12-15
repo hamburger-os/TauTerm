@@ -37,6 +37,7 @@ import {
 } from "./entryActivation";
 import { useToast } from "../../context/ToastContext";
 import { sftpErrorMessage } from "../../services/sftpErrors";
+import { formatAppError } from "../../utils/appError";
 import styles from "./FileManager.module.css";
 
 const DeleteConfirmationDialog = lazy(() => import("./DeleteConfirmationDialog"));
@@ -120,8 +121,9 @@ export default function FileManagerPanel({
   // 后端 SFTP 能力探测为 available=false（或命令以 unsupported 拒绝）时，
   // 面板显示“不可用 + 原因 + 重试”，而不是把原始传输错误抛给用户。
   const sftpUnavailable = fm.sftpAvailability !== null && !fm.sftpAvailability.available;
+  const sftpUnavailableCode = sftpUnavailable ? fm.sftpAvailability?.code ?? null : null;
   const sftpUnavailableReason = sftpUnavailable
-    ? (fm.sftpAvailability?.reason ?? null)
+    ? (sftpUnavailableCode ? formatAppError({ code: sftpUnavailableCode }) : (fm.sftpAvailability?.reason ?? null))
     : null;
   // 错误横幅与不可用态共用的“重试”：只重跑当前操作。closed/timeout 由后端在
   // 下次调用时重建缓存会话；available=false 时强制后端刷新探测并重新打开起始目录。

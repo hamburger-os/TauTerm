@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::{
+    app_error::{AppError, PERMISSION_DENIED},
     kernel::{
         plugin_adapter::{SessionAttach, SessionService},
         plugin_runtime::SessionRuntimeRegistry,
@@ -83,13 +84,18 @@ impl Runtime {
         }
     }
 
-    fn client(&self, id: &str) -> Result<Arc<Client>, String> {
+    fn client(&self, id: &str) -> Result<Arc<Client>, AppError> {
         self.roles()
             .client
             .as_ref()
             .filter(|client| client.id == id)
             .cloned()
-            .ok_or_else(|| "FTP client connection has changed".into())
+            .ok_or_else(|| {
+                AppError::new(
+                    "ftp_client_unavailable",
+                    format!("FTP client connection has changed (client_id={id})"),
+                )
+            })
     }
 
     fn status(&self) -> Status {
@@ -138,6 +144,17 @@ fn saved_profiles(saved: &SavedSession) -> Result<Profiles, String> {
         return Err("This is not an FTP session".into());
     }
     serde_json::from_value(saved.params.clone()).map_err(|error| error.to_string())
+}
+
+fn workspace_closed() -> AppError {
+    AppError::new(
+        "ftp_workspace_closed",
+        "FTP workspace is closed or no longer connected",
+    )
+}
+
+fn ftp_lock_error(context: &str, error: impl std::fmt::Display) -> AppError {
+    AppError::internal(format!("{context}: {error}"))
 }
 
 fn server_input(params: &mut Value) -> Result<(ServerConfig, Option<Zeroizing<String>>), String> {
@@ -208,13 +225,14 @@ pub(crate) async fn ftp_save_client(
     session_id: String,
     config: Value,
     password: Option<String>,
-) -> Result<Profiles, String> {
+) -> Result<Profiles, AppError> {
     let password = password
         .filter(|value| !value.is_empty())
         .map(Zeroizing::new);
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(password) = &password {
-            credentials::validate_password(password)?;
+            credentials::validate_password(password)
+                .map_err(|error| AppError::new("ftp_save_failed", error))?;
         }
         let state = app.state::<AppState>();
         let store = &state.credential_store;
@@ -240,9 +258,10 @@ pub(crate) async fn ftp_save_client(
                 Ok(())
             }))
         })
+        .map_err(|error| AppError::new("ftp_save_failed", error))
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| ftp_lock_error("FTP save client task failed", error))?
 }
 
 #[tauri::command]
@@ -252,7 +271,7 @@ pub(crate) async fn ftp_save_server_config(
     session_id: String,
     name: String,
     mut params: Value,
-) -> Result<Profiles, String> {
+) -> Result<Profiles, AppError> {
     let runtime = state
         .plugin::<FtpPlugin>(PLUGIN_ID)
         .runtimes
@@ -265,14 +284,18 @@ pub(crate) async fn ftp_save_server_config(
             .as_ref()
             .is_some_and(|server| server.is_listening())
         {
-            return Err("Stop the FTP server before changing its configuration".into());
+            return Err(AppError::new(
+                "ftp_server_running",
+                "Stop the FTP server before changing its configuration",
+            ));
         }
         Some(guard)
     } else {
         None
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let (server, password) = server_input(&mut params)?;
+        let (server, password) =
+            server_input(&mut params).map_err(|error| AppError::new("ftp_save_failed", error))?;
         let state = app.state::<AppState>();
         let store = &state.credential_store;
         let session_store = &state.session_store;
@@ -301,9 +324,10 @@ pub(crate) async fn ftp_save_server_config(
                 Ok(())
             }))
         })
+        .map_err(|error| AppError::new("ftp_save_failed", error))
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| ftp_lock_error("FTP save server task failed", error))?
 }
 
 pub(super) fn session_connector(
@@ -311,9 +335,12 @@ pub(super) fn session_connector(
     request: ConnectSessionRequest,
 ) -> SessionConnectFuture {
     Box::pin(async move {
-        let id = request
-            .session_id
-            .ok_or("Create the FTP session before opening its workspace")?;
+        let id = request.session_id.ok_or_else(|| {
+            AppError::new(
+                "ftp_connect_failed",
+                "Create the FTP session before opening its workspace",
+            )
+        })?;
         let (name, profiles) = tauri::async_runtime::spawn_blocking({
             let app = app.clone();
             let id = id.clone();
@@ -324,15 +351,18 @@ pub(super) fn session_connector(
             }
         })
         .await
-        .map_err(|error| error.to_string())??;
+        .map_err(|error| ftp_lock_error("FTP session config load task failed", error))?
+        .map_err(|error| AppError::new("ftp_connect_failed", error))?;
         let state = app.state::<AppState>();
-        let params = serde_json::to_value(profiles).map_err(|error| error.to_string())?;
+        let params = serde_json::to_value(profiles).map_err(|error| {
+            AppError::internal(format!("serialize FTP profiles failed: {error}"))
+        })?;
         let runtime = Arc::new(Runtime::default());
         let registry = state.plugin::<FtpPlugin>(PLUGIN_ID).runtimes.clone();
         let identity = state
             .session_store
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|error| ftp_lock_error("session store lock poisoned", error))?
             .create_container_session(
                 ContainerSessionCreateOptions {
                     id_override: Some(id),
@@ -353,7 +383,8 @@ pub(super) fn session_connector(
                     attachment: Some(Arc::new(Attachment { runtime, registry })),
                     teardown_delay: Duration::ZERO,
                 },
-            )?;
+            )
+            .map_err(|error| AppError::new("ftp_session_create_failed", error))?;
         if let Err(error) = publish_session_connected(
             &app,
             &identity,
@@ -375,7 +406,7 @@ pub(super) fn session_connector(
     })
 }
 
-fn runtime(state: &AppState, identity: &RuntimeIdentity) -> Result<Arc<Runtime>, String> {
+fn runtime(state: &AppState, identity: &RuntimeIdentity) -> Result<Arc<Runtime>, AppError> {
     capture_session_runtime(state, identity, || {
         state
             .plugin::<FtpPlugin>(PLUGIN_ID)
@@ -393,36 +424,48 @@ async fn start_profile(
     app: AppHandle,
     session_id: String,
     role: Role,
-) -> Result<StartProfile, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        SessionStore::read_saved_config(&app, &session_id, |saved| {
-            let profiles = saved_profiles(saved)?;
-            let state = app.state::<AppState>();
-            match role {
-                Role::Client => {
-                    let config = profiles.client.ok_or("Configure the FTP client first")?;
-                    config.validate()?;
-                    let password = if config.anonymous {
-                        Zeroizing::default()
-                    } else {
-                        Secrets::load(&state.credential_store, &session_id)?
-                            .client_password(&config)?
-                    };
-                    Ok(StartProfile::Client(config, password))
-                }
-                Role::Server => {
-                    let config = profiles.server.ok_or("Configure the FTP server first")?;
-                    config.validate()?;
-                    let (verifier, certificate) =
-                        Secrets::load(&state.credential_store, &session_id)?
-                            .server_material(&config)?;
-                    Ok(StartProfile::Server(config, verifier, certificate))
-                }
-            }
+) -> Result<StartProfile, AppError> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<StartProfile, AppError> {
+        let state = app.state::<AppState>();
+        let saved = SessionStore::read_saved_config(&app, &session_id, |saved| {
+            Ok::<_, String>(saved.clone())
         })
+        .map_err(|error| AppError::new("ftp_start_failed", error))?;
+        let profiles =
+            saved_profiles(&saved).map_err(|error| AppError::new("ftp_profile_invalid", error))?;
+        match role {
+            Role::Client => {
+                let config = profiles.client.ok_or_else(|| {
+                    AppError::new("ftp_not_configured", "Configure the FTP client first")
+                })?;
+                config
+                    .validate()
+                    .map_err(|error| AppError::new("ftp_invalid_config", error))?;
+                let password = if config.anonymous {
+                    Zeroizing::default()
+                } else {
+                    Secrets::load(&state.credential_store, &session_id)
+                        .and_then(|secrets| secrets.client_password(&config))
+                        .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?
+                };
+                Ok(StartProfile::Client(config, password))
+            }
+            Role::Server => {
+                let config = profiles.server.ok_or_else(|| {
+                    AppError::new("ftp_not_configured", "Configure the FTP server first")
+                })?;
+                config
+                    .validate()
+                    .map_err(|error| AppError::new("ftp_invalid_config", error))?;
+                let (verifier, certificate) = Secrets::load(&state.credential_store, &session_id)
+                    .and_then(|secrets| secrets.server_material(&config))
+                    .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?;
+                Ok(StartProfile::Server(config, verifier, certificate))
+            }
+        }
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| ftp_lock_error("FTP profile load task failed", error))?
 }
 
 #[derive(Serialize)]
@@ -439,7 +482,7 @@ pub(crate) async fn ftp_set_running(
     runtime_id: RuntimeId,
     role: Role,
     running: bool,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let identity = RuntimeIdentity {
         session_id,
         runtime_id,
@@ -447,7 +490,7 @@ pub(crate) async fn ftp_set_running(
     let runtime = runtime(&state, &identity)?;
     let _operation = runtime.operation(role).lock().await;
     if runtime.closed.is_cancelled() {
-        return Err("FTP workspace closed".into());
+        return Err(workspace_closed());
     }
     if running {
         let already_running = {
@@ -463,7 +506,7 @@ pub(crate) async fn ftp_set_running(
         if !already_running {
             let profile = start_profile(app, identity.session_id.clone(), role).await?;
             if runtime.closed.is_cancelled() {
-                return Err("FTP workspace closed".into());
+                return Err(workspace_closed());
             }
             start_role(&state, &identity, &runtime, profile).await?;
         }
@@ -486,23 +529,29 @@ async fn start_role(
     identity: &RuntimeIdentity,
     runtime: &Arc<Runtime>,
     profile: StartProfile,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     match profile {
         StartProfile::Client(config, password) => {
             let client = tokio::select! {
                 biased;
-                _ = runtime.closed.cancelled() => return Err("FTP workspace closed".into()),
-                client = Client::connect(config, password, Arc::downgrade(runtime)) => client?,
+                _ = runtime.closed.cancelled() => return Err(workspace_closed()),
+                client = Client::connect(config, password, Arc::downgrade(runtime)) => {
+                    client.map_err(|error| AppError::new("ftp_connect_failed", error))?
+                }
             };
             install_client(state, identity, runtime, Some(Arc::new(client)))
         }
         StartProfile::Server(config, verifier, certificate) => {
-            let server = Arc::new(Server::start(config, verifier, certificate).await?);
+            let server = Arc::new(
+                Server::start(config, verifier, certificate)
+                    .await
+                    .map_err(|error| AppError::new("ftp_server_start_failed", error))?,
+            );
             let installed = {
                 let store = state
                     .session_store
                     .lock()
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| ftp_lock_error("session store lock poisoned", error))?;
                 if store.runtime_is_connected(identity) {
                     runtime.roles().server = Some(server.clone());
                     true
@@ -512,7 +561,7 @@ async fn start_role(
             };
             if !installed {
                 server.stop_and_wait().await;
-                return Err("FTP workspace closed".into());
+                return Err(workspace_closed());
             }
             Ok(())
         }
@@ -524,17 +573,17 @@ fn install_client(
     identity: &RuntimeIdentity,
     runtime: &Runtime,
     client: Option<Arc<Client>>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let mut store = state
         .session_store
         .lock()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| ftp_lock_error("session store lock poisoned", error))?;
     if !store.runtime_is_connected(identity) {
-        return Err("FTP workspace closed".into());
+        return Err(workspace_closed());
     }
     let handle = store
         .get_session_mut(&identity.session_id)
-        .ok_or("FTP workspace closed")?;
+        .ok_or_else(workspace_closed)?;
     let mut roles = runtime.roles();
     if let Some(previous) = roles.client.take() {
         handle.transfer_scheduler.cancel_for_shutdown();
@@ -554,17 +603,19 @@ pub(crate) async fn ftp_list(
     runtime_id: RuntimeId,
     client_id: String,
     remote_path: Option<String>,
-) -> Result<client::Listing, String> {
-    runtime(
+) -> Result<client::Listing, AppError> {
+    let runtime = runtime(
         &state,
         &RuntimeIdentity {
             session_id,
             runtime_id,
         },
-    )?
-    .client(&client_id)?
-    .list(remote_path)
-    .await
+    )?;
+    runtime
+        .client(&client_id)?
+        .list(remote_path)
+        .await
+        .map_err(|error| AppError::new("ftp_list_failed", error))
 }
 
 #[tauri::command]
@@ -574,17 +625,26 @@ pub(crate) async fn ftp_mutate(
     runtime_id: RuntimeId,
     client_id: String,
     action: client::Mutation,
-) -> Result<(), String> {
-    runtime(
+) -> Result<(), AppError> {
+    let runtime = runtime(
         &state,
         &RuntimeIdentity {
             session_id,
             runtime_id,
         },
-    )?
-    .client(&client_id)?
-    .mutate(action)
-    .await
+    )?;
+    let client = runtime.client(&client_id)?;
+    let (code, path) = match &action {
+        client::Mutation::Mkdir { path } => ("ftp_mkdir_failed", Some(path.clone())),
+        client::Mutation::Delete { path, .. } => ("ftp_delete_failed", Some(path.clone())),
+    };
+    client.mutate(action).await.map_err(|error| {
+        let error = AppError::new(code, error);
+        match path {
+            Some(path) => error.param("path", path),
+            None => error,
+        }
+    })
 }
 
 #[tauri::command]
@@ -592,7 +652,7 @@ pub(crate) fn ftp_status(
     state: State<'_, AppState>,
     session_id: String,
     runtime_id: RuntimeId,
-) -> Result<Status, String> {
+) -> Result<Status, AppError> {
     Ok(runtime(
         &state,
         &RuntimeIdentity {
@@ -609,7 +669,7 @@ pub(crate) async fn ftp_export_certificate(
     session_id: String,
     runtime_id: RuntimeId,
     path: String,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let runtime = runtime(
         &state,
         &RuntimeIdentity {
@@ -622,19 +682,37 @@ pub(crate) async fn ftp_export_certificate(
         .server
         .as_ref()
         .and_then(|server| server.certificate.clone())
-        .ok_or("There is no FTPS certificate to export")?;
-    let path = std::path::Path::new(&path);
-    if !path.is_absolute() {
-        return Err("Select an absolute certificate export path".into());
+        .ok_or_else(|| {
+            AppError::new(
+                "ftp_certificate_unavailable",
+                "There is no FTPS certificate to export",
+            )
+        })?;
+    let path_ref = std::path::Path::new(&path);
+    if !path_ref.is_absolute() {
+        return Err(AppError::new(
+            "ftp_export_path_invalid",
+            format!("certificate export path is not absolute: {path}"),
+        )
+        .param("path", path));
     }
     use tokio::io::AsyncWriteExt;
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)
+        .open(path_ref)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| ftp_export_error("open certificate export file failed", &error, &path))?;
     file.write_all(certificate.as_bytes())
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| ftp_export_error("write certificate export file failed", &error, &path))
+}
+
+fn ftp_export_error(context: &str, error: &std::io::Error, path: &str) -> AppError {
+    let code = if error.kind() == std::io::ErrorKind::PermissionDenied {
+        PERMISSION_DENIED
+    } else {
+        "ftp_export_failed"
+    };
+    AppError::new(code, format!("{context}: {error}")).param("path", path.to_string())
 }

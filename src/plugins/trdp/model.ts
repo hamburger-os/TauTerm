@@ -1,3 +1,5 @@
+import type { AppErrorEnvelope } from "../../utils/appError";
+
 export type Page = "overview" | "pd" | "md" | "analysis";
 export type LinkChoice = "a" | "b" | "both";
 export type RedundancyState = "leader" | "follower";
@@ -58,7 +60,8 @@ export type TrdpEvent = {
   frame_count?: number;
   packet_count?: number;
   dropped_frames?: number;
-  error?: string;
+  /** Event-level failure envelope normalized by the Rust bridge forwarding boundary. */
+  error?: AppErrorEnvelope | null;
   state?: TrdpObject["state"];
   can_confirm?: boolean;
 };

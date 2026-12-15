@@ -12,7 +12,7 @@ import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 export type ClipboardReadResult =
   | { kind: "ok"; text: string }
   | { kind: "empty" }
-  | { kind: "unavailable"; error: string };
+  | { kind: "unavailable" };
 
 /**
  * 将文本写入系统剪贴板。
@@ -35,9 +35,9 @@ export async function readClipboardText(): Promise<ClipboardReadResult> {
     const text = await readText();
     return text ? { kind: "ok", text } : { kind: "empty" };
   } catch (error) {
-    return {
-      kind: "unavailable",
-      error: error instanceof Error ? error.message : String(error),
-    };
+    // The caller shows the localized `terminal.clipboardUnavailable` sentence; keep the raw
+    // plugin failure in the console for diagnostics only.
+    console.warn("[tauterm] reading the system clipboard failed:", error);
+    return { kind: "unavailable" };
   }
 }

@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import type { ConnectFormProps } from "../../core/plugin-registry";
 import Icon from "../../components/common/Icon";
+import { formatAppError } from "../../utils/appError";
 import {
   compactRttProbeName,
   normalizeRttParams,
@@ -45,7 +46,7 @@ export default function RttConnectForm({ params, onChange, disabled }: ConnectFo
       if (items.length === 0) setProbeError(t("rtt.noProbes"));
     } catch (cause) {
       setProbes([]);
-      setProbeError(`${t("rtt.discoverFailed")}: ${String(cause)}`);
+      setProbeError(`${t("rtt.discoverFailed")}: ${formatAppError(cause)}`);
     } finally {
       setLoading(false);
     }
@@ -122,6 +123,7 @@ export default function RttConnectForm({ params, onChange, disabled }: ConnectFo
               </button>
             </div>
             {probeError && <small className={styles.error}>{probeError}</small>}
+            {probeError && <small className={styles.hint}>{t("rtt.probePermissionFix")}</small>}
           </div>
 
           <div className={styles.grid2}>

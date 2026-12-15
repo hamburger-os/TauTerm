@@ -17,6 +17,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../context/SessionContext";
+import { toAppError, type AppErrorEnvelope } from "../../utils/appError";
+import { frontendError } from "../../utils/localError";
 import {
   usePluginSessionStore,
   type SessionStoreApi,
@@ -60,8 +62,8 @@ interface CachedState {
   selectedRecordId: string | null;
   clientTestRunning: boolean;
   serverTestRunning: boolean;
-  clientError: string | null;
-  serverError: string | null;
+  clientError: AppErrorEnvelope | null;
+  serverError: AppErrorEnvelope | null;
   loaded: boolean;
   /** 服务端测试时长提示（started 事件携带；看门狗与惰性 rev 记录使用） */
   serverTestDurationSecs: number | null;
@@ -254,7 +256,7 @@ async function initListeners(
           api.setState({
             records: cur.records.map((r) =>
               r.id === id && r.status === "running"
-                ? { ...r, status: "failed" as const, error: "watchdog: test timed out" }
+                ? { ...r, status: "failed" as const, error: frontendError("ui_iperf_watchdog_timeout") }
                 : r
             ),
             // 按角色复位运行标志：客户端/服务端测试互不串扰（对齐 done 处理）
@@ -308,7 +310,7 @@ async function initListeners(
           api.setState({
             records: cur.records.map((r) =>
               r.id === id && r.status === "running"
-                ? { ...r, status: "failed" as const, error: "watchdog: test timed out" }
+                ? { ...r, status: "failed" as const, error: frontendError("ui_iperf_watchdog_timeout") }
                 : r
             ),
             serverTestRunning: false,
@@ -366,7 +368,7 @@ async function initListeners(
               r.direction === direction &&
               r.protocol === proto &&
               r.status === "failed" &&
-              r.error === "已停止"
+              r.error?.code === "ui_iperf_test_stopped"
           );
         }
         if (!target && (role === "server" || direction === "rev")) {
@@ -516,7 +518,7 @@ export default function IperfSessionView({ sessionId }: Props) {
       serverError: null,
       records: s.records.map((r) =>
         r.status === "running"
-          ? { ...r, status: "failed" as const, error: "session disconnected" }
+          ? { ...r, status: "failed" as const, error: frontendError("ui_iperf_session_disconnected") }
           : r
       ),
     }),
@@ -649,15 +651,16 @@ export default function IperfSessionView({ sessionId }: Props) {
       });
     } catch (e) {
       console.error("[iperf] 客户端测速失败:", e);
-      // 错误可见：面板显示错误文本；记录兜底标记失败
+      // 错误可见：面板显示本地化后的错误文本；记录兜底标记失败
       const cur = api.getState();
       const target = activeRecord(cur, "client", "fwd");
+      const envelope = toAppError(e);
       api.setState({
-        clientError: String(e),
+        clientError: envelope,
         records: target
           ? cur.records.map((r) =>
               r.id === target.id
-                ? { ...r, status: "failed" as const, error: String(e) }
+                ? { ...r, status: "failed" as const, error: envelope }
                 : r
             )
           : cur.records,
@@ -674,7 +677,7 @@ export default function IperfSessionView({ sessionId }: Props) {
       clientTestRunning: false,
       records: s.records.map((r) =>
         r.role === "client" && r.status === "running"
-          ? { ...r, status: "failed" as const, error: "已停止" }
+          ? { ...r, status: "failed" as const, error: frontendError("ui_iperf_test_stopped") }
           : r
       ),
     });

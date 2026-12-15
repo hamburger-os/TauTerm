@@ -20,6 +20,9 @@ import {
   type OverwritePolicy,
 } from '../types';
 import { sftpErrorCode, sftpErrorMessage } from '../../../services/sftpErrors';
+import { toAppError } from '../../../utils/appError';
+import { frontendError } from '../../../utils/localError';
+import i18n from '../../../i18n';
 import { isDirectory, isRegularFile, isSymlink } from '../entryKind';
 
 export interface UseFileManagerReturn {
@@ -109,7 +112,7 @@ export function useFileManager(
   const { state: sessions } = useSession();
   const runtimeId = sessions.tabs.find(tab => tab.id === sessionId)?.runtimeId;
   const requireRuntimeId = useCallback(() => {
-    if (!runtimeId) throw new Error('Session runtime is not connected');
+    if (!runtimeId) throw frontendError('ui_session_runtime_not_connected');
     return runtimeId;
   }, [runtimeId]);
   const transferTask = getTaskForSession(sessionId);
@@ -172,7 +175,11 @@ export function useFileManager(
         return availability.available;
       } catch (probeError) {
         if (generation !== availabilityGenerationRef.current) return false;
-        setSftpAvailability({ available: false, reason: sftpErrorMessage(probeError) });
+        setSftpAvailability({
+          available: false,
+          reason: sftpErrorMessage(probeError),
+          code: toAppError(probeError).code,
+        });
         setRawEntries([]);
         setLoading(false);
         return false;
@@ -207,7 +214,11 @@ export function useFileManager(
         setError(sftpErrorMessage(requestError));
         // unsupported 与 available=false 等价：服务端不提供 sftp 子系统。
         if (code === 'unsupported') {
-          setSftpAvailability({ available: false, reason: sftpErrorMessage(requestError) });
+          setSftpAvailability({
+            available: false,
+            reason: sftpErrorMessage(requestError),
+            code: toAppError(requestError).code,
+          });
           loadedPathRef.current = null;
           setCurrentPath(null);
           setRawEntries([]);
@@ -372,7 +383,7 @@ export function useFileManager(
           },
         );
       } catch (downloadError) {
-        setError(`Download failed: ${sftpErrorMessage(downloadError)}`);
+        setError(i18n.t('fileManager.downloadFailed', { error: sftpErrorMessage(downloadError) }));
       }
     },
     [sessionId, requireRuntimeId, ftpClientId, startFileTransferAndWait],
@@ -393,7 +404,7 @@ export function useFileManager(
           },
         );
       } catch (downloadError) {
-        setError(`Download failed: ${sftpErrorMessage(downloadError)}`);
+        setError(i18n.t('fileManager.downloadFailed', { error: sftpErrorMessage(downloadError) }));
         throw downloadError;
       }
     },

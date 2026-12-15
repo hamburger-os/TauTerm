@@ -8,6 +8,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import Icon from "../../components/common/Icon";
+import { formatAppError } from "../../utils/appError";
 import type { TftpParams, ClientFormState } from "./TftpSessionView";
 import styles from "./TftpSessionView.module.css";
 
@@ -48,7 +49,7 @@ export default function TftpClientPanel({ sessionId, params, form, onFormChange,
         request: { sessionId, remoteIp, remotePort, remoteFilename: remoteFile, localPath, params },
       });
     } catch (e) {
-      setError(String(e));
+      setError(formatAppError(e));
     } finally {
       setSelfBusy(false);
     }
@@ -63,7 +64,7 @@ export default function TftpClientPanel({ sessionId, params, form, onFormChange,
         request: { sessionId, remoteIp, remotePort, remoteFilename: remoteFile, localPath, params },
       });
     } catch (e) {
-      setError(String(e));
+      setError(formatAppError(e));
     } finally {
       setSelfBusy(false);
     }

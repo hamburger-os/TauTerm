@@ -7,7 +7,9 @@ import type { ToolbarItem } from "../../core/plugin-registry";
 import { shortcutTitle, useShortcuts } from "../../shortcuts/useShortcuts";
 import { ACTION_IDS, type ShortcutActionId } from "../../shortcuts/actionIds";
 import Icon from "../common/Icon";
-import TitleBar, { needsCustomTitleBar } from "./TitleBar";
+import TitleBar from "./TitleBar";
+import { usePlatform } from "../../context/platform-context";
+import { needsCustomWindowControls } from "../../platform/platform-profile";
 import styles from "./Toolbar.module.css";
 
 interface ToolbarProps {
@@ -26,6 +28,7 @@ interface ToolbarProps {
 export default function Toolbar({ onAction, isMaximized }: ToolbarProps) {
   const { t } = useTranslation();
   const { state } = useSession();
+  const platform = usePlatform();
   const activeTab = state.tabs.find(t => t.id === state.activeTabId);
 
   // 获取活跃插件的工具栏项
@@ -59,7 +62,7 @@ export default function Toolbar({ onAction, isMaximized }: ToolbarProps) {
     const now = Date.now();
     const last = lastMouseDownRef.current;
     if (
-      needsCustomTitleBar() &&
+      needsCustomWindowControls(platform) &&
       last &&
       now - last.time < 300 &&
       Math.abs(e.clientX - last.x) < 5 &&
@@ -72,7 +75,7 @@ export default function Toolbar({ onAction, isMaximized }: ToolbarProps) {
 
     lastMouseDownRef.current = { time: now, x: e.clientX, y: e.clientY };
     getCurrentWindow().startDragging();
-  }, []);
+  }, [platform]);
 
   return (
     <div data-testid="toolbar" className={`${styles.toolbar} liquid-glass liquid-glass-sampling`} onMouseDown={handleToolbarMouseDown}>

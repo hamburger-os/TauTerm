@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
+use crate::app_error::AppError;
 use crate::kernel::session_store::{
     ContainerSessionCreateOptions, ContainerSessionRuntime, SessionState,
 };
@@ -28,7 +29,7 @@ async fn connect_session(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ConnectSessionRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let ConnectSessionRequest {
         endpoint,
         mut params,
@@ -47,12 +48,14 @@ async fn connect_session(
         &state.credential_store,
         &effective_session_id,
         &mut params,
-    )?;
+    )
+    .map_err(|error| AppError::new("ssh_config_invalid", error))?;
     let ssh_config = crate::plugins::ssh::application::hydrate_config_with_pending(
         &state.credential_store,
         &params,
         pending_ssh_credential.as_ref(),
-    )?;
+    )
+    .map_err(|error| AppError::new("ssh_config_invalid", error))?;
     let journald_enabled_val = params
         .get("journald_enabled")
         .and_then(Value::as_bool)
@@ -71,7 +74,7 @@ async fn connect_session(
     let conn = ssh_adapter
         .connect_with_config(ssh_config, app.clone())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(ssh_connect_error)?;
 
     let session_name = name.unwrap_or(default_session_name);
     let transfer_enabled_val = transfer_enabled.unwrap_or(true);
@@ -84,41 +87,46 @@ async fn connect_session(
     let channel_factory = conn.channel_factory;
     let attachment = conn.on_attached;
     // 第一个 SSH PTY 已由 transport async bridge 收敛为普通 DataPlaneRuntime。
-    let channel_for_ch0 = conn
-        .data_plane
-        .ok_or_else(|| "SSH 连接缺少 DataPlane".to_string())?;
+    let channel_for_ch0 = conn.data_plane.ok_or_else(|| {
+        AppError::new("ssh_connect_failed", "SSH connection returned no DataPlane")
+    })?;
 
     // 1. 创建容器父 session（无 I/O loop）
     let runtime_identity = {
-        let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
 
-        store.create_container_session(
-            ContainerSessionCreateOptions {
-                name: session_name.clone(),
-                plugin_id: "ssh".into(),
-                endpoint: endpoint.clone(),
-                params: params.clone(),
-                transfer_enabled: transfer_enabled_val,
-                transfer_protocol: Some(transfer_protocol_val.clone()),
-                send_bar_enabled: send_bar_enabled_val,
-                id_override: Some(effective_session_id.clone()),
-            },
-            ContainerSessionRuntime {
-                service,
-                file_transfer,
-                channel_factory,
-                io: None,
-                automation_io: None,
-                attachment,
-                teardown_delay,
-            },
-        )?
+        store
+            .create_container_session(
+                ContainerSessionCreateOptions {
+                    name: session_name.clone(),
+                    plugin_id: "ssh".into(),
+                    endpoint: endpoint.clone(),
+                    params: params.clone(),
+                    transfer_enabled: transfer_enabled_val,
+                    transfer_protocol: Some(transfer_protocol_val.clone()),
+                    send_bar_enabled: send_bar_enabled_val,
+                    id_override: Some(effective_session_id.clone()),
+                },
+                ContainerSessionRuntime {
+                    service,
+                    file_transfer,
+                    channel_factory,
+                    io: None,
+                    automation_io: None,
+                    attachment,
+                    teardown_delay,
+                },
+            )
+            .map_err(|error| AppError::new("ssh_session_create_failed", error))?
     };
     let parent_id = runtime_identity.session_id.clone();
 
     // 2. 建立首个 PTY、验证运行态并激活 DataPlane。父 Session 创建后到凭据提交前，
     // 任意失败都统一回滚父 Session，避免分散的半连接清理分支。
-    let setup_result: Result<_, String> = async {
+    let setup_result: Result<_, AppError> = async {
         let ssh_runtime =
             crate::plugin_application::capture_session_runtime(&state, &runtime_identity, || {
                 state
@@ -141,12 +149,20 @@ async fn connect_session(
         .await?;
 
         let (actual_name, actual_params) = {
-            let store = state.session_store.lock().map_err(|e| e.to_string())?;
-            let handle = store
-                .get_session(&parent_id)
-                .ok_or_else(|| format!("SSH 父会话 {} 已在连接完成前关闭", parent_id))?;
+            let store = state.session_store.lock().map_err(|error| {
+                AppError::internal(format!("session store lock poisoned: {error}"))
+            })?;
+            let handle = store.get_session(&parent_id).ok_or_else(|| {
+                AppError::new(
+                    "ssh_session_unavailable",
+                    format!("SSH parent session {parent_id} closed before connect completed"),
+                )
+            })?;
             if handle.state != SessionState::Connected {
-                return Err("SSH 父会话已在连接完成前断开".to_string());
+                return Err(AppError::new(
+                    "ssh_session_unavailable",
+                    format!("SSH parent session {parent_id} disconnected before connect completed"),
+                ));
             }
             (handle.name.clone(), handle.params.clone())
         };
@@ -156,7 +172,8 @@ async fn connect_session(
 
         // 凭据提交是连接事务的最后一个可失败步骤。失败时外层统一关闭父 Session。
         if let Some(pending) = pending_ssh_credential {
-            crate::plugins::ssh::application::commit_credential(&state.credential_store, pending)?;
+            crate::plugins::ssh::application::commit_credential(&state.credential_store, pending)
+                .map_err(|error| AppError::new("ssh_credentials_unavailable", error))?;
         }
 
         Ok((
@@ -231,6 +248,18 @@ async fn connect_session(
     Ok(parent_id)
 }
 
+/// 把 SSH 连接期的强类型 `SessionError` 映射为稳定 code；`detail` 保留技术原因。
+fn ssh_connect_error(error: crate::session::SessionError) -> AppError {
+    use crate::session::SessionError;
+    match error {
+        SessionError::AuthFailed { reason } => AppError::new("ssh_auth_failed", reason),
+        SessionError::InvalidParameter(reason)
+        | SessionError::Config(reason)
+        | SessionError::Serialization(reason) => AppError::new("ssh_config_invalid", reason),
+        other => AppError::new("ssh_connect_failed", other.to_string()),
+    }
+}
+
 // ── 命令：SSH 主机密钥确认 ────────────────────────────
 
 /// 用户确认或拒绝 SSH 主机密钥。
@@ -244,13 +273,22 @@ pub async fn confirm_host_key(
     state: tauri::State<'_, AppState>,
     request_id: String,
     accepted: bool,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let ok = state
         .plugin::<crate::plugins::ssh::SshAdapter>(crate::plugins::ssh::PLUGIN_ID)
         .respond_to_host_key_verification(&request_id, accepted)
-        .await?;
+        .await
+        .map_err(|error| {
+            AppError::new(
+                "ssh_host_key_confirm_failed",
+                format!("SSH host key confirmation failed: {error}"),
+            )
+        })?;
     if !ok {
-        return Err("主机密钥验证请求未找到或已过期".into());
+        return Err(AppError::new(
+            "ssh_host_key_request_stale",
+            format!("SSH host key verification request '{request_id}' is missing or expired"),
+        ));
     }
     log::info!(
         "SSH 主机密钥请求 {}: {}",
@@ -273,12 +311,21 @@ pub fn confirm_host_key_change(
     state: tauri::State<'_, AppState>,
     request_id: String,
     accepted: bool,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let ok = state
         .plugin::<crate::plugins::ssh::SshAdapter>(crate::plugins::ssh::PLUGIN_ID)
-        .respond_to_host_key_change(&request_id, accepted)?;
+        .respond_to_host_key_change(&request_id, accepted)
+        .map_err(|error| {
+            AppError::new(
+                "ssh_host_key_confirm_failed",
+                format!("SSH host key change confirmation failed: {error}"),
+            )
+        })?;
     if !ok {
-        return Err("主机密钥变化确认请求未找到或已过期".into());
+        return Err(AppError::new(
+            "ssh_host_key_request_stale",
+            format!("SSH host key change request '{request_id}' is missing or expired"),
+        ));
     }
     log::warn!(
         "SSH 主机密钥变化请求 {}: {}",
@@ -296,10 +343,11 @@ pub fn confirm_host_key_change(
 #[tauri::command]
 pub fn list_ssh_known_hosts(
     state: tauri::State<'_, AppState>,
-) -> Result<Vec<super::known_hosts::KnownHostRecord>, String> {
+) -> Result<Vec<super::known_hosts::KnownHostRecord>, AppError> {
     state
         .plugin::<crate::plugins::ssh::SshAdapter>(crate::plugins::ssh::PLUGIN_ID)
         .known_hosts()
+        .map_err(|error| AppError::new("ssh_known_hosts_unavailable", error))
 }
 
 /// 删除一个 endpoint 的全部 SSH 主机信任。后续连接会重新进入首次验证。
@@ -308,15 +356,24 @@ pub fn forget_ssh_known_host(
     state: tauri::State<'_, AppState>,
     host: String,
     port: u16,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     if host.trim().is_empty() || port == 0 {
-        return Err("SSH 受信主机参数无效".into());
+        return Err(AppError::new(
+            "ssh_known_host_invalid",
+            format!("invalid SSH known host arguments: host={host:?}, port={port}"),
+        ));
     }
     let removed = state
         .plugin::<crate::plugins::ssh::SshAdapter>(crate::plugins::ssh::PLUGIN_ID)
-        .forget_known_host(&host, port)?;
+        .forget_known_host(&host, port)
+        .map_err(|error| AppError::new("ssh_known_hosts_unavailable", error))?;
     if !removed {
-        return Err("SSH 受信主机不存在".into());
+        return Err(AppError::new(
+            "ssh_known_host_not_found",
+            format!("SSH known host {host}:{port} not found"),
+        )
+        .param("host", host.clone())
+        .param("port", port.to_string()));
     }
     log::warn!("SSH 主机信任已由用户删除: {}:{}", host, port);
     Ok(())
@@ -326,10 +383,11 @@ pub fn forget_ssh_known_host(
 ///
 /// 仅用于信任库损坏/不兼容而被 fail-closed 阻止后的恢复流程；不会由连接逻辑自动调用。
 #[tauri::command]
-pub fn reset_ssh_known_hosts(state: tauri::State<'_, AppState>) -> Result<(), String> {
+pub fn reset_ssh_known_hosts(state: tauri::State<'_, AppState>) -> Result<(), AppError> {
     state
         .plugin::<crate::plugins::ssh::SshAdapter>(crate::plugins::ssh::PLUGIN_ID)
-        .reset_known_hosts()?;
+        .reset_known_hosts()
+        .map_err(|error| AppError::new("ssh_known_hosts_reset_failed", error))?;
     log::warn!("SSH 主机信任库已由用户显式重置");
     Ok(())
 }
@@ -392,7 +450,7 @@ use crate::plugins::ssh::SshRuntime;
 fn get_ssh_runtime(
     state: &State<'_, AppState>,
     session_id: &str,
-) -> Result<std::sync::Arc<SshRuntime>, String> {
+) -> Result<std::sync::Arc<SshRuntime>, AppError> {
     capture_ssh_runtime(state, session_id, None)
 }
 
@@ -400,29 +458,59 @@ fn capture_ssh_runtime(
     state: &State<'_, AppState>,
     session_id: &str,
     expected: Option<crate::session::RuntimeId>,
-) -> Result<std::sync::Arc<SshRuntime>, String> {
-    let store = state.session_store.lock().map_err(|e| e.to_string())?;
-    let identity = store
-        .runtime_identity(session_id)
-        .ok_or_else(|| store.session_not_found(session_id))?;
+) -> Result<std::sync::Arc<SshRuntime>, AppError> {
+    let store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    let identity = store.runtime_identity(session_id).ok_or_else(|| {
+        AppError::new(
+            "ssh_session_not_found",
+            format!("SSH session '{session_id}' was not found"),
+        )
+    })?;
     if expected.is_some_and(|id| id != identity.runtime_id)
         || !store.runtime_is_connected(&identity)
     {
-        return Err("SSH 会话运行时已变化或断开".into());
+        return Err(AppError::new(
+            "ssh_session_unavailable",
+            format!("SSH session '{session_id}' runtime changed or is disconnected"),
+        ));
     }
-    let parent_id = store
-        .resolve_parent_id(session_id)
-        .ok_or_else(|| store.session_not_found(session_id))?;
+    let parent_id = store.resolve_parent_id(session_id).ok_or_else(|| {
+        AppError::new(
+            "ssh_session_not_found",
+            format!("SSH session '{session_id}' has no parent session"),
+        )
+    })?;
     if store
         .get_session(&parent_id)
         .is_some_and(|h| h.state == SessionState::Disconnected)
     {
-        return Err("会话已断开".to_string());
+        return Err(AppError::new(
+            "ssh_session_unavailable",
+            format!("SSH parent session '{parent_id}' is disconnected"),
+        ));
     }
     state
         .plugin::<crate::plugins::ssh::SshAdapter>(crate::plugins::ssh::PLUGIN_ID)
         .runtime(&parent_id)
-        .ok_or_else(|| format!("会话 {} 不包含 SSH runtime（可能不是 SSH 连接）", parent_id))
+        .ok_or_else(|| {
+            AppError::new(
+                "ssh_runtime_unavailable",
+                format!("session '{parent_id}' has no SSH runtime"),
+            )
+        })
+}
+
+/// SFTP 命令错误的统一出口：AppError code 来自结构化分类，技术细节进入 detail；
+/// 单路径操作把 `path` 作为本地化句子参数附上。
+fn sftp_command_error(error: SftpError, path: Option<&str>) -> AppError {
+    let error = AppError::from(error);
+    match path.filter(|value| !value.is_empty()) {
+        Some(path) => error.param("path", path),
+        None => error,
+    }
 }
 
 /// SFTP 打开远程目录。
@@ -434,13 +522,14 @@ pub async fn sftp_list_dir_cmd(
     state: State<'_, AppState>,
     session_id: String,
     remote_path: Option<String>,
-) -> Result<crate::plugins::ssh::sftp::service::SftpListing, SftpError> {
+) -> Result<crate::plugins::ssh::sftp::service::SftpListing, AppError> {
     let ssh_runtime = get_ssh_runtime(&state, &session_id)?;
     crate::plugins::ssh::sftp::service::sftp_open_directory(
         &ssh_runtime.sftp(),
         remote_path.as_deref(),
     )
     .await
+    .map_err(|error| sftp_command_error(error, remote_path.as_deref()))
 }
 
 /// SFTP 获取文件信息
@@ -449,9 +538,11 @@ pub async fn sftp_stat_cmd(
     state: State<'_, AppState>,
     session_id: String,
     remote_path: String,
-) -> Result<SftpEntry, SftpError> {
+) -> Result<SftpEntry, AppError> {
     let ssh_runtime = get_ssh_runtime(&state, &session_id)?;
-    sftp_stat(&ssh_runtime.sftp(), &remote_path).await
+    sftp_stat(&ssh_runtime.sftp(), &remote_path)
+        .await
+        .map_err(|error| sftp_command_error(error, Some(&remote_path)))
 }
 
 /// SFTP 解析目录项的跟随信息（符号链接目标原文 / 真实路径 / 目标类型）。
@@ -462,9 +553,11 @@ pub async fn sftp_resolve_entry_cmd(
     state: State<'_, AppState>,
     session_id: String,
     remote_path: String,
-) -> Result<ResolvedEntry, SftpError> {
+) -> Result<ResolvedEntry, AppError> {
     let ssh_runtime = get_ssh_runtime(&state, &session_id)?;
-    sftp_resolve_entry(&ssh_runtime.sftp(), &remote_path).await
+    sftp_resolve_entry(&ssh_runtime.sftp(), &remote_path)
+        .await
+        .map_err(|error| sftp_command_error(error, Some(&remote_path)))
 }
 
 /// SFTP 修改文件权限
@@ -474,9 +567,11 @@ pub async fn sftp_chmod_cmd(
     session_id: String,
     remote_path: String,
     mode: u32,
-) -> Result<(), SftpError> {
+) -> Result<(), AppError> {
     let ssh_runtime = get_ssh_runtime(&state, &session_id)?;
-    sftp_chmod(&ssh_runtime.sftp(), &remote_path, mode).await
+    sftp_chmod(&ssh_runtime.sftp(), &remote_path, mode)
+        .await
+        .map_err(|error| sftp_command_error(error, Some(&remote_path)))
 }
 
 /// SFTP 删除文件或目录
@@ -485,9 +580,11 @@ pub async fn sftp_delete_cmd(
     state: State<'_, AppState>,
     session_id: String,
     remote_path: String,
-) -> Result<(), SftpError> {
+) -> Result<(), AppError> {
     let ssh_runtime = get_ssh_runtime(&state, &session_id)?;
-    sftp_delete(&ssh_runtime.sftp(), &remote_path).await
+    sftp_delete(&ssh_runtime.sftp(), &remote_path)
+        .await
+        .map_err(|error| sftp_command_error(error, Some(&remote_path)))
 }
 
 /// SFTP 重命名/移动文件或目录
@@ -497,9 +594,11 @@ pub async fn sftp_rename_cmd(
     session_id: String,
     from_path: String,
     to_path: String,
-) -> Result<(), SftpError> {
+) -> Result<(), AppError> {
     let ssh_runtime = get_ssh_runtime(&state, &session_id)?;
-    sftp_rename(&ssh_runtime.sftp(), &from_path, &to_path).await
+    sftp_rename(&ssh_runtime.sftp(), &from_path, &to_path)
+        .await
+        .map_err(|error| AppError::from(error).with_params([("from", from_path), ("to", to_path)]))
 }
 
 /// SFTP 创建目录
@@ -508,9 +607,11 @@ pub async fn sftp_mkdir_cmd(
     state: State<'_, AppState>,
     session_id: String,
     remote_path: String,
-) -> Result<(), SftpError> {
+) -> Result<(), AppError> {
     let ssh_runtime = get_ssh_runtime(&state, &session_id)?;
-    sftp_mkdir(&ssh_runtime.sftp(), &remote_path).await
+    sftp_mkdir(&ssh_runtime.sftp(), &remote_path)
+        .await
+        .map_err(|error| sftp_command_error(error, Some(&remote_path)))
 }
 
 /// SFTP 创建空文件
@@ -519,9 +620,11 @@ pub async fn sftp_new_file_cmd(
     state: State<'_, AppState>,
     session_id: String,
     remote_path: String,
-) -> Result<(), SftpError> {
+) -> Result<(), AppError> {
     let ssh_runtime = get_ssh_runtime(&state, &session_id)?;
-    sftp_new_file(&ssh_runtime.sftp(), &remote_path).await
+    sftp_new_file(&ssh_runtime.sftp(), &remote_path)
+        .await
+        .map_err(|error| sftp_command_error(error, Some(&remote_path)))
 }
 
 /// SFTP 批量删除
@@ -530,9 +633,12 @@ pub async fn sftp_delete_batch_cmd(
     state: State<'_, AppState>,
     session_id: String,
     paths: Vec<String>,
-) -> Result<Vec<String>, SftpError> {
+) -> Result<Vec<String>, AppError> {
     let ssh_runtime = get_ssh_runtime(&state, &session_id)?;
-    sftp_delete_batch(&ssh_runtime.sftp(), &paths).await
+    let count = paths.len().to_string();
+    sftp_delete_batch(&ssh_runtime.sftp(), &paths)
+        .await
+        .map_err(|error| AppError::from(error).param("count", count))
 }
 
 /// SFTP 递归删除目录（包括子内容）
@@ -541,9 +647,11 @@ pub async fn sftp_delete_recursive_cmd(
     state: State<'_, AppState>,
     session_id: String,
     remote_path: String,
-) -> Result<(), SftpError> {
+) -> Result<(), AppError> {
     let ssh_runtime = get_ssh_runtime(&state, &session_id)?;
-    sftp_delete_recursive(&ssh_runtime.sftp(), &remote_path).await
+    sftp_delete_recursive(&ssh_runtime.sftp(), &remote_path)
+        .await
+        .map_err(|error| sftp_command_error(error, Some(&remote_path)))
 }
 
 /// SFTP 能力探测。
@@ -555,7 +663,7 @@ pub async fn ssh_sftp_availability_cmd(
     state: State<'_, AppState>,
     session_id: String,
     refresh: Option<bool>,
-) -> Result<crate::plugins::ssh::SftpAvailability, String> {
+) -> Result<crate::plugins::ssh::SftpAvailability, AppError> {
     let ssh_runtime = get_ssh_runtime(&state, &session_id)?;
     Ok(ssh_runtime
         .sftp_availability(refresh.unwrap_or(false))
@@ -570,15 +678,14 @@ pub async fn sftp_read_document_cmd(
     session_id: String,
     remote_path: String,
     full: bool,
-) -> Result<RemoteDocumentReadResult, SftpError> {
+) -> Result<RemoteDocumentReadResult, AppError> {
     let runtime = get_ssh_runtime(&state, &session_id)?;
     let cap = runtime.sftp();
     match crate::plugins::ssh::sftp::document::read_document(&cap, &remote_path, full).await {
         Ok(document) => Ok(document),
-        Err(message) => {
-            let error = SftpError::from(message);
+        Err(error) => {
             cap.invalidate_if_broken(&error).await;
-            Err(error)
+            Err(sftp_command_error(error, Some(&remote_path)))
         }
     }
 }
@@ -587,7 +694,7 @@ pub async fn sftp_read_document_cmd(
 #[tauri::command]
 pub async fn remote_document_encode_preview_cmd(
     request: RemoteDocumentEncodeRequest,
-) -> Result<RemoteDocumentEncodeResult, String> {
+) -> Result<RemoteDocumentEncodeResult, AppError> {
     let bytes =
         crate::plugins::ssh::sftp::document::serialize_text(&request.text, &request.format)?;
     let total_size = bytes.len() as u64;
@@ -604,15 +711,15 @@ pub async fn remote_document_encode_preview_cmd(
 pub async fn sftp_save_document_cmd(
     state: State<'_, AppState>,
     request: RemoteDocumentSaveRequest,
-) -> Result<RemoteDocumentSaveResult, SftpError> {
+) -> Result<RemoteDocumentSaveResult, AppError> {
     let runtime = get_ssh_runtime(&state, &request.session_id)?;
     let cap = runtime.sftp();
+    let remote_path = request.remote_path.clone();
     match crate::plugins::ssh::sftp::document::save_document(&cap, request).await {
         Ok(result) => Ok(result),
-        Err(message) => {
-            let error = SftpError::from(message);
+        Err(error) => {
             cap.invalidate_if_broken(&error).await;
-            Err(error)
+            Err(sftp_command_error(error, Some(&remote_path)))
         }
     }
 }
@@ -628,7 +735,7 @@ pub async fn start_journald_stream(
     app: AppHandle,
     state: State<'_, AppState>,
     request: JournaldStreamRequest,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let JournaldStreamRequest {
         session_id,
         runtime_id,
@@ -667,7 +774,7 @@ pub async fn stop_journald_stream(
     state: State<'_, AppState>,
     session_id: String,
     runtime_id: crate::session::RuntimeId,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     // 确认式停止：等待后端任务真正退出并释放注册表，
     // 保证返回后前端可立即重新开始（消除"已在运行中"窗口期）
     let runtime = capture_ssh_runtime(&state, &session_id, Some(runtime_id))?;
@@ -681,7 +788,7 @@ pub async fn stop_journald_stream(
 pub async fn journald_query_cmd(
     state: State<'_, AppState>,
     request: JournaldQueryRequest,
-) -> Result<crate::plugins::ssh::journald::JournaldQueryResponse, String> {
+) -> Result<crate::plugins::ssh::journald::JournaldQueryResponse, AppError> {
     let JournaldQueryRequest {
         session_id,
         runtime_id,
@@ -724,7 +831,7 @@ pub async fn start_journald_export(
     app: AppHandle,
     state: State<'_, AppState>,
     request: JournaldExportRequest,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let JournaldExportRequest {
         session_id,
         runtime_id,
@@ -767,8 +874,63 @@ pub fn stop_journald_export(
     state: State<'_, AppState>,
     session_id: String,
     runtime_id: crate::session::RuntimeId,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let runtime = capture_ssh_runtime(&state, &session_id, Some(runtime_id))?;
     crate::plugins::ssh::journald::stop_journald_export(&runtime.journald, &session_id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionError;
+
+    #[test]
+    fn ssh_connect_errors_keep_stable_codes_and_technical_detail() {
+        let auth = ssh_connect_error(SessionError::AuthFailed {
+            reason: "password rejected".into(),
+        });
+        assert_eq!(auth.code, "ssh_auth_failed");
+        assert_eq!(auth.detail, "password rejected");
+
+        let network = ssh_connect_error(SessionError::ConnectionFailed {
+            reason: "connection refused".into(),
+        });
+        assert_eq!(network.code, "ssh_connect_failed");
+        assert_eq!(network.detail, "connection refused");
+
+        let config = ssh_connect_error(SessionError::InvalidParameter("port is 0".into()));
+        assert_eq!(config.code, "ssh_config_invalid");
+        assert_eq!(config.detail, "port is 0");
+    }
+
+    #[test]
+    fn sftp_command_errors_are_app_errors_with_path_params() {
+        let error = sftp_command_error(
+            crate::plugins::ssh::sftp::error::SftpError::new(
+                crate::plugins::ssh::sftp::error::SftpErrorCode::NotFound,
+                "读取目录 '/missing' 失败: No such file",
+            ),
+            Some("/missing"),
+        );
+        assert_eq!(error.code, "sftp_not_found");
+        assert_eq!(
+            error.params.get("path").map(String::as_str),
+            Some("/missing")
+        );
+        assert_eq!(error.detail, "读取目录 '/missing' 失败: No such file");
+
+        let without_path = sftp_command_error(
+            crate::plugins::ssh::sftp::error::SftpError::closed("channel closed"),
+            None,
+        );
+        assert_eq!(without_path.code, "sftp_closed");
+        assert!(without_path.params.is_empty());
+
+        let empty_path = sftp_command_error(
+            crate::plugins::ssh::sftp::error::SftpError::closed("channel closed"),
+            Some(""),
+        );
+        assert!(empty_path.params.is_empty());
+    }
 }

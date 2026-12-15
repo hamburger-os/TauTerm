@@ -9,6 +9,7 @@ import { useTranslation } from "react-i18next";
 import Icon from "../../components/common/Icon";
 import { formatMbps } from "./iperf-utils";
 import type { IperfRecord } from "./iperf-events";
+import { appErrorDetail, formatAppError } from "../../utils/appError";
 import styles from "./IperfSessionView.module.css";
 
 interface Props {
@@ -66,13 +67,16 @@ export default function IperfRecordList({ records, selectedId, onSelect }: Props
               <span className={styles.recordTime}>
                 {new Date(r.startTime).toLocaleTimeString()}
               </span>
-              <span className={styles.recordBw}>
+              <span
+                className={styles.recordBw}
+                title={r.status === "failed" && r.error ? appErrorDetail(r.error) : undefined}
+              >
                 {r.summary
                   ? formatMbps(r.summary.avgBandwidthBps, units)
                   : r.status === "running"
                     ? "…"
                     : r.status === "failed"
-                      ? (r.error || t("iperf.testFailed"))
+                      ? (r.error ? formatAppError(r.error) : t("iperf.testFailed"))
                       : t("iperf.noData")}
               </span>
             </div>

@@ -17,19 +17,36 @@
 
 | 命令 | 什么时候用 |
 |---|---|
-| `npm run tauri dev` | **最常用开发入口。** 构建 TRDP native helper 后启动完整桌面应用 |
+| `npm run tauri dev` | **最常用开发入口。** 构建 TRDP native helper 后启动完整桌面应用；`scripts/tauri-cli.mjs` 自动合并 `src-tauri/tauri.dev.conf.json`（`com.tauterm.desktop.dev`），vault/crash/keyring 与 Tauri 应用数据均落在开发专用目录，不读写生产数据 |
+| `npm run tauri -- <子命令>` | 透传到本地 `@tauri-apps/cli`（`scripts/tauri-cli.mjs`）。仅 `dev` 在未显式传 `--config`/`-c` 时追加 `--config src-tauri/tauri.dev.conf.json`；`build`/`bundle`/`signer`/`--version` 等原样透传并保持退出码；发布与 E2E 构建继续显式传各自的 `--config` |
 | `npm run dev` | 只需要 Vite 前端时使用；不代表完整 TauTerm |
-| `npm run build` | TypeScript 检查并生成前端生产资源 |
+| `npm run build` | TypeScript 检查并生成前端生产资源，结尾以 `check:terminal-bundle` 加载真实压缩产物校验 xterm 解析管线（不能只靠源码级检查替代） |
 | `npm run test:e2e:build` | 构建独立测试标识的桌面应用；流程与外部驱动准备见 [测试文档](../community/TESTING.md#runtime-e2e) |
 | `npm run test:e2e` | 执行真实 WebView 的会话创建、回环收发、异常断开与重连回归 |
+| `npm run test:e2e:perf` | 在真实 WebView 中运行渲染/吞吐基准（10,000 行终端 flood 的解析/绘制耗时、rAF 帧间隔、SendBar 输入回显），写出带环境溯源的 measurement JSON；不改变默认 23 项与故障注入 2 项 E2E 选择，规则见 [测试文档](../community/TESTING.md#renderthroughput-performance-gate-real-webview) |
+| `npm run perf:render` | 本地串联 `test:e2e:perf` 与 `scripts/check-render-perf.mjs`，对默认输出执行硬下限与同类环境基线相对回归门 |
+| `npm run check:render-perf` | 校验渲染/吞吐 gate 自身：缺失/过短/畸形/零样本测量、硬下限、相对回退、环境与 workload/基线不匹配、无基线类报告 `hard-floor-only` 以及 `record` 的拒绝规则 |
 | `npm run check:agents` | 校验根 `AGENTS.md`、`.agents/skills/*/SKILL.md` frontmatter、命名、行数与按需参考资料引用 |
 | `npm run check:updater` | 验证更新器权限投影、自动/手动检查并发、分离下载安装、失败恢复与资源生命周期 |
+| `npm run check:release-signatures` | 校验发布脚本的更新签名解析：拒绝未在 trusted comment 里记录 version/file、版本不符或文件名不符的签名 |
+| `npm run check:updater-trust` | 校验 updater 签名信任策略：普通发布只信 active key；仅声明的 bridge 版本可额外信任 bridge 文件列出的旧 key；过期/重复/畸形/未知 key 均 fail-closed |
+| `npm run check:release-publish` | 用模拟的 gh/git 结果测试发布状态机：部分上传或丢失响应的草稿回滚、tag 对象所有权、仅空草稿清理、非空草稿阻断、SIGINT/SIGTERM 回滚与退出码保持 |
+| `npm run check:macos-signing` | 用伪造 codesign/spctl 输出测试 macOS 签名证据门：unsigned/signed/notarized 声明与证据不符即失败，并生成证据与摘要（需 Linux/macOS/WSL 的 bash） |
+| `npm run check:updater-release-channel` | 校验 stable/prerelease 独立更新通道：stable 只写 `latest.json`，prerelease 只写 `prerelease.json` 并维护专用 `updater-prerelease` 通道；manifest 的 version/channel、端点白名单与 bridge 密钥窗口均 fail-closed（`check:updater-trust` 已一并执行） |
+| `npm run drill:updater-keys` | 离线演练 updater 密钥轮换：生成临时旧/新 key，经真实 assemble/verify/publish 状态机证明 bridge 只对声明版本生效、忘删 bridge 文件或旧 key 继续签名下一版本都会失败（`check:updater-trust` 已一并执行） |
+| `npm run check:nsis-hooks` | 用 `makensis` 编译真实安装器 hooks（含从 Rust 源码抓取互斥锁常量的校验）。本地无 NSIS 时可设 `TAUTERM_NSIS_OPTIONAL=1` 跳过；CI 不跳过 |
+| `npm run check:e2e-gate` | 校验 E2E 结果门自身：零用例、有跳过/挂起、有失败或未建立 WebDriver 会话的日志都必须被拒绝 |
+| `npm run check:package-verification` | 本地运行包级验证自测：版本/日志/发布基线解析、`SHA256SUMS` 校验、纯 Node minisign 验签与 `verify-logs`/`verify-artifacts` 等 CLI 夹具；不安装任何软件。真实安装/升级/卸载生命周期只在 GitHub 托管 runner 的 Package Verification workflow 中执行，见 [测试文档](../community/TESTING.md) |
+| `npm run check:platform-matrix` | 校验 `src-tauri/platform-matrix.json` 的结构，并确认 `SUPPORTED_PLATFORMS.md` 的生成表格与矩阵一致（改矩阵后运行 `node scripts/platform-matrix.mjs --write`） |
+| `npm run check:linux-udev` | 校验 Linux 调试探针 udev 规则（逐设备 VID/PID 允许列表、MODE/GROUP/uaccess、无通配规则），以及 deb/rpm 的 `/lib/udev/rules.d/70-tauterm-probes.rules` 打包映射与 AppImage 不受影响 |
+| `npm run check:terminal-backlog` | 校验终端 RX 积压契约：上限低于 xterm 单次写入拒绝阈值、文本分片不切开代理对、停摆宽限随积压增长、溢出标记含丢弃字节数 |
+| `npm run check:e2e-config` | 校验 E2E 专用调试端口只存在于 `tests/e2e/tauri.conf.json`：生产配置与平台覆盖不得含 `additionalBrowserArgs`/`remote-debugging`/devtools，E2E 配置必须保留 wry 默认 `--disable-features` 且不得放宽安全开关 |
+| `npm run check:fault-injection` | 校验 `TAUTERM_FAULT_INJECT` 故障注入只存在于 `#[cfg(debug_assertions)]` 模块与文档/测试中；可附加 release 二进制路径扫描注入标记，发布 staging 也会扫描实际可执行文件 |
 | `npm run preview` | 本地预览已经生成的前端生产资源 |
 | `npm run docs:check` | 检查文档层级、链接、资产引用、README 对齐等 |
 | `npm run license:check` | 检查第三方许可证、来源记录和分发 notice 契约 |
 | `npm run license:cargo` | 读取完整 Cargo dependency metadata，检查缺失或需人工复核的许可证表达式 |
 | `npm run trdp:build` | 单独诊断 TRDP native helper / vendored TCNOpen 构建 |
-| `npm run tauri:build` | Windows 开发打包配置下生成 NSIS 安装包 |
 | `npm run build:release` | 正式发布前执行完整 release build |
 | `npm run toolchain:check` | 检查 Rust 工具链是否与仓库锁定值一致 |
 | `npm run version:check` | 检查各处版本号是否一致 |
@@ -40,7 +57,7 @@
 | `npm run check:brand-neutral-ui` | 检查产品 UI 与主题文案的品牌中性约束 |
 | `npm run check:tauri-blocking` | 检查潜在阻塞的 Tauri command 是否错误地留在同步分发路径 |
 | `npm run check:windows-spawn` | 检查后台子进程是否都经 `kernel::process::hidden_command` 启动（Release 是 GUI 子系统，裸 `Command::new` 会闪出控制台窗口） |
-| `npm run check:runtime-errors` | 检查全局前端异常是否进入统一日志且公共错误文案已国际化 |
+| `npm run check:runtime-errors` | 检查全局前端异常是否进入统一日志且公共错误文案已国际化；并运行诊断格式化行为测试（`AppError` 信封必须序列化为 `code | params | detail`，不能退化成 `[object Object]`） |
 | `npm run check:terminal-clipboard` | 检查终端复制/粘贴快捷键、统一 paste 路径、焦点恢复和多行粘贴安全规则 |
 | `npm run check:conpty` | 检查随包 ConPTY 引擎（`conpty.dll` + `OpenConsole.exe`）的文件哈希、来源记录、驱动接线与 Windows 打包映射 |
 | `npm run check:terminal-cell-grid` | 检查终端行高设备像素对齐算法：所有支持缩放/字体组合都得到整数 CSS 行高，100% 等已对齐场景不被改写 |
@@ -51,6 +68,7 @@
 | `npm run check:shortcuts` | 检查快捷键绑定契约：无修饰键、终端保留键与冲突绑定被拒绝，匹配层对无修饰键 fail closed（持久化过滤与页面接线由 `check:terminal-clipboard` 锁定） |
 | `npm run test:terminal-theme` | 单元测试终端主题构造器：三主题背景恒为 `rgba(0, 0, 0, 0)`、16 色 ANSI 完整、缺失四色 token 必须抛错 |
 | `npm run check:i18n-usage` | 检查核心 UI 静态 i18n key 是否同时存在于 en-US / zh-CN（插件与运行时合并命名空间除外） |
+| `npm run check:app-error-contract` | 校验 `AppError` 前后端契约：Rust 发出的每个错误 code（含 `AppError::new` 字面量/常量与 `LocalShellError::new`、`RttErrorCode::as_str`、`SftpErrorCode::app_code` 等映射字面量）及每个 `frontendError("ui_*")` 在 en-US / zh-CN `appErrors` 都有文案且占位符/键集合一致；拒绝迁移面上的 `String(error)`、`${error}`、`error.message` 原始渲染（允许列表仅限信封实现与纯诊断 helper）、Rust 事件 `"error":` 字段的原始字符串/`format!` 表达式（`#[cfg(test)]` 夹具除外）以及迁移后事件消费者对 payload 错误的原始渲染；拒绝分类站点中的错误/日志文案子串判断；附带通过/失败夹具自测 |
 | `npm run check:engineering-tools` | 检查 CRC 标准向量、严格数值/位运算转换以及 Modbus/AT 协议解析合同 |
 | `npm run check:sendbar` | 检查发送 payload、循环发送背压、SendBar 会话态/工程资产边界、运行快照与统一确认弹窗合同 |
 | `npm run check:status-bar` | 检查底部状态栏字节/速率格式化、会话切换生命周期与传输状态本地化合同 |
@@ -106,5 +124,5 @@
 3. 版本/工具链检查通过，`package.json`、npm lock、Tauri、Cargo manifest 与 `Cargo.lock` 版本一致；
 4. CI 三平台与 PR Runtime E2E 已完成；
 5. 正式 Release 会在 exact SHA 上重新执行 CI、TRDP Native、Runtime E2E、依赖安全、性能合同与 release reliability qualification，不使用旧 workflow 结果替代；
-6. hosted Windows Runtime E2E 的 `blocked` / `failed` 发布处理直接遵循 [社区发布文档](../community/RELEASING.md) 的唯一规则，本手册不维护第二套 SHA attestation 流程；
+6. Windows Runtime E2E 只有 `passed` / `failed` 两种结果，发布处理直接遵循 [社区发布文档](../community/RELEASING.md) 的唯一规则，本手册不维护第二套 SHA attestation 流程；
 7. 第三方源码、许可证和二进制分发方式没有在本版本中发生未记录变化。

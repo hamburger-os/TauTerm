@@ -34,7 +34,7 @@ Session Data Log 有两级开关。`session_enabled` 只表示应用允许使用
 
 `system_enabled/system_level` 只控制应用诊断日志。Rust `log` facade 的全局 ceiling 保持可接收 Trace，真正的运行时级别过滤由 LogBridge 统一负责，因此 Settings 中的 Debug/Trace 不能在到达 LogBridge 前被静态 `Info` 上限提前吞掉。前端 `log_event` 与 Rust `log::*` 进入同一最低级别语义；非法级别不得伪装成普通日志事件。
 
-日志目录属于**进程启动期一次性资源**，不是运行时可变设置。LogEngine 创建时只建立有界队列和 LogBridge，不启动消费者、也不创建文件；Tauri setup 解析出最终可写的绝对目录后一次性完成目录配置并启动消费者。配置完成前产生的启动事件保留在有界队列中，随后统一写入最终目录。目录绑定成功后本进程不允许再次切换，因此 `get_log_dir`、设置 UI 和实际 writer 始终指向同一个位置，也不会因为 `tauri dev` 的当前工作目录而隐式创建 `src-tauri/logs`。
+日志目录属于**进程启动期一次性资源**，不是运行时可变设置。LogEngine 创建时只建立有界队列和 LogBridge，不启动消费者、也不创建文件；Tauri setup 解析出最终可写的绝对目录后一次性完成目录配置并启动消费者。配置完成前产生的启动事件保留在有界队列中，随后统一写入最终目录。目录绑定成功后本进程不允许再次切换，因此 `get_log_dir`、设置 UI 和实际 writer 始终指向同一个位置，也不会因为 `tauri dev` 的当前工作目录而隐式创建 `src-tauri/logs`。解析顺序：可执行文件同级的 `logs`（仅当它可写，且**不用于 AppImage、也不用于位于 Windows Program Files 下的已安装程序**）；否则 `app_data_dir()/logs`；仍不可写时回退系统临时目录并在 stderr 警告。AppImage 的可执行文件位于运行时的临时解包目录（`APPIMAGE`/`APPDIR` 由 AppImage runtime 设置），写入同级目录会让日志随解包目录一起消失，因此 AppImage 始终使用持久的应用数据目录。Windows 已安装程序即使以管理员身份运行使 Program Files 变为可写，也仍写应用数据目录：否则卸载器只删除自己安装的文件与空安装目录，会留下 `Program Files\TauTerm\logs`。安装到系统目录的 deb/rpm 因普通用户对安装目录不可写而自然落到同一回退路径；便携版（未安装、exe 不在 Program Files）仍保留同级日志。
 
 所有可从 IPC/ConfigStore 到达的日志参数都必须由 Rust 再验证。单文件大小、buffer、flush interval、retention 等不能只依赖前端 slider 范围；非法值必须在发布运行态之前失败，不能出现 `flush_interval=0` 忙轮询、零大小无限分卷等状态。配置仍采用 ConfigStore snapshot 先持久化、后应用运行态；若 LogEngine 运行态应用失败，必须恢复旧 ConfigStore snapshot 并把失败显式返回给 UI。
 
@@ -66,7 +66,7 @@ Session Data Log 与 System Log 的安全边界不同：Session Data Log 的用�
 
 ### 诊断与性能合同
 
-前端未捕获异常通过受限诊断桥进入 System Log。Settings/About 可以导出版本化、脱敏的诊断 JSON，包含构建/平台信息、ConfigStore/凭据后端健康、日志丢失计数、插件元数据与按插件聚合的 Session 状态；凭据、端点、Session 名称、raw payload、System Log 内容与 Session Data Log 不进入诊断包。保存路径由 Rust 发起的 native dialog 决定，WebView 不接收任意目标路径。
+前端未捕获异常通过受限诊断桥进入 System Log。Settings/About 可以导出版本化、脱敏的诊断 JSON（当前 schema 3），包含构建/平台信息（`platform`：OS/WebView 版本与平台能力）、启动三态报告（`startupHealth`）、更新器安装身份（`updater`）、日志目录路径（`logDir`）、ConfigStore/凭据后端健康、日志丢失计数、插件元数据与按插件聚合的 Session 状态；健康状态锁或更新器/日志状态无法读取时，对应字段必须表达“不可用”而不是伪装为健康或空对象。凭据、端点、Session 名称、raw payload、System Log 内容、Session Data Log 与 crash dump 正文不进入诊断包。保存路径由 Rust 发起的 native dialog 决定，WebView 不接收任意目标路径。
 
 性能与长稳验证是独立工程合同：release-mode performance workflow 记录固定 32 MiB I/O dispatch 与原子持久化的趋势数据；reliability workflow 反复创建/发送/Shutdown I/O 生命周期并输出 JSON。Hosted Runner 的性能数值在形成稳定历史前只作为趋势证据，不凭单次波动设置拍脑袋阈值。
 

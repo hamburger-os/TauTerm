@@ -3,7 +3,6 @@ use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
 use aes_gcm::Aes256Gcm;
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -13,7 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
-const SERVICE: &str = "com.tauterm.desktop.credentials";
+/// Keyring namespace reserved for `CredentialStore::with_data_dir`, which exists for tests and
+/// tools that inject an explicit vault directory. It is intentionally distinct from every
+/// runtime namespace so a test binary can never read or write production credentials.
+const ISOLATED_KEYRING_SERVICE: &str = "com.tauterm.test.credentials";
 const INDEX: &str = "__tauterm_index_v1";
 const VAULT: &str = "credentials.vault.json";
 const VERSION_NO: u32 = 1;
@@ -140,6 +142,8 @@ struct Runtime {
 pub struct CredentialStore {
     runtime: Mutex<Runtime>,
     vault_path: PathBuf,
+    /// Keyring service derived from the runtime identity (or the isolated test namespace).
+    service: String,
 }
 impl Default for CredentialStore {
     fn default() -> Self {
@@ -147,17 +151,28 @@ impl Default for CredentialStore {
     }
 }
 impl CredentialStore {
+    /// Application constructor: consumes the runtime identity resolved from the Tauri context.
+    ///
+    /// The vault directory and keyring service are redirected to identifier-scoped roots for
+    /// development/E2E builds and to a temporary root for a rejected identifier; the production
+    /// namespace is only used by an accepted release build.
     pub fn new() -> Self {
-        let d = ProjectDirs::from("com", "TauTerm", "TauTerm")
-            .expect("supported desktop platform must provide an application data directory")
-            .data_local_dir()
-            .to_path_buf();
-        Self::with_data_dir(d)
+        let identity = crate::app_identity::current()
+            .expect("application identity must be initialized before CredentialStore::new()");
+        Self::with_paths(identity.vault_dir.clone(), identity.keyring_service.clone())
     }
+    /// Vault-directory constructor for tests and isolated tooling.
+    ///
+    /// `with_data_dir` never borrows the production keyring namespace: it uses a dedicated test
+    /// service so native-keyring coverage cannot touch real user credentials.
     pub fn with_data_dir(d: PathBuf) -> Self {
+        Self::with_paths(d, ISOLATED_KEYRING_SERVICE.to_string())
+    }
+    fn with_paths(vault_dir: PathBuf, service: String) -> Self {
         Self {
             runtime: Mutex::new(Runtime::default()),
-            vault_path: d.join(VAULT),
+            vault_path: vault_dir.join(VAULT),
+            service,
         }
     }
     pub fn status(&self) -> CredentialStorageStatus {
@@ -280,7 +295,7 @@ impl CredentialStore {
     pub fn delete_credential(&self, account: &str) -> Result<(), CredentialStoreError> {
         valid_account(account)?;
         if Self::native_available() {
-            let entry = Self::entry(account)?;
+            let entry = self.entry(account)?;
             let previous = self.native_get(account)?;
             let original_index = self.read_index()?;
             let mut next_index = original_index.clone();
@@ -316,11 +331,11 @@ impl CredentialStore {
     fn native_available() -> bool {
         keyring::Entry::store_status().is_ok()
     }
-    fn entry(a: &str) -> Result<keyring::Entry, CredentialStoreError> {
-        keyring::Entry::new(SERVICE, a).map_err(be)
+    fn entry(&self, a: &str) -> Result<keyring::Entry, CredentialStoreError> {
+        keyring::Entry::new(&self.service, a).map_err(be)
     }
     fn native_store(&self, a: &str, s: &Stored) -> Result<(), CredentialStoreError> {
-        let entry = Self::entry(a)?;
+        let entry = self.entry(a)?;
         let previous = self.native_get(a)?;
         let original_index = self.read_index()?;
         let mut next_index = original_index.clone();
@@ -384,7 +399,7 @@ impl CredentialStore {
         }
     }
     fn native_get(&self, a: &str) -> Result<Option<Stored>, CredentialStoreError> {
-        match Self::entry(a)?.get_secret() {
+        match self.entry(a)?.get_secret() {
             Ok(mut b) => {
                 let x = serde_json::from_slice(&b).map_err(be);
                 b.zeroize();
@@ -395,7 +410,7 @@ impl CredentialStore {
         }
     }
     fn read_index(&self) -> Result<BTreeSet<String>, CredentialStoreError> {
-        match Self::entry(INDEX)?.get_secret() {
+        match self.entry(INDEX)?.get_secret() {
             Ok(mut b) => {
                 let x = serde_json::from_slice(&b).map_err(be);
                 b.zeroize();
@@ -407,7 +422,7 @@ impl CredentialStore {
     }
     fn write_index(&self, i: &BTreeSet<String>) -> Result<(), CredentialStoreError> {
         let mut b = serde_json::to_vec(i).map_err(be)?;
-        let x = Self::entry(INDEX)?.set_secret(&b).map_err(be);
+        let x = self.entry(INDEX)?.set_secret(&b).map_err(be);
         b.zeroize();
         x
     }
@@ -598,6 +613,16 @@ pub enum CredentialStoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_dir_constructor_never_uses_the_production_keyring_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::with_data_dir(dir.path().into());
+        assert_eq!(store.service, ISOLATED_KEYRING_SERVICE);
+        assert_ne!(store.service, "com.tauterm.desktop.credentials");
+        assert_eq!(store.vault_path, dir.path().join(VAULT));
+    }
+
     #[test]
     fn aead_detects_tamper() {
         let d = tempfile::tempdir().unwrap();

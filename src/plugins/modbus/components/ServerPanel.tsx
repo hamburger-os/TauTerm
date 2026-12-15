@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
+import { formatAppError } from "../../../utils/appError";
 import styles from "../Modbus.module.css";
 import type { ModbusStatus, ServerSnapshot } from "../model";
 import { MODBUS_WORKBENCH_DEFAULTS, type ModbusServerArea } from "../workbenchDefaults";
@@ -18,7 +19,7 @@ export default function ServerPanel({ sessionId, connected }: { sessionId: strin
     if (!connected) return;
     void invoke<ServerSnapshot>("modbus_server_snapshot", { sessionId })
       .then(setSnapshot)
-      .catch(cause => setError(String(cause)));
+      .catch(cause => setError(formatAppError(cause)));
   }, [connected, sessionId]);
 
   useEffect(() => {
@@ -67,7 +68,7 @@ export default function ServerPanel({ sessionId, connected }: { sessionId: strin
       await invoke("modbus_server_set_value", { sessionId, area, address, value, fault: null });
       refreshSnapshot();
     } catch (cause) {
-      setError(String(cause));
+      setError(formatAppError(cause));
     }
   };
 

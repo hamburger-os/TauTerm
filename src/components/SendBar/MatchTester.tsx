@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import ToolDialog from "../common/ToolDialog";
 import GlassButton from "../common/GlassButton";
 import styles from "../common/ToolDialog.module.css";
+import { formatAppError } from "../../utils/appError";
 import type { AutoReplyConfig } from "./types";
 
 interface Result {
@@ -30,7 +31,7 @@ export default function MatchTester({ config, onClose }: { config: AutoReplyConf
         rules: config.rules, matchStrategy: config.matchStrategy, framing: config.framing, input, hex,
       }));
     } catch (problem) {
-      setError(String(problem));
+      setError(formatAppError(problem));
     } finally {
       setBusy(false);
     }

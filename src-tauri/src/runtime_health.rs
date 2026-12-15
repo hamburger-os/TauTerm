@@ -1,0 +1,139 @@
+//! Startup health: the three-state model for "did this installation come up intact".
+//!
+//! - `ok`: the subsystem is available.
+//! - `degraded`: the application runs, but a capability is unavailable for a known reason. The UI
+//!   must show this; related entry points are disabled.
+//! - `fatal`: TauTerm cannot function (unsupported platform, unusable config directory, WebView
+//!   below the supported floor). The startup path reports it and exits instead of "warning and
+//!   continuing" with a broken installation.
+//!
+//! The classification lives here so that every subsystem reports the same way.
+
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HealthLevel {
+    Ok,
+    Degraded,
+    Fatal,
+}
+
+impl HealthLevel {
+    fn rank(self) -> u8 {
+        match self {
+            HealthLevel::Ok => 0,
+            HealthLevel::Degraded => 1,
+            HealthLevel::Fatal => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthItem {
+    /// Stable identifier; the UI localises the message per id.
+    pub id: &'static str,
+    pub level: HealthLevel,
+    /// Technical detail for logs and diagnostics (not localised).
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupHealth {
+    pub items: Vec<HealthItem>,
+}
+
+impl StartupHealth {
+    /// Explicit report for "the startup health state itself could not be read". A poisoned lock
+    /// must not be rendered as "no problems".
+    pub fn lock_unavailable(detail: impl Into<String>) -> Self {
+        Self {
+            items: vec![HealthItem {
+                id: "startup_health",
+                level: HealthLevel::Degraded,
+                detail: detail.into(),
+            }],
+        }
+    }
+
+    pub fn record(&mut self, id: &'static str, level: HealthLevel, detail: impl Into<String>) {
+        self.items.push(HealthItem {
+            id,
+            level,
+            detail: detail.into(),
+        });
+    }
+
+    pub fn level(&self) -> HealthLevel {
+        self.items
+            .iter()
+            .map(|item| item.level)
+            .max_by_key(|level| level.rank())
+            .unwrap_or(HealthLevel::Ok)
+    }
+
+    pub fn fatal_details(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|item| item.level == HealthLevel::Fatal)
+            .map(|item| format!("{}: {}", item.id, item.detail))
+            .collect()
+    }
+}
+
+/// Report a fatal startup state to the user and stop.
+///
+/// Called once, at the end of setup, before any capability-dependent work continues. A fatal
+/// state is never downgraded to a warning: the alternative is an installation that "starts" and
+/// then fails in ways support cannot diagnose.
+pub fn abort_if_fatal(app: &tauri::AppHandle, health: &StartupHealth) {
+    if health.level() != HealthLevel::Fatal {
+        return;
+    }
+    let details = health.fatal_details().join("\n");
+    let report = format!("TauTerm failed to start.\n\n{details}\n");
+    log::error!("{report}");
+    let path = crate::crash_diagnostics::directory().join("startup-fatal.txt");
+    let written = match std::fs::write(&path, &report) {
+        Ok(()) => format!("\n\nDetails were written to {}", path.display()),
+        Err(_) => String::new(),
+    };
+
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog()
+        .message(format!(
+            "TauTerm cannot start on this installation:\n\n{details}{written}"
+        ))
+        .title("TauTerm")
+        .blocking_show();
+    std::process::exit(1);
+}
+
+/// Read-only view of the startup report for the UI banner.
+#[tauri::command]
+pub fn get_startup_health(state: tauri::State<'_, crate::AppState>) -> StartupHealth {
+    match state.startup_health.lock() {
+        Ok(health) => health.clone(),
+        Err(error) => {
+            StartupHealth::lock_unavailable(format!("startup health state lock poisoned: {error}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worst_level_wins() {
+        let mut health = StartupHealth::default();
+        assert_eq!(health.level(), HealthLevel::Ok);
+        health.record("logging", HealthLevel::Degraded, "using fallback directory");
+        assert_eq!(health.level(), HealthLevel::Degraded);
+        health.record("platform", HealthLevel::Fatal, "unsupported");
+        assert_eq!(health.level(), HealthLevel::Fatal);
+        assert_eq!(health.fatal_details().len(), 1);
+    }
+}

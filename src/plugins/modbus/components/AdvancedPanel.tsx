@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { formatAppError } from "../../../utils/appError";
 import { invoke } from "@tauri-apps/api/core";
 import styles from "../Modbus.module.css";
 import {
@@ -95,7 +96,7 @@ function ClientAdvancedPanel({ execute, mode, connected }: { execute: Props["exe
       }
       setResult(await execute(request));
     } catch (cause) {
-      setError(String(cause));
+      setError(formatAppError(cause));
     } finally {
       setBusy(false);
     }
@@ -142,7 +143,7 @@ function ServerFaultPanel({ sessionId, initial, connected }: { sessionId: string
     try {
       await invoke("modbus_server_set_value", { sessionId, area: null, address: null, value: null, fault });
       setSaved(t("modbus.faultUpdated"));
-    } catch (cause) { setError(String(cause)); }
+    } catch (cause) { setError(formatAppError(cause)); }
   };
   return <div className={styles.panelPage}>
     <section className={styles.workbenchSection}>

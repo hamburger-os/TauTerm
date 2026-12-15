@@ -7,6 +7,7 @@ import GlassButton from "../../components/common/GlassButton";
 import Icon from "../../components/common/Icon";
 import SegmentedControl from "../../components/common/SegmentedControl";
 import { useSession } from "../../context/SessionContext";
+import { formatAppError } from "../../utils/appError";
 import { usePluginRuntime } from "../../core/usePluginRuntime";
 import FtpClientForm from "./FtpProfileForm";
 import {
@@ -71,7 +72,7 @@ export default function FtpSessionView({ sessionId }: { sessionId: string }) {
         await refreshFtpStatus(sessionId, runtimeId, getSessionRuntimeId);
       } catch (failure) {
         if (current && getSessionRuntimeId(sessionId) === runtimeId) {
-          setErrors(currentErrors => ({ ...currentErrors, server: String(failure) }));
+          setErrors(currentErrors => ({ ...currentErrors, server: formatAppError(failure) }));
         }
       } finally {
         if (current && serverListening) timer = window.setTimeout(refresh, 750);
@@ -92,7 +93,7 @@ export default function FtpSessionView({ sessionId }: { sessionId: string }) {
     try {
       await action();
     } catch (failure) {
-      setErrors(current => ({ ...current, [side]: String(failure) }));
+      setErrors(current => ({ ...current, [side]: formatAppError(failure) }));
     } finally {
       operations.current.delete(side);
       setBusy(current => ({ ...current, [side]: false }));

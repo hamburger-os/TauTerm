@@ -8,6 +8,7 @@ import { useTranslation } from "react-i18next";
 import type { TransferState } from "./TftpSessionView";
 import ProgressBar from "../../components/common/ProgressBar";
 import Icon, { type IconName } from "../../components/common/Icon";
+import { appErrorDetail, formatAppError } from "../../utils/appError";
 import styles from "./TftpSessionView.module.css";
 
 function formatSize(bytes: number): string {
@@ -76,6 +77,11 @@ export default function TftpTransferList({ transfers }: Props) {
                     <ProgressBar percent={percent} height={3} indeterminate={tf.totalBytes === 0} />
                   )}
                 </div>
+                {tf.status === "failed" && tf.error && (
+                  <span className={styles.tfErrorText} title={appErrorDetail(tf.error)}>
+                    {formatAppError(tf.error)}
+                  </span>
+                )}
               </div>
               <span className={styles.tfFileSize}>
                 {tf.status === "pending" ? "—" : formatSize(tf.bytesTransferred)}

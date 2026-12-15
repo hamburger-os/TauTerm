@@ -104,6 +104,8 @@ CNCB<n> -> external_path  -> PortName=COMyy,PlugInMode=yes
 
 产品安装后由 `TauTermService` 承担 endpoint 特权操作与启动期 orphan reconciliation；服务不可用时 GUI 只通过 narrow direct-UAC helper 在用户明确动作中按需提权，普通启动阶段不启动 `setupc.exe` 做全局枚举/清理。direct helper 只接收 typed operation，不允许 `.cmd`、PowerShell 或任意 setupc 参数透传。
 
+NSIS 安装器/卸载器同样不直接拼接 `setupc.exe` 命令行：它们调用随包的 `tauterm-setupc.exe` 包装器（`src-tauri/src/setupc_runner.rs`），只接受固定命令（`install 0 - -`、`remove 0`、`list`、`uninstall`），由包装器自行以 `--silent` 从资源目录启动 `setupc.exe`，强制 90 s 超时（退出码 124）、缺失 127、参数拒绝 2，并转发 stdout/stderr。任何非零退出或诊断输出都不能被当作“驱动不存在”。
+
 ### 3.3 setupc 必须在资源目录运行
 
 `setupc.exe` 会从工作目录读取配套 INF/SYS/DLL/CAT 文件。调用时必须：
@@ -357,7 +359,7 @@ NSIS 规则：
 
 - **安装**：安装前先查询 `sc query com0com`。若驱动原本不存在且 TauTerm 成功通过临时端口对装入驱动，写入机器级 driver 归属值；驱动已存在时直接复用，查询失败时跳过安装；
 - **在线升级**：先停止/结束旧 App 与服务以释放文件锁，保留 `%ProgramData%\TauTerm\virtual-port` endpoint ownership 和 driver marker，新服务启动后继续恢复；
-- **卸载**：先结束 GUI，让服务处理客户端管道断开；再优雅停止服务并以强杀兜底。只有 driver marker 存在且 `setupc list` 已确认没有任何端口对时，才卸载 com0com；否则保留共享驱动。随后删除 TauTerm 自己的 `%ProgramData%\TauTerm\virtual-port` ownership、driver 归属值及安装清单列出的文件；
+- **卸载**：先结束 GUI，让服务处理客户端管道断开；再 `sc stop` 并最多轮询 120 s 等待 `tauterm-service.exe` 真正退出（使用 `$SYSDIR\tasklist.exe`，查询本身失败视为仍存活），仍未退出则强杀兜底。只有 driver marker 存在且 `tauterm-setupc.exe list` 已确认没有任何端口对时，才卸载 com0com；否则保留共享驱动。服务未确认退出时保留 `%ProgramData%\TauTerm\virtual-port` 的 endpoint ownership 账本；仅当服务确认退出后才清理账本，随后删除 driver 归属值及安装清单列出的文件；
 - **禁止**：因为 TauTerm 曾使用 com0com 就无条件执行全局 `setupc uninstall`。全局驱动和 endpoint ownership 是两个不同资源层级；
 - 不用“重启后删除”掩盖安装目录锁问题。
 

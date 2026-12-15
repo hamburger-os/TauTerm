@@ -42,17 +42,82 @@ enum UpdaterMode {
     Unavailable,
 }
 
+/// Explicit updater channel compiled into the build via `plugins.updater.endpoints`.
+///
+/// Stable builds embed the canonical `/releases/latest/download/latest.json` URL;
+/// prerelease builds are compiled with `src-tauri/tauri.prerelease.conf.json` and
+/// embed the dedicated `updater-prerelease` channel manifest. Any other endpoint
+/// list (including a single mirror that merely shares the path suffix) is a custom
+/// override and is never treated as either built-in channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum UpdaterChannel {
+    Stable,
+    Prerelease,
+    Custom,
+}
+
+impl UpdaterChannel {
+    const STABLE_ENDPOINT: &'static str =
+        "https://github.com/hamburger-os/TauTerm/releases/latest/download/latest.json";
+    const PRERELEASE_ENDPOINT: &'static str =
+        "https://github.com/hamburger-os/TauTerm/releases/download/updater-prerelease/prerelease.json";
+
+    fn from_endpoints(endpoints: &[String]) -> Self {
+        if endpoints.len() != 1 {
+            return Self::Custom;
+        }
+        let endpoint = endpoints[0].trim().trim_end_matches('/');
+        if endpoint == Self::STABLE_ENDPOINT {
+            Self::Stable
+        } else if endpoint == Self::PRERELEASE_ENDPOINT {
+            Self::Prerelease
+        } else {
+            Self::Custom
+        }
+    }
+
+    /// A prerelease build must never silently follow the stable `latest.json`
+    /// endpoint (which would move it to stable) and a stable build must never
+    /// be offered the prerelease channel. Custom overrides are explicit and are
+    /// not constrained by the built-in channel/version pairing.
+    fn accepts_version(self, version: &str) -> bool {
+        match self {
+            Self::Stable => !version.contains('-'),
+            Self::Prerelease => version.contains('-'),
+            Self::Custom => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct UpdaterPolicy {
     mode: UpdaterMode,
     target: Option<String>,
+    channel: UpdaterChannel,
 }
 
 impl UpdaterPolicy {
-    fn resolve(debug: bool, os: &str, arch: &str, bundle: Option<&str>) -> Self {
+    fn resolve(
+        debug: bool,
+        os: &str,
+        arch: &str,
+        bundle: Option<&str>,
+        channel: UpdaterChannel,
+        version: &str,
+    ) -> Self {
         let targets: Vec<ReleaseTarget> =
             serde_json::from_str(include_str!("../updater-targets.json"))
                 .expect("invalid canonical updater targets");
+        if !channel.accepts_version(version) {
+            // Fail closed on a channel/version mismatch instead of letting the
+            // compiled endpoint move the client across channels.
+            return Self {
+                mode: UpdaterMode::Unavailable,
+                target: None,
+                channel,
+            };
+        }
         let supported = |entry: &&ReleaseTarget| entry.os == os && entry.arch == arch;
         if !debug {
             if let Some(entry) = targets
@@ -63,6 +128,7 @@ impl UpdaterPolicy {
                 return Self {
                     mode: UpdaterMode::Installed,
                     target: Some(entry.target.clone()),
+                    channel,
                 };
             }
         }
@@ -74,10 +140,12 @@ impl UpdaterPolicy {
             Some(entry) => Self {
                 mode: UpdaterMode::QueryOnly,
                 target: Some(entry.target.clone()),
+                channel,
             },
             None => Self {
                 mode: UpdaterMode::Unavailable,
                 target: None,
+                channel,
             },
         }
     }
@@ -99,11 +167,31 @@ impl UpdaterPolicy {
             }
             _ => None,
         };
+        // The channel is derived only from the endpoints compiled into this
+        // build; the frontend never chooses or infers it.
+        let endpoints: Vec<String> = app
+            .config()
+            .plugins
+            .0
+            .get("updater")
+            .and_then(|updater| updater.get("endpoints"))
+            .and_then(|endpoints| endpoints.as_array())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let channel = UpdaterChannel::from_endpoints(&endpoints);
+        let version = app.package_info().version.to_string();
         let policy = Self::resolve(
             cfg!(debug_assertions),
             std::env::consts::OS,
             std::env::consts::ARCH,
             bundle,
+            channel,
+            &version,
         );
         // Static capabilities allow only check. Never grant combined download/install.
         if policy.mode == UpdaterMode::Installed {
@@ -133,10 +221,24 @@ mod tests {
         let targets: Vec<ReleaseTarget> =
             serde_json::from_str(include_str!("../updater-targets.json")).unwrap();
         for entry in &targets {
-            let debug = UpdaterPolicy::resolve(true, &entry.os, &entry.arch, Some(&entry.bundle));
+            let debug = UpdaterPolicy::resolve(
+                true,
+                &entry.os,
+                &entry.arch,
+                Some(&entry.bundle),
+                UpdaterChannel::Stable,
+                "0.6.16",
+            );
             assert_eq!(debug.mode, UpdaterMode::QueryOnly);
-            let installed =
-                UpdaterPolicy::resolve(false, &entry.os, &entry.arch, Some(&entry.bundle));
+            assert_eq!(debug.channel, UpdaterChannel::Stable);
+            let installed = UpdaterPolicy::resolve(
+                false,
+                &entry.os,
+                &entry.arch,
+                Some(&entry.bundle),
+                UpdaterChannel::Stable,
+                "0.6.16",
+            );
             assert_eq!(installed.mode, UpdaterMode::Installed);
             assert_eq!(installed.target.as_deref(), Some(entry.target.as_str()));
         }
@@ -144,12 +246,168 @@ mod tests {
 
     #[test]
     fn unknown_bundle_is_query_only_and_unsupported_platform_is_unavailable() {
-        let policy = UpdaterPolicy::resolve(false, "windows", "x86_64", None);
+        let policy = UpdaterPolicy::resolve(
+            false,
+            "windows",
+            "x86_64",
+            None,
+            UpdaterChannel::Stable,
+            "0.6.16",
+        );
         assert_eq!(policy.mode, UpdaterMode::QueryOnly);
         assert_eq!(policy.target.as_deref(), Some("windows-x86_64-nsis"));
-        let unsupported = UpdaterPolicy::resolve(false, "windows", "aarch64", Some("nsis"));
+        let unsupported = UpdaterPolicy::resolve(
+            false,
+            "windows",
+            "aarch64",
+            Some("nsis"),
+            UpdaterChannel::Stable,
+            "0.6.16",
+        );
         assert_eq!(unsupported.mode, UpdaterMode::Unavailable);
         assert!(unsupported.target.is_none());
+    }
+
+    #[test]
+    fn updater_channel_is_derived_only_from_the_compiled_endpoint() {
+        let stable = "https://github.com/hamburger-os/TauTerm/releases/latest/download/latest.json"
+            .to_string();
+        let prerelease =
+            "https://github.com/hamburger-os/TauTerm/releases/download/updater-prerelease/prerelease.json"
+                .to_string();
+        assert_eq!(
+            UpdaterChannel::from_endpoints(std::slice::from_ref(&stable)),
+            UpdaterChannel::Stable
+        );
+        assert_eq!(
+            UpdaterChannel::from_endpoints(std::slice::from_ref(&prerelease)),
+            UpdaterChannel::Prerelease
+        );
+        assert_eq!(UpdaterChannel::from_endpoints(&[]), UpdaterChannel::Custom);
+        assert_eq!(
+            UpdaterChannel::from_endpoints(&["https://example.invalid/latest.json".to_string()]),
+            UpdaterChannel::Custom
+        );
+        // A custom mirror that merely copies the canonical path suffix is still a custom
+        // override: only the exact built-in endpoints select a built-in channel.
+        assert_eq!(
+            UpdaterChannel::from_endpoints(&[
+                "https://mirror.example/releases/latest/download/latest.json".to_string()
+            ]),
+            UpdaterChannel::Custom
+        );
+        assert_eq!(
+            UpdaterChannel::from_endpoints(&[
+                "https://mirror.example/releases/download/updater-prerelease/prerelease.json"
+                    .to_string()
+            ]),
+            UpdaterChannel::Custom
+        );
+        assert_eq!(
+            UpdaterChannel::from_endpoints(&[format!("{stable}/")]),
+            UpdaterChannel::Stable
+        );
+        // Multiple endpoints are fallback lists, not an explicit channel choice.
+        assert_eq!(
+            UpdaterChannel::from_endpoints(&[stable, prerelease]),
+            UpdaterChannel::Custom
+        );
+    }
+
+    #[test]
+    fn channel_version_mismatch_fails_closed() {
+        // A stable build compiled with the prerelease endpoint would be offered
+        // prerelease updates.
+        let stable_build_on_prerelease_channel = UpdaterPolicy::resolve(
+            false,
+            "windows",
+            "x86_64",
+            Some("nsis"),
+            UpdaterChannel::Prerelease,
+            "0.6.16",
+        );
+        assert_eq!(
+            stable_build_on_prerelease_channel.mode,
+            UpdaterMode::Unavailable
+        );
+        assert!(stable_build_on_prerelease_channel.target.is_none());
+
+        // A prerelease build compiled with the stable endpoint would silently
+        // follow stable latest.json.
+        let prerelease_build_on_stable_channel = UpdaterPolicy::resolve(
+            false,
+            "windows",
+            "x86_64",
+            Some("nsis"),
+            UpdaterChannel::Stable,
+            "0.7.0-rc.1",
+        );
+        assert_eq!(
+            prerelease_build_on_stable_channel.mode,
+            UpdaterMode::Unavailable
+        );
+        assert!(prerelease_build_on_stable_channel.target.is_none());
+
+        // Correct pairings keep the existing install/query-only behavior.
+        let prerelease = UpdaterPolicy::resolve(
+            false,
+            "windows",
+            "x86_64",
+            Some("nsis"),
+            UpdaterChannel::Prerelease,
+            "0.7.0-rc.1",
+        );
+        assert_eq!(prerelease.mode, UpdaterMode::Installed);
+        assert_eq!(prerelease.target.as_deref(), Some("windows-x86_64-nsis"));
+        assert_eq!(prerelease.channel, UpdaterChannel::Prerelease);
+        let debug_prerelease = UpdaterPolicy::resolve(
+            true,
+            "windows",
+            "x86_64",
+            Some("nsis"),
+            UpdaterChannel::Prerelease,
+            "0.7.0-rc.1",
+        );
+        assert_eq!(debug_prerelease.mode, UpdaterMode::QueryOnly);
+        let stable = UpdaterPolicy::resolve(
+            false,
+            "windows",
+            "x86_64",
+            Some("nsis"),
+            UpdaterChannel::Stable,
+            "0.7.0",
+        );
+        assert_eq!(stable.mode, UpdaterMode::Installed);
+    }
+
+    #[test]
+    fn custom_endpoint_overrides_remain_explicit_and_are_not_a_builtin_channel() {
+        let custom = UpdaterPolicy::resolve(
+            false,
+            "windows",
+            "x86_64",
+            Some("nsis"),
+            UpdaterChannel::Custom,
+            "0.7.0-rc.1",
+        );
+        assert_eq!(custom.mode, UpdaterMode::Installed);
+        assert_eq!(custom.channel, UpdaterChannel::Custom);
+    }
+
+    #[test]
+    fn policy_serializes_the_active_channel_for_the_diagnostics_bundle() {
+        let policy = UpdaterPolicy::resolve(
+            false,
+            "windows",
+            "x86_64",
+            Some("nsis"),
+            UpdaterChannel::Prerelease,
+            "0.7.0-rc.1",
+        );
+        let value = serde_json::to_value(&policy).unwrap();
+        assert_eq!(value["mode"].as_str(), Some("installed"));
+        assert_eq!(value["channel"].as_str(), Some("prerelease"));
+        assert_eq!(value["target"].as_str(), Some("windows-x86_64-nsis"));
     }
 
     #[test]

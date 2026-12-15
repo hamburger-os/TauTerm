@@ -5,6 +5,7 @@ import type {
 } from "../../services/remoteDocumentService";
 
 import { formatHexDump } from "../../core/hex-dump";
+import { frontendError } from "../../utils/localError";
 
 export const REMOTE_DOCUMENT_ENCODINGS: RemoteDocumentEncoding[] = [
   "utf-8",
@@ -93,7 +94,7 @@ export function decodeRemoteDocument(
     // replacements back. A truncated preview may defer only an incomplete final code unit.
     return new TextDecoder(encoding, { fatal: true }).decode(source, { stream: truncated });
   } catch {
-    throw new Error(`无法按 ${encoding.toUpperCase()} 严格解码远程文档，请选择正确的源编码`);
+    throw frontendError("ui_remote_document_decode_failed", { encoding: encoding.toUpperCase() });
   }
 }
 

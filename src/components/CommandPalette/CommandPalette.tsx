@@ -66,7 +66,6 @@ export default function CommandPalette({ isOpen, onClose, onExecute }: CommandPa
     if (isOpen) {
       setQuery("");
       setSelectedIndex(0);
-      setTimeout(() => inputRef.current?.focus(), 50);
     }
   }, [isOpen]);
 
@@ -86,9 +85,7 @@ export default function CommandPalette({ isOpen, onClose, onExecute }: CommandPa
   }, [onExecute, onClose]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-    if (e.key === "Escape") {
-      onClose();
-    } else if (e.key === "ArrowDown") {
+    if (e.key === "ArrowDown") {
       e.preventDefault();
       setSelectedIndex(prev => Math.min(prev + 1, flatList.length - 1));
     } else if (e.key === "ArrowUp") {
@@ -113,6 +110,12 @@ export default function CommandPalette({ isOpen, onClose, onExecute }: CommandPa
           exit={{ opacity: 0 }}
           transition={{ duration: 0.12, ease: [0.4, 0, 0.2, 1] }}
           onClick={onClose}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              onClose();
+            }
+          }}
         >
           <motion.div
             initial={{ y: -20, scale: 0.95, opacity: 0 }}
@@ -124,6 +127,7 @@ export default function CommandPalette({ isOpen, onClose, onExecute }: CommandPa
             <div className={`${styles.palette} liquid-glass`}>
           <input
             ref={inputRef}
+            autoFocus
             data-testid="command-palette-input"
             className={styles.input}
             type="text"

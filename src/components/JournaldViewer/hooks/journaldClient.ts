@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { toAppError } from "../../../utils/appError";
 import type {
   JournaldErrorPayload,
   JournaldFilter,
@@ -17,57 +18,25 @@ function keywordForBackend(filter: JournaldFilter): string | null {
     : escapePcreLiteral(keyword);
 }
 
-function errorCodeFromMessage(message: string): string {
-  const lower = message.toLowerCase();
-  if (lower.includes("already running") || lower.includes("operation_already_running")) {
-    return "already_running";
-  }
-  if (
-    lower.includes("command not found") ||
-    lower.includes("journalctl: not found") ||
-    lower.includes("no such file") ||
-    lower.includes("不可用")
-  ) {
-    return "command_unavailable";
-  }
-  if (lower.includes("permission denied") || lower.includes("not permitted")) {
-    return "permission_denied";
-  }
-  if (
-    lower.includes("invalid regular expression") ||
-    lower.includes("pcre2") ||
-    lower.includes("invalid argument")
-  ) {
-    return "invalid_filter";
-  }
-  if (lower.includes("timed out") || lower.includes("timeout")) return "timeout";
-  if (lower.includes("cancel")) return "cancelled";
-  if (lower.includes("ssh") || lower.includes("channel") || lower.includes("connection")) {
-    return "connection_error";
-  }
-  return "unknown";
-}
-
+/**
+ * Normalize a journald failure into the shared AppError envelope.
+ *
+ * Classification is owned by the backend: commands and the `journald:error` /
+ * `journald:export-error` event `error` fields carry `{ code, params?, detail }`. Unknown shapes
+ * fall back to `unknown` (the generic localized sentence) instead of matching message text.
+ */
 export function normalizeJournaldError(error: unknown): JournaldErrorPayload {
-  if (typeof error === "object" && error !== null) {
-    const candidate = error as Partial<JournaldErrorPayload>;
-    if (typeof candidate.code === "string" && typeof candidate.message === "string") {
-      return { code: candidate.code, message: candidate.message };
-    }
-  }
   if (typeof error === "string") {
     try {
-      const parsed = JSON.parse(error) as Partial<JournaldErrorPayload>;
-      if (typeof parsed.code === "string" && typeof parsed.message === "string") {
-        return { code: parsed.code, message: parsed.message };
+      const parsed = JSON.parse(error) as unknown;
+      if (typeof parsed === "object" && parsed !== null && "code" in parsed) {
+        return toAppError(parsed);
       }
     } catch {
-      // Tauri command errors are normalized from their plain message here.
+      // Not a serialized envelope: fall through to the generic unknown sentence.
     }
-    return { code: errorCodeFromMessage(error), message: error };
   }
-  const message = String(error);
-  return { code: errorCodeFromMessage(message), message };
+  return toAppError(error);
 }
 
 export async function startJournalStream(

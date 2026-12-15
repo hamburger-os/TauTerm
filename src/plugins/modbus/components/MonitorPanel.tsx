@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { formatAppError } from "../../../utils/appError";
 import { invoke } from "@tauri-apps/api/core";
 import Icon from "../../../components/common/Icon";
 import styles from "../Modbus.module.css";
@@ -134,7 +135,7 @@ export default function MonitorPanel({
         setRunning(status.watch_running);
       })
       .catch(cause => {
-        if (mounted) setError(String(cause));
+        if (mounted) setError(formatAppError(cause));
       });
     return () => { mounted = false; };
   }, [connected, sessionId]);
@@ -201,7 +202,7 @@ export default function MonitorPanel({
       setRunning(start);
       if (!start) setValues({});
     } catch (cause) {
-      setError(String(cause));
+      setError(formatAppError(cause));
     }
   };
 

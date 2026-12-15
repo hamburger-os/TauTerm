@@ -1,5 +1,6 @@
 import type { BatchFileEntry, FileTransferState, ProtocolType, TransferDirection, TransferFinishedPayload, TransferHistoryItem, TransferStartedPayload, TransferStatus, UnifiedTransferProgressPayload } from "../types/transfer.ts";
 import { PROTOCOL_REGISTRY } from "../types/transfer.ts";
+import type { AppErrorEnvelope } from "../utils/appError.ts";
 
 export type ManagedTransferPhase =
   | "preparing"
@@ -24,7 +25,8 @@ export interface ManagedTransferTask {
   speed: number | null;
   /** Successful-task completion timestamp used only for UI retention/cleanup. */
   completedAt: number | null;
-  error: string | null;
+  /** Terminal failure envelope; localized only at render time with `formatAppError`. */
+  error: AppErrorEnvelope | null;
   fileIndex: number;
   totalFiles: number;
   aggregateBytes: number;
@@ -38,9 +40,9 @@ export interface TransferState {
   /** Session 仅保存任务 ID 索引；当前后端默认 1 个活动任务，但模型允许未来扩展。 */
   taskIdsBySession: Record<string, string[]>;
   /** 启动阶段尚未产生 transfer_id 时的 Session 级错误。 */
-  startErrorsBySession: Record<string, string>;
+  startErrorsBySession: Record<string, AppErrorEnvelope>;
   /** 仅供应用级 Toast 投影最近一次错误；不参与任务所有权或生命周期判断。 */
-  error: string | null;
+  error: AppErrorEnvelope | null;
   history: TransferHistoryItem[];
 }
 
@@ -58,9 +60,9 @@ export type TransferAction =
       sessionId: string;
       transferId: string;
       previousPhase: ManagedTransferPhase;
-      error: string;
+      error: AppErrorEnvelope;
     }
-  | { type: "TASK_START_FAILED"; sessionId: string; error: string }
+  | { type: "TASK_START_FAILED"; sessionId: string; error: AppErrorEnvelope }
   | { type: "TASK_CLEAR_ERROR"; sessionId?: string }
   | { type: "TASK_DISCARD"; sessionId: string; transferId: string }
   | { type: "TASK_DISCARD_SESSION"; sessionId: string; runtimeId: string }
@@ -358,7 +360,7 @@ export function transferReducer(state: TransferState, action: TransferAction): T
             : percent,
         speed: nextSpeed,
         error: payload.file_success === false
-          ? (payload.file_error || current.error)
+          ? (payload.file_error ?? current.error)
           : current.error,
         fileIndex: isBatchComplete ? current.fileIndex : payload.file_index,
         totalFiles: isBatchComplete
@@ -396,7 +398,7 @@ export function transferReducer(state: TransferState, action: TransferAction): T
         : payload.cancelled
           ? "cancelled"
           : "failed";
-      const error = payload.success ? null : (payload.error || current.error);
+      const error = payload.success ? null : (payload.error ?? current.error);
       const exactResults = resultProjection(payload, current.files);
       const files = exactResults ?? current.files.map((entry) => {
         if (

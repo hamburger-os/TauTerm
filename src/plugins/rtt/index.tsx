@@ -1,7 +1,9 @@
 import { StatusBarBadge } from "../../components/Layout/StatusBarPrimitives";
 import { definePlugin, type PluginManifest } from "../../core/plugin-registry";
 import { usePluginRuntime } from "../../core/usePluginRuntime";
+import i18n from "../../i18n";
 import manifestJson from "../../plugin-manifests/rtt.json";
+import { formatAppError, toAppError } from "../../utils/appError";
 import RttConnectForm from "./RttConnectForm";
 import RttSendTarget from "./RttSendTarget";
 import RttSessionView from "./RttSessionView";
@@ -77,12 +79,13 @@ export const rttPlugin = definePlugin({
   },
   customView: RttSessionView,
   formatSessionError: error => {
-    if (error && typeof error === "object" && "message" in error) {
-      return String((error as { message: unknown }).message);
+    // The RTT backend rejects with AppError envelopes. `probe_permission_denied` is the stable
+    // RTT code for probe access denial; append the permission-fix guidance for that code only.
+    const message = formatAppError(error);
+    if (toAppError(error).code === "probe_permission_denied") {
+      return `${message} ${i18n.t("rtt.probePermissionFix")}`;
     }
-    const raw = String(error);
-    const match = raw.match(/(?:^|:\s)([a-z_]+):\s(.+)$/);
-    return match?.[2] ?? raw;
+    return message;
   },
   statusBarItems: [
     {

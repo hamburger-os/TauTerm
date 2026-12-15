@@ -14,6 +14,7 @@ import {
   parseWindowSize,
 } from "./iperf-utils";
 import type { IperfParams, IperfVersionStr } from "./iperf-events";
+import { appErrorDetail, formatAppError, type AppErrorEnvelope } from "../../utils/appError";
 import styles from "./IperfSessionView.module.css";
 
 interface Props {
@@ -21,7 +22,7 @@ interface Props {
   params: IperfParams;
   targetHost: string;
   testRunning: boolean;
-  error: string | null;
+  error: AppErrorEnvelope | null;
   onParamsChange: (p: IperfParams) => void;
   onTargetHostChange: (host: string) => void;
   onRun: () => void;
@@ -330,7 +331,11 @@ export default function IperfClientPanel({
       </div>
 
       {/* 错误提示（可见，不静默） */}
-      {error && <div className={styles.errorText}>{error}</div>}
+      {error && (
+        <div className={styles.errorText} title={appErrorDetail(error)}>
+          {formatAppError(error)}
+        </div>
+      )}
 
       {/* 当前角色命令预览（提示性） */}
       <IperfCommandPreview command={command} />

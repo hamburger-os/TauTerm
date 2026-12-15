@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex};
 
 use tauri::Emitter;
 
-use super::{IperfConfig, IperfDynamicParams, IperfSummary};
+use super::{
+    server_cancelled_event_error, server_failed_event_error, IperfConfig, IperfDynamicParams,
+    IperfSummary,
+};
 
 /// iperf 服务端线程运行上下文。
 pub struct IperfServerContext<R: tauri::Runtime> {
@@ -63,7 +66,7 @@ pub fn spawn_iperf_server<R: tauri::Runtime>(context: IperfServerContext<R>) {
                     serde_json::json!({
                         "session_id": session_id,
                         "running": false,
-                        "error": "启动前已取消",
+                        "error": server_cancelled_event_error(),
                     }),
                 );
             }
@@ -113,7 +116,7 @@ pub fn spawn_iperf_server<R: tauri::Runtime>(context: IperfServerContext<R>) {
                 "listen_addr": result.as_ref().ok().cloned(),
             });
             if let Err(e) = &result {
-                status["error"] = serde_json::json!(e);
+                status["error"] = serde_json::json!(server_failed_event_error(e.clone()));
             }
             let _ = app.emit("iperf-server-status", status);
             log::info!("[iperf] 服务端已停止 (session={})", session_id);

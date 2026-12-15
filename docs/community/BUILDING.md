@@ -69,6 +69,8 @@ npm run tauri dev
 
 `npm run tauri dev` is the complete desktop development entry and prepares the TRDP native helper before Vite/Tauri starts. Use `npm run dev` only when you explicitly need the frontend Vite server without the desktop backend.
 
+`npm run tauri dev` runs with the separate `com.tauterm.desktop.dev` identifier: Tauri application data, the credential vault, crash artifacts and keyring entries stay under development-scoped locations, so the dev entry never reads or writes production user data. Other subcommands passed through `npm run tauri -- …` (build, bundle, signer, `--version`) do not merge the development config. A debug binary built against the production identifier fails closed at startup instead of touching production data.
+
 For isolated TRDP native-build diagnosis:
 
 ```bash

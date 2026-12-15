@@ -1,6 +1,7 @@
-import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { faultInjectionMarkersIn } from "./lib/fault-injection-scan.js";
 
 const root = resolve(import.meta.dirname, "..");
 const [platform, outputArg = "release-stage"] = process.argv.slice(2);
@@ -72,7 +73,34 @@ function smokeTestWindowsInstaller(files) {
   if (result.status !== 0) fail(`7z failed to inspect ${basename(installer)}.`);
 
   const listing = result.stdout.toLowerCase();
-  for (const required of ["tauterm-service.exe", "setupc.exe", "com0com.sys", "tauterm-trdp-bridge", "copying-gpl-2.0.txt", "license-mit", "license-apache", "third_party_licenses.md", "third_party_tcnopen_mpl-2.0.txt", "third_party_dependency_licenses.txt"]) {
+  // Must cover everything the runtime actually opens, not just a few names:
+  // - the seven files VirtualPortManager::are_files_present() requires,
+  // - the bundled ConPTY engine placed at conpty/win-x64/,
+  // - the app + service binaries and TRDP bridge,
+  // - the license/notice files.
+  // (A missing ConPTY payload previously only showed up as lost mouse input in
+  // VT-first TUI programs on installed builds.)
+  for (const required of [
+    "tauterm.exe",
+    "tauterm-service.exe",
+    "tauterm-setupc.exe",
+    "setupc.exe",
+    "setup.dll",
+    "com0com.sys",
+    "com0com.inf",
+    "com0com.cat",
+    "cncport.inf",
+    "comport.inf",
+    "conpty.dll",
+    "openconsole.exe",
+    "tauterm-trdp-bridge",
+    "copying-gpl-2.0.txt",
+    "license-mit",
+    "license-apache",
+    "third_party_licenses.md",
+    "third_party_tcnopen_mpl-2.0.txt",
+    "third_party_dependency_licenses.txt",
+  ]) {
     if (!listing.includes(required)) {
       fail(`NSIS installer is missing required bundled file: ${required}`);
     }
@@ -111,6 +139,33 @@ function smokeTestLinuxDeb(files) {
   }
 }
 
+// Fault injection (`TAUTERM_FAULT_INJECT`) exists only under debug_assertions. A release binary
+// that still carries the variable or its injected detail strings would ship a production
+// backdoor. Scan the actual executable being released, not just the source tree.
+function assertReleaseHasNoFaultInjection() {
+  const candidates = platform === "windows"
+    ? ["src-tauri/target/release/tauterm.exe"]
+    : platform === "linux"
+      ? ["src-tauri/target/release/tauterm"]
+      : [
+          "src-tauri/target/release/bundle/macos/TauTerm.app/Contents/MacOS/TauTerm",
+          "src-tauri/target/release/bundle/macos/TauTerm.app/Contents/MacOS/tauterm",
+          "src-tauri/target/release/tauterm",
+        ];
+  const binary = candidates.find((candidate) => existsSync(resolve(root, candidate)));
+  if (!binary) {
+    fail(`Release binary not found for the fault-injection scan (looked for: ${candidates.join(", ")}).`);
+  }
+  const bytes = readFileSync(resolve(root, binary));
+  const found = faultInjectionMarkersIn(bytes, binary);
+  if (found.length > 0) {
+    fail(
+      `Release binary contains debug-only fault-injection markers (${found.join("; ")}); release builds must not include them.`,
+    );
+  }
+  console.log(`🛡️  ${binary} contains no debug-only fault-injection markers.`);
+}
+
 const spec = specs[platform];
 if (!spec) {
   fail(`Unknown release platform ${platform}. Expected one of: ${Object.keys(specs).join(", ")}`);
@@ -128,6 +183,7 @@ if (platform === "windows") {
 } else if (platform === "macos-arm") {
   smokeTestMacUpdater(currentFiles);
 }
+assertReleaseHasNoFaultInjection();
 
 const selected = currentFiles.filter((file) => matchesAny(basename(file), spec.suffixes));
 for (const suffix of spec.suffixes) {

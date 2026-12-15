@@ -9,6 +9,7 @@ import Icon from "../../components/common/Icon";
 import IperfCommandPreview from "./IperfCommandPreview";
 import { buildIperfCommand } from "./iperf-utils";
 import type { IperfVersionStr } from "./iperf-events";
+import { appErrorDetail, formatAppError, type AppErrorEnvelope } from "../../utils/appError";
 import styles from "./IperfSessionView.module.css";
 
 interface Props {
@@ -17,7 +18,7 @@ interface Props {
   listenAddr: string;
   listenIp: string;
   listenPort: number;
-  serverError: string | null;
+  serverError: AppErrorEnvelope | null;
 }
 
 export default function IperfServerPanel({
@@ -61,7 +62,11 @@ export default function IperfServerPanel({
           )}
         </span>
       </div>
-      {serverError && <div className={styles.statusFailed}>{serverError}</div>}
+      {serverError && (
+        <div className={styles.statusFailed} title={appErrorDetail(serverError)}>
+          {formatAppError(serverError)}
+        </div>
+      )}
       <div className={styles.row2}>
         <div className={styles.field}>
           <label>{t("iperf.listenAddr")}</label>

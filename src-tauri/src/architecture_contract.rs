@@ -704,7 +704,7 @@ fn journald_has_more_has_a_single_source() {
         "journald paging must keep next_cursor and has_more consistent"
     );
     assert!(
-        journald.contains("-> Result<JournaldQueryResponse, String>"),
+        journald.contains("-> Result<JournaldQueryResponse, AppError>"),
         "the query boundary must return the pager response as-is"
     );
 }

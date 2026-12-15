@@ -1,3 +1,64 @@
+#[cfg(target_os = "windows")]
+fn stage_com0com_payload() {
+    // Runs on every Windows cargo build (dev/clippy/test), not only when bundling. Missing
+    // driver files or a non-x86/x64 target only downgrade to a warning there: ordinary
+    // development builds and cross-compilation must keep working, and the "artifact must be
+    // complete" hard check is enforced by the release workflow's asset verification
+    // (fail-closed there).
+    //
+    // This must run BEFORE `tauri_build::try_build`: tauri-build copies the `bundle.resources`
+    // glob into the target directory, and on a fresh checkout the glob used to be resolved
+    // before these files were staged, so development builds could silently miss the driver.
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let arch_dir = match arch.as_str() {
+        "x86_64" => Some("x64"),
+        "x86" => Some("x86"),
+        other => {
+            println!(
+                "cargo:warning=com0com: unsupported target architecture '{other}', \
+                 skipping driver copy (virtual port feature will be unavailable)"
+            );
+            None
+        }
+    };
+    let Some(arch_dir) = arch_dir else {
+        return;
+    };
+
+    let base = std::path::Path::new("../resources/com0com");
+    let src_dir = base.join(arch_dir);
+    let required_files = [
+        "setupc.exe",
+        "setup.dll",
+        "com0com.sys",
+        "com0com.inf",
+        "com0com.cat",
+        "cncport.inf",
+        "comport.inf",
+    ];
+
+    let mut all_ok = true;
+    for file in required_files {
+        let src = src_dir.join(file);
+        let dst = base.join(file);
+        if src.exists() {
+            if let Err(error) = std::fs::copy(&src, &dst) {
+                println!("cargo:warning=com0com: failed to copy {arch_dir}/{file}: {error}");
+                all_ok = false;
+            }
+        } else {
+            println!("cargo:warning=com0com: {arch_dir}/{file} not found");
+            all_ok = false;
+        }
+    }
+
+    if !all_ok {
+        println!(
+            "cargo:warning=com0com: some driver files missing, virtual serial port feature may be unavailable"
+        );
+    }
+}
+
 fn main() {
     // Tauri validates resource paths during the Rust build, before
     // beforeBundleCommand generates the real dependency notice file.
@@ -61,7 +122,18 @@ fn main() {
             std::fs::write(&placeholder, b"placeholder")
                 .expect("failed to create tauterm-service.exe placeholder");
         }
+        // The bounded setupc runner used by the NSIS hooks is a second Cargo binary; like the
+        // service it gets a placeholder here so tauri-build validates the resource, then
+        // prepare-service-bin.js replaces it with the real executable before bundling.
+        let setupc_placeholder = std::path::Path::new("binaries").join("tauterm-setupc.exe");
+        if !setupc_placeholder.exists() {
+            std::fs::write(&setupc_placeholder, b"placeholder")
+                .expect("failed to create tauterm-setupc.exe placeholder");
+        }
     }
+
+    #[cfg(target_os = "windows")]
+    stage_com0com_payload();
 
     let target_os =
         std::env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS is unavailable");
@@ -86,58 +158,5 @@ fn main() {
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
         println!("cargo:rustc-link-arg=/WX");
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        // 此段代码对每次 Windows cargo build（含 dev/clippy/test）都会执行，
-        // 不只是在 tauri 打包时。因此缺失驱动文件或非 x86/x64 目标只降级为警告：
-        // 让普通开发构建与交叉编译能继续，而把“产物必须完整”的强校验交给
-        // release 工作流的资产校验步骤（fail-closed 在那里兜底）。
-        let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-        let arch_dir = match arch.as_str() {
-            "x86_64" => "x64",
-            "x86" => "x86",
-            other => {
-                println!(
-                    "cargo:warning=com0com: unsupported target architecture '{other}', \
-                     skipping driver copy (virtual port feature will be unavailable)"
-                );
-                return;
-            }
-        };
-
-        let base = std::path::Path::new("../resources/com0com");
-        let src_dir = base.join(arch_dir);
-        let required_files = [
-            "setupc.exe",
-            "setup.dll",
-            "com0com.sys",
-            "com0com.inf",
-            "com0com.cat",
-            "cncport.inf",
-            "comport.inf",
-        ];
-
-        let mut all_ok = true;
-        for file in required_files {
-            let src = src_dir.join(file);
-            let dst = base.join(file);
-            if src.exists() {
-                if let Err(error) = std::fs::copy(&src, &dst) {
-                    println!("cargo:warning=com0com: failed to copy {arch_dir}/{file}: {error}");
-                    all_ok = false;
-                }
-            } else {
-                println!("cargo:warning=com0com: {arch_dir}/{file} not found");
-                all_ok = false;
-            }
-        }
-
-        if !all_ok {
-            println!(
-                "cargo:warning=com0com: some driver files missing, virtual serial port feature may be unavailable"
-            );
-        }
     }
 }

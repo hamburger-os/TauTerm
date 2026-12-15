@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useScriptRun } from "./useScriptRun";
 import { useSession } from "../../context/SessionContext";
 import { useToast } from "../../context/ToastContext";
+import { formatAppError } from "../../utils/appError";
 import { usePointerDragReorder } from "../../hooks/usePointerDragReorder";
 import ConfirmDialog from "../common/ConfirmDialog";
 import Icon from "../common/Icon";
@@ -14,7 +15,7 @@ import type { AutoReplyRule, AutoReplyConfig, MatchStrategy, ReplyFraming, Scrip
 import { AssetOptions, REPLY_EXAMPLES, useBuiltinExample } from "./examples";
 import MatchTester from "./MatchTester";
 import { ASSET_KEYS, saveAssetChanges } from "./assetStore";
-import { parseAutoReplyConfig, uniqueAssetName } from "./assetValidation";
+import { parseAutoReplyConfig, parseImportedJson, uniqueAssetName } from "./assetValidation";
 import styles from "./AutoReplyPanel.module.css";
 
 interface AutoReplyPanelProps {
@@ -39,7 +40,7 @@ function defaultConfig(name: string): AutoReplyConfig {
   return { id: makeId(), name, framing: "line", matchStrategy: "all", rules: [] };
 }
 
-export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }: AutoReplyPanelProps) {
+export default function AutoReplyPanel({ sessionId, onRunningChange }: AutoReplyPanelProps) {
   const { t } = useTranslation();
   const { isSessionConnected } = useSession();
   const { showToast } = useToast();
@@ -59,7 +60,7 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
     dispatch({ type: "SET_AUTO_REPLY_RUNNING", running: phase === "running" || phase === "stopping" });
     if (phase === "idle") setRunningConfig(null);
     onRunningChange?.(phase !== "idle");
-  }, error => showToast("error", error));
+  }, error => showToast("error", formatAppError(error)));
   const isLoading = run.phase === "starting" || run.phase === "stopping";
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState("");
@@ -92,13 +93,6 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
     setConfigDeleteConfirm(false);
     setDeleteConfirmId(null);
   }, [activeConfigId]);
-
-  useEffect(() => {
-    const lastMsg = scriptLogs[scriptLogs.length - 1];
-    if (lastMsg && (lastMsg.includes("失败") || lastMsg.includes("错误") || lastMsg.includes("Error"))) {
-      if (isActive && isRunning) showToast("error", lastMsg);
-    }
-  }, [scriptLogs, isActive, isRunning, showToast]);
 
   const persist = useCallback((updated: AutoReplyConfig[]) => {
     return saveAssetChanges(ASSET_KEYS.autoReplyConfigs, configs, updated);
@@ -280,7 +274,7 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
       dispatch({ type: "OPEN_CONVERTED_SCRIPT", id: newScript.id });
     } catch (error) {
       console.error("Failed to convert to script:", error);
-      showToast("error", `${t("sendBar.convertFailed")}: ${String(error)}`);
+      showToast("error", `${t("sendBar.convertFailed")}: ${formatAppError(error)}`);
     }
   }, [runtimeLocked, rules, scripts, activeConfig, matchStrategy, dispatch, showToast, t]);
 
@@ -308,10 +302,10 @@ export default function AutoReplyPanel({ sessionId, isActive, onRunningChange }:
       const file = (event.target as HTMLInputElement).files?.[0];
       if (!file) return;
       try {
-        setImportData(parseAutoReplyConfig(JSON.parse(await file.text())));
+        setImportData(parseAutoReplyConfig(parseImportedJson(await file.text())));
         setImportOpen(true);
       } catch (error) {
-        showToast("error", `${t("sendBar.importFailed")}: ${String(error)}`);
+        showToast("error", `${t("sendBar.importFailed")}: ${formatAppError(error)}`);
       }
     };
     input.click();

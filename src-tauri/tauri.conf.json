@@ -19,6 +19,7 @@
         "minWidth": 800,
         "minHeight": 600,
         "resizable": true,
+        "visible": false,
         "decorations": false
       }
     ],
@@ -33,6 +34,9 @@
       "icons/icon.ico"
     ],
     "windows": {
+      "webviewInstallMode": {
+        "type": "offlineInstaller"
+      },
       "nsis": {
         "installMode": "perMachine",
         "installerHooks": "./windows/hooks.nsh"
@@ -55,8 +59,9 @@
       "endpoints": [
         "https://github.com/hamburger-os/TauTerm/releases/latest/download/latest.json"
       ],
+      "requireSignedVersion": true,
       "windows": {
-        "installMode": "basicUi"
+        "installMode": "passive"
       }
     }
   }

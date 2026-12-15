@@ -12,6 +12,7 @@ import PerFileList from "../FileTransfer/progress/PerFileList";
 import ConnectionStatusDot from "../FileTransfer/shared/ConnectionStatusDot";
 import GlassButton from "../common/GlassButton";
 import { formatBytes } from "../../utils/format";
+import { appErrorDetail, formatAppError } from "../../utils/appError";
 import styles from "./TransmissionPanel.module.css";
 
 interface TransmissionPanelProps {
@@ -171,7 +172,9 @@ export default function TransmissionPanel({
 
               {error && (
                 <div className={styles.errorBox}>
-                  <span className={styles.errorText}>{error}</span>
+                  <span className={styles.errorText} title={appErrorDetail(error)}>
+                    {formatAppError(error)}
+                  </span>
                   <button
                     className={styles.errorClose}
                     onClick={() => clearError(sessionId)}
@@ -196,7 +199,9 @@ export default function TransmissionPanel({
             </>
           ) : error ? (
             <div className={styles.errorBox}>
-              <span className={styles.errorText}>{error}</span>
+              <span className={styles.errorText} title={appErrorDetail(error)}>
+                {formatAppError(error)}
+              </span>
               <button
                 className={styles.errorClose}
                 onClick={() => clearError(sessionId)}

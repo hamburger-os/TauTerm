@@ -6,6 +6,7 @@ import Icon from "../../common/Icon";
 import OptionButton from "../../common/OptionButton";
 import ConfirmDialog from "../../common/ConfirmDialog";
 import { formatBytes } from "../../../utils/format";
+import { formatAppError } from "../../../utils/appError";
 import type { UpdateInfo, CheckFrequency, UpdaterPolicy } from "../../../types/updater";
 import ProgressBar from "../../common/ProgressBar";
 import styles from "../SettingsPage.module.css";
@@ -57,7 +58,7 @@ export default function AboutSettings({
         setDiagnosticsMessage(t("diagnostics.exportSuccess"));
       }
     } catch (error) {
-      setDiagnosticsMessage(t("diagnostics.exportFailed", { error: String(error) }));
+      setDiagnosticsMessage(t("diagnostics.exportFailed", { error: formatAppError(error) }));
     }
   };
 

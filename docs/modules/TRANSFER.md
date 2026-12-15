@@ -62,7 +62,7 @@ flowchart LR
 
 不得使用多个 `is_*` 布尔字段组合阶段，也不得使用 `__batch_complete__` 等特殊文件名编码控制事件。`batch_complete` 仍只是协议文件循环完成，不等价于任务终态；真正 completed / failed / cancelled 只由精确匹配 `transfer_id` 的 `file-transfer:finished` 决定。
 
-`file-transfer:finished` 的 `transfer_id`、`protocol`、`cancelled`、`error` 与 `results` 均属于正式事件契约，不以 optional 字段兼容旧事件形态。TauTerm 当前不维护内部文件传输事件的兼容版本。
+`file-transfer:finished` 的 `transfer_id`、`protocol`、`cancelled`、`error` 与 `results` 均属于正式事件契约，不以 optional 字段兼容旧事件形态。TauTerm 当前不维护内部文件传输事件的兼容版本。`error`、`results[].error` 与 `file-transfer:progress.file_error` 使用与命令拒绝相同的 `AppError` 信封（`{code, params?, detail}`）：顶层失败为 `transfer_failed`，批次部分失败为 `transfer_partial_failure`（参数 `failed`），取消为 `transfer_cancelled`（同时 `cancelled: true`），任务 panic/abort 为 `transfer_task_aborted`，逐文件失败为 `transfer_file_failed`（参数 `file`）；成功时 `error` 为 `null`、逐文件错误缺省。前端按 code 渲染本地化文案，逐文件行的技术 `detail` 只放在 `title` 中。
 
 ## 设计边界
 

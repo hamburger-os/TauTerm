@@ -8,6 +8,19 @@ import type {
 } from "./types";
 
 import { buildSendPayload } from "./sendPayload.ts";
+import { frontendError } from "../../utils/localError.ts";
+
+/**
+ * Parse imported JSON text. Malformed input maps to a localized coded error instead of exposing a
+ * JavaScript `SyntaxError` message in the toast.
+ */
+export function parseImportedJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw frontendError("ui_sendbar_invalid_json");
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -48,7 +61,7 @@ export function parseCommandConfig(value: unknown): CommandConfig {
     || !Array.isArray(value.commands)
     || !value.commands.every(isCommandItem)
     || !hasUniqueIds(value.commands as CommandItem[])) {
-    throw new Error("Invalid command-set format");
+    throw frontendError("ui_sendbar_invalid_command_set");
   }
   return value as unknown as CommandConfig;
 }
@@ -107,7 +120,7 @@ export function parseAutoReplyConfig(value: unknown): AutoReplyConfig {
     || !Array.isArray(value.rules)
     || !value.rules.every(isAutoReplyRule)
     || !hasUniqueIds(value.rules as AutoReplyRule[])) {
-    throw new Error("Invalid auto-reply format");
+    throw frontendError("ui_sendbar_invalid_auto_reply");
   }
   return value as unknown as AutoReplyConfig;
 }
@@ -122,7 +135,7 @@ export function parseScriptImport(value: unknown): ScriptImport {
     || typeof value.name !== "string"
     || !value.name.trim()
     || typeof value.code !== "string") {
-    throw new Error("Invalid script format");
+    throw frontendError("ui_sendbar_invalid_script");
   }
   return { name: value.name.trim(), code: value.code };
 }

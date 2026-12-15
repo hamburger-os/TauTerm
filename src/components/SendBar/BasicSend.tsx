@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../context/SessionContext";
 import { useToast } from "../../context/ToastContext";
+import { formatAppError } from "../../utils/appError";
 import Icon from "../common/Icon";
 import type { NewlineMode } from "./types";
 import { useSendBar } from "./SendBarContext";
@@ -60,7 +61,7 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
       await sendToTarget(sessionId, data);
       dispatch({ type: "ADD_SEND_HISTORY", entry: currentInput });
     } catch (e) {
-      showToast("error", String(e));
+      showToast("error", formatAppError(e));
     } finally {
       inputRef.current?.focus();
     }
@@ -100,7 +101,7 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
           if (repeatRunIdRef.current === runId) {
             repeatRunIdRef.current += 1;
             dispatch({ type: "SET_REPEAT_ENABLED", enabled: false });
-            showToast("error", String(e));
+            showToast("error", formatAppError(e));
           }
           return;
         }

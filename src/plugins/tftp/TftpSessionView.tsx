@@ -12,6 +12,7 @@ import { usePluginSessionStore, type SessionStoreApi } from "../../hooks/usePlug
 import TftpClientPanel from "./TftpClientPanel";
 import TftpServerPanel from "./TftpServerPanel";
 import TftpTransferList from "./TftpTransferList";
+import type { AppErrorEnvelope } from "../../utils/appError";
 import styles from "./TftpSessionView.module.css";
 
 export interface TransferState {
@@ -24,7 +25,8 @@ export interface TransferState {
   bytesPerSecond: number;
   avgBytesPerSecond: number;
   status: "pending" | "transferring" | "completed" | "failed" | "cancelled";
-  error?: string;
+  /** Transfer failure envelope; localized at render time (`TftpTransferList`). */
+  error?: AppErrorEnvelope;
   checksum?: string;
   isServer: boolean;
 }
@@ -48,6 +50,21 @@ export interface TftpParams {
   repeat_count: number;
 }
 
+interface TftpTransferDoneEvent {
+  session_id?: string;
+  transfer_id?: string;
+  success?: boolean;
+  error?: AppErrorEnvelope | null;
+  checksum?: string;
+  avg_bytes_per_second?: number;
+}
+
+interface TftpServerStatusEvent {
+  session_id?: string;
+  running: boolean;
+  error?: AppErrorEnvelope | null;
+}
+
 export interface ClientFormState {
   remoteIp: string;
   remotePort: number;
@@ -69,6 +86,7 @@ interface Props {
 interface CachedState {
   transfers: TransferState[];
   serverRunning: boolean;
+  serverError: AppErrorEnvelope | null;
   fileRoot: string;
   listenAddr: string;
   params: TftpParams;
@@ -79,6 +97,7 @@ function createState(): CachedState {
   return {
     transfers: [],
     serverRunning: false,
+    serverError: null,
     fileRoot: "",
     listenAddr: "",
     params: { blksize: 512, timeout_secs: 5, windowsize: 1, max_retries: 6, rollover: "Enforce0", window_wait: 0, clean_on_error: true, repeat_count: 1 },
@@ -123,7 +142,7 @@ async function initListeners(
   });
 
   const unDone = await listen("tftp-transfer-done", (event: any) => {
-    const e = event.payload as any;
+    const e = event.payload as TftpTransferDoneEvent;
     if (e.session_id !== sessionId) return;
     const tid = e.transfer_id;
     if (!tid) return;
@@ -132,16 +151,20 @@ async function initListeners(
     if (ix < 0) return; // 无匹配条目则忽略
     const transfers = s.transfers.map((t, i) =>
       i === ix
-        ? { ...t, status: e.success ? "completed" as const : "failed" as const, error: e.error, checksum: e.checksum, avgBytesPerSecond: e.avg_bytes_per_second ?? 0 }
+        ? { ...t, status: e.success ? "completed" as const : "failed" as const, error: e.error ?? undefined, checksum: e.checksum, avgBytesPerSecond: e.avg_bytes_per_second ?? 0 }
         : t
     );
     api.setState({ transfers });
   });
 
   const unStatus = await listen("tftp-server-status", (event: any) => {
-    const e = event.payload as any;
+    const e = event.payload as TftpServerStatusEvent;
     if (e.session_id !== sessionId) return;
-    api.setState({ serverRunning: e.running });
+    const s = api.getState();
+    api.setState({
+      serverRunning: e.running,
+      serverError: e.running ? null : (e.error ?? s.serverError),
+    });
   });
 
   const unConnected = await listen("session-connected", (event: any) => {
@@ -175,6 +198,7 @@ export default function TftpSessionView({ sessionId }: Props) {
       // 断连清空会话状态（参数/表单为本地 React 状态，经回写效果保留）
       transfers: [],
       serverRunning: false,
+      serverError: null,
       fileRoot: "",
       listenAddr: "",
     }),
@@ -196,6 +220,7 @@ export default function TftpSessionView({ sessionId }: Props) {
 
   const transfers = snap.transfers;
   const serverRunning = snap.serverRunning;
+  const serverError = snap.serverError;
   const fileRoot = snap.fileRoot;
   const listenAddr = snap.listenAddr;
   const busy = transfers.some((t) => t.status === "transferring");
@@ -314,6 +339,7 @@ export default function TftpSessionView({ sessionId }: Props) {
           fileRoot={fileRoot}
           listenAddr={listenAddr}
           pendingRequests={pendingRequests}
+          serverError={serverError}
         />
 
         {/* 客户端 */}

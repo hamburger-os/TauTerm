@@ -17,7 +17,7 @@ on:
         type: string
     outputs:
       windows_status:
-        description: passed when Windows WebView smoke executed, blocked when the known hosted-runner WebView2 limitation prevented session creation
+        description: passed only when the Windows WebView smoke actually executed its assertions and they all passed
         value: ${{ jobs.windows.outputs.runtime_status }}
 
 permissions:
@@ -38,7 +38,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -82,7 +82,24 @@ jobs:
 
       - name: Run Linux runtime smoke
         shell: bash
-        run: xvfb-run -a npm run test:e2e
+        run: |
+          set -uo pipefail
+          xvfb-run -a npm run test:e2e 2>&1 | tee linux-e2e.log
+          status=${PIPESTATUS[0]}
+          node scripts/check-e2e-results.mjs linux-e2e.log || exit 1
+          exit "$status"
+
+      - name: Run Linux fault-injection health smoke
+        shell: bash
+        env:
+          TAUTERM_E2E_FAULT_INJECTION: "1"
+          TAUTERM_FAULT_INJECT: "service_down"
+        run: |
+          set -uo pipefail
+          xvfb-run -a npm run test:e2e 2>&1 | tee linux-fault-e2e.log
+          status=${PIPESTATUS[0]}
+          node scripts/check-e2e-results.mjs linux-fault-e2e.log || exit 1
+          exit "$status"
 
   windows:
     name: Tauri runtime smoke (windows-2025)
@@ -96,7 +113,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -131,36 +148,47 @@ jobs:
         working-directory: tests/e2e
         run: npm ci --no-audit --no-fund
 
+      - name: Run Windows fault-injection health smoke
+        shell: pwsh
+        env:
+          TAUTERM_E2E_FAULT_INJECTION: "1"
+          TAUTERM_FAULT_INJECT: "service_down"
+        run: |
+          npm run test:e2e 2>&1 | Tee-Object -FilePath windows-fault-e2e.log
+          $status = $LASTEXITCODE
+          node scripts/check-e2e-results.mjs windows-fault-e2e.log
+          if ($LASTEXITCODE -ne 0) { $status = 1 }
+          exit $status
+
       - name: Run Windows runtime smoke
         id: windows-smoke
         shell: pwsh
         run: |
-          $driverVersion = (& msedgedriver.exe --version) -join ""
-          if ($driverVersion -notmatch '(\d+)\.') {
-            throw "Unable to determine Microsoft Edge WebDriver major version: $driverVersion"
-          }
-          $runtimeMajor = [int]$Matches[1]
+          # Record the WebView2 *runtime* version, not the driver version: the two roll forward
+          # independently and only the runtime decides whether a DevTools port can be opened.
+          $runtimeKey = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $webview = (Get-ItemProperty -Path $runtimeKey -ErrorAction SilentlyContinue).pv
+          if (-not $webview) { $webview = 'unknown' }
+          "WebView2 runtime: $webview" | Out-File -FilePath windows-e2e.log -Encoding utf8
+          "msedgedriver: $((& msedgedriver.exe --version) -join '')" |
+            Out-File -FilePath windows-e2e.log -Encoding utf8 -Append
 
-          npm run test:e2e 2>&1 | Tee-Object -FilePath windows-e2e.log
+          npm run test:e2e 2>&1 | Tee-Object -FilePath windows-e2e.log -Append
           $status = $LASTEXITCODE
+          # Exit code alone is not evidence: require an executed, non-skipped suite.
+          node scripts/check-e2e-results.mjs windows-e2e.log
+          if ($LASTEXITCODE -ne 0) { $status = 1 }
+
           if ($status -eq 0) {
             "runtime_status=passed" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            "### Windows Runtime E2E`nReal WebView smoke executed successfully." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-            exit 0
+            "### Windows Runtime E2E`nReal WebView smoke executed and passed (WebView2 $webview)." |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           }
-
-          $log = Get-Content windows-e2e.log -Raw
-          if (
-            $runtimeMajor -ge 150 -and
-            $log -match "DevToolsActivePort file doesn't exist"
-          ) {
-            "runtime_status=blocked" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            Write-Output "::warning::Windows WebView E2E did not execute: WebView2 150+ on the elevated GitHub-hosted runner blocked DevToolsActivePort. This is recorded as BLOCKED, not PASSED; the narrowly recognized hosted-runner limitation does not stop Release package builds."
-            "### Windows Runtime E2E`n**BLOCKED** by the known hosted-runner WebView2 150+ elevated-host limitation. No Windows UI smoke assertions executed." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-            exit 0
+          else {
+            "runtime_status=failed" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "### Windows Runtime E2E`n**FAILED** (WebView2 $webview). See the uploaded log, failure screenshots and application logs." |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           }
-
-          "runtime_status=failed" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           exit $status
 
       - name: Upload Windows runtime E2E evidence
@@ -168,6 +196,10 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: runtime-e2e-windows-${{ github.sha }}
-          path: windows-e2e.log
-          if-no-files-found: ignore
+          path: |
+            windows-e2e.log
+            windows-fault-e2e.log
+            .cache/e2e/artifacts/**
+            .cache/e2e/app/logs/**
+          if-no-files-found: warn
           retention-days: 14

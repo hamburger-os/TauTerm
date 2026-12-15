@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../context/SessionContext";
+import { formatAppError } from "../../utils/appError";
 import styles from "./TrdpSessionView.module.css";
 import { TrdpAnalysisTables, TrdpPacketInspector } from "./TrdpPanels";
 import {
@@ -266,7 +267,7 @@ export default function TrdpMonitorView({ sessionId }: { sessionId: string }) {
         scheduleFlush();
       }
 
-      if (payload.error) setError(payload.error);
+      if (payload.error) setError(formatAppError(payload.error));
     });
 
     return () => {
@@ -391,7 +392,7 @@ export default function TrdpMonitorView({ sessionId }: { sessionId: string }) {
         command: { command: name, ...payload },
       });
     } catch (cause) {
-      setError(String(cause));
+      setError(formatAppError(cause));
       throw cause;
     }
   }
@@ -470,7 +471,7 @@ export default function TrdpMonitorView({ sessionId }: { sessionId: string }) {
       selectPage("analysis");
       await loadOfflinePacketPage(0, result.capture_id, result.packet_count);
     } catch (cause) {
-      setError(String(cause));
+      setError(formatAppError(cause));
     }
   }
 
@@ -482,7 +483,7 @@ export default function TrdpMonitorView({ sessionId }: { sessionId: string }) {
     try {
       await invoke("trdp_save_capture", { path, captureId });
     } catch (cause) {
-      setError(String(cause));
+      setError(formatAppError(cause));
     }
   }
 

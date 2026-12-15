@@ -50,6 +50,14 @@ if (!terminalSurface.includes("onMeasurable: (measurable) => setHostMeasurable(m
   fail("Terminal surface must track real display state through the shared host's measurable callback.");
 }
 const terminalHost = fs.readFileSync("src/components/Terminal/xtermHostLifecycle.ts", "utf8");
+for (const required of [
+  'toAppError(error).code === "session_io_unavailable"',
+  'reportFrontendError("terminal.resize"',
+]) {
+  if (!terminal.includes(required)) {
+    fail("Terminal resize diagnostics contract missing " + required);
+  }
+}
 
 for (const required of [
   "host.isConnected",

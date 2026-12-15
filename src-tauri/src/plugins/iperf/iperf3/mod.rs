@@ -23,8 +23,8 @@ use riperf3::{Client, ClientBuilder, Report, Server, ServerBuilder, TransportPro
 use tauri::Emitter;
 
 use crate::plugins::iperf::{
-    IperfConfig, IperfDynamicParams, IperfIntervalReport, IperfProtocol, IperfRole, IperfSummary,
-    IperfVersion,
+    server_stopped_event_error, test_failed_event_error, IperfConfig, IperfDynamicParams,
+    IperfIntervalReport, IperfProtocol, IperfRole, IperfSummary, IperfVersion,
 };
 
 /// 中断消息（触发 run 提前返回部分 Report）
@@ -495,7 +495,7 @@ pub fn run_server<R: tauri::Runtime>(
                     summary.avg_bandwidth_bps / 1_000_000.0
                 );
             }
-            Err(_e) if abort_flag.load(Ordering::Relaxed) => {
+            Err(e) if abort_flag.load(Ordering::Relaxed) => {
                 // 中止退出：run_once 被 interrupt 打断。若本轮已产生区间
                 // （前端已惰性建出 running 记录），排水后补发失败 done，
                 // 避免记录永久停留 running
@@ -510,7 +510,9 @@ pub fn run_server<R: tauri::Runtime>(
                             "success": false,
                             "role": "server",
                             "direction": "fwd",
-                            "error": "服务端已停止（测试中止）",
+                            "error": server_stopped_event_error(format!(
+                                "iperf3 server interrupted while serving a test: {e}"
+                            )),
                             "summary": null,
                         }),
                     );
@@ -523,7 +525,7 @@ pub fn run_server<R: tauri::Runtime>(
                 // （前端已惰性建出 running 记录），排水后补发失败 done，
                 // 否则无记录可收尾，直接继续等待下一个客户端
                 test_running.store(false, Ordering::Relaxed);
-                let err_msg = format!("客户端异常断连: {}", e);
+                let err_msg = format!("client connection failed during the test: {e}");
                 let _ = ping_tx.send(());
                 let _ = ack_rx.recv();
                 if emitted_count.load(Ordering::Relaxed) > round_base {
@@ -534,7 +536,7 @@ pub fn run_server<R: tauri::Runtime>(
                             "success": false,
                             "role": "server",
                             "direction": "fwd",
-                            "error": err_msg.clone(),
+                            "error": test_failed_event_error(err_msg.clone()),
                             "summary": null,
                         }),
                     );

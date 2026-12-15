@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
+use crate::app_error::AppError;
 use crate::kernel::plugin_adapter::{
     ProtocolAdapter, ProtocolConnection, SessionAttach, SessionService,
 };
@@ -37,6 +38,14 @@ use config::{
 use data_model::DataModelSnapshot;
 use polling::{WatchRow, WatchScheduler, WatchValue};
 use server::ModbusServer;
+
+/// Carry a stable Modbus error code across `ProtocolAdapter::connect`, whose trait contract can
+/// only return `SessionError`; the connector unwraps the embedded `AppError` unchanged.
+fn coded_session_error(code: &'static str, detail: impl Into<String>) -> SessionError {
+    SessionError::Io(crate::plugin_application::session_io_error(AppError::new(
+        code, detail,
+    )))
+}
 
 struct RuntimeAttach {
     runtime: Arc<ModbusRuntime>,
@@ -101,12 +110,20 @@ impl ProtocolAdapter for ModbusAdapter {
         _endpoint: &str,
         params: &Value,
     ) -> Result<ProtocolConnection, SessionError> {
-        let wire_config: ModbusConfig = serde_json::from_value(params.clone())
-            .map_err(|error| SessionError::Other(format!("Modbus 配置解析失败: {error}")))?;
-        let config = wire_config.validated().map_err(SessionError::Other)?;
-        let initial_watch_rows =
-            parse_watch_rows(params, config.mode()).map_err(SessionError::Other)?;
-        let initial_server_model = parse_server_model(params).map_err(SessionError::Other)?;
+        let wire_config: ModbusConfig =
+            serde_json::from_value(params.clone()).map_err(|error| {
+                coded_session_error(
+                    "modbus_invalid_config",
+                    format!("failed to parse Modbus configuration: {error}"),
+                )
+            })?;
+        let config = wire_config
+            .validated()
+            .map_err(|detail| coded_session_error("modbus_invalid_config", detail))?;
+        let initial_watch_rows = parse_watch_rows(params, config.mode())
+            .map_err(|detail| coded_session_error("modbus_watch_invalid", detail))?;
+        let initial_server_model = parse_server_model(params)
+            .map_err(|detail| coded_session_error("modbus_invalid_config", detail))?;
 
         let (client, server, watch) = match config.role() {
             ModbusRole::Client => {
@@ -115,9 +132,10 @@ impl ProtocolAdapter for ModbusAdapter {
                         port, transport, ..
                     } => {
                         let driver = open_serial(port, transport).map_err(|error| {
-                            SessionError::ConnectionFailed {
-                                reason: error.to_string(),
-                            }
+                            coded_session_error(
+                                "modbus_connect_failed",
+                                format!("open serial port {port} failed: {error}"),
+                            )
                         })?;
                         DataPlaneRuntime::spawn(Box::new(driver))
                     }
@@ -127,31 +145,35 @@ impl ProtocolAdapter for ModbusAdapter {
                         transport,
                     } => {
                         let driver = connect_tcp(host, *port, transport).map_err(|error| {
-                            SessionError::ConnectionFailed {
-                                reason: error.to_string(),
-                            }
+                            coded_session_error(
+                                "modbus_connect_failed",
+                                format!("connect to {host}:{port} failed: {error}"),
+                            )
                         })?;
                         DataPlaneRuntime::spawn(Box::new(driver))
                     }
                 };
                 let client = Arc::new(
-                    ModbusClient::new(config.clone(), runtime).map_err(SessionError::Other)?,
+                    ModbusClient::new(config.clone(), runtime)
+                        .map_err(|detail| coded_session_error("modbus_invalid_config", detail))?,
                 );
                 let watch = Arc::new(WatchScheduler::new(client.clone()));
                 watch
                     .set_rows(initial_watch_rows)
-                    .map_err(SessionError::Other)?;
+                    .map_err(|detail| coded_session_error("modbus_watch_invalid", detail))?;
                 (Some(client), None, Some(watch))
             }
             ModbusRole::Server => {
-                let server = Arc::new(
-                    ModbusServer::new(config.clone())
-                        .map_err(|reason| SessionError::ConnectionFailed { reason })?,
-                );
+                let server =
+                    Arc::new(ModbusServer::new(config.clone()).map_err(|detail| {
+                        coded_session_error("modbus_server_start_failed", detail)
+                    })?);
                 if let Some(snapshot) = initial_server_model {
                     apply_server_snapshot(&server, snapshot);
                 }
-                server.start().map_err(SessionError::Other)?;
+                server
+                    .start()
+                    .map_err(|detail| coded_session_error("modbus_server_start_failed", detail))?;
                 (None, Some(server), None)
             }
         };
@@ -224,7 +246,7 @@ async fn connect_session(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ConnectSessionRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let ConnectSessionRequest {
         endpoint,
         params,
@@ -236,7 +258,9 @@ async fn connect_session(
         .plugin::<ModbusAdapter>(PLUGIN_ID)
         .connect(&endpoint, &params)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            crate::plugin_application::session_error_to_app_error(error, "modbus_connect_failed")
+        })?;
     let session_name = name
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Modbus 调试助手".to_string());
@@ -245,28 +269,30 @@ async fn connect_session(
         let mut store = state
             .session_store
             .lock()
-            .map_err(|error| error.to_string())?;
-        store.create_container_session(
-            ContainerSessionCreateOptions {
-                name: session_name.clone(),
-                plugin_id: "modbus".into(),
-                endpoint: endpoint.clone(),
-                params: params.clone(),
-                transfer_enabled: false,
-                transfer_protocol: None,
-                send_bar_enabled: false,
-                id_override: session_id,
-            },
-            crate::kernel::session_store::ContainerSessionRuntime {
-                service: conn.service,
-                file_transfer: conn.file_transfer,
-                channel_factory: conn.channel_factory,
-                io: None,
-                automation_io: None,
-                attachment: conn.on_attached,
-                teardown_delay: conn.teardown_delay,
-            },
-        )?
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store
+            .create_container_session(
+                ContainerSessionCreateOptions {
+                    name: session_name.clone(),
+                    plugin_id: "modbus".into(),
+                    endpoint: endpoint.clone(),
+                    params: params.clone(),
+                    transfer_enabled: false,
+                    transfer_protocol: None,
+                    send_bar_enabled: false,
+                    id_override: session_id,
+                },
+                crate::kernel::session_store::ContainerSessionRuntime {
+                    service: conn.service,
+                    file_transfer: conn.file_transfer,
+                    channel_factory: conn.channel_factory,
+                    io: None,
+                    automation_io: None,
+                    attachment: conn.on_attached,
+                    teardown_delay: conn.teardown_delay,
+                },
+            )
+            .map_err(|error| AppError::new("modbus_session_create_failed", error))?
     };
     let session_id = runtime_identity.session_id.clone();
 
@@ -288,12 +314,17 @@ async fn connect_session(
 fn with_modbus<T>(
     state: &State<'_, AppState>,
     session_id: &str,
-    function: impl FnOnce(&ModbusRuntime) -> Result<T, String>,
-) -> Result<T, String> {
+    function: impl FnOnce(&ModbusRuntime) -> Result<T, AppError>,
+) -> Result<T, AppError> {
     let modbus = state
         .plugin::<ModbusAdapter>(PLUGIN_ID)
         .runtime(session_id)
-        .ok_or_else(|| format!("Modbus 会话 {session_id} 未连接"))?;
+        .ok_or_else(|| {
+            AppError::new(
+                "modbus_session_not_found",
+                format!("Modbus session {session_id} is not connected"),
+            )
+        })?;
     function(&modbus)
 }
 
@@ -371,12 +402,14 @@ pub fn modbus_execute(
     state: State<'_, AppState>,
     session_id: String,
     operation: ModbusOperation,
-) -> Result<TransactionResult, String> {
+) -> Result<TransactionResult, AppError> {
     with_modbus(&state, &session_id, |side| {
-        let client = side
-            .client
-            .as_ref()
-            .ok_or("Modbus server 会话不能发起 client transaction")?;
+        let client = side.client.as_ref().ok_or_else(|| {
+            AppError::new(
+                "modbus_client_unavailable",
+                "Modbus server sessions cannot start a client transaction",
+            )
+        })?;
         Ok(match operation {
             ModbusOperation::Request { unit_id, request } => client.execute(unit_id, request),
             ModbusOperation::RawAdu {
@@ -412,7 +445,7 @@ pub fn modbus_status(
     after_sequence: Option<u64>,
     transaction_limit: Option<usize>,
     include_watch_rows: Option<bool>,
-) -> Result<ModbusStatus, String> {
+) -> Result<ModbusStatus, AppError> {
     with_modbus(&state, &session_id, |side| {
         let watch = side.watch.as_ref();
         let (watch_enabled, watch_total) = watch.map_or((0, 0), |watch| watch.counts());
@@ -428,7 +461,9 @@ pub fn modbus_status(
         } else {
             side.server
                 .as_ref()
-                .ok_or("Modbus runtime has no client or server")?
+                .ok_or_else(|| {
+                    AppError::internal("Modbus runtime has neither a client nor a server")
+                })?
                 .history_since(cursor, limit)
         };
         let last = if let Some(client) = &side.client {
@@ -464,17 +499,23 @@ pub fn modbus_watch_set(
     state: State<'_, AppState>,
     session_id: String,
     rows: Vec<WatchRow>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let (mode, watch, previous_rows) = with_modbus(&state, &session_id, |side| {
         let watch = side
             .watch
             .as_ref()
-            .ok_or("watch table requires client role")?
+            .ok_or_else(|| {
+                AppError::new(
+                    "modbus_watch_unavailable",
+                    "the Modbus watch table requires a client-role session",
+                )
+            })?
             .clone();
         Ok((side.config.mode(), watch.clone(), watch.rows()))
     })?;
-    WatchScheduler::validate_rows(&rows, mode)?;
-    let value = serde_json::to_value(&rows).map_err(|error| error.to_string())?;
+    WatchScheduler::validate_rows(&rows, mode)
+        .map_err(|detail| AppError::new("modbus_watch_invalid", detail))?;
+    let value = serde_json::to_value(&rows)?;
     persist_param_if_saved_transactional(&app, &session_id, "watch_rows", value.clone(), || {
         watch.set_rows(rows)?;
         if let Err(error) = set_runtime_param(&state, &session_id, "watch_rows", value) {
@@ -483,25 +524,36 @@ pub fn modbus_watch_set(
         }
         Ok(())
     })
+    .map_err(|detail| AppError::new("modbus_config_persist_failed", detail))
 }
 
 #[tauri::command]
-pub fn modbus_watch_start(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+pub fn modbus_watch_start(state: State<'_, AppState>, session_id: String) -> Result<(), AppError> {
     with_modbus(&state, &session_id, |side| {
         side.watch
             .as_ref()
-            .ok_or("watch table requires client role")?
+            .ok_or_else(|| {
+                AppError::new(
+                    "modbus_watch_unavailable",
+                    "the Modbus watch table requires a client-role session",
+                )
+            })?
             .start();
         Ok(())
     })
 }
 
 #[tauri::command]
-pub fn modbus_watch_stop(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+pub fn modbus_watch_stop(state: State<'_, AppState>, session_id: String) -> Result<(), AppError> {
     with_modbus(&state, &session_id, |side| {
         side.watch
             .as_ref()
-            .ok_or("watch table requires client role")?
+            .ok_or_else(|| {
+                AppError::new(
+                    "modbus_watch_unavailable",
+                    "the Modbus watch table requires a client-role session",
+                )
+            })?
             .stop();
         Ok(())
     })
@@ -511,12 +563,17 @@ pub fn modbus_watch_stop(state: State<'_, AppState>, session_id: String) -> Resu
 pub fn modbus_watch_values(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<Vec<WatchValue>, String> {
+) -> Result<Vec<WatchValue>, AppError> {
     with_modbus(&state, &session_id, |side| {
         Ok(side
             .watch
             .as_ref()
-            .ok_or("watch table requires client role")?
+            .ok_or_else(|| {
+                AppError::new(
+                    "modbus_watch_unavailable",
+                    "the Modbus watch table requires a client-role session",
+                )
+            })?
             .values())
     })
 }
@@ -569,59 +626,100 @@ pub fn modbus_server_set_value(
     address: Option<u16>,
     value: Option<u16>,
     fault: Option<ServerFaultConfig>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     if area.is_some() == fault.is_some() {
-        return Err("provide exactly one of area or fault".into());
+        return Err(AppError::new(
+            "modbus_invalid_arguments",
+            "provide exactly one of area or fault",
+        ));
     }
 
     let server = with_modbus(&state, &session_id, |side| {
         side.server
             .as_ref()
-            .ok_or_else(|| "server data model requires server role".to_string())
+            .ok_or_else(|| {
+                AppError::new(
+                    "modbus_server_unavailable",
+                    "the server data model requires a server-role session",
+                )
+            })
             .cloned()
     })?;
 
     if let Some(area) = area {
-        let address = address.ok_or("address is required when area is set")?;
-        let value = value.ok_or("value is required when area is set")?;
+        let address = address.ok_or_else(|| {
+            AppError::new(
+                "modbus_invalid_arguments",
+                "address is required when area is set",
+            )
+        })?;
+        let value = value.ok_or_else(|| {
+            AppError::new(
+                "modbus_invalid_arguments",
+                "value is required when area is set",
+            )
+        })?;
         let mut snapshot = server.model.snapshot();
         set_snapshot_point(&mut snapshot, area, address, value);
-        let persisted = serde_json::to_value(snapshot).map_err(|error| error.to_string())?;
+        let persisted = serde_json::to_value(snapshot)?;
         persist_param_if_saved_transactional(
             &app,
             &session_id,
             "server_model",
             persisted.clone(),
             || set_runtime_param(&state, &session_id, "server_model", persisted),
-        )?;
+        )
+        .map_err(|detail| AppError::new("modbus_config_persist_failed", detail))?;
         apply_server_point(&server, area, address, value);
         return Ok(());
     }
 
     let fault = fault.expect("exclusive area/fault check");
-    validate_fault(&fault)?;
-    let persisted = serde_json::to_value(&fault).map_err(|error| error.to_string())?;
+    validate_fault(&fault).map_err(|detail| AppError::new("modbus_invalid_fault", detail))?;
+    let persisted = serde_json::to_value(&fault)?;
     persist_param_if_saved_transactional(
         &app,
         &session_id,
         "server_fault",
         persisted.clone(),
         || set_runtime_param(&state, &session_id, "server_fault", persisted),
-    )?;
-    server.set_fault(fault)
+    )
+    .map_err(|detail| AppError::new("modbus_config_persist_failed", detail))?;
+    server
+        .set_fault(fault)
+        .map_err(|detail| AppError::new("modbus_server_update_failed", detail))
 }
 
 #[tauri::command]
 pub fn modbus_server_snapshot(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<DataModelSnapshot, String> {
+) -> Result<DataModelSnapshot, AppError> {
     with_modbus(&state, &session_id, |side| {
         Ok(side
             .server
             .as_ref()
-            .ok_or("server data model requires server role")?
+            .ok_or_else(|| {
+                AppError::new(
+                    "modbus_server_unavailable",
+                    "the server data model requires a server-role session",
+                )
+            })?
             .model
             .snapshot())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coded_session_errors_keep_their_code_across_the_session_error_boundary() {
+        let error = coded_session_error("modbus_connect_failed", "tcp 127.0.0.1:502 refused");
+        let mapped =
+            crate::plugin_application::session_error_to_app_error(error, "fallback_connect");
+        assert_eq!(mapped.code, "modbus_connect_failed");
+        assert!(mapped.detail.contains("502 refused"));
+    }
 }

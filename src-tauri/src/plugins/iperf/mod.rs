@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::app_error::AppError;
 use crate::kernel::plugin_adapter::{
     ProtocolAdapter, ProtocolConnection, SessionAttach, SessionService,
 };
@@ -426,6 +427,44 @@ impl ProtocolAdapter for IperfAdapter {
 
 // ── 共享辅助函数 ─────────────────────────────────────────
 
+// ── 事件错误信封 ─────────────────────────────────────────
+//
+// `iperf-server-status` / `iperf-test-done` 的 `error` 字段与命令拒绝使用同一个 AppError 信封。
+// 成功路径保持不带 `error` 字段；`detail` 只承载技术文本，用户文案来自前端 `appErrors.*`。
+
+/// 服务端线程在启动前就观察到取消（例如启动/停止交错）。
+pub(crate) fn server_cancelled_event_error() -> AppError {
+    AppError::new(
+        "iperf_server_cancelled",
+        "iperf server was cancelled before it started",
+    )
+}
+
+/// 自动启动（连接会话）时 `try_start_server` 同步失败。
+pub(crate) fn server_start_failed_event_error(detail: impl Into<String>) -> AppError {
+    AppError::new("iperf_server_start_failed", detail)
+}
+
+/// 服务端监听线程因引擎错误退出（例如绑定端口失败）。
+pub(crate) fn server_failed_event_error(detail: impl Into<String>) -> AppError {
+    AppError::new("iperf_server_failed", detail)
+}
+
+/// 服务端在接待测试中途停止（用户停止或会话关闭），区别于普通测试失败。
+pub(crate) fn server_stopped_event_error(detail: impl Into<String>) -> AppError {
+    AppError::new("iperf_server_stopped", detail)
+}
+
+/// 一次测速失败（客户端任务或服务端接待轮次）。
+pub(crate) fn test_failed_event_error(detail: impl Into<String>) -> AppError {
+    AppError::new("iperf_test_failed", detail)
+}
+
+/// 用户中止客户端测速；调用方不得把它折叠成 `iperf_test_failed`。
+pub(crate) fn test_cancelled_event_error(detail: impl Into<String>) -> AppError {
+    AppError::new("iperf_test_cancelled", detail)
+}
+
 /// 锁中毒恢复：日志告警后取回锁内最后值（全插件统一出口——一次 panic
 /// 不应让后续命令/线程连锁崩溃；client.rs/data_udp.rs 的 `if let Ok`
 /// 静默跳过语义也统一为此恢复语义，避免摘要静默丢失）
@@ -531,4 +570,45 @@ pub async fn try_start_server<R: tauri::Runtime>(
 
     log::info!("[iperf] 服务端已启动 (session={})", session_id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_error_helpers_use_stable_app_error_codes() {
+        let cases = [
+            (server_cancelled_event_error(), "iperf_server_cancelled"),
+            (
+                server_start_failed_event_error("already running"),
+                "iperf_server_start_failed",
+            ),
+            (
+                server_failed_event_error("bind failed"),
+                "iperf_server_failed",
+            ),
+            (
+                server_stopped_event_error("test aborted"),
+                "iperf_server_stopped",
+            ),
+            (
+                test_failed_event_error("connection reset"),
+                "iperf_test_failed",
+            ),
+            (
+                test_cancelled_event_error("cancel requested"),
+                "iperf_test_cancelled",
+            ),
+        ];
+        for (error, code) in cases {
+            assert_eq!(error.code, code);
+            let value = serde_json::to_value(&error).unwrap();
+            assert_eq!(value["code"], code);
+            assert!(value["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.is_empty()));
+            assert!(value.get("params").is_none());
+        }
+    }
 }

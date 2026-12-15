@@ -25,6 +25,7 @@ import ConnectDialog from "./components/Layout/ConnectDialog";
 import { useToast } from "./context/ToastContext";
 import { useSession } from "./context/SessionContext";
 import { useTransfer } from "./context/TransferContext";
+import { formatAppError } from "./utils/appError";
 import { useKeyboard } from "./hooks/useKeyboard";
 import type { StartLayoutResize } from "./hooks/useLayoutResize";
 import { useTerminalActions } from "./hooks/useTerminalActions";
@@ -124,7 +125,7 @@ function AppInner() {
   }, [sessionState.error, showToast]);
 
   useEffect(() => {
-    if (transferState.error) showToast("error", transferState.error);
+    if (transferState.error) showToast("error", formatAppError(transferState.error));
   }, [transferState.error, showToast]);
 
   useEffect(() => {

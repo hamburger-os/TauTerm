@@ -115,6 +115,9 @@ function loadModule(path, requireMock) {
 }
 const noImports = name => { throw new Error(`Unexpected import: ${name}`); };
 const lifecycle = loadModule("../src/core/session-lifecycle.ts", noImports);
+// SessionContext encodes IPC payloads with the production base64 helpers; load the real module
+// so the session-data frames in this test still decode exactly as they do at runtime.
+const byteCodec = loadModule("../src/utils/byteCodec.ts", noImports);
 
 // Run the production event ingress, with only React scheduling and Tauri boundaries replaced.
 const sessionHandlers = new Map();
@@ -131,10 +134,13 @@ const sessionContext = loadModule("../src/context/SessionContext.tsx", name => {
   };
   if (name === "react/jsx-runtime") return { jsx: (_type, props) => ({ props }) };
   if (name.includes("session-lifecycle")) return lifecycle;
+  if (name.includes("byteCodec")) return byteCodec;
   if (name.includes("session-state")) return { initialSessionState, sessionReducer };
   if (name.includes("plugin-registry")) return { pluginRegistry: { get: () => undefined, resolveSessionOptions: () => ({}) } };
   if (name.includes("usePluginSessionStore")) return { releaseSessionStore: () => {} };
   if (name.includes("i18n")) return { default: { t: key => key } };
+  if (name.includes("utils/appError")) return { formatAppError: () => "formatted error" };
+  if (name.includes("utils/localError")) return { frontendError: code => ({ code }) };
   if (name === "@tauri-apps/api/core") return { invoke: () => new Promise(() => {}) };
   if (name === "@tauri-apps/api/event") return { listen: async (event, handler) => {
     sessionHandlers.set(event, handler); return () => sessionHandlers.delete(event);
@@ -171,6 +177,8 @@ const handlers = new Map();
 const requests = new Map();
 const rtt = loadModule("../src/plugins/rtt/runtime-store.ts", name => {
   if (name.includes("session-lifecycle")) return lifecycle;
+  if (name.includes("utils/appError")) return { formatAppError: () => "formatted error" };
+  if (name.includes("utils/localError")) return { frontendError: code => ({ code }) };
   if (name === "./model") return model;
   if (name === "@tauri-apps/api/core") return { invoke: command => new Promise((resolve, reject) => {
     const queue = requests.get(command) ?? [];
@@ -228,6 +236,7 @@ const networkHandlers = new Map();
 const networkRequests = [];
 const network = loadModule("../src/plugins/network/runtime-store.ts", name => {
   if (name.includes("session-lifecycle")) return lifecycle;
+  if (name.includes("utils/localError")) return { frontendError: code => ({ code }) };
   if (name.includes("streamDisplay")) return streamDisplay;
   if (name === "./presentation") return presentation;
   if (name === "@tauri-apps/api/core") return { invoke: (command, args) => new Promise(resolve => networkRequests.push({ command, args, resolve })) };

@@ -77,7 +77,7 @@ export default class ErrorBoundary extends Component<
                   marginBottom: "16px",
                 }}
               >
-                {this.state.error?.message || i18n.t("runtimeErrors.unknown")}
+                {i18n.t("runtimeErrors.unknown")}
               </p>
               <button
                 onClick={this.handleRetry}

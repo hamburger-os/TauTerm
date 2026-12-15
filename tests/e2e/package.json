@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "wdio run ./wdio.conf.js"
+    "test": "wdio run ./wdio.conf.js",
+    "test:perf": "wdio run ./wdio.perf.conf.js"
   },
   "devDependencies": {
     "@wdio/cli": "9.31.2",

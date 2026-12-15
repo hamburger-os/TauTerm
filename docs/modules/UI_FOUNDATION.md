@@ -20,7 +20,7 @@
 
 React 应用由全局上下文和通用组件组成：
 
-- `App.tsx` 负责桌面应用壳与顶层组合；
+- `App.tsx` 负责桌面应用壳与顶层组合；窗口装饰由平台档案决定：macOS 使用原生窗口装饰与系统标题栏（`src-tauri/tauri.macos.conf.json` 的 `decorations: true`），Windows/Linux 保持无边框窗口并由 `TitleBar` 自绘最小化/最大化/关闭控件；`TitleBar` 通过 `needsCustomWindowControls(platform)` 判断是否渲染自绘按钮，不用 UA 嗅探，也不在系统已提供原生控件的平台重复绘制；
 - `TabContentDispatcher` / Workspace 将 Session 映射到 Pane；
 - renderer 层统一承载 Terminal、Custom 和文件浏览内容；Pane 是显示槽位而不是 Session 实例身份，`CustomRenderer` 以 `pluginId + sessionId` 给插件视图建立 React identity，同一 Pane 被重新分配到另一个 custom Session 时必须重建插件视图，不能把组件本地状态泄漏给新的 Session；
 - Session 列表与 Pane Header 采用统一的双层身份模型：第一行 `Session.name` 是稳定、可显式重命名的会话身份，默认名称仅在创建时计算一次；第二行是当前配置摘要，允许随 host/port/串口/角色等参数变化。协议默认名与摘要由 `PluginRegistration.sessionPresentation` 声明；需要宿主能力计算默认名时使用 `resolveDefaultSessionName`，应用壳不维护 built-in 协议格式。新建会话配置页的名称输入在用户留空时保持“使用自动默认名”的语义，并以 placeholder 实时预览当前参数会生成的默认名称；异步默认名与最终保存必须复用同一 Registry resolver，参数变化后的过期解析结果不能覆盖当前预览。新建会话按插件声明分组，宽窗双列、窄窗单列。入口与配置标题根据插件 ID 读取同一双语类型名。新建入口、配置标题与分屏标题的图标来自同一插件清单。两步共用模态焦点管理，返回选择时聚焦之前的条目，关闭后恢复到打开弹窗的位置；
@@ -67,6 +67,16 @@ React 应用由全局上下文和通用组件组成：
 
 主题清单拥有 UI 的主题 ID、默认项和标签键。终端调色板在编译时覆盖全部主题 ID，主题合同检查从清单核对 CSS 主题令牌。共享样式拥有表面材质、控件状态和数据呈现规则，模块只定义布局、内容和操作语义。外观设置和工作区工具复用同一分段选择组件，传输、发送和更新复用同一进度组件。系统视觉偏好通过共享样式作用于普通组件和 Portal。分屏、侧栏与发送栏各自计算拖拽几何，实际手柄持有拖拽生命周期，文档级交互状态由共享逻辑协调。材质规则与验收条件由 [主题规范](../../.agents/skills/tauterm-theme/SKILL.md) 维护。
 
+终端 RX 呈现有界：窗口隐藏时 `requestAnimationFrame` 不运行而 `session-data` 仍在到达，未交给 xterm 的积压按 Session 设硬上限（8 MiB 线上字节数，按 `data.byteLength` 计；低于 xterm 单次写入的拒绝阈值），超限时丢弃新到达的字节并在恢复输出时向终端写入一条含丢弃字节数的显式标记——不静默丢字节，也不把"慢"当成"死"。交给 xterm 的数据按 256 KiB 分片、文本分片不切开代理对。写管线的停摆宽限在积压开始或最近一次解析推进时按当时的未解析字节数计算（`pipelineStallBudgetMs`），随后冻结；只有解析回调证明还在推进时才重算，因此持续新到达的输出既不能把已经死掉的解析器"续命"，也不会因为合法的 8 MiB 追赶被 5 s 固定阈值误杀。固定 5 s 只用于空闲或小积压；只有 `terminal.write` 抛错或冻结的宽限真正耗尽才进入需要用户重建的失败状态。相关纯函数与契约见 `src/core/terminal-backlog.ts` 与 `npm run check:terminal-backlog`。
+
+终端 TX 的 IPC 载荷双向使用 base64（`src/utils/byteCodec.ts` ↔ `ipc_transport::write_data`），不用 JSON 数字数组——后者每字节要 5 字节 JSON，一次多兆字节粘贴会把 WebView 主线程卡住数秒。同一 Session 的写入在前端按调用顺序串行（promise 链），快速连续按键不会因为没有等待前一次 ACK 而乱序到达传输层。
+
+显示缩放与恢复：窗口被移动到 DPR 不同的显示器、或从隐藏/睡眠恢复（`visibilitychange`、`focus`）时重跑 `applyCellGrid` 与 fit，不再依赖"切一次标签"才修正。xterm 自己会重测单元格，但宿主的整数行高规划是按旧 DPR 算的，半像素行会被宿主的 `overflow: clip` 切掉。隐藏时释放 WebGL addon 是有意为之：Chromium 对每页存活 WebGL 上下文有上限并会驱逐最旧的（上下文丢失 → 永久 DOM 回退），保留每个池化终端的上下文只会把"切换时重建的闪烁"换成"标签多了之后静默降级"。
+
+IPC 错误统一为 `AppError { code, params, detail }` 信封（`src-tauri/src/app_error.rs`）：`code` 是稳定、与语言无关的分类，前端 `formatAppError` 只按 code 取前端 i18n 文案并把 `params` 插值进去，**不把 `detail` 拼进主文案**；`detail` 仅作辅助技术提示（例如状态栏项的 `title`/tooltip）与日志上下文，通过 `appErrorDetail` 读取。`params` 为空时不出现在 wire 上，因此没有动态值的 code 仍是 `{code, detail}`。迁移状态：全部 `#[tauri::command]` 命令与各插件 `session_connector` / `connect_session` 路径已在出错点返回明确 code（不再有 `Result<_, String>` 命令；`From<String>` 仅保留给内部/共享 helper 边界）；270 个后端 code 与 33 个 `ui_*` 前端 code 由 `check:app-error-contract` 与文案目录锁定。事件 payload 的 `error` 字段（`file-transfer:finished` 的 `error` 与 `results[].error`、`file-transfer:progress.file_error`、`iperf-server-status` / `iperf-test-done`、`trdp-event`、`script-run-state`、`tftp-transfer-done` / `tftp-server-status`）与命令拒绝使用同一信封：失败时是 `{code, params?, detail}`，成功/无错误时保持 `null` 或缺省；`trdp-event` 的桥接自由 JSON 在 Rust 转发边界把字符串/未知 `error` 归一为 `trdp_event_failed`，其余桥接字段原样保留。取消保持可区分：`file-transfer:finished.cancelled` 与 `transfer_cancelled`、客户端测速 `iperf_test_cancelled`、服务端中断 `iperf_server_stopped`、TFTP 服务端停止时传输错误使用共享 `cancelled`；脚本取消由 `status: "cancelled"` 且 `error: null` 表达，不得折叠成通用失败。禁止新增 `Result<_, String>` 命令；禁止在前端用错误文案子串分类（用 code）。错误文案只存在于 `src/i18n/locales/*.json` 的 `appErrors.*` 或各功能自己的 `i18n` key。
+
+前端消费约定（`npm run check:app-error-contract` 校验）：面向用户的命令拒绝一律经 `formatAppError(error)` 渲染本地化整句，或作为功能模板的 `{{error}}` 参数；技术提示才用 `appErrorDetail`，不得 `String(error)`、插值 `${error}` 或直接展示 `error.message`，公共错误页（`ErrorBoundary`）只消费 `runtimeErrors.*`。`reportFrontendError` 的系统日志/崩溃诊断会把 `AppError` 信封格式化为 `code | params | detail`（`formatDiagnosticError`），不得只留下 `[object Object]`；`check:runtime-errors` 用行为测试锁定该格式化。`terminal.resize` 收到 `session_io_unavailable`（会话已连接但暂无主数据面，例如 Local Shell 父会话的终端字节在子通道上）时按无操作处理，不记错误日志；`session_resize_failed`、`session_not_connected` 等真实失败仍上报诊断。前端自己的校验/守卫失败抛 `frontendError("ui_*", params?)` 信封，文案同样在 `appErrors.*`；分类只按 code：Local Shell 只把 7 个 `localshell_*` 提权/参数/环境 code 映射到既有 `localShell.*` 文案，其余回落 `formatAppError`；`sftpErrors.ts` 把 `sftp_*` 归一化为无前缀语义类别（`unsupported` 进入不可用态、`not_found` 回退上次成功目录），`SftpAvailability.code` 优先于原始 `reason`；journald 命令拒绝与 `journald:error`/`journald:export-error` 事件、RTT 快照 `last_error` 都是 AppError 信封（`JournaldErrorPayload`、`RttErrorSnapshot`），不可用态只认 `journald_not_installed`；SSH 主机密钥确认只把 `ssh_host_key_request_stale` 视为过期；RTT 探针权限只认 `probe_permission_denied`；自动回复的脚本日志不再按“失败/错误/Error”文案子串弹错误提示，运行失败只经 `useScriptRun` 的结构化错误回调呈现。事件错误同样本地化渲染：传输任务/历史/逐文件条目保存 `AppError` 信封，`TransmissionPanel`、`PerFileList`、文件管理器进度条与 `App.tsx` toast 在渲染时调用 `formatAppError`，逐文件行把技术 `detail` 放在 `title`（`appErrorDetail`）里、主文案为本地化的 `transfer_file_failed`（参数 `file`）；`sftpErrors.ts` 的 `sftpErrorMessage` 一律走 `formatAppError`，不再透传普通 `Error.message`。iperf 记录/面板、TFTP 传输列表/服务端面板与 TRDP 错误横幅都在渲染时本地化事件信封，iperf 前端自有的看门狗超时/主动停止/断连状态使用 `ui_iperf_*` 信封；`useScriptRun` 把 AppError 信封交给回调：AutoReplyPanel 的 toast 用 `formatAppError`，ScriptEditor 的脚本输出日志写本地化句子并在其后附 `appErrorDetail` 的技术细节（保留 Lua 语法错误位置等信息）。`trdp-event.error` 的空缺/`null` 保持原状，已是带字符串 `code` 的信封则保留。契约检查要求每个 Rust `AppError` code（`AppError::new` 字面量/常量、模块前缀字面量，以及 `LocalShellError::new`、`RttErrorCode::as_str`、`SftpErrorCode::app_code` 等映射字面量）与每个 `frontendError("ui_*")` 都在 en-US/zh-CN `appErrors` 有非空文案、两份 locale 的 `appErrors` 键集合与 `{{param}}` 集合一致，拒绝迁移面上的原始错误转换，拒绝 Rust 事件 `"error":` 字段中的字符串字面量/`format!` 等非信封表达式（`#[cfg(test)]` 夹具除外），锁定上述事件消费者的本地化渲染并禁止回退到原始 payload 渲染，并拒绝分类站点中的错误/日志文案子串判断；允许列表仅限信封实现与纯诊断/日志 helper。
+
 ## 关键关系
 
 ```mermaid
@@ -100,6 +110,21 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 右侧只放应用级状态，例如版本与更新器。协议模块在类型层面没有右侧状态项入口。
 
 插件 `statusBarItems` 必须保持低交互、低噪声：它们声明可见性、priority、overflow policy 与内容节点；内容优先由共享 primitive 组成。`preserve` 只用于不能丢失的核心身份或应用状态，插件辅助指标不得滥用它阻止响应式收缩。
+
+## 单实例与窗口恢复
+
+每个 Tauri 应用标识同时只允许一个 TauTerm 主实例（用户决策 15）：再次启动时，新进程把启动参数交给已运行的实例后立即退出，不创建第二个主窗口；已运行实例恢复其主窗口（取消最小化、显示、聚焦）。实例归属由 `tauri-plugin-single-instance` v2 的标识作用域锁决定：生产标识 `com.tauterm.desktop`、开发标识 `com.tauterm.desktop.dev` 与 E2E 标识 `com.tauterm.e2e` 各自拥有独立的单实例域。因此开发实例不会唤醒或占用生产实例，E2E 也不会被正在运行的开发或生产实例拦截；同一标识下的多个进程才互相折叠。单实例锁在进程存活期间一直持有，正常退出时释放。第二次启动不携带工程或会话语义，前端不感知实例归属，也不提供“在新实例中打开”的入口。
+
+这是应用壳行为，不是某个页面、业务插件或会话状态的一部分。它只拥有“只有一个主窗口”和“唤醒既有窗口”两件事，不参与启动健康分级，也不改动更新器、日志或持久化流程；新进程在应用 setup、窗口创建和持久化配置之前就退出。
+
+它与启动三态（定义见 [PLATFORM_SECURITY.md](PLATFORM_SECURITY.md)）的交互是硬边界：
+
+- 主窗口在启动健康结论产生之前保持隐藏。单实例回调在启动完成前不调用任何窗口操作：若回调在启动期间到达，只记录待聚焦请求，该请求仅在主窗口已通过健康检查并由启动流程显示后消费一次。Fatal 启动会在显示主窗口前写入报告、显示原生对话框并退出，待聚焦请求不会被执行；Fatal 对话框等待期间首个实例不处理聚焦回调，新进程的转发等待有界并自行退出，期间主窗口始终不可见。第二次启动因此不能提前露出半初始化窗口，也不能让 Fatal 状态的界面被其它进程恢复，用户看到的仍然只是首个实例的 Fatal 对话框。
+- Degraded 启动照常显示主窗口与降级横幅；此后的第二次启动与正常启动相同，恢复并聚焦该窗口。单实例机制不提升、不降低健康等级，也不作为启动健康项出现在横幅或诊断报告中。
+- 启动完成前不探测或操作窗口；启动完成后来请求聚焦时若主窗口已不存在，只记录告警并忽略本次请求，不 panic、不创建替代窗口，也不影响新进程退出。
+- 主窗口的显示仍只有启动流程这一个入口；单实例回调不是第二个显示入口，只能在窗口已允许显示之后恢复（取消最小化、显示、聚焦）它。
+
+平台已知边界：Windows 由命名互斥量与插件辅助窗口（`<identifier>-siw`）判定实例，辅助窗口是透明、不可激活的 tool window，不出现在任务栏；macOS 上插件以 `/tmp/<identifier>_si.sock` 约定套接字，若该路径被本机其他用户预先占用，第二次启动的实例转发会失败并退出（第一个实例仍正常运行），这是上游插件的本地边界，记录为已知低风险而不是本应用新增的行为。
 
 ## 更新器交互与生命周期
 
@@ -153,6 +178,8 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 - `src/components/Terminal/terminalCommandTarget.ts`
 - `src/hooks/useTerminalActions.ts`
 - `src/core/terminal-renderer.ts`
+- `src/core/terminal-backlog.ts`
+- `src-tauri/src/app_error.rs` 与 `src/utils/appError.ts` / `src/utils/localError.ts`（AppError 信封与前端渲染）
 - `src/core/plugin-registry.ts`
 - `src/components/Settings/`
 - `src/components/CommandPalette/`
@@ -161,7 +188,10 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 - `src/shortcuts/`
 - `src/styles/controls.css` 和 `src/styles/data-display.css`
 - `src/components/common/`
+- `src-tauri/src/single_instance.rs`（单实例接入与主窗口恢复）
+- `src-tauri/src/lib.rs`（单实例插件注册、启动完成后标记主窗口就绪）
+- `scripts/check-app-error-contract.mjs`（AppError code ↔ i18n ↔ 消费面契约门）
 
 ## 何时更新本文
 
-修改应用壳、内容适配模型、renderer 类型/实例身份、Terminal/xterm 生命周期与 TerminalSurface 渲染所有权、终端渲染器策略、终端焦点所有权、终端命令目标/命令分发所有权、设置架构、i18n 组织、共享选择控件、插件 locale/status-bar/session-presentation 扩展、底边状态栏信息职责、快捷键/命令注册或公共 UI 所有权时，必须同步更新本文。
+修改应用壳、单实例与窗口恢复行为及其与启动三态的交互、内容适配模型、renderer 类型/实例身份、Terminal/xterm 生命周期与 TerminalSurface 渲染所有权、终端渲染器策略、终端焦点所有权、终端命令目标/命令分发所有权、设置架构、i18n 组织、共享选择控件、插件 locale/status-bar/session-presentation 扩展、底边状态栏信息职责、快捷键/命令注册或公共 UI 所有权时，必须同步更新本文。

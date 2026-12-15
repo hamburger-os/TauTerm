@@ -92,6 +92,11 @@ pub struct VirtualPortManager {
     state_dir: PathBuf,
     mode: ManagementMode,
     owner_pid: Option<u32>,
+    /// Whether persisted ownership must prove it was written by a privileged principal.
+    ///
+    /// Production managers always enforce this. Unit tests that drive the ownership logic with
+    /// temporary files created by the test process opt out explicitly.
+    verify_ledger_provenance: bool,
 }
 
 fn normalize_windows_path(path: &Path) -> PathBuf {
@@ -171,6 +176,7 @@ impl VirtualPortManager {
         state_dir: PathBuf,
         mode: ManagementMode,
         owner_pid: Option<u32>,
+        verify_ledger_provenance: bool,
     ) -> Self {
         let manager = Self {
             active_endpoints: HashSet::new(),
@@ -178,6 +184,7 @@ impl VirtualPortManager {
             state_dir: normalize_windows_path(&state_dir),
             mode,
             owner_pid,
+            verify_ledger_provenance,
         };
         for endpoint in manager.load_owned_endpoints() {
             register_internal_endpoint_path(&endpoint.bridge_path);
@@ -186,7 +193,13 @@ impl VirtualPortManager {
     }
 
     pub fn new_privileged(resource_dir: PathBuf, state_dir: PathBuf) -> Self {
-        Self::build(resource_dir, state_dir, ManagementMode::Privileged, None)
+        Self::build(
+            resource_dir,
+            state_dir,
+            ManagementMode::Privileged,
+            None,
+            true,
+        )
     }
 
     pub fn new_direct_uac(resource_dir: PathBuf, state_dir: PathBuf) -> Self {
@@ -195,6 +208,7 @@ impl VirtualPortManager {
             state_dir,
             ManagementMode::DirectUac,
             Some(std::process::id()),
+            true,
         )
     }
 
@@ -208,6 +222,7 @@ impl VirtualPortManager {
             state_dir,
             ManagementMode::Privileged,
             Some(owner_pid),
+            true,
         )
     }
 
@@ -240,13 +255,21 @@ impl VirtualPortManager {
     }
 
     fn state_path(&self) -> PathBuf {
-        self.state_dir.join("com0com_state.json")
+        self.state_dir
+            .join(super::windows_state::OWNERSHIP_STATE_FILE)
     }
 
     fn try_load_owned_records(&self) -> Result<Vec<OwnedEndpointRecord>, String> {
         let path = self.state_path();
         if !path.exists() {
             return Ok(Vec::new());
+        }
+
+        // Ownership records authorize privileged driver mutations (`setupc remove`). A file that
+        // TauTerm did not write must never be able to authorize deleting a bus, so provenance is
+        // checked on every read — including the unprivileged GUI's read-only view.
+        if self.verify_ledger_provenance {
+            super::windows_state::verify_ownership_state_file(&path)?;
         }
 
         let content = std::fs::read_to_string(&path)
@@ -1233,20 +1256,25 @@ impl VirtualPortBackend for VirtualPortManager {
 mod tests {
     use super::*;
 
+    /// Unit tests write ownership files as the test user; they exercise ownership logic, not the
+    /// privileged provenance check (covered by `windows_state` tests and an elevated manual run).
+    fn test_build(root: &Path) -> VirtualPortManager {
+        VirtualPortManager::build(
+            root.to_path_buf(),
+            root.to_path_buf(),
+            ManagementMode::Privileged,
+            Some(std::process::id()),
+            false,
+        )
+    }
+
     fn test_manager() -> (VirtualPortManager, PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "tauterm-vport-test-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        (
-            VirtualPortManager::new_privileged_for_owner(
-                root.clone(),
-                root.clone(),
-                std::process::id(),
-            ),
-            root,
-        )
+        (test_build(&root), root)
     }
 
     fn sample_endpoint(bus: u32) -> VirtualEndpoint {
@@ -1322,6 +1350,7 @@ mod tests {
             root.clone(),
             ManagementMode::Privileged,
             Some(std::process::id().saturating_add(1)),
+            false,
         );
         assert!(!reader.is_reclaimable_owned_endpoint(&endpoint));
         let _ = std::fs::remove_dir_all(root);

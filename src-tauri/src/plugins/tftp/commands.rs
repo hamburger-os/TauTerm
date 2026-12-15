@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::app_error::AppError;
 use crate::kernel::plugin_adapter::ProtocolAdapter;
 use crate::kernel::session_store::{ContainerSessionCreateOptions, ContainerSessionRuntime};
 use crate::plugin_application::{ConnectSessionRequest, SessionConnectFuture};
@@ -44,7 +45,7 @@ async fn connect_session(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ConnectSessionRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let ConnectSessionRequest {
         endpoint,
         params,
@@ -64,31 +65,36 @@ async fn connect_session(
         .plugin::<crate::plugins::tftp::TftpAdapter>(crate::plugins::tftp::PLUGIN_ID)
         .connect(&endpoint, &params)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| AppError::new("tftp_connect_failed", error.to_string()))?;
     let session_name = name.unwrap_or_else(|| format!("TFTP :{}", endpoint));
     let runtime_identity = {
-        let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-        store.create_container_session(
-            ContainerSessionCreateOptions {
-                name: session_name.clone(),
-                plugin_id: "tftp".into(),
-                endpoint: endpoint.clone(),
-                params: params.clone(),
-                transfer_enabled: false,
-                transfer_protocol: None,
-                send_bar_enabled: false,
-                id_override: session_id,
-            },
-            ContainerSessionRuntime {
-                service: conn.service,
-                file_transfer: conn.file_transfer,
-                channel_factory: conn.channel_factory,
-                io: None,
-                automation_io: None,
-                attachment: conn.on_attached,
-                teardown_delay: conn.teardown_delay,
-            },
-        )?
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store
+            .create_container_session(
+                ContainerSessionCreateOptions {
+                    name: session_name.clone(),
+                    plugin_id: "tftp".into(),
+                    endpoint: endpoint.clone(),
+                    params: params.clone(),
+                    transfer_enabled: false,
+                    transfer_protocol: None,
+                    send_bar_enabled: false,
+                    id_override: session_id,
+                },
+                ContainerSessionRuntime {
+                    service: conn.service,
+                    file_transfer: conn.file_transfer,
+                    channel_factory: conn.channel_factory,
+                    io: None,
+                    automation_io: None,
+                    attachment: conn.on_attached,
+                    teardown_delay: conn.teardown_delay,
+                },
+            )
+            .map_err(|error| AppError::new("tftp_session_create_failed", error))?
     };
     let sid = runtime_identity.session_id.clone();
     let runtime =
@@ -123,12 +129,18 @@ pub async fn tftp_server_start(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let runtime = state
         .plugin::<crate::plugins::tftp::TftpAdapter>(crate::plugins::tftp::PLUGIN_ID)
         .runtime(&session_id)
-        .ok_or_else(|| format!("会话 {} 不包含 TFTP runtime", session_id))?;
-    tftp::try_start_server(&app, &runtime, &session_id)?;
+        .ok_or_else(|| {
+            AppError::new(
+                "tftp_runtime_unavailable",
+                format!("session '{session_id}' has no TFTP runtime"),
+            )
+        })?;
+    tftp::try_start_server(&app, &runtime, &session_id)
+        .map_err(|error| AppError::new("tftp_server_start_failed", error))?;
 
     // 状态由服务端线程权威 emit（真实进入监听后 running:true）；此处不再
     // 无条件乐观 emit——Start 与 Stop 交错时线程在启动前 abort 检查处退出，
@@ -143,11 +155,16 @@ pub async fn tftp_server_stop(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let tftp_sc = state
         .plugin::<crate::plugins::tftp::TftpAdapter>(crate::plugins::tftp::PLUGIN_ID)
         .runtime(&session_id)
-        .ok_or_else(|| format!("会话 {} 不包含 TFTP runtime", session_id))?;
+        .ok_or_else(|| {
+            AppError::new(
+                "tftp_runtime_unavailable",
+                format!("session '{session_id}' has no TFTP runtime"),
+            )
+        })?;
 
     tftp_sc
         .abort_flag
@@ -178,7 +195,7 @@ pub async fn tftp_client_get(
     state: State<'_, AppState>,
     app: AppHandle,
     request: TftpClientRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let TftpClientRequest {
         session_id,
         remote_ip,
@@ -195,8 +212,13 @@ pub async fn tftp_client_get(
         remote_port,
         local_path
     );
-    let params: TftpDynamicParams =
-        serde_json::from_value(params).map_err(|e| format!("参数解析失败: {}", e))?;
+    let params: TftpDynamicParams = serde_json::from_value(params).map_err(|error| {
+        AppError::new(
+            "tftp_invalid_params",
+            format!("invalid TFTP parameters: {error}"),
+        )
+    })?;
+    let transfer_file = remote_filename.clone();
 
     // 同步服务端参数：避免前端防抖延迟导致服务端使用旧参数协商
     sync_tftp_server_params(&state, &session_id, &params);
@@ -217,7 +239,8 @@ pub async fn tftp_client_get(
             params,
         },
     )
-    .await?;
+    .await
+    .map_err(|error| AppError::new("tftp_transfer_failed", error).param("file", transfer_file))?;
 
     Ok(transfer_id)
 }
@@ -233,7 +256,7 @@ pub async fn tftp_client_put(
     state: State<'_, AppState>,
     app: AppHandle,
     request: TftpClientRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let TftpClientRequest {
         session_id,
         remote_ip,
@@ -250,8 +273,13 @@ pub async fn tftp_client_put(
         remote_port,
         local_path
     );
-    let params: TftpDynamicParams =
-        serde_json::from_value(params).map_err(|e| format!("参数解析失败: {}", e))?;
+    let params: TftpDynamicParams = serde_json::from_value(params).map_err(|error| {
+        AppError::new(
+            "tftp_invalid_params",
+            format!("invalid TFTP parameters: {error}"),
+        )
+    })?;
+    let transfer_file = remote_filename.clone();
 
     // 同步服务端参数：避免前端防抖延迟导致服务端使用旧参数协商
     sync_tftp_server_params(&state, &session_id, &params);
@@ -272,7 +300,8 @@ pub async fn tftp_client_put(
             params,
         },
     )
-    .await?;
+    .await
+    .map_err(|error| AppError::new("tftp_transfer_failed", error).param("file", transfer_file))?;
 
     Ok(transfer_id)
 }
@@ -305,9 +334,13 @@ pub async fn tftp_update_params(
     state: State<'_, AppState>,
     session_id: String,
     params: Value,
-) -> Result<(), String> {
-    let new_params: TftpDynamicParams =
-        serde_json::from_value(params).map_err(|e| format!("参数解析失败: {}", e))?;
+) -> Result<(), AppError> {
+    let new_params: TftpDynamicParams = serde_json::from_value(params).map_err(|error| {
+        AppError::new(
+            "tftp_invalid_params",
+            format!("invalid TFTP parameters: {error}"),
+        )
+    })?;
 
     if let Some(runtime) = state
         .plugin::<crate::plugins::tftp::TftpAdapter>(crate::plugins::tftp::PLUGIN_ID)
@@ -332,7 +365,7 @@ pub async fn tftp_update_params(
 pub async fn tftp_get_status(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<TftpStatus, String> {
+) -> Result<TftpStatus, AppError> {
     if let Some(runtime) = state
         .plugin::<crate::plugins::tftp::TftpAdapter>(crate::plugins::tftp::PLUGIN_ID)
         .runtime(&session_id)

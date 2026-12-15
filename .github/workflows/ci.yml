@@ -81,6 +81,16 @@ jobs:
       - name: Rust tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
+      - name: Windows installer hooks runtime contract
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          if (-not (Test-Path $makensis)) { throw "makensis was not installed at $makensis" }
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --bin tauterm-setupc
+          pwsh -NoProfile -File scripts/test-nsis-hooks-runtime.ps1 -Makensis $makensis
+
   hygiene:
     name: Frontend, formatting, version & hygiene
     runs-on: ubuntu-22.04
@@ -92,7 +102,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -111,6 +121,12 @@ jobs:
 
       - name: Validate documentation contract
         run: npm run docs:check
+
+      - name: Validate the platform support matrix
+        run: npm run check:platform-matrix
+
+      - name: Validate Linux udev device-permission packaging
+        run: npm run check:linux-udev
 
       - name: Validate WebView credential boundary
         shell: bash
@@ -138,10 +154,29 @@ jobs:
           node --check scripts/assemble-release.js
           node --check scripts/release-notes.js
           node --check scripts/release-changelog.mjs
+          node --check scripts/lib/minisign-signature.js
           node scripts/test-release-changelog.mjs
+          node scripts/test-minisign-signature.mjs
+          node scripts/test-e2e-result-gate.mjs
+          node --check scripts/publish-release.mjs
+          node --check scripts/lib/updater-trust.js
+          node --check scripts/drill-updater-key-rotation.mjs
+          node --check scripts/test-updater-release-channel.mjs
+          node scripts/test-updater-trust.mjs
+          node scripts/test-release-publish.mjs
           bash -n scripts/bundle-macos-release.sh
+          bash -n scripts/verify-macos-signing.sh
           node scripts/test-macos-bundle-retry.mjs
+          node scripts/test-verify-macos-signing.mjs
           node --check scripts/verify-published-updater.js
+
+      - name: Compile Windows installer hooks
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nsis
+          node scripts/test-nsis-hooks.mjs
 
       - name: Validate TRDP sidecar bundle contract
         shell: bash
@@ -188,6 +223,15 @@ jobs:
       - name: Product integrity contracts
         run: npm run check:product-integrity
 
+      - name: Terminal output backlog contract
+        run: npm run check:terminal-backlog
+
+      - name: E2E-only debug affordance boundary
+        run: npm run check:e2e-config
+
+      - name: Debug/E2E-only fault-injection boundary
+        run: npm run check:fault-injection
+
       - name: Check registered icon assets
         run: npm run check:icons -- --strict
 
@@ -196,6 +240,12 @@ jobs:
 
       - name: Frontend runtime error contract
         run: npm run check:runtime-errors
+
+      - name: AppError IPC contract
+        run: npm run check:app-error-contract
+
+      - name: Render/throughput gate self-tests
+        run: npm run check:render-perf
 
       - name: Terminal clipboard and paste safety contract
         run: npm run check:terminal-clipboard

@@ -1,5 +1,6 @@
 import type { BatchFileEntry } from "../../../types/transfer";
 import { formatBytes } from "../../../utils/format";
+import { appErrorDetail, formatAppError } from "../../../utils/appError";
 import Icon from "../../common/Icon";
 import type { IconName } from "../../common/Icon";
 import ProgressBar from "../../common/ProgressBar";
@@ -56,13 +57,14 @@ export default function PerFileList({ entries }: PerFileListProps) {
               )}
               {isError && entry.error && (
                 <span
+                  title={appErrorDetail(entry.error)}
                   className={`${styles.errorText} ${
                     entry.status === "skipped"
                       ? styles.errorSkipped
                       : styles.errorFailed
                   }`}
                 >
-                  {entry.error}
+                  {formatAppError(entry.error)}
                 </span>
               )}
             </div>

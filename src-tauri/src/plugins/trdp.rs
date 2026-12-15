@@ -11,6 +11,7 @@ pub mod xml;
 
 pub const PLUGIN_ID: &str = "trdp";
 
+use crate::app_error::AppError;
 use crate::kernel::plugin_adapter::{SessionAttach, SessionService};
 use crate::kernel::plugin_runtime::SessionRuntimeRegistry;
 use crate::kernel::session_store::ContainerSessionCreateOptions;
@@ -36,6 +37,41 @@ pub struct TrdpCaptureInterface {
 
 type PendingRequest = mpsc::Sender<Result<Value, String>>;
 type PendingRequests = Arc<Mutex<HashMap<String, PendingRequest>>>;
+
+/// Stable code for an error reported by the native TRDP bridge on a forwarded event.
+pub(crate) const TRDP_EVENT_FAILED: &str = "trdp_event_failed";
+
+/// Rewrite a forwarded bridge event's top-level `error` into the `AppError` envelope.
+///
+/// The bridge forwards free-form JSON-lines payloads. A string (or any non-envelope value) in
+/// `error` must not reach the WebView as raw display text, so only that field is replaced with
+/// `{ code: "trdp_event_failed", detail }`; every other bridge field is preserved. An absent or
+/// `null` error stays as-is, and a value that is already an envelope with a string `code` is kept.
+fn normalize_trdp_event_error(payload: &mut Value) {
+    let Some(object) = payload.as_object_mut() else {
+        return;
+    };
+    let Some(current) = object.get("error") else {
+        return;
+    };
+    if current.is_null() {
+        return;
+    }
+    if current
+        .as_object()
+        .is_some_and(|map| map.get("code").and_then(Value::as_str).is_some())
+    {
+        return;
+    }
+    let detail = match current {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    object.insert(
+        "error".into(),
+        json!(AppError::new(TRDP_EVENT_FAILED, detail)),
+    );
+}
 
 pub struct TrdpRuntime {
     child: Mutex<Option<Child>>,
@@ -324,39 +360,52 @@ impl TrdpRuntime {
         &self,
         app: AppHandle,
         identity: &crate::session::RuntimeIdentity,
-    ) -> Result<(), String> {
+    ) -> Result<(), AppError> {
         let session_id = identity.session_id.as_str();
         let _start_guard = self
             .start_control
             .lock()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| AppError::internal(format!("TRDP start lock poisoned: {error}")))?;
         if self.closed.load(Ordering::Acquire) {
-            return Err("TRDP 会话已关闭".to_string());
+            return Err(AppError::new(
+                "trdp_session_unavailable",
+                "TRDP session is closed",
+            ));
         }
         if self
             .child
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|error| {
+                AppError::internal(format!("TRDP child process lock poisoned: {error}"))
+            })?
             .is_some()
         {
             return if self.ready.load(Ordering::Acquire) {
                 Ok(())
             } else {
-                Err("TRDP bridge 正在启动或未就绪".to_string())
+                Err(AppError::new(
+                    "trdp_start_failed",
+                    "TRDP bridge is starting or not ready",
+                ))
             };
         }
 
         let params = self
             .params
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|error| {
+                AppError::internal(format!("TRDP runtime params lock poisoned: {error}"))
+            })?
             .clone();
         let resource_dir = app.path().resource_dir().ok();
         let bridge = Self::bridge_candidates(resource_dir)
             .into_iter()
             .find(Self::bridge_candidate_is_usable)
             .ok_or_else(|| {
-                "TRDP 原生桥接组件未就绪。npm run tauri dev 会自动构建；也可运行 npm run trdp:build 诊断。".to_string()
+                AppError::new(
+                    "trdp_bridge_unavailable",
+                    "TRDP native bridge component is not available; build it with `npm run trdp:build`",
+                )
             })?;
 
         let mut child = crate::kernel::process::hidden_command(&bridge)
@@ -364,22 +413,34 @@ impl TrdpRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("启动 TRDP bridge {} 失败: {error}", bridge.display()))?;
-        let stdin = child.stdin.take().ok_or("TRDP bridge stdin unavailable")?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or("TRDP bridge stdout unavailable")?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or("TRDP bridge stderr unavailable")?;
+            .map_err(|error| {
+                AppError::new(
+                    "trdp_start_failed",
+                    format!("failed to launch TRDP bridge {}: {error}", bridge.display()),
+                )
+            })?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            AppError::new("trdp_start_failed", "TRDP bridge stdin is unavailable")
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            AppError::new("trdp_start_failed", "TRDP bridge stdout is unavailable")
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            AppError::new("trdp_start_failed", "TRDP bridge stderr is unavailable")
+        })?;
 
-        *self.stdin.lock().map_err(|error| error.to_string())? = Some(stdin);
-        *self.child.lock().map_err(|error| error.to_string())? = Some(child);
+        *self.stdin.lock().map_err(|error| {
+            AppError::internal(format!("TRDP bridge stdin lock poisoned: {error}"))
+        })? = Some(stdin);
+        *self.child.lock().map_err(|error| {
+            AppError::internal(format!("TRDP child process lock poisoned: {error}"))
+        })? = Some(child);
         if self.closed.load(Ordering::Acquire) {
             self.stop_process(false);
-            return Err("TRDP 会话已关闭".to_string());
+            return Err(AppError::new(
+                "trdp_session_unavailable",
+                "TRDP session is closed",
+            ));
         }
         self.shutting_down.store(false, Ordering::Release);
         self.ready.store(false, Ordering::Release);
@@ -594,6 +655,7 @@ impl TrdpRuntime {
                         serde_json::to_value(event_identity.runtime_id).unwrap_or(Value::Null),
                     );
                 }
+                normalize_trdp_event_error(&mut payload);
                 let _ = event_app.emit("trdp-event", payload);
             }
 
@@ -691,11 +753,14 @@ impl TrdpRuntime {
             }
             Ok(_) => {
                 self.stop_process(false);
-                Err("TRDP bridge exited during startup".to_string())
+                Err(AppError::new(
+                    "trdp_start_failed",
+                    "TRDP bridge exited during startup",
+                ))
             }
             Err(error) => {
                 self.stop_process(false);
-                Err(error)
+                Err(AppError::new("trdp_start_failed", error))
             }
         }
     }
@@ -722,7 +787,7 @@ async fn connect_session(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ConnectSessionRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let ConnectSessionRequest {
         endpoint,
         mut params,
@@ -736,19 +801,21 @@ async fn connect_session(
     if params.get("trdp_workspace").is_none() {
         if let Some(reconnect_id) = session_id.as_deref() {
             let existing_workspace = {
-                let store = state
-                    .session_store
-                    .lock()
-                    .map_err(|error| error.to_string())?;
+                let store = state.session_store.lock().map_err(|error| {
+                    AppError::internal(format!("session store lock poisoned: {error}"))
+                })?;
                 store
                     .get_session(reconnect_id)
                     .and_then(|handle| handle.params.get("trdp_workspace"))
                     .cloned()
             };
             if let Some(workspace) = existing_workspace {
-                let params_object = params
-                    .as_object_mut()
-                    .ok_or("TRDP 会话参数必须是 JSON object")?;
+                let params_object = params.as_object_mut().ok_or_else(|| {
+                    AppError::new(
+                        "trdp_invalid_config",
+                        "TRDP session params must be a JSON object",
+                    )
+                })?;
                 params_object.insert("trdp_workspace".to_string(), workspace);
             }
         }
@@ -756,7 +823,10 @@ async fn connect_session(
 
     let mode = params.get("mode").and_then(Value::as_str).unwrap_or("node");
     if !matches!(mode, "node" | "monitor") {
-        return Err(format!("未知 TRDP 会话模式: {mode}"));
+        return Err(AppError::new(
+            "trdp_invalid_config",
+            format!("unknown TRDP session mode: {mode}"),
+        ));
     }
 
     let plugin = state.plugin::<TrdpPlugin>(PLUGIN_ID);
@@ -772,31 +842,33 @@ async fn connect_session(
         let mut store = state
             .session_store
             .lock()
-            .map_err(|error| error.to_string())?;
-        store.create_container_session(
-            ContainerSessionCreateOptions {
-                name: session_name.clone(),
-                plugin_id: "trdp".into(),
-                endpoint: endpoint.clone(),
-                params: params.clone(),
-                transfer_enabled: transfer_enabled.unwrap_or(false),
-                transfer_protocol,
-                send_bar_enabled: send_bar_enabled.unwrap_or(false),
-                id_override: session_id,
-            },
-            crate::kernel::session_store::ContainerSessionRuntime {
-                service: Some(runtime.clone()),
-                file_transfer: None,
-                channel_factory: None,
-                io: None,
-                automation_io: None,
-                attachment: Some(Arc::new(RuntimeAttach {
-                    runtime: runtime.clone(),
-                    runtimes: plugin.runtimes.clone(),
-                })),
-                teardown_delay: std::time::Duration::ZERO,
-            },
-        )?
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store
+            .create_container_session(
+                ContainerSessionCreateOptions {
+                    name: session_name.clone(),
+                    plugin_id: "trdp".into(),
+                    endpoint: endpoint.clone(),
+                    params: params.clone(),
+                    transfer_enabled: transfer_enabled.unwrap_or(false),
+                    transfer_protocol,
+                    send_bar_enabled: send_bar_enabled.unwrap_or(false),
+                    id_override: session_id,
+                },
+                crate::kernel::session_store::ContainerSessionRuntime {
+                    service: Some(runtime.clone()),
+                    file_transfer: None,
+                    channel_factory: None,
+                    io: None,
+                    automation_io: None,
+                    attachment: Some(Arc::new(RuntimeAttach {
+                        runtime: runtime.clone(),
+                        runtimes: plugin.runtimes.clone(),
+                    })),
+                    teardown_delay: std::time::Duration::ZERO,
+                },
+            )
+            .map_err(|error| AppError::new("trdp_session_create_failed", error))?
     };
     let session_id = runtime_identity.session_id.clone();
 
@@ -814,7 +886,7 @@ async fn connect_session(
     let lifecycle_guard = runtime
         .lifecycle
         .lock()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| AppError::internal(format!("TRDP lifecycle lock poisoned: {error}")))?;
     if mode == "node"
         && (!runtime.alive.load(Ordering::Acquire) || !runtime.ready.load(Ordering::Acquire))
     {
@@ -824,14 +896,17 @@ async fn connect_session(
                 .close_if_current(&runtime_identity)
                 .map(|cleanup| cleanup.schedule());
         }
-        return Err("TRDP native runtime exited during connection startup".to_string());
+        return Err(AppError::new(
+            "trdp_start_failed",
+            "TRDP native runtime exited during connection startup",
+        ));
     }
 
     let connected_at = {
         let store = state
             .session_store
             .lock()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         store
             .get_session(&session_id)
             .and_then(|handle| handle.connected_at)
@@ -994,7 +1069,12 @@ fn validate_workspace_object(value: &Value, index: usize) -> Result<(), String> 
 const WORKSPACE_TOP_LEVEL_KEYS: &[&str] =
     &["format", "name", "xml", "objects", "redundancy_groups"];
 
-fn validate_workspace_value(value: &Value) -> Result<(), String> {
+fn validate_workspace_value(value: &Value) -> Result<(), AppError> {
+    validate_workspace_value_inner(value)
+        .map_err(|detail| AppError::new("trdp_workspace_invalid", detail))
+}
+
+fn validate_workspace_value_inner(value: &Value) -> Result<(), String> {
     let object = value
         .as_object()
         .ok_or("TRDP Workspace 顶层必须是 JSON object")?;
@@ -1073,11 +1153,19 @@ fn validate_workspace_value(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn import_workspace(path: &str) -> Result<Value, String> {
-    let text =
-        fs::read_to_string(path).map_err(|error| format!("读取 TRDP Workspace 失败: {error}"))?;
-    let mut value: Value = serde_json::from_str(&text)
-        .map_err(|error| format!("TRDP Workspace JSON 无效: {error}"))?;
+fn import_workspace(path: &str) -> Result<Value, AppError> {
+    let text = fs::read_to_string(path).map_err(|error| {
+        AppError::new(
+            "trdp_workspace_io_failed",
+            format!("failed to read TRDP workspace: {error}"),
+        )
+    })?;
+    let mut value: Value = serde_json::from_str(&text).map_err(|error| {
+        AppError::new(
+            "trdp_workspace_invalid",
+            format!("invalid TRDP workspace JSON: {error}"),
+        )
+    })?;
     validate_workspace_value(&value)?;
 
     if let Some(xml) = value.get("xml").and_then(Value::as_str).map(str::to_owned) {
@@ -1091,9 +1179,12 @@ fn import_workspace(path: &str) -> Result<Value, String> {
                 .join(&xml)
         };
         if !xml_path.is_file() {
-            return Err(format!(
-                "TRDP Workspace 引用的 XML 不存在: {}",
-                xml_path.display()
+            return Err(AppError::new(
+                "trdp_workspace_invalid",
+                format!(
+                    "TRDP workspace references a missing XML file: {}",
+                    xml_path.display()
+                ),
             ));
         }
         if let Some(object) = value.as_object_mut() {
@@ -1107,6 +1198,14 @@ fn import_workspace(path: &str) -> Result<Value, String> {
     Ok(value)
 }
 
+fn trdp_invalid_command(detail: impl Into<String>) -> AppError {
+    AppError::new("trdp_invalid_command", detail)
+}
+
+fn trdp_session_unavailable(detail: impl Into<String>) -> AppError {
+    AppError::new("trdp_session_unavailable", detail)
+}
+
 /// Plugin-scoped command gateway. File-only operations are handled in Rust and
 /// return structured results directly. Active protocol operations are forwarded
 /// to the TCNOpen helper. Keeping this as one Tauri command avoids expanding the
@@ -1117,29 +1216,31 @@ pub fn trdp_command(
     state: State<'_, AppState>,
     session_id: String,
     command: Value,
-) -> Result<Value, String> {
+) -> Result<Value, AppError> {
     match command.get("command").and_then(Value::as_str) {
         Some("xml_import") => {
             let path = command
                 .get("path")
                 .and_then(Value::as_str)
-                .ok_or("xml_import requires path")?;
-            let imported = xml::trdp_import_xml(path.to_string())?;
-            return serde_json::to_value(imported).map_err(|error| error.to_string());
+                .ok_or_else(|| trdp_invalid_command("xml_import requires path"))?;
+            let imported = xml::trdp_import_xml(path.to_string())
+                .map_err(|detail| AppError::new("trdp_invalid_xml", detail))?;
+            return Ok(serde_json::to_value(imported)?);
         }
         Some("workspace_import") => {
             let path = command
                 .get("path")
                 .and_then(Value::as_str)
-                .ok_or("workspace_import requires path")?;
+                .ok_or_else(|| trdp_invalid_command("workspace_import requires path"))?;
             return import_workspace(path);
         }
         Some("workspace_get") => {
-            let store = state
-                .session_store
-                .lock()
-                .map_err(|error| error.to_string())?;
-            let handle = store.get_session(&session_id).ok_or("TRDP 会话不存在")?;
+            let store = state.session_store.lock().map_err(|error| {
+                AppError::internal(format!("session store lock poisoned: {error}"))
+            })?;
+            let handle = store
+                .get_session(&session_id)
+                .ok_or_else(|| trdp_session_unavailable("TRDP session does not exist"))?;
             return Ok(handle
                 .params
                 .get("trdp_workspace")
@@ -1150,7 +1251,7 @@ pub fn trdp_command(
             let workspace = command
                 .get("workspace")
                 .cloned()
-                .ok_or("workspace_store requires workspace")?;
+                .ok_or_else(|| trdp_invalid_command("workspace_store requires workspace"))?;
             validate_workspace_value(&workspace)?;
             let runtime_workspace = workspace.clone();
             crate::kernel::session_store::SessionStore::set_config_param_on_disk_transactional(
@@ -1173,42 +1274,45 @@ pub fn trdp_command(
                     params.insert("trdp_workspace".to_string(), runtime_workspace);
                     Ok(())
                 },
-            )?;
+            )
+            .map_err(|detail| AppError::new("trdp_workspace_persist_failed", detail))?;
             return Ok(json!({ "stored": true }));
         }
         Some("dataset_decode") => {
             let path = command
                 .get("path")
                 .and_then(Value::as_str)
-                .ok_or("dataset_decode requires path")?;
+                .ok_or_else(|| trdp_invalid_command("dataset_decode requires path"))?;
             let dataset_id = command
                 .get("dataset_id")
                 .and_then(Value::as_u64)
-                .ok_or("dataset_decode requires dataset_id")?;
+                .ok_or_else(|| trdp_invalid_command("dataset_decode requires dataset_id"))?;
             let dataset_id = u32::try_from(dataset_id)
-                .map_err(|_| "dataset_decode dataset_id exceeds u32".to_string())?;
+                .map_err(|_| trdp_invalid_command("dataset_decode dataset_id exceeds u32"))?;
             let payload_hex = command
                 .get("payload_hex")
                 .and_then(Value::as_str)
-                .ok_or("dataset_decode requires payload_hex")?;
-            return xml::trdp_decode_dataset(path.to_string(), dataset_id, payload_hex.to_string());
+                .ok_or_else(|| trdp_invalid_command("dataset_decode requires payload_hex"))?;
+            return xml::trdp_decode_dataset(path.to_string(), dataset_id, payload_hex.to_string())
+                .map_err(|detail| AppError::new("trdp_dataset_decode_failed", detail));
         }
         Some("dataset_encode") => {
             let path = command
                 .get("path")
                 .and_then(Value::as_str)
-                .ok_or("dataset_encode requires path")?;
+                .ok_or_else(|| trdp_invalid_command("dataset_encode requires path"))?;
             let dataset_id = command
                 .get("dataset_id")
                 .and_then(Value::as_u64)
-                .ok_or("dataset_encode requires dataset_id")?;
+                .ok_or_else(|| trdp_invalid_command("dataset_encode requires dataset_id"))?;
             let dataset_id = u32::try_from(dataset_id)
-                .map_err(|_| "dataset_encode dataset_id exceeds u32".to_string())?;
+                .map_err(|_| trdp_invalid_command("dataset_encode dataset_id exceeds u32"))?;
             let values = command
                 .get("values")
                 .cloned()
-                .ok_or("dataset_encode requires values")?;
-            return xml::trdp_encode_dataset(path.to_string(), dataset_id, values);
+                .ok_or_else(|| trdp_invalid_command("dataset_encode requires values"))?;
+            return xml::trdp_encode_dataset(path.to_string(), dataset_id, values)
+                .map_err(|detail| AppError::new("trdp_dataset_encode_failed", detail));
         }
         _ => {}
     }
@@ -1217,14 +1321,14 @@ pub fn trdp_command(
         let store = state
             .session_store
             .lock()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         let identity = store
             .runtime_identity(&session_id)
-            .ok_or("TRDP runtime is unavailable")?;
+            .ok_or_else(|| trdp_session_unavailable("TRDP runtime is unavailable"))?;
         let runtime = state
             .plugin::<TrdpPlugin>(PLUGIN_ID)
             .runtime(&session_id)
-            .ok_or("会话不是 TRDP 会话")?;
+            .ok_or_else(|| trdp_session_unavailable("session is not a TRDP session"))?;
         (runtime, identity)
     };
     let operation = command
@@ -1237,12 +1341,14 @@ pub fn trdp_command(
         let states = trdp
             .object_states
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|error| {
+                AppError::internal(format!("TRDP object states lock poisoned: {error}"))
+            })?
             .clone();
         let capture_id = trdp
             .capture_id
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|error| AppError::internal(format!("TRDP capture id lock poisoned: {error}")))?
             .clone();
         let capture_running = trdp.capture_running.load(Ordering::Acquire);
         return Ok(json!({
@@ -1255,17 +1361,19 @@ pub fn trdp_command(
     }
 
     if operation == "capture_release" {
-        let _control = trdp
-            .capture_control
-            .lock()
-            .map_err(|error| error.to_string())?;
+        let _control = trdp.capture_control.lock().map_err(|error| {
+            AppError::internal(format!("TRDP capture control lock poisoned: {error}"))
+        })?;
         if trdp.capture_running.load(Ordering::Acquire) {
-            return Err("TRDP 实时抓包仍在运行，请先停止抓包".to_string());
+            return Err(AppError::new(
+                "trdp_capture_running",
+                "TRDP live capture is still running; stop it first",
+            ));
         }
         let had_capture = trdp
             .capture_id
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|error| AppError::internal(format!("TRDP capture id lock poisoned: {error}")))?
             .is_some();
         trdp.release_owned_capture();
         return Ok(json!({ "released": had_capture }));
@@ -1275,42 +1383,50 @@ pub fn trdp_command(
         let store = state
             .session_store
             .lock()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         if !store.runtime_is_connected(&operation_identity) {
-            return Err("TRDP runtime operation requires a connected session".into());
+            return Err(trdp_session_unavailable(
+                "TRDP runtime operation requires a connected session",
+            ));
         }
     }
 
     if trdp
         .child
         .lock()
-        .map_err(|error| error.to_string())?
+        .map_err(|error| AppError::internal(format!("TRDP child process lock poisoned: {error}")))?
         .is_none()
     {
         trdp.start(app.clone(), &operation_identity)?;
     }
     if operation == "capture_start" {
-        let _control = trdp
-            .capture_control
-            .lock()
-            .map_err(|error| error.to_string())?;
+        let _control = trdp.capture_control.lock().map_err(|error| {
+            AppError::internal(format!("TRDP capture control lock poisoned: {error}"))
+        })?;
         if trdp.capture_running.load(Ordering::Acquire) {
-            return Err("TRDP 实时抓包已在运行".to_string());
+            return Err(AppError::new(
+                "trdp_capture_already_running",
+                "TRDP live capture is already running",
+            ));
         }
         let previous_capture = trdp
             .capture_id
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|error| AppError::internal(format!("TRDP capture id lock poisoned: {error}")))?
             .clone();
         let expected_cycles = command
             .get("expected_cycles")
             .cloned()
             .map(serde_json::from_value::<HashMap<u32, u64>>)
             .transpose()
-            .map_err(|error| format!("capture_start expected_cycles 无效: {error}"))?
+            .map_err(|error| {
+                trdp_invalid_command(format!("capture_start expected_cycles is invalid: {error}"))
+            })?
             .unwrap_or_default();
         let new_capture = capture::create_live_capture(expected_cycles);
-        *trdp.capture_id.lock().map_err(|error| error.to_string())? = Some(new_capture.clone());
+        *trdp.capture_id.lock().map_err(|error| {
+            AppError::internal(format!("TRDP capture id lock poisoned: {error}"))
+        })? = Some(new_capture.clone());
 
         match trdp.request(command, TrdpRuntime::REQUEST_TIMEOUT) {
             Ok(_) => {
@@ -1322,41 +1438,51 @@ pub fn trdp_command(
             }
             Err(error) => {
                 capture::release_capture(&new_capture);
-                *trdp
-                    .capture_id
-                    .lock()
-                    .map_err(|lock_error| lock_error.to_string())? = previous_capture;
-                return Err(error);
+                *trdp.capture_id.lock().map_err(|lock_error| {
+                    AppError::internal(format!("TRDP capture id lock poisoned: {lock_error}"))
+                })? = previous_capture;
+                return Err(AppError::new(
+                    "trdp_request_failed",
+                    format!("capture_start: {error}"),
+                ));
             }
         }
     }
 
     if operation == "capture_stop" {
-        let _control = trdp
-            .capture_control
-            .lock()
-            .map_err(|error| error.to_string())?;
+        let _control = trdp.capture_control.lock().map_err(|error| {
+            AppError::internal(format!("TRDP capture control lock poisoned: {error}"))
+        })?;
         let result = trdp.request(command, TrdpRuntime::REQUEST_TIMEOUT);
         if result.is_ok() {
             trdp.capture_running.store(false, Ordering::Release);
         }
-        return result;
+        return result.map_err(|detail| {
+            AppError::new("trdp_request_failed", format!("capture_stop: {detail}"))
+        });
     }
 
     if matches!(operation.as_str(), "md_confirm" | "md_abort") {
         let md_session_id = command
             .get("md_session_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| format!("{operation} requires md_session_id"))?
+            .ok_or_else(|| trdp_invalid_command(format!("{operation} requires md_session_id")))?
             .to_string();
         if operation == "md_confirm" {
             let owned = trdp
                 .confirmable_md_sessions
                 .lock()
-                .map_err(|error| error.to_string())?
+                .map_err(|error| {
+                    AppError::internal(format!(
+                        "TRDP confirmable MD sessions lock poisoned: {error}"
+                    ))
+                })?
                 .contains(&md_session_id);
             if !owned {
-                return Err("当前 Node runtime 不拥有可确认的 MD ReplyQuery 事务".to_string());
+                return Err(AppError::new(
+                    "trdp_md_session_unavailable",
+                    "the current TRDP Node runtime does not own a confirmable MD ReplyQuery transaction",
+                ));
             }
         }
         let result = trdp.request(command, TrdpRuntime::REQUEST_TIMEOUT);
@@ -1365,7 +1491,9 @@ pub fn trdp_command(
                 sessions.remove(&md_session_id);
             }
         }
-        return result;
+        return result.map_err(|detail| {
+            AppError::new("trdp_request_failed", format!("{operation}: {detail}"))
+        });
     }
 
     let tracked_object = command
@@ -1410,7 +1538,9 @@ pub fn trdp_command(
         if let Some(next) = pending_state {
             trdp.object_states
                 .lock()
-                .map_err(|error| error.to_string())?
+                .map_err(|error| {
+                    AppError::internal(format!("TRDP object states lock poisoned: {error}"))
+                })?
                 .insert(id.to_string(), next.to_string());
             let _ = app.emit(
                 "trdp-event",
@@ -1428,10 +1558,9 @@ pub fn trdp_command(
     let result = trdp.request(command, TrdpRuntime::REQUEST_TIMEOUT);
     if let Some(id) = tracked_object {
         let next_state = {
-            let mut states = trdp
-                .object_states
-                .lock()
-                .map_err(|error| error.to_string())?;
+            let mut states = trdp.object_states.lock().map_err(|error| {
+                AppError::internal(format!("TRDP object states lock poisoned: {error}"))
+            })?;
             match (operation.as_str(), result.is_ok(), persistent_object) {
                 ("object_start", true, true) => {
                     states.insert(id.clone(), "running".to_string());
@@ -1461,17 +1590,20 @@ pub fn trdp_command(
             );
         }
     }
-    result
+    result.map_err(|detail| AppError::new("trdp_request_failed", format!("{operation}: {detail}")))
 }
 
 #[tauri::command]
-pub fn trdp_capture_interfaces(app: AppHandle) -> Result<Vec<TrdpCaptureInterface>, String> {
+pub fn trdp_capture_interfaces(app: AppHandle) -> Result<Vec<TrdpCaptureInterface>, AppError> {
     let resource_dir = app.path().resource_dir().ok();
     let bridge = TrdpRuntime::bridge_candidates(resource_dir)
         .into_iter()
         .find(TrdpRuntime::bridge_candidate_is_usable)
         .ok_or_else(|| {
-            "TRDP 原生桥接组件未就绪。`npm run tauri dev` 会自动构建该组件；如果开发启动失败，请确认 CMake 3.20+ 与 Windows C++ 构建工具链可用。也可单独运行 `npm run trdp:build` 诊断原生构建。".to_string()
+            AppError::new(
+                "trdp_bridge_unavailable",
+                "TRDP native bridge component is not available; build it with `npm run trdp:build`",
+            )
         })?;
 
     let mut child = crate::kernel::process::hidden_command(&bridge)
@@ -1479,20 +1611,37 @@ pub fn trdp_capture_interfaces(app: AppHandle) -> Result<Vec<TrdpCaptureInterfac
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("启动 TRDP bridge {} 失败: {error}", bridge.display()))?;
+        .map_err(|error| {
+            AppError::new(
+                "trdp_start_failed",
+                format!("failed to launch TRDP bridge {}: {error}", bridge.display()),
+            )
+        })?;
 
     {
-        let mut input = child.stdin.take().ok_or("TRDP bridge stdin unavailable")?;
+        let mut input = child.stdin.take().ok_or_else(|| {
+            AppError::new("trdp_start_failed", "TRDP bridge stdin is unavailable")
+        })?;
         input
             .write_all(b"{\"command\":\"capture_list\"}\n{\"command\":\"shutdown\"}\n")
-            .map_err(|error| error.to_string())?;
-        input.flush().map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                AppError::new(
+                    "trdp_capture_interfaces_failed",
+                    format!("write capture_list request failed: {error}"),
+                )
+            })?;
+        input.flush().map_err(|error| {
+            AppError::new(
+                "trdp_capture_interfaces_failed",
+                format!("flush capture_list request failed: {error}"),
+            )
+        })?;
     }
 
     let stdout = child
         .stdout
         .take()
-        .ok_or("TRDP bridge stdout unavailable")?;
+        .ok_or_else(|| AppError::new("trdp_start_failed", "TRDP bridge stdout is unavailable"))?;
     let reader = BufReader::new(stdout);
     let mut interfaces: Option<Vec<TrdpCaptureInterface>> = None;
     let mut bridge_error: Option<String> = None;
@@ -1510,7 +1659,12 @@ pub fn trdp_capture_interfaces(app: AppHandle) -> Result<Vec<TrdpCaptureInterfac
                             .cloned()
                             .unwrap_or_else(|| json!([])),
                     )
-                    .map_err(|error| error.to_string())?,
+                    .map_err(|error| {
+                        AppError::new(
+                            "trdp_capture_interfaces_failed",
+                            format!("invalid capture_interfaces payload: {error}"),
+                        )
+                    })?,
                 );
             }
             Some("error") => {
@@ -1525,9 +1679,14 @@ pub fn trdp_capture_interfaces(app: AppHandle) -> Result<Vec<TrdpCaptureInterfac
     let _ = child.wait();
 
     if let Some(error) = bridge_error {
-        return Err(error);
+        return Err(AppError::new("trdp_capture_interfaces_failed", error));
     }
-    interfaces.ok_or_else(|| "TRDP bridge 未返回抓包接口列表".to_string())
+    interfaces.ok_or_else(|| {
+        AppError::new(
+            "trdp_capture_interfaces_failed",
+            "TRDP bridge did not return a capture interface list",
+        )
+    })
 }
 
 #[tauri::command]
@@ -1536,8 +1695,9 @@ pub fn trdp_open_capture(
     pd_ports: Option<Vec<u16>>,
     md_ports: Option<Vec<u16>>,
     expected_cycles: Option<HashMap<u32, u64>>,
-) -> Result<capture::TrdpCaptureResult, String> {
+) -> Result<capture::TrdpCaptureResult, AppError> {
     capture::trdp_open_capture(path, pd_ports, md_ports, expected_cycles)
+        .map_err(|detail| AppError::new("trdp_capture_open_failed", detail))
 }
 
 #[tauri::command]
@@ -1545,18 +1705,21 @@ pub fn trdp_capture_packets(
     capture_id: String,
     offset: usize,
     limit: usize,
-) -> Result<Vec<capture::TrdpPacket>, String> {
+) -> Result<Vec<capture::TrdpPacket>, AppError> {
     capture::capture_packets(&capture_id, offset, limit)
+        .map_err(|detail| AppError::new("trdp_capture_query_failed", detail))
 }
 
 #[tauri::command]
-pub fn trdp_capture_summary(capture_id: String) -> Result<capture::TrdpCaptureSummary, String> {
+pub fn trdp_capture_summary(capture_id: String) -> Result<capture::TrdpCaptureSummary, AppError> {
     capture::capture_summary(&capture_id)
+        .map_err(|detail| AppError::new("trdp_capture_query_failed", detail))
 }
 
 #[tauri::command]
-pub fn trdp_save_capture(path: String, capture_id: String) -> Result<(), String> {
+pub fn trdp_save_capture(path: String, capture_id: String) -> Result<(), AppError> {
     capture::trdp_save_capture(path, capture_id)
+        .map_err(|detail| AppError::new("trdp_capture_save_failed", detail))
 }
 
 #[tauri::command]
@@ -1565,8 +1728,8 @@ pub fn trdp_release_capture(capture_id: String) {
 }
 
 #[tauri::command]
-pub fn trdp_import_xml(path: String) -> Result<xml::TrdpXmlImport, String> {
-    xml::trdp_import_xml(path)
+pub fn trdp_import_xml(path: String) -> Result<xml::TrdpXmlImport, AppError> {
+    xml::trdp_import_xml(path).map_err(|detail| AppError::new("trdp_invalid_xml", detail))
 }
 
 #[tauri::command]
@@ -1574,8 +1737,9 @@ pub fn trdp_decode_dataset(
     path: String,
     dataset_id: u32,
     payload_hex: String,
-) -> Result<Value, String> {
+) -> Result<Value, AppError> {
     xml::trdp_decode_dataset(path, dataset_id, payload_hex)
+        .map_err(|detail| AppError::new("trdp_dataset_decode_failed", detail))
 }
 
 #[cfg(test)]
@@ -1586,13 +1750,17 @@ mod tests {
     #[test]
     fn workspace_v2_rejects_unknown_fields() {
         let value = json!({
-            "kind": "pd_publisher",
-            "com_id": 1001,
-            "destination": "239.1.1.1",
-            "legacy_flag": true
+            "format": "tauterm-trdp-workspace/v2",
+            "objects": [{
+                "kind": "pd_publisher",
+                "com_id": 1001,
+                "destination": "239.1.1.1",
+                "legacy_flag": true
+            }]
         });
-        let error = validate_workspace_object(&value, 0).expect_err("unknown field must fail");
-        assert!(error.contains("legacy_flag"));
+        let error = validate_workspace_value(&value).expect_err("unknown field must fail");
+        assert_eq!(error.code, "trdp_workspace_invalid");
+        assert!(error.detail.contains("legacy_flag"));
     }
 
     #[test]
@@ -1604,9 +1772,9 @@ mod tests {
                 {"id":"same","kind":"pd_subscriber","com_id":2}
             ]
         });
-        assert!(validate_workspace_value(&duplicate_ids)
-            .expect_err("duplicate ids must fail")
-            .contains("重复"));
+        let error = validate_workspace_value(&duplicate_ids).expect_err("duplicate ids must fail");
+        assert_eq!(error.code, "trdp_workspace_invalid");
+        assert!(error.detail.contains("重复"));
 
         let missing_group = json!({
             "format": "tauterm-trdp-workspace/v2",
@@ -1614,9 +1782,10 @@ mod tests {
                 {"id":"publisher-1","kind":"pd_publisher","com_id":1,"red_id":7}
             ]
         });
-        assert!(validate_workspace_value(&missing_group)
-            .expect_err("missing redundancy group must fail")
-            .contains("redundancy group 7"));
+        let error = validate_workspace_value(&missing_group)
+            .expect_err("missing redundancy group must fail");
+        assert_eq!(error.code, "trdp_workspace_invalid");
+        assert!(error.detail.contains("redundancy group 7"));
     }
 
     #[test]
@@ -1659,6 +1828,77 @@ mod tests {
             r#"{"format":"tauterm-trdp-workspace/v1","objects":[]}"#,
         )
         .expect("legacy workspace");
-        assert!(import_workspace(&workspace_path.to_string_lossy()).is_err());
+        let error = import_workspace(&workspace_path.to_string_lossy())
+            .expect_err("legacy workspace must be rejected");
+        assert_eq!(error.code, "trdp_workspace_invalid");
+
+        let missing = directory.path().join("missing.json");
+        let error = import_workspace(&missing.to_string_lossy())
+            .expect_err("missing workspace must be rejected");
+        assert_eq!(error.code, "trdp_workspace_io_failed");
+    }
+
+    #[test]
+    fn forwarded_bridge_error_strings_become_app_error_envelopes_without_dropping_fields() {
+        let mut payload = json!({
+            "event": "error",
+            "session_id": "session-1",
+            "command": "open",
+            "request_id": 9,
+            "error": "native bridge failed to open the interface",
+        });
+        normalize_trdp_event_error(&mut payload);
+        assert_eq!(
+            payload,
+            json!({
+                "event": "error",
+                "session_id": "session-1",
+                "command": "open",
+                "request_id": 9,
+                "error": {
+                    "code": "trdp_event_failed",
+                    "detail": "native bridge failed to open the interface",
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn forwarded_bridge_unknown_error_values_become_envelopes_with_json_detail() {
+        let mut numeric = json!({ "event": "error", "error": 42 });
+        normalize_trdp_event_error(&mut numeric);
+        assert_eq!(numeric["error"]["code"], TRDP_EVENT_FAILED);
+        assert_eq!(numeric["error"]["detail"], "42");
+
+        let mut object_without_code = json!({ "event": "error", "error": { "message": "bad" } });
+        normalize_trdp_event_error(&mut object_without_code);
+        assert_eq!(object_without_code["error"]["code"], TRDP_EVENT_FAILED);
+        assert_eq!(
+            object_without_code["error"]["detail"],
+            "{\"message\":\"bad\"}"
+        );
+    }
+
+    #[test]
+    fn forwarded_bridge_keeps_existing_envelopes_nulls_and_absent_errors() {
+        let envelope = json!({
+            "code": "trdp_request_failed",
+            "params": { "operation": "open" },
+            "detail": "already normalized",
+        });
+        let mut already = json!({ "event": "error", "error": envelope });
+        normalize_trdp_event_error(&mut already);
+        assert_eq!(already["error"], envelope);
+
+        let mut null_error = json!({ "event": "object_state", "error": null, "state": "error" });
+        normalize_trdp_event_error(&mut null_error);
+        assert_eq!(
+            null_error,
+            json!({ "event": "object_state", "error": null, "state": "error" })
+        );
+
+        let mut absent = json!({ "event": "packet", "com_id": 7 });
+        normalize_trdp_event_error(&mut absent);
+        assert!(absent.get("error").is_none());
     }
 }

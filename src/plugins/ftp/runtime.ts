@@ -1,7 +1,7 @@
 import type { TFunction } from "i18next";
 import { invoke } from "@tauri-apps/api/core";
 import type { PluginRuntimeStore, WorkspaceConnectionContext } from "../../core/plugin-registry";
-import i18n from "../../i18n";
+import { frontendError } from "../../utils/localError";
 
 export const FTP_ROLES = ["client", "server"] as const;
 export type FtpRole = typeof FTP_ROLES[number];
@@ -73,12 +73,12 @@ function ensureRuntime({ sessionId, reconnectSession, getSessionRuntimeId }: Wor
   const pending = opening.get(sessionId);
   if (pending) return pending;
   const request = (async () => {
-    if (!(await reconnectSession(sessionId))) throw new Error(i18n.t("ftp.openFailed"));
+    if (!(await reconnectSession(sessionId))) throw frontendError("ui_ftp_workspace_open_failed");
     const known = getSessionRuntimeId(sessionId);
     if (known) return known;
     const tabs = await invoke<{ id: string; runtimeId: string; state: string }[]>("get_tabs");
     const connected = tabs.find(tab => tab.id === sessionId && tab.state === "connected");
-    if (!connected) throw new Error(i18n.t("ftp.openFailed"));
+    if (!connected) throw frontendError("ui_ftp_workspace_open_failed");
     return connected.runtimeId;
   })().finally(() => opening.delete(sessionId));
   opening.set(sessionId, request);

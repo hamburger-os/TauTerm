@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use tauri::Emitter;
 
+use crate::app_error::AppError;
 use crate::session::{AutomationIo, AutomationRx, AutomationRxEvent};
 
 use self::execution::ScriptExecution;
@@ -149,6 +150,31 @@ impl From<mlua::Error> for ScriptEngineError {
     }
 }
 
+impl ScriptEngineError {
+    /// Map a script execution failure to the event error envelope.
+    fn app_error(self) -> AppError {
+        match self {
+            ScriptEngineError::LuaError(detail) => AppError::new("script_run_failed", detail),
+        }
+    }
+}
+
+/// `script-run-state` payload. `error` is `null` for non-failed states (including `cancelled`)
+/// and an `AppError` envelope only for `failed`; `detail` keeps the Lua error text.
+fn run_state_event(
+    session_id: &str,
+    run_id: &str,
+    status: &str,
+    error: Option<&AppError>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "sessionId": session_id,
+        "runId": run_id,
+        "status": status,
+        "error": error,
+    })
+}
+
 fn drain_automation(
     engine: &ScriptEngine,
     subscription: &mut dyn AutomationRx,
@@ -178,15 +204,10 @@ fn spawn_script_thread(
     std::thread::Builder::new()
         .name("tauterm-script".into())
         .spawn(move || {
-            let emit = |status: &str, error: Option<String>| {
+            let emit = |status: &str, error: Option<AppError>| {
                 let _ = app_handle.emit(
                     "script-run-state",
-                    serde_json::json!({
-                        "sessionId": run.session_id,
-                        "runId": run.id,
-                        "status": status,
-                        "error": error,
-                    }),
+                    run_state_event(&run.session_id, &run.id, status, error.as_ref()),
                 );
             };
             let result = (|| -> Result<&str, ScriptEngineError> {
@@ -220,9 +241,43 @@ fn spawn_script_thread(
             } else {
                 match result {
                     Ok(status) => emit(status, None),
-                    Err(error) => emit("failed", Some(error.to_string())),
+                    Err(error) => emit("failed", Some(error.app_error())),
                 }
             }
         })
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_run_failure_maps_to_a_script_run_failed_envelope() {
+        let error = ScriptEngineError::LuaError("attempt to call a nil value".into()).app_error();
+        assert_eq!(error.code, "script_run_failed");
+        assert!(error.params.is_empty());
+        let payload = run_state_event("session-1", "run-1", "failed", Some(&error));
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "sessionId": "session-1",
+                "runId": "run-1",
+                "status": "failed",
+                "error": {
+                    "code": "script_run_failed",
+                    "detail": "attempt to call a nil value",
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn script_run_success_cancel_and_running_states_keep_error_null() {
+        for status in ["running", "completed", "cancelled", "disconnected"] {
+            let payload = run_state_event("session-1", "run-1", status, None);
+            assert_eq!(payload["status"], status);
+            assert_eq!(payload["error"], serde_json::Value::Null);
+        }
+    }
 }

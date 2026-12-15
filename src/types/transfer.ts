@@ -1,4 +1,5 @@
 import type { IconName } from "../components/common/Icon";
+import type { AppErrorEnvelope } from "../utils/appError";
 
 /** 协议标识 */
 export type ProtocolType = "ymodem" | "xmodem" | "zmodem" | "sftp";
@@ -196,7 +197,8 @@ export interface UnifiedTransferProgressPayload {
   aggregate_total: number;
   direction: TransferDirection;
   file_success: boolean | null;
-  file_error: string | null;
+  /** Per-file failure envelope (`transfer_file_failed`); null unless this file failed. */
+  file_error: AppErrorEnvelope | null;
 }
 
 /** 批次中单个文件的结果。 */
@@ -204,7 +206,8 @@ export interface BatchFileResult {
   file_name: string;
   status: "completed" | "failed" | "skipped";
   size: number;
-  error?: string | null;
+  /** Per-file failure envelope (`transfer_file_failed`); absent for completed/skipped files. */
+  error?: AppErrorEnvelope | null;
 }
 
 /** 后端 file-transfer:finished 终态事件；每个字段都是任务终态协议的一部分。 */
@@ -215,7 +218,8 @@ export interface TransferFinishedPayload {
   protocol: string;
   success: boolean;
   cancelled: boolean;
-  error: string | null;
+  /** Top-level terminal error envelope; null on success. */
+  error: AppErrorEnvelope | null;
   results: BatchFileResult[] | null;
 }
 
@@ -229,7 +233,7 @@ export interface TransferHistoryItem {
   size: number;
   status: TransferStatus;
   timestamp: number;
-  error?: string;
+  error?: AppErrorEnvelope;
   protocol: ProtocolType | "unknown";
 }
 
@@ -239,5 +243,5 @@ export interface BatchFileEntry {
   status: FileTransferState;
   bytesTransferred: number;
   totalBytes: number;
-  error?: string;
+  error?: AppErrorEnvelope;
 }

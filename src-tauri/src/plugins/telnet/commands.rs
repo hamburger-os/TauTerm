@@ -2,6 +2,7 @@
 
 use tauri::{AppHandle, Manager, State};
 
+use crate::app_error::AppError;
 use crate::kernel::plugin_adapter::ProtocolAdapter;
 use crate::plugin_application::{
     connect_simple_terminal_session, ConnectSessionRequest, SessionConnectFuture,
@@ -27,12 +28,12 @@ async fn connect_session(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ConnectSessionRequest,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let conn = state
         .plugin::<crate::plugins::telnet::TelnetAdapter>(crate::plugins::telnet::PLUGIN_ID)
         .connect(&request.endpoint, &request.params)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| AppError::new("telnet_connect_failed", error.to_string()))?;
 
     connect_simple_terminal_session(app, &state, request, "telnet", "Telnet", true, conn)
 }

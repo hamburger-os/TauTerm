@@ -160,8 +160,8 @@ impl TransferRateEstimator {
 }
 
 /// 传输被用户取消的错误
-pub fn transfer_cancelled_error() -> String {
-    "传输已被用户取消".to_string()
+pub fn transfer_cancelled_error() -> SftpError {
+    SftpError::new(SftpErrorCode::Cancelled, "传输已被用户取消")
 }
 
 fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
@@ -192,9 +192,7 @@ pub async fn sftp_list_dir(
     cap: &SftpCapability,
     remote_path: &str,
 ) -> Result<Vec<SftpEntry>, SftpError> {
-    let result = sftp_list_dir_inner(cap, remote_path)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_list_dir_inner(cap, remote_path).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
@@ -204,7 +202,7 @@ pub async fn sftp_list_dir(
 async fn sftp_list_dir_inner(
     cap: &SftpCapability,
     remote_path: &str,
-) -> Result<Vec<SftpEntry>, String> {
+) -> Result<Vec<SftpEntry>, SftpError> {
     let sftp = cap.client().await?;
 
     let path = if remote_path.is_empty() {
@@ -212,10 +210,9 @@ async fn sftp_list_dir_inner(
     } else {
         remote_path
     };
-    let read_dir = sftp
-        .read_dir(path)
-        .await
-        .map_err(|e| format!("读取目录 '{}' 失败: {}", path, e))?;
+    let read_dir = sftp.read_dir(path).await.map_err(|e| {
+        SftpError::from_client(&e).with_context(format!("读取目录 '{}' 失败", path))
+    })?;
 
     let mut result: Vec<SftpEntry> = read_dir
         .into_iter()
@@ -255,22 +252,19 @@ async fn sftp_list_dir_inner(
 }
 
 pub async fn sftp_stat(cap: &SftpCapability, remote_path: &str) -> Result<SftpEntry, SftpError> {
-    let result = sftp_stat_inner(cap, remote_path)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_stat_inner(cap, remote_path).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
     result
 }
 
-async fn sftp_stat_inner(cap: &SftpCapability, remote_path: &str) -> Result<SftpEntry, String> {
+async fn sftp_stat_inner(cap: &SftpCapability, remote_path: &str) -> Result<SftpEntry, SftpError> {
     let sftp = cap.client().await?;
 
-    let stat = sftp
-        .symlink_metadata(remote_path)
-        .await
-        .map_err(|e| format!("获取文件信息 '{}' 失败: {}", remote_path, e))?;
+    let stat = sftp.symlink_metadata(remote_path).await.map_err(|e| {
+        SftpError::from_client(&e).with_context(format!("获取文件信息 '{}' 失败", remote_path))
+    })?;
     let name = std::path::Path::new(remote_path)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -312,8 +306,7 @@ async fn sftp_resolve_entry_inner(
     let sftp = cap.client().await?;
 
     let lstat = sftp.symlink_metadata(remote_path).await.map_err(|error| {
-        SftpError::from_client(&error)
-            .with_message(format!("获取文件信息 '{}' 失败: {}", remote_path, error))
+        SftpError::from_client(&error).with_context(format!("获取文件信息 '{}' 失败", remote_path))
     })?;
     let entry_type = entry_type_from_permissions(lstat.permissions, lstat.is_dir());
 
@@ -342,8 +335,7 @@ async fn sftp_resolve_entry_inner(
         Err(error) => {
             let classified = SftpError::from_client(&error);
             if classified.is_connection_lost() {
-                return Err(classified
-                    .with_message(format!("读取符号链接 '{}' 失败: {}", remote_path, error)));
+                return Err(classified.with_context(format!("读取符号链接 '{}' 失败", remote_path)));
             }
             log::debug!(
                 "READLINK '{}' 失败（继续用 STAT/REALPATH 解析）: {}",
@@ -367,10 +359,9 @@ async fn sftp_resolve_entry_inner(
             // 通道坏了不是“链接坏了”：连接失效必须让缓存会话失效并按 IPC 错误上报，
             // 否则前端会把断线显示成无法解析的链接。
             if classified.is_connection_lost() {
-                return Err(classified.with_message(format!(
-                    "获取符号链接目标 '{}' 信息失败: {}",
-                    remote_path, error
-                )));
+                return Err(
+                    classified.with_context(format!("获取符号链接目标 '{}' 信息失败", remote_path))
+                );
             }
             (None, false, None, Some(classified))
         }
@@ -386,10 +377,9 @@ async fn sftp_resolve_entry_inner(
         Err(error) => {
             let classified = SftpError::from_client(&error);
             if classified.is_connection_lost() {
-                return Err(classified.with_message(format!(
-                    "解析符号链接真实路径 '{}' 失败: {}",
-                    remote_path, error
-                )));
+                return Err(
+                    classified.with_context(format!("解析符号链接真实路径 '{}' 失败", remote_path))
+                );
             }
             link_target
                 .as_deref()
@@ -420,9 +410,7 @@ pub async fn sftp_read_head(
     remote_path: &str,
     max_bytes: u64,
 ) -> Result<(Vec<u8>, u64), SftpError> {
-    let result = sftp_read_head_inner(cap, remote_path, max_bytes)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_read_head_inner(cap, remote_path, max_bytes).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
@@ -433,21 +421,22 @@ async fn sftp_read_head_inner(
     cap: &SftpCapability,
     remote_path: &str,
     max_bytes: u64,
-) -> Result<(Vec<u8>, u64), String> {
+) -> Result<(Vec<u8>, u64), SftpError> {
     let (mut remote_file, total_size) = {
         let sftp = cap.client().await?;
-        let stat = sftp
-            .symlink_metadata(remote_path)
-            .await
-            .map_err(|e| format!("获取文件信息 '{}' 失败: {}", remote_path, e))?;
+        let stat = sftp.symlink_metadata(remote_path).await.map_err(|e| {
+            SftpError::from_client(&e).with_context(format!("获取文件信息 '{}' 失败", remote_path))
+        })?;
         let entry_type = entry_type_from_permissions(stat.permissions, stat.is_dir());
         if entry_type != SftpEntryType::File {
-            return Err(format!("仅支持预览普通文件，当前类型为 {:?}", entry_type));
+            return Err(SftpError::invalid_target(format!(
+                "仅支持预览普通文件，当前类型为 {:?}",
+                entry_type
+            )));
         }
-        let file = sftp
-            .open(remote_path)
-            .await
-            .map_err(|e| format!("打开远程文件 '{}' 失败: {}", remote_path, e))?;
+        let file = sftp.open(remote_path).await.map_err(|e| {
+            SftpError::from_client(&e).with_context(format!("打开远程文件 '{}' 失败", remote_path))
+        })?;
         (file, stat.size.unwrap_or(0))
     };
 
@@ -460,7 +449,11 @@ async fn sftp_read_head_inner(
         let n = remote_file
             .read(&mut buf[start..start + remaining])
             .await
-            .map_err(|e| format!("读取远程文件失败: {}", e))?;
+            .map_err(|e| {
+                // tokio 的 AsyncRead 把 russh-sftp 状态错误折叠成 io::Error（`other`），
+                // 具体原因在技术文案里；读取阶段的 I/O 失败按 SFTP I/O 处理。
+                SftpError::io(format!("读取远程文件 '{}' 失败: {}", remote_path, e))
+            })?;
         if n == 0 {
             break;
         }
@@ -486,14 +479,15 @@ pub enum SftpWriteOutcome {
 async fn remote_path_exists(
     sftp: &russh_sftp::client::SftpSession,
     path: &str,
-) -> Result<bool, String> {
+) -> Result<bool, SftpError> {
     match sftp.symlink_metadata(path).await {
         Ok(_) => Ok(true),
         Err(error) => {
             if SftpError::from_client(&error).code == SftpErrorCode::NotFound {
                 Ok(false)
             } else {
-                Err(format!("检查远程目标 '{}' 失败: {}", path, error))
+                Err(SftpError::from_client(&error)
+                    .with_context(format!("检查远程目标 '{}' 失败", path)))
             }
         }
     }
@@ -503,7 +497,7 @@ async fn resolve_remote_destination(
     sftp: &russh_sftp::client::SftpSession,
     requested: &str,
     policy: OverwritePolicy,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, SftpError> {
     if !remote_path_exists(sftp, requested).await? {
         return Ok(Some(requested.to_string()));
     }
@@ -511,18 +505,21 @@ async fn resolve_remote_destination(
         OverwritePolicy::Skip => Ok(None),
         OverwritePolicy::KeepBoth => Ok(Some(requested.to_string())),
         OverwritePolicy::Replace => {
-            let meta = sftp
-                .symlink_metadata(requested)
-                .await
-                .map_err(|e| format!("获取远程目标 '{}' 信息失败: {}", requested, e))?;
+            let meta = sftp.symlink_metadata(requested).await.map_err(|e| {
+                SftpError::from_client(&e)
+                    .with_context(format!("获取远程目标 '{}' 信息失败", requested))
+            })?;
             match entry_type_from_permissions(meta.permissions, meta.is_dir()) {
-                SftpEntryType::Directory => Err(format!("远程目标已存在且是目录: {}", requested)),
+                SftpEntryType::Directory => Err(SftpError::conflict(format!(
+                    "远程目标已存在且是目录: {}",
+                    requested
+                ))),
                 // 写操作不穿透链接、也不替换链接：替换链接会让用户失去目标线索，
                 // 静默替换更危险。要求调用方改用 Keep Both / Skip 或先显式处理链接。
-                SftpEntryType::Symlink => Err(format!(
+                SftpEntryType::Symlink => Err(SftpError::conflict(format!(
                     "远程目标已存在且是符号链接（为避免替换链接，请选择保留两份或跳过）: {}",
                     requested
-                )),
+                ))),
                 _ => Ok(Some(requested.to_string())),
             }
         }
@@ -533,7 +530,7 @@ async fn try_commit_remote_noreplace(
     sftp: &russh_sftp::client::SftpSession,
     temp: &str,
     candidate: &str,
-) -> Result<bool, String> {
+) -> Result<bool, SftpError> {
     if remote_path_exists(sftp, candidate).await? {
         return Ok(false);
     }
@@ -543,10 +540,8 @@ async fn try_commit_remote_noreplace(
             if remote_path_exists(sftp, candidate).await? {
                 Ok(false)
             } else {
-                Err(format!(
-                    "无覆盖提交远程文件 '{}' 失败: {}",
-                    candidate, rename_error
-                ))
+                Err(SftpError::from_client(&rename_error)
+                    .with_context(format!("无覆盖提交远程文件 '{}' 失败", candidate)))
             }
         }
     }
@@ -557,7 +552,7 @@ async fn commit_remote_temp(
     temp: &str,
     final_path: &str,
     policy: OverwritePolicy,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, SftpError> {
     match policy {
         OverwritePolicy::Skip => {
             if try_commit_remote_noreplace(sftp, temp, final_path).await? {
@@ -577,7 +572,10 @@ async fn commit_remote_temp(
                     return Ok(Some(candidate));
                 }
             }
-            Err(format!("无法为 '{}' 生成不冲突文件名", final_path))
+            Err(SftpError::conflict(format!(
+                "无法为 '{}' 生成不冲突文件名",
+                final_path
+            )))
         }
         OverwritePolicy::Replace => {
             let exists = remote_path_exists(sftp, final_path).await?;
@@ -586,31 +584,38 @@ async fn commit_remote_temp(
                     .rename(temp, final_path)
                     .await
                     .map(|_| Some(final_path.to_string()))
-                    .map_err(|e| format!("提交远程文件 '{}' 失败: {}", final_path, e));
+                    .map_err(|e| {
+                        SftpError::from_client(&e)
+                            .with_context(format!("提交远程文件 '{}' 失败", final_path))
+                    });
             }
-            let meta = sftp
-                .symlink_metadata(final_path)
-                .await
-                .map_err(|e| format!("获取远程目标 '{}' 信息失败: {}", final_path, e))?;
+            let meta = sftp.symlink_metadata(final_path).await.map_err(|e| {
+                SftpError::from_client(&e)
+                    .with_context(format!("获取远程目标 '{}' 信息失败", final_path))
+            })?;
             if entry_type_from_permissions(meta.permissions, meta.is_dir())
                 == SftpEntryType::Symlink
             {
                 // 提交边界再次成立：从规划到 commit 之间目标可能被替换成链接，
                 // 不允许 rename 覆盖链接本身。
-                return Err(format!(
+                return Err(SftpError::conflict(format!(
                     "远程目标已存在且是符号链接（为避免替换链接，请选择保留两份或跳过）: {}",
                     final_path
-                ));
+                )));
             }
             if entry_type_from_permissions(meta.permissions, meta.is_dir())
                 == SftpEntryType::Directory
             {
-                return Err(format!("远程目标已存在且是目录: {}", final_path));
+                return Err(SftpError::conflict(format!(
+                    "远程目标已存在且是目录: {}",
+                    final_path
+                )));
             }
             let backup = remote_sibling_artifact(final_path, "backup");
-            sftp.rename(final_path, &backup)
-                .await
-                .map_err(|e| format!("备份远程原文件 '{}' 失败: {}", final_path, e))?;
+            sftp.rename(final_path, &backup).await.map_err(|e| {
+                SftpError::from_client(&e)
+                    .with_context(format!("备份远程原文件 '{}' 失败", final_path))
+            })?;
             match sftp.rename(temp, final_path).await {
                 Ok(()) => {
                     if let Err(e) = sftp.remove_file(&backup).await {
@@ -619,14 +624,14 @@ async fn commit_remote_temp(
                     Ok(Some(final_path.to_string()))
                 }
                 Err(commit_error) => match sftp.rename(&backup, final_path).await {
-                    Ok(()) => Err(format!(
-                        "提交远程文件 '{}' 失败: {}",
-                        final_path, commit_error
-                    )),
-                    Err(rollback_error) => Err(format!(
-                        "提交远程文件 '{}' 失败: {}；回滚也失败，原文件仍保留在 '{}': {}",
-                        final_path, commit_error, backup, rollback_error
-                    )),
+                    Ok(()) => Err(SftpError::from_client(&commit_error)
+                        .with_context(format!("提交远程文件 '{}' 失败", final_path))),
+                    Err(rollback_error) => {
+                        Err(SftpError::from_client(&commit_error).with_context(format!(
+                        "提交远程文件 '{}' 失败；回滚也失败，原文件仍保留在 '{}'（回滚错误: {}）",
+                        final_path, backup, rollback_error
+                    )))
+                    }
                 },
             }
         }
@@ -660,8 +665,7 @@ pub async fn sftp_download(
         on_progress,
         cancel,
     )
-    .await
-    .map_err(SftpError::from);
+    .await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
@@ -675,9 +679,12 @@ async fn sftp_download_inner(
     overwrite_policy: OverwritePolicy,
     on_progress: Option<&(dyn Fn(u64, u64, Option<f64>) + Send + Sync)>,
     cancel: Option<&Arc<AtomicBool>>,
-) -> Result<SftpWriteOutcome, String> {
+) -> Result<SftpWriteOutcome, SftpError> {
     let requested = Path::new(local_path);
-    let Some(final_path) = resolve_local_destination(requested, overwrite_policy).await? else {
+    let Some(final_path) = resolve_local_destination(requested, overwrite_policy)
+        .await
+        .map_err(|detail| SftpError::new(SftpErrorCode::LocalIo, detail))?
+    else {
         return Ok(SftpWriteOutcome::Skipped {
             final_path: requested.to_string_lossy().to_string(),
         });
@@ -687,34 +694,36 @@ async fn sftp_download_inner(
         let sftp = cap.client().await?;
         // 下载是读取语义：源路径按 follow 处理，用户在文件管理器里对选中的顶层
         // 链接点“下载”就应得到目标内容。写入端（上传/覆盖）仍保持 no-follow。
-        let meta = sftp
-            .metadata(remote_path)
-            .await
-            .map_err(|e| format!("获取远程文件信息 '{}' 失败: {}", remote_path, e))?;
+        let meta = sftp.metadata(remote_path).await.map_err(|e| {
+            SftpError::from_client(&e)
+                .with_context(format!("获取远程文件信息 '{}' 失败", remote_path))
+        })?;
         let entry_type = entry_type_from_permissions(meta.permissions, meta.is_dir());
         if entry_type != SftpEntryType::File {
-            return Err(format!(
+            return Err(SftpError::invalid_target(format!(
                 "仅支持下载普通文件，'{}' 类型为 {:?}",
                 remote_path, entry_type
-            ));
+            )));
         }
-        let file = sftp
-            .open(remote_path)
-            .await
-            .map_err(|e| format!("打开远程文件 '{}' 失败: {}", remote_path, e))?;
+        let file = sftp.open(remote_path).await.map_err(|e| {
+            SftpError::from_client(&e).with_context(format!("打开远程文件 '{}' 失败", remote_path))
+        })?;
         (file, meta.size.unwrap_or(0), meta.mtime)
     };
 
     if let Some(parent) = final_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("创建本地目录 '{}' 失败: {}", parent.display(), e))?;
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            SftpError::from_io(&e, format!("创建本地目录 '{}' 失败", parent.display()))
+        })?;
     }
 
     let temp_path = sibling_local_artifact(&final_path, "part");
-    let mut local_file = tokio::fs::File::create(&temp_path)
-        .await
-        .map_err(|e| format!("创建本地临时文件 '{}' 失败: {}", temp_path.display(), e))?;
+    let mut local_file = tokio::fs::File::create(&temp_path).await.map_err(|e| {
+        SftpError::from_io(
+            &e,
+            format!("创建本地临时文件 '{}' 失败", temp_path.display()),
+        )
+    })?;
 
     let mut buf = [0u8; TRANSFER_BUF_SIZE];
     let mut total: u64 = 0;
@@ -732,7 +741,10 @@ async fn sftp_download_inner(
             Err(e) => {
                 drop(local_file);
                 let _ = tokio::fs::remove_file(&temp_path).await;
-                return Err(format!("读取远程文件失败: {}", e));
+                return Err(SftpError::io(format!(
+                    "读取远程文件 '{}' 失败: {}",
+                    remote_path, e
+                )));
             }
         };
         if n == 0 {
@@ -741,7 +753,10 @@ async fn sftp_download_inner(
         if let Err(e) = local_file.write_all(&buf[..n]).await {
             drop(local_file);
             let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(format!("写入本地临时文件失败: {}", e));
+            return Err(SftpError::from_io(
+                &e,
+                format!("写入本地临时文件 '{}' 失败", temp_path.display()),
+            ));
         }
         total += n as u64;
         if let Some(cb) = on_progress {
@@ -765,9 +780,12 @@ async fn sftp_download_inner(
     if total != remote_size || !remote_unchanged {
         drop(local_file);
         let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(format!(
+        return Err(SftpError::new(
+            SftpErrorCode::Conflict,
+            format!(
             "远端源文件 '{}' 在传输期间发生变化（预期 {} bytes，实际读取 {} bytes），已丢弃临时文件且未提交正式目标",
             remote_path, remote_size, total
+            ),
         ));
     }
 
@@ -779,7 +797,10 @@ async fn sftp_download_inner(
     if let Err(e) = local_file.flush().await {
         drop(local_file);
         let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(format!("刷新本地临时文件失败: {}", e));
+        return Err(SftpError::from_io(
+            &e,
+            format!("刷新本地临时文件 '{}' 失败", temp_path.display()),
+        ));
     }
     drop(local_file);
 
@@ -798,7 +819,7 @@ async fn sftp_download_inner(
         }
         Err(e) => {
             let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(e);
+            return Err(SftpError::new(SftpErrorCode::LocalIo, e));
         }
     };
 
@@ -833,9 +854,8 @@ pub async fn sftp_upload(
     on_progress: Option<&(dyn Fn(u64, u64, Option<f64>) + Send + Sync)>,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<SftpWriteOutcome, SftpError> {
-    let result = sftp_upload_inner(cap, local_path, remote_path, options, on_progress, cancel)
-        .await
-        .map_err(SftpError::from);
+    let result =
+        sftp_upload_inner(cap, local_path, remote_path, options, on_progress, cancel).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
@@ -849,18 +869,18 @@ async fn sftp_upload_inner(
     options: SftpUploadOptions,
     on_progress: Option<&(dyn Fn(u64, u64, Option<f64>) + Send + Sync)>,
     cancel: Option<&Arc<AtomicBool>>,
-) -> Result<SftpWriteOutcome, String> {
+) -> Result<SftpWriteOutcome, SftpError> {
     let SftpUploadOptions {
         mtime,
         overwrite_policy,
     } = options;
     let mut local_file = tokio::fs::File::open(local_path)
         .await
-        .map_err(|e| format!("打开本地文件 '{}' 失败: {}", local_path, e))?;
+        .map_err(|e| SftpError::from_io(&e, format!("打开本地文件 '{}' 失败", local_path)))?;
     let initial_meta = local_file
         .metadata()
         .await
-        .map_err(|e| format!("读取本地文件 '{}' 元数据失败: {}", local_path, e))?;
+        .map_err(|e| SftpError::from_io(&e, format!("读取本地文件 '{}' 元数据失败", local_path)))?;
     let local_size = initial_meta.len();
     let local_modified = initial_meta.modified().ok();
 
@@ -880,7 +900,10 @@ async fn sftp_upload_inner(
                 OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
             )
             .await
-            .map_err(|e| format!("创建远程临时文件 '{}' 失败: {}", temp_path, e))?;
+            .map_err(|e| {
+                SftpError::from_client(&e)
+                    .with_context(format!("创建远程临时文件 '{}' 失败", temp_path))
+            })?;
         (final_path, temp_path, file)
     };
 
@@ -901,7 +924,10 @@ async fn sftp_upload_inner(
             Err(e) => {
                 drop(remote_file);
                 cap.remove_best_effort(&temp_path).await;
-                return Err(format!("读取本地文件失败: {}", e));
+                return Err(SftpError::from_io(
+                    &e,
+                    format!("读取本地文件 '{}' 失败", local_path),
+                ));
             }
         };
         if n == 0 {
@@ -910,7 +936,10 @@ async fn sftp_upload_inner(
         if let Err(e) = remote_file.write_all(&buf[..n]).await {
             drop(remote_file);
             cap.remove_best_effort(&temp_path).await;
-            return Err(format!("写入远程临时文件失败: {}", e));
+            return Err(SftpError::io(format!(
+                "写入远程临时文件 '{}' 失败: {}",
+                temp_path, e
+            )));
         }
         total += n as u64;
         if let Some(cb) = on_progress {
@@ -931,9 +960,12 @@ async fn sftp_upload_inner(
         remote_file.flush().await.ok();
         drop(remote_file);
         cap.remove_best_effort(&temp_path).await;
-        return Err(format!(
+        return Err(SftpError::new(
+            SftpErrorCode::Conflict,
+            format!(
             "本地源文件 '{}' 在传输期间发生变化（预期 {} bytes，实际读取 {} bytes），已清理远端临时文件且未提交正式目标",
             local_path, local_size, total
+            ),
         ));
     }
 
@@ -945,7 +977,10 @@ async fn sftp_upload_inner(
     if let Err(e) = remote_file.flush().await {
         drop(remote_file);
         cap.remove_best_effort(&temp_path).await;
-        return Err(format!("刷新远程临时文件失败: {}", e));
+        return Err(SftpError::io(format!(
+            "刷新远程临时文件 '{}' 失败: {}",
+            temp_path, e
+        )));
     }
     drop(remote_file);
 
@@ -1000,36 +1035,31 @@ async fn sftp_upload_inner(
 }
 
 pub async fn sftp_delete(cap: &SftpCapability, remote_path: &str) -> Result<(), SftpError> {
-    let result = sftp_delete_inner(cap, remote_path)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_delete_inner(cap, remote_path).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
     result
 }
 
-async fn sftp_delete_inner(cap: &SftpCapability, remote_path: &str) -> Result<(), String> {
+async fn sftp_delete_inner(cap: &SftpCapability, remote_path: &str) -> Result<(), SftpError> {
     let sftp = cap.client().await?;
-    let stat = sftp
-        .symlink_metadata(remote_path)
-        .await
-        .map_err(|e| format!("获取文件信息 '{}' 失败: {}", remote_path, e))?;
+    let stat = sftp.symlink_metadata(remote_path).await.map_err(|e| {
+        SftpError::from_client(&e).with_context(format!("获取文件信息 '{}' 失败", remote_path))
+    })?;
 
     if stat.is_dir() {
         match sftp.remove_dir(remote_path).await {
             Ok(()) => log::info!("SFTP 已删除目录: {}", remote_path),
             Err(e) => {
-                return Err(format!(
-                    "删除目录 '{}' 失败（可能非空）: {}",
-                    remote_path, e
-                ))
+                return Err(SftpError::from_client(&e)
+                    .with_context(format!("删除目录 '{}' 失败（可能非空）", remote_path)))
             }
         }
     } else {
-        sftp.remove_file(remote_path)
-            .await
-            .map_err(|e| format!("删除文件 '{}' 失败: {}", remote_path, e))?;
+        sftp.remove_file(remote_path).await.map_err(|e| {
+            SftpError::from_client(&e).with_context(format!("删除文件 '{}' 失败", remote_path))
+        })?;
         log::info!("SFTP 已删除文件: {}", remote_path);
     }
     Ok(())
@@ -1040,9 +1070,7 @@ pub async fn sftp_rename(
     from_path: &str,
     to_path: &str,
 ) -> Result<(), SftpError> {
-    let result = sftp_rename_inner(cap, from_path, to_path)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_rename_inner(cap, from_path, to_path).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
@@ -1053,7 +1081,7 @@ async fn sftp_rename_inner(
     cap: &SftpCapability,
     from_path: &str,
     to_path: &str,
-) -> Result<(), String> {
+) -> Result<(), SftpError> {
     // 改名到同一路径是 no-op：避免重复提交被误判成目标存在。
     if from_path == to_path {
         return Ok(());
@@ -1066,7 +1094,7 @@ async fn sftp_rename_inner(
         Err(error) => {
             let classified = SftpError::from_client(&error);
             if classified.code != SftpErrorCode::NotFound {
-                return Err(format!("检查重命名目标 '{}' 失败: {}", to_path, error));
+                return Err(classified.with_context(format!("检查重命名目标 '{}' 失败", to_path)));
             }
             false
         }
@@ -1074,45 +1102,43 @@ async fn sftp_rename_inner(
     if target_exists {
         // 大小写不敏感的服务端（NTFS/APFS/SMB 共享）上，目标可能是同一对象的另一种
         // 大小写；那不是覆盖，必须允许。真实路径忽略大小写相等即视为同一对象。
-        let from_real = sftp
-            .canonicalize(from_path)
-            .await
-            .map_err(|e| format!("解析重命名源路径 '{}' 失败: {}", from_path, e))?;
-        let to_real = sftp
-            .canonicalize(to_path)
-            .await
-            .map_err(|e| format!("解析重命名目标 '{}' 失败: {}", to_path, e))?;
+        let from_real = sftp.canonicalize(from_path).await.map_err(|e| {
+            SftpError::from_client(&e)
+                .with_context(format!("解析重命名源路径 '{}' 失败", from_path))
+        })?;
+        let to_real = sftp.canonicalize(to_path).await.map_err(|e| {
+            SftpError::from_client(&e).with_context(format!("解析重命名目标 '{}' 失败", to_path))
+        })?;
         if !from_real.eq_ignore_ascii_case(&to_real) {
             // POSIX rename 会静默覆盖同名目标；文件管理器不提供隐式覆盖语义。
             // SFTP v3 没有 rename-noreplace，检查与 rename 之间仍有并发窗口。
-            return Err(format!(
+            return Err(SftpError::conflict(format!(
                 "重命名目标 '{}' 已存在，冲突：请更换名称或先删除目标",
                 to_path
-            ));
+            )));
         }
     }
-    sftp.rename(from_path, to_path)
-        .await
-        .map_err(|e| format!("重命名 '{}' -> '{}' 失败: {}", from_path, to_path, e))?;
+    sftp.rename(from_path, to_path).await.map_err(|e| {
+        SftpError::from_client(&e)
+            .with_context(format!("重命名 '{}' -> '{}' 失败", from_path, to_path))
+    })?;
     log::info!("SFTP 重命名: {} -> {}", from_path, to_path);
     Ok(())
 }
 
 pub async fn sftp_mkdir(cap: &SftpCapability, remote_path: &str) -> Result<(), SftpError> {
-    let result = sftp_mkdir_inner(cap, remote_path)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_mkdir_inner(cap, remote_path).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
     result
 }
 
-async fn sftp_mkdir_inner(cap: &SftpCapability, remote_path: &str) -> Result<(), String> {
+async fn sftp_mkdir_inner(cap: &SftpCapability, remote_path: &str) -> Result<(), SftpError> {
     let sftp = cap.client().await?;
-    sftp.create_dir(remote_path)
-        .await
-        .map_err(|e| format!("创建目录 '{}' 失败: {}", remote_path, e))?;
+    sftp.create_dir(remote_path).await.map_err(|e| {
+        SftpError::from_client(&e).with_context(format!("创建目录 '{}' 失败", remote_path))
+    })?;
     log::info!("SFTP 已创建目录: {}", remote_path);
     Ok(())
 }
@@ -1120,28 +1146,24 @@ async fn sftp_mkdir_inner(cap: &SftpCapability, remote_path: &str) -> Result<(),
 async fn try_create_remote_directory(
     sftp: &russh_sftp::client::SftpSession,
     candidate: &str,
-) -> Result<bool, String> {
-    if sftp
-        .try_exists(candidate)
-        .await
-        .map_err(|e| format!("检查远程目录 '{}' 失败: {}", candidate, e))?
-    {
+) -> Result<bool, SftpError> {
+    if sftp.try_exists(candidate).await.map_err(|e| {
+        SftpError::from_client(&e).with_context(format!("检查远程目录 '{}' 失败", candidate))
+    })? {
         return Ok(false);
     }
     match sftp.create_dir(candidate).await {
         Ok(()) => Ok(true),
         Err(create_error) => {
-            let now_exists = sftp
-                .try_exists(candidate)
-                .await
-                .map_err(|e| format!("重新检查远程目录 '{}' 失败: {}", candidate, e))?;
+            let now_exists = sftp.try_exists(candidate).await.map_err(|e| {
+                SftpError::from_client(&e)
+                    .with_context(format!("重新检查远程目录 '{}' 失败", candidate))
+            })?;
             if now_exists {
                 Ok(false)
             } else {
-                Err(format!(
-                    "创建远程目录 '{}' 失败: {}",
-                    candidate, create_error
-                ))
+                Err(SftpError::from_client(&create_error)
+                    .with_context(format!("创建远程目录 '{}' 失败", candidate)))
             }
         }
     }
@@ -1152,9 +1174,7 @@ pub async fn sftp_prepare_upload_directory(
     requested: &str,
     policy: OverwritePolicy,
 ) -> Result<Option<String>, SftpError> {
-    let result = sftp_prepare_upload_directory_inner(cap, requested, policy)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_prepare_upload_directory_inner(cap, requested, policy).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
@@ -1165,7 +1185,7 @@ async fn sftp_prepare_upload_directory_inner(
     cap: &SftpCapability,
     requested: &str,
     policy: OverwritePolicy,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, SftpError> {
     let sftp = cap.client().await?;
 
     match policy {
@@ -1188,23 +1208,28 @@ async fn sftp_prepare_upload_directory_inner(
                     return Ok(Some(candidate));
                 }
             }
-            Err(format!("无法为远程目录 '{}' 生成不冲突名称", requested))
+            Err(SftpError::conflict(format!(
+                "无法为远程目录 '{}' 生成不冲突名称",
+                requested
+            )))
         }
         OverwritePolicy::Replace => {
-            if sftp
-                .try_exists(requested)
-                .await
-                .map_err(|e| format!("检查远程目录 '{}' 失败: {}", requested, e))?
-            {
-                return Err(format!(
+            if sftp.try_exists(requested).await.map_err(|e| {
+                SftpError::from_client(&e)
+                    .with_context(format!("检查远程目录 '{}' 失败", requested))
+            })? {
+                return Err(SftpError::conflict(format!(
                     "远程目录 '{}' 已存在；目录替换不会自动合并或递归覆盖，请选择保留两份或跳过",
                     requested
-                ));
+                )));
             }
             if try_create_remote_directory(&sftp, requested).await? {
                 Ok(Some(requested.to_string()))
             } else {
-                Err(format!("远程目录 '{}' 在提交时被其他操作占用", requested))
+                Err(SftpError::conflict(format!(
+                    "远程目录 '{}' 在提交时被其他操作占用",
+                    requested
+                )))
             }
         }
     }
@@ -1214,9 +1239,7 @@ pub async fn sftp_ensure_directory(
     cap: &SftpCapability,
     remote_path: &str,
 ) -> Result<(), SftpError> {
-    let result = sftp_ensure_directory_inner(cap, remote_path)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_ensure_directory_inner(cap, remote_path).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
@@ -1226,52 +1249,54 @@ pub async fn sftp_ensure_directory(
 async fn sftp_ensure_directory_inner(
     cap: &SftpCapability,
     remote_path: &str,
-) -> Result<(), String> {
+) -> Result<(), SftpError> {
     let sftp = cap.client().await?;
 
-    if sftp
-        .try_exists(remote_path)
-        .await
-        .map_err(|e| format!("检查远程目录 '{}' 失败: {}", remote_path, e))?
-    {
-        let meta = sftp
-            .symlink_metadata(remote_path)
-            .await
-            .map_err(|e| format!("获取远程目录 '{}' 信息失败: {}", remote_path, e))?;
+    if sftp.try_exists(remote_path).await.map_err(|e| {
+        SftpError::from_client(&e).with_context(format!("检查远程目录 '{}' 失败", remote_path))
+    })? {
+        let meta = sftp.symlink_metadata(remote_path).await.map_err(|e| {
+            SftpError::from_client(&e)
+                .with_context(format!("获取远程目录 '{}' 信息失败", remote_path))
+        })?;
         if entry_type_from_permissions(meta.permissions, meta.is_dir()) == SftpEntryType::Directory
         {
             return Ok(());
         }
-        return Err(format!("远程路径 '{}' 已存在且不是目录", remote_path));
+        return Err(SftpError::conflict(format!(
+            "远程路径 '{}' 已存在且不是目录",
+            remote_path
+        )));
     }
 
     if try_create_remote_directory(&sftp, remote_path).await? {
         Ok(())
     } else {
-        let meta = sftp
-            .symlink_metadata(remote_path)
-            .await
-            .map_err(|e| format!("获取远程目录 '{}' 信息失败: {}", remote_path, e))?;
+        let meta = sftp.symlink_metadata(remote_path).await.map_err(|e| {
+            SftpError::from_client(&e)
+                .with_context(format!("获取远程目录 '{}' 信息失败", remote_path))
+        })?;
         if entry_type_from_permissions(meta.permissions, meta.is_dir()) == SftpEntryType::Directory
         {
             Ok(())
         } else {
-            Err(format!("远程路径 '{}' 被非目录对象占用", remote_path))
+            Err(SftpError::conflict(format!(
+                "远程路径 '{}' 被非目录对象占用",
+                remote_path
+            )))
         }
     }
 }
 
 pub async fn sftp_new_file(cap: &SftpCapability, remote_path: &str) -> Result<(), SftpError> {
-    let result = sftp_new_file_inner(cap, remote_path)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_new_file_inner(cap, remote_path).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
     result
 }
 
-async fn sftp_new_file_inner(cap: &SftpCapability, remote_path: &str) -> Result<(), String> {
+async fn sftp_new_file_inner(cap: &SftpCapability, remote_path: &str) -> Result<(), SftpError> {
     let sftp = cap.client().await?;
     let mut file = sftp
         .open_with_flags(
@@ -1279,10 +1304,13 @@ async fn sftp_new_file_inner(cap: &SftpCapability, remote_path: &str) -> Result<
             OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
         )
         .await
-        .map_err(|e| format!("创建文件 '{}' 失败（目标可能已存在）: {}", remote_path, e))?;
+        .map_err(|e| {
+            SftpError::from_client(&e)
+                .with_context(format!("创建文件 '{}' 失败（目标可能已存在）", remote_path))
+        })?;
     file.flush()
         .await
-        .map_err(|e| format!("刷新文件 '{}' 失败: {}", remote_path, e))?;
+        .map_err(|e| SftpError::io(format!("刷新文件 '{}' 失败: {}", remote_path, e)))?;
     log::info!("SFTP 已创建空文件: {}", remote_path);
     Ok(())
 }
@@ -1292,9 +1320,7 @@ pub async fn sftp_chmod(
     remote_path: &str,
     mode: u32,
 ) -> Result<(), SftpError> {
-    let result = sftp_chmod_inner(cap, remote_path, mode)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_chmod_inner(cap, remote_path, mode).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
@@ -1305,25 +1331,24 @@ async fn sftp_chmod_inner(
     cap: &SftpCapability,
     remote_path: &str,
     mode: u32,
-) -> Result<(), String> {
+) -> Result<(), SftpError> {
     let sftp = cap.client().await?;
 
-    let mut stat = sftp
-        .symlink_metadata(remote_path)
-        .await
-        .map_err(|e| format!("获取文件信息 '{}' 失败: {}", remote_path, e))?;
+    let mut stat = sftp.symlink_metadata(remote_path).await.map_err(|e| {
+        SftpError::from_client(&e).with_context(format!("获取文件信息 '{}' 失败", remote_path))
+    })?;
     let entry_type = entry_type_from_permissions(stat.permissions, stat.is_dir());
     if !matches!(entry_type, SftpEntryType::File | SftpEntryType::Directory) {
-        return Err(format!(
+        return Err(SftpError::invalid_target(format!(
             "仅支持修改普通文件或目录权限，'{}' 类型为 {:?}",
             remote_path, entry_type
-        ));
+        )));
     }
     let file_type_bits = stat.permissions.unwrap_or(0) & 0o170000;
     stat.permissions = Some(file_type_bits | (mode & 0o7777));
-    sftp.set_metadata(remote_path, stat)
-        .await
-        .map_err(|e| format!("修改权限 '{}' 失败: {}", remote_path, e))?;
+    sftp.set_metadata(remote_path, stat).await.map_err(|e| {
+        SftpError::from_client(&e).with_context(format!("修改权限 '{}' 失败", remote_path))
+    })?;
     log::info!("SFTP chmod: {} -> {:o}", remote_path, mode);
     Ok(())
 }
@@ -1332,9 +1357,7 @@ pub async fn sftp_delete_batch(
     cap: &SftpCapability,
     paths: &[String],
 ) -> Result<Vec<String>, SftpError> {
-    let result = sftp_delete_batch_inner(cap, paths)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_delete_batch_inner(cap, paths).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
@@ -1344,7 +1367,7 @@ pub async fn sftp_delete_batch(
 async fn sftp_delete_batch_inner(
     cap: &SftpCapability,
     paths: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, SftpError> {
     let mut failed: Vec<String> = Vec::new();
 
     for remote_path in paths {
@@ -1366,13 +1389,15 @@ async fn sftp_delete_batch_inner(
                 }
             };
             if stat.is_dir() {
-                sftp.remove_dir(remote_path)
-                    .await
-                    .map_err(|e| format!("删除目录失败: {}", e))
+                sftp.remove_dir(remote_path).await.map_err(|e| {
+                    SftpError::from_client(&e)
+                        .with_context(format!("删除目录 '{}' 失败", remote_path))
+                })
             } else {
-                sftp.remove_file(remote_path)
-                    .await
-                    .map_err(|e| format!("删除文件失败: {}", e))
+                sftp.remove_file(remote_path).await.map_err(|e| {
+                    SftpError::from_client(&e)
+                        .with_context(format!("删除文件 '{}' 失败", remote_path))
+                })
             }
         };
         match result {
@@ -1390,9 +1415,7 @@ pub async fn sftp_delete_recursive(
     cap: &SftpCapability,
     remote_path: &str,
 ) -> Result<(), SftpError> {
-    let result = sftp_delete_recursive_inner(cap, remote_path)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_delete_recursive_inner(cap, remote_path).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
@@ -1402,11 +1425,11 @@ pub async fn sftp_delete_recursive(
 async fn sftp_delete_recursive_inner(
     cap: &SftpCapability,
     remote_path: &str,
-) -> Result<(), String> {
+) -> Result<(), SftpError> {
     delete_recursive_inner(cap, remote_path, 0).await
 }
 
-type DeleteRecursiveFut<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+type DeleteRecursiveFut<'a> = Pin<Box<dyn Future<Output = Result<(), SftpError>> + Send + 'a>>;
 
 fn delete_recursive_inner<'a>(
     cap: &'a SftpCapability,
@@ -1417,30 +1440,28 @@ fn delete_recursive_inner<'a>(
         const MAX_DEPTH: u32 = 100;
         if depth > MAX_DEPTH {
             log::warn!("SFTP 递归删除超过最大深度 {} 层，跳过: {}", MAX_DEPTH, path);
-            return Err(format!(
+            return Err(SftpError::limit_exceeded(format!(
                 "递归删除超过最大深度限制 ({} 层)，路径: {}。可能为恶意嵌套或循环符号链接。",
                 MAX_DEPTH, path
-            ));
+            )));
         }
         let (_is_dir, children) = {
             let sftp = cap.client().await?;
-            let stat = sftp
-                .symlink_metadata(path)
-                .await
-                .map_err(|e| format!("获取 '{}' 信息失败: {}", path, e))?;
+            let stat = sftp.symlink_metadata(path).await.map_err(|e| {
+                SftpError::from_client(&e).with_context(format!("获取 '{}' 信息失败", path))
+            })?;
 
             if !stat.is_dir() {
-                sftp.remove_file(path)
-                    .await
-                    .map_err(|e| format!("删除文件 '{}' 失败: {}", path, e))?;
+                sftp.remove_file(path).await.map_err(|e| {
+                    SftpError::from_client(&e).with_context(format!("删除文件 '{}' 失败", path))
+                })?;
                 log::info!("SFTP 递归删除文件: {}", path);
                 return Ok(());
             }
 
-            let read_dir = sftp
-                .read_dir(path)
-                .await
-                .map_err(|e| format!("读取目录 '{}' 失败: {}", path, e))?;
+            let read_dir = sftp.read_dir(path).await.map_err(|e| {
+                SftpError::from_client(&e).with_context(format!("读取目录 '{}' 失败", path))
+            })?;
             let children: Vec<String> = read_dir
                 .into_iter()
                 .filter_map(|entry| {
@@ -1463,9 +1484,9 @@ fn delete_recursive_inner<'a>(
         }
         {
             let sftp = cap.client().await?;
-            sftp.remove_dir(path)
-                .await
-                .map_err(|e| format!("删除目录 '{}' 失败: {}", path, e))?;
+            sftp.remove_dir(path).await.map_err(|e| {
+                SftpError::from_client(&e).with_context(format!("删除目录 '{}' 失败", path))
+            })?;
         }
         log::info!("SFTP 递归删除目录: {}", path);
         Ok(())
@@ -1483,9 +1504,7 @@ pub async fn sftp_list_tree_recursive(
     cap: &SftpCapability,
     remote_dir: &str,
 ) -> Result<Vec<SftpTreeEntry>, SftpError> {
-    let result = sftp_list_tree_recursive_inner(cap, remote_dir)
-        .await
-        .map_err(SftpError::from);
+    let result = sftp_list_tree_recursive_inner(cap, remote_dir).await;
     if let Err(error) = &result {
         cap.invalidate_if_broken(error).await;
     }
@@ -1495,13 +1514,13 @@ pub async fn sftp_list_tree_recursive(
 async fn sftp_list_tree_recursive_inner(
     cap: &SftpCapability,
     remote_dir: &str,
-) -> Result<Vec<SftpTreeEntry>, String> {
+) -> Result<Vec<SftpTreeEntry>, SftpError> {
     let mut result = Vec::new();
     list_tree_recursive_inner(cap, remote_dir, 0, &mut result).await?;
     Ok(result)
 }
 
-type ListRecursiveFut<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+type ListRecursiveFut<'a> = Pin<Box<dyn Future<Output = Result<(), SftpError>> + Send + 'a>>;
 
 fn list_tree_recursive_inner<'a>(
     cap: &'a SftpCapability,
@@ -1512,18 +1531,17 @@ fn list_tree_recursive_inner<'a>(
     Box::pin(async move {
         const MAX_DEPTH: u32 = 50;
         if depth > MAX_DEPTH {
-            return Err(format!(
+            return Err(SftpError::limit_exceeded(format!(
                 "SFTP 递归列表超过最大深度 {} 层: {}",
                 MAX_DEPTH, path
-            ));
+            )));
         }
 
         let children: Vec<SftpTreeEntry> = {
             let sftp = cap.client().await?;
-            let read_dir = sftp
-                .read_dir(path)
-                .await
-                .map_err(|e| format!("读取目录 '{}' 失败: {}", path, e))?;
+            let read_dir = sftp.read_dir(path).await.map_err(|e| {
+                SftpError::from_client(&e).with_context(format!("读取目录 '{}' 失败", path))
+            })?;
             read_dir
                 .into_iter()
                 .filter_map(|entry| {

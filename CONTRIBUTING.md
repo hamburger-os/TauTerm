@@ -46,12 +46,16 @@ For documentation maintenance details, see [`.agents/skills/tauterm-docs/SKILL.m
 Run the checks relevant to your change. The normal baseline is:
 
 ```bash
+npm run check:agents
 npm run docs:check
 npx tsc --noEmit
+npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 cargo clippy --locked --all-targets --no-deps --manifest-path src-tauri/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
+
+`npm run build` ends with the production-artifact gate (`check:terminal-bundle`), which is why it is part of the baseline even when only source checks seem relevant; [AGENTS.md](AGENTS.md#validation) owns the full rule.
 
 Use `npm run tauri dev` for a desktop smoke test when the change affects runtime behavior. Protocol- or platform-specific checks are documented beside their owning implementation or skill.
 

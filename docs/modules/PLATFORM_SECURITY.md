@@ -6,9 +6,25 @@
 
 ## 当前方案
 
+### 平台矩阵与运行时能力
+
+最低 OS 版本、最低 WebView 版本和运行时依赖只有一份机器可读来源：`src-tauri/platform-matrix.json`。Rust 在编译期把它嵌入二进制，启动时据此判断当前平台是否受支持；`docs/community/SUPPORTED_PLATFORMS.md` 的表格由 `scripts/platform-matrix.mjs` 从同一文件生成并在 CI 校验；社区文档不再手写版本号。
+
+Rust 的 `PlatformProfile`（`src-tauri/src/platform_profile.rs`，IPC `get_platform_profile`）是前端唯一允许的平台事实来源：OS、架构、OS 版本、WebView 类型与版本（Windows 读 WebView2 注册表、Linux `dlopen` 读取 WebKitGTK 版本、macOS 取系统版本）、以及每项平台能力的静态可用性与运行时前提。前端通过 `PlatformContext` 消费它，**不得**用 `navigator.platform` / `userAgentData` / `userAgent` 判断行为。能力“未知”按不可用处理（fail-closed）；平台本身已在其上运行而无法测量版本时，profile 记录为未知但不据此判定不支持——只有矩阵中存在且实测低于 OS 地板的组合才判为 Fatal，矩阵中不存在的 OS/架构组合才直接判为不支持。前端构建的 JS 基线（`vite.config.ts` 的 `chrome110` / `safari15`）必须被矩阵声明的 WebView 地板覆盖，矩阵脚本校验两者一致。
+
+启动结果分三态，由 `runtime_health.rs` 收集并暴露为 `get_startup_health`：**Fatal**（配置目录不可用、OS 低于地板或不受支持、WebView 低于地板、故障注入参数非法）→ 写 `startup-fatal.txt`、弹原生错误框并退出；主窗口在配置中初始隐藏，setup 完成前不会显示，因此 Fatal 不会先露出半初始化的主界面。**Degraded**（配置/插件持久化失败、日志落到临时目录、特权服务不可用、驱动未安装或资源文件缺失、启动孤儿清理失败、原生 PTY 后端不可用等）→ 正常进入主界面，`StartupHealthBanner` 以不拦截点击的常驻横幅列出不可用项（不可关闭）；受影响入口仍由各自能力状态决定是否可用，不设全局禁用开关。**Ok** → 无提示。`get_startup_health` / 诊断导出遇到被污染的健康状态锁时返回显式 Degraded 报告（`startup_health`），不得把“读不到报告”呈现为无问题。归类规则只在本模块维护；影响用户能力的启动失败必须记录对应 id，不得只 `log::warn!` 后当作正常继续。
+
+### 开发与 E2E 数据隔离
+
+开发与 E2E 构建不得读写生产用户数据。运行时应用标识由 `src-tauri/src/app_identity.rs` 单独拥有：`run()` 在 `crash_diagnostics::install()` 与 `CredentialStore::new()` 之前从 `tauri::generate_context!().config().identifier` 读取合并后的标识，并按构建模式 fail-closed 校验——Debug（`debug_assertions`）只接受 `com.tauterm.desktop.dev` 与 `com.tauterm.e2e`，Release 只接受 `com.tauterm.desktop`。`npm run tauri dev` 经 `scripts/tauri-cli.mjs` 自动合并 `src-tauri/tauri.dev.conf.json`（`com.tauterm.desktop.dev`）；E2E 构建显式使用 `tests/e2e/tauri.conf.json`（`com.tauterm.e2e`）。`npm run tauri -- build|bundle|signer|--version` 等其它调用原样透传、不合并 dev 配置；`trdp-native.yml` 的 release-profile `--config src-tauri/tauri.dev.conf.json` 只用于打包、不启动应用。
+
+生产位置保持不变：vault 为 `ProjectDirs::from("com", "TauTerm", "TauTerm").data_local_dir()`，crash 为 `BaseDirs::data_local_dir()/TauTerm/crash`，keyring service 为 `com.tauterm.desktop.credentials`。已接受的非生产标识以 `BaseDirs::data_local_dir()/<identifier>` 为根（vault 即根目录、crash 为 `<root>/crash`），keyring service 为 `<identifier>.credentials`。身份不匹配时绝不回退到生产根：vault/crash 指向每个进程唯一的 `%TEMP%/TauTerm-rejected-<pid>` 根，keyring service 同样按 PID 隔离，setup 在解析配置、日志与插件持久化之前记录 Fatal 的 `identity` 健康项并走既有中止路径（`startup-fatal.txt` 写入隔离 crash 目录、原生对话框、退出）。`CredentialStore::with_data_dir`（测试/隔离工具）固定使用独立的 `com.tauterm.test.credentials`，不借用生产 keyring 命名空间。Windows crash-helper 从已通过父 PID 校验的父进程接收已解析的 crash 目录，不自行按 PID 推导。身份校验只在运行时生效：release-profile 构建即使带 dev 标识也能编译/打包，但启动会进入上述 Fatal 路径而不是使用生产数据。
+
 ### 凭据
 
 凭据存储优先使用操作系统提供的安全存储；不可用时使用应用自己的加密 vault 回退。协议模块不直接决定存储实现，只通过统一凭据接口消费。
+
+凭据 vault 目录与 keyring service 由运行时身份决定，见“开发与 E2E 数据隔离”。
 
 SSH 的持久化 Session 只保存由 Session ID 确定的 `credential_account` 引用，不保存密码、私钥正文或 passphrase。连接时由 Rust 后端从安全存储注入短生命周期认证材料；WebView 的 Session 状态和重新打开的配置表单不回填秘密，也不暴露可返回凭据明文的通用 Tauri command。Session Library 与凭据存储的跨存储变更使用显式提交/回滚：保存配置时先提交非敏感 Session 快照、再提交安全凭据，第二步失败则恢复 Session 快照；删除时凭据清理失败同样恢复 Session 条目。原生 keyring 自身在 credential/index 更新发生部分失败时也尝试恢复旧 secret/index 状态。加载持久化会话时若发现开发期遗留的 SSH 明文字段，会立即从 `sessions.json` 擦除并要求用户重新配置，不迁移旧凭据、不保留兼容分支。
 
@@ -30,9 +46,11 @@ FTPS 自测时，客户端连接同一会话中正在监听的回环端点，并
 
 主 GUI 进程保持普通权限。虚拟串口等需要系统权限的操作，在正式安装场景通过受控服务执行，并限制 IPC API 与调用者身份；服务不可用或 Debug 开发场景使用明确的 `direct-uac-on-demand`。Release 下该回退只允许从 Windows Program Files 中的受保护安装目录启动；用户可写 portable 目录不具备可信资源边界，helper 必须拒绝提权执行其中的 `setupc.exe`。该回退不是 shell/batch 透传：普通 GUI 通过随机本地命名管道启动**当前 TauTerm 可执行文件本身**的窄类型 one-shot helper，helper 与 GUI 双向核对 pipe 对端 PID，只接受固定的 install/create/cleanup 请求，并在特权侧自行派生可信 resource/ownership 路径。Local Shell 的管理员 child 是另一条独立的一次性提权路径，不等于给主应用提权。
 
-Windows 虚拟串口的 endpoint ownership 统一存放在受保护的机器级目录 `%ProgramData%\TauTerm\virtual-port`。该目录的 DACL 禁止普通 Authenticated Users 写入，只允许读取；SYSTEM/Administrators 才能修改。TauTermService 与 direct-UAC helper 共用这一本 ledger，普通 GUI 只能读取，因而用户态状态文件不能被篡改成“删除第三方 bus”的特权授权。ledger 同时记录 owner PID；另一个仍在运行的 TauTerm 实例拥有的 endpoint 不能被服务/helper 当作 orphan 回收。服务重启后的 v2 握手会按已验证的 GUI PID 重新接管仍存在且驱动映射一致的 endpoint。任何删除动作都必须在执行 `remove` 前再次确认当前 bus 的 CNCA/CNCB→COM identity 与 protected ledger 完全一致；仅凭旧 bus 号绝不能授权删除。
+Local Shell 的管理员 child 只允许白名单内的受保护系统 Shell：System32 的 `cmd.exe`、System32 Windows PowerShell 与存在时的 Program Files PowerShell 7。父进程在发起 UAC 前就拒绝自定义/WSL/Git Bash/MSYS2/Cygwin/Nushell 以及任何带启动参数或位于用户可写路径的配置；提权 helper 不信任管道里的可执行文件或参数，而是从 Windows 已知文件夹 API 解析受保护根，规范化并确认文件仍在受保护根内后，只使用固定参数（`cmd /D`；PowerShell `-NoProfile -NoLogo`）启动。管道只承载固定 Shell 类型、绝对工作目录与经校验的环境变量行，未知字段直接拒绝。双向身份认证同时校验 PID 与映像：GUI 要求两条管道的客户端 PID 等于 `ShellExecuteExW` 返回的 helper 进程 PID、该进程仍存活且映像为当前 TauTerm 可执行文件；helper 要求两条管道的服务器 PID 相同、不等于自身且映像为同一个 TauTerm 可执行文件。任一项失败都终止 helper/关闭管道，不发送也不执行配置，不回退到普通权限或其它 Shell。信任边界细节与代码锚点由 [LOCAL_SHELL.md](LOCAL_SHELL.md#windows-管理员-shell-信任边界) 拥有。
 
-Windows 安装器将共享驱动的归属记录在当前 com0com 服务的注册表键上。驱动服务被移除并重新注册后，新实例需要独立的归属证明。安装器与服务、direct-UAC helper 共用驱动变更互斥锁，检查端口、卸载驱动和清理账本在同一事务内完成。只有 SCM 明确报告驱动不存在，且本次安装成功，安装器才登记归属。已有驱动直接复用。在线升级保留归属值和端口账本。正式卸载只在归属值有效、端口查询成功且输出为空时移除驱动。清理账本时从 Windows 获取机器级数据目录，跳过重解析目录，只删除账本、它的备份和空目录。
+Windows 虚拟串口的 endpoint ownership 统一存放在受保护的机器级目录 `%ProgramData%\TauTerm\virtual-port`。该目录的 DACL 禁止普通 Authenticated Users 写入，只允许读取；SYSTEM/Administrators 才能修改。TauTermService 与 direct-UAC helper 共用这一本 ledger，普通 GUI 只能读取，因而用户态状态文件不能被篡改成“删除第三方 bus”的特权授权。目录 ACL 只约束之后创建的文件，所以账本还必须逐次校验来源：文件是常规文件（不是重解析点）且所有者是 SYSTEM 或 Administrators 时才被信任；特权入口首次接管目录时丢弃所有者不可信的文件并重建空账本，任何读者（含普通 GUI）读到不可信账本都按“无归属”处理，绝不据此删除驱动 bus。ledger 同时记录 owner PID；另一个仍在运行的 TauTerm 实例拥有的 endpoint 不能被服务/helper 当作 orphan 回收。服务重启后的 v2 握手会按已验证的 GUI PID 重新接管仍存在且驱动映射一致的 endpoint。任何删除动作都必须在执行 `remove` 前再次确认当前 bus 的 CNCA/CNCB→COM identity 与 protected ledger 完全一致；仅凭旧 bus 号绝不能授权删除。
+
+Windows 安装器将共享驱动的归属记录在当前 com0com 服务的注册表键上。驱动服务被移除并重新注册后，新实例需要独立的归属证明。安装器与服务、direct-UAC helper 共用驱动变更互斥锁，检查端口、卸载驱动和清理账本在同一事务内完成。只有 SCM 明确报告驱动不存在，且本次安装成功，安装器才登记归属。已有驱动直接复用。在线升级保留归属值和端口账本。正式卸载只在归属值有效、端口查询成功且输出为空时移除驱动。清理账本时从 Windows 获取机器级数据目录，跳过重解析目录，只删除账本、它的备份和空目录。安装器与卸载器不直接 `ExecWait setupc`，也不把退出码/输出写到用户可写的临时文件：随包的 `tauterm-setupc.exe` 只接受 `install 0 - -`、`remove 0`、`list`、`uninstall` 四个固定命令，自己执行 `setupc.exe --silent …` 并在 90 s 后终止（124），输出经 `nsExec::ExecToStack` 直接捕获；`list` 输出仅在去除空白后为空时才算“无端口”，任何诊断文本都保留驱动。helper 缺失/启动失败返回 127，非法参数返回 2。`tauterm-setupc.exe`、`tauterm-service.exe` 与 TRDP bridge 一样由 `prepare-service-bin.js` 按当前构建 profile/target 解析并随安装包分发，发布 staging 校验其存在。
 
 Release 构建无法连接服务时进入 `direct-uac-on-demand` 并记录真实服务故障；只有受保护的 Program Files 安装目录允许真正进入 helper 提权事务，portable/user-writable release 会在 helper 边界 fail closed。Debug 构建从启动时就处于该后端。普通启动阶段只读取 protected ownership 与 SCM 驱动状态，不运行 `setupc list`、不主动执行特权 cleanup，也不因为“只读探测”触发 UAC；创建、安装或手动清理等用户明确动作才允许进入特权流程。所有产品 `setupc` 调用必须使用 `--silent`，并由特权上下文在全局 mutation lock 内完成状态枚举、bus/COM 分配、install 和安装后实际映射核验，禁止普通 GUI 预分配 bus，也禁止接受 com0com 的交互式“换一个 CNCA/CNCB 标识符”作为成功结果。
 
@@ -54,8 +72,8 @@ System Log 只能覆盖仍能返回到 Rust 控制流的故障；native exceptio
 
 - Rust panic 记录版本、时间、PID、线程、源位置、经系统日志同一规则脱敏的 panic payload 与 backtrace；
 - Windows 正常启动时预先拉起同一可执行文件的普通权限 crash-helper；helper 启动后必须核验自己的实际父进程 PID 与目标 TauTerm PID 一致，单独伪造命令行 PID 不能获得进程转储能力。未处理 native exception 的过滤器只向已建立的私有 pipe 写入固定大小异常上下文并短暂等待，真正的 `MiniDumpWriteDump(MiniDumpNormal)` 在独立 helper 进程中执行，随后主进程返回正常 Windows/WER 异常处理链；
-- crash artifact 正常保存在当前用户本地应用数据目录下的 `TauTerm/crash`；只有无法解析用户目录时才使用带 PID 的临时 fallback。Unix 目录/文本报告分别收紧为仅当前用户可访问/读写，并按数量上限清理旧文件；应用不会自动上传、网络发送或并入普通 Session/System Log；
-- 普通“导出诊断”只包含 crash artifact 数量与当前平台是否具备 native minidump 能力，不复制 dump 正文。
+- crash artifact 正常保存在当前用户本地应用数据目录下的 `TauTerm/crash`；开发/E2E 构建使用标识隔离的 `<local-app-data>/<identifier>/crash`，被拒绝的标识使用 PID 隔离的临时根（见“开发与 E2E 数据隔离”）；只有无法解析用户目录时才使用带 PID 的临时 fallback。Unix 目录/文本报告分别收紧为仅当前用户可访问/读写，并按数量上限清理旧文件；应用不会自动上传、网络发送或并入普通 Session/System Log；
+- 普通“导出诊断”只包含 crash artifact 数量与当前平台是否具备 native minidump 能力，不复制 dump 正文。诊断包（schema 3）的字段清单与脱敏边界由 [OBSERVABILITY_TOOLS.md](OBSERVABILITY_TOOLS.md#诊断与性能合同) 维护；日志正文与 Session 记录不进入诊断包（需要日志时由用户自行导出日志目录）。
 
 即使使用 `MiniDumpNormal`，dump 仍可能包含线程栈和与崩溃现场有关的进程内存片段，必须视为潜在敏感诊断材料。产品不得静默上传、共享或扩大为 full-memory dump；用户主动提供 dump 时也应按敏感调试资料处理。
 
@@ -73,13 +91,23 @@ WebView 静态 updater 权限仅允许查询。只有非调试且原生 bundle �
 
 正式更新清单只发布经过发布流水线验证的 exact bundle targets，例如 Windows NSIS 使用 `windows-x86_64-nsis`。[目标目录](../../src-tauri/updater-targets.json)是运行时策略、发布清单组装和公网产物验证共用的唯一来源，包含平台、架构、安装包身份、资产后缀与只读查询默认项。CI 必须持续验证 Rust/JS updater 版本配对、exact target 清单和签名产物，不能增加通用兼容键或用宽泛 fallback 掩盖安装身份与发布资产不一致。
 
-Windows Authenticode 发布者签名当前尚未启用：开发阶段的 NSIS、主程序、service/TRDP helper 可能没有 publisher signature。这个限制必须在平台支持文档中明确披露；进入广泛生产分发前，需要恢复 Authenticode + RFC 3161 时间戳并在 CI 中验证 signer/timestamp。
+更新清单的传输本身没有签名，只有下载的产物有签名，因此运行时启用 `requireSignedVersion`：客户端插件（`tauri-plugin-updater` 2.14.0）只解析签名 trusted comment 中的 `version` 并与清单公告版本比较，缺失或不一致即拒绝安装，从而不能把旧版本的真实签名配上虚高的 version 强制降级；该版本插件**不**校验 trusted comment 里的 `file` 字段，因此不得声称客户端会校验文件名。发布脚本在组装与公网复验阶段同时校验 `version` 与 `file`，缺少任一字段或与公告不一致的签名在该版本被拒绝发布；这是发布侧的 fail-closed 边界。签名密钥轮换的桥接发布规则见 [RELEASING.md](../community/RELEASING.md)。安装权限仍只由 Rust 的安装身份判定授予（见 [UI_FOUNDATION.md](UI_FOUNDATION.md#更新器交互与生命周期)）。Windows 采用 perMachine 安装，更新时以 `passive` 模式请求一次管理员确认并自动重启；界面在确认前说明会中断当前连接并请求管理员权限。主安装包通过 `bundle.windows.webviewInstallMode = offlineInstaller` 内嵌 WebView2 离线安装器（约 +127 MB）；Tauri 文档注明更新器 bundle 使用 `DownloadBootstrapper`，而更新时应用已在运行、WebView2 必然存在。
+
+Windows Authenticode 发布者签名当前尚未启用：开发阶段的 NSIS、主程序、service/setupc/TRDP helper 可能没有 publisher signature。这个限制必须在平台支持文档中明确披露；进入广泛生产分发前，需要恢复 Authenticode + RFC 3161 时间戳并在 CI 中验证 signer/timestamp。
 
 依赖风险由 Dependabot 与定时 Dependency Security workflow 持续检查；npm 生产依赖高危 advisory 和 RustSec advisory 会形成明确失败/报告。许可证合规与漏洞风险是两个独立合同，不能用其中一个替代另一个。
 
 修复传递依赖公告时优先更新当前依赖范围内的锁定版本；若修复跨越上游组件的依赖边界，则同步升级直接依赖并重新验证其接口。Updater 的 Rust core 与 JavaScript bindings 成对精确锁定，仅启用 TLS 与系统代理，按[当前发布资产合同](../community/RELEASING.md)直接消费原生安装包；不编译旧式 ZIP 更新包解压路径，macOS 必需的 app archive 支持仍由上游平台依赖提供。不能通过忽略公告或放宽 HTTPS、签名校验规避失败。
 
 正式 bundle 前会从锁定的 Cargo/npm 依赖图生成第三方依赖 notice，并与 TauTerm 自有许可证、TCNOpen MPL 许可证和特殊第三方清单一起进入安装包；Windows 再包含 com0com GPL/来源材料。发布流程在公开稳定版本成为 latest updater 之前验证产物集合、签名、合规资源和可下载内容，并把 com0com 对应官方源码作为同一 Release 的 fail-closed 资产。
+
+卸载不是“删掉安装目录”而已：卸载器先请求服务停止，并轮询最多 120 s 确认 `tauterm-service.exe` 真正退出（覆盖服务回收端口最多三轮 30 s 的驱动重试）后才删除 endpoint ownership 账本；服务仍在运行时账本保留，宁可留下文件也不抹掉唯一的归属证据。凭据 vault 与崩溃转储位于 `%LOCALAPPDATA%\TauTerm` 而不是 bundle id 目录，卸载时与账本一并清除，不依赖“删除应用数据”勾选；Tauri 的 `%APPDATA%\<bundle id>`、`%LOCALAPPDATA%\<bundle id>` 由卸载器的“删除应用数据”勾选决定（静默卸载默认清理）。所有用户可写数据树的删除由 `RemoveTreeNoFollow` 显式遍历：遇到 junction/符号链接只删除链接本身，绝不进入目标；被提升权限的卸载器不使用会跟随重解析点的 `RMDir /r`。该模板默认块被 hooks 关闭并由同样的安全遍历接管。
+
+Linux 调试探针权限通过安装包携带的 udev 规则交付：`src-tauri/tauri.linux.conf.json` 把规则映射到 `.deb`/`.rpm` 的 udev 目录；AppImage 不写宿主机规则，也不引入特权服务。规则内容、匹配范围、组/uaccess 语义、失败指引与用户手册由 [RTT.md](RTT.md#探针设备权限) 单一拥有；`npm run check:linux-udev` 在 CI 中校验规则与打包映射。
+
+更新通道显式分为 stable 与 prerelease：stable 构建内嵌 `/releases/latest/download/latest.json`，prerelease 构建通过 [tauri.prerelease.conf.json](../../src-tauri/tauri.prerelease.conf.json) 内嵌专用 `updater-prerelease` 通道的 `prerelease.json`；客户端不按 UA/请求头/环境切换通道，也不在通道间 fallback。`updater_policy.rs` 从编译进构建的 endpoints 推导 `channel`（`stable|prerelease|custom`），channel 与版本不匹配时 updater 进入 `unavailable`；因此 stable 用户不会收到 prerelease，prerelease 构建也不能悄悄退回 stable。alpha/beta/rc 发布只写 `prerelease.json`，绝不替换 stable `latest.json`；发布脚本拒绝同一资产集携带两个通道的清单，并在回滚时先恢复通道指针再删除版本发布。bridge 轮换规则对 prerelease 同样要求 `bridgeVersion` 精确匹配（含 `-rc.N`）。通道语义、升级/回滚与 opt-in 方式由 [RELEASING.md](../community/RELEASING.md) 拥有；`scripts/test-updater-release-channel.mjs` 与 `scripts/drill-updater-key-rotation.mjs` 锁定脚本行为。
+
+签名信任与发布状态：普通发布只信任 `src-tauri/tauri.conf.json` 中嵌入的 active updater 公钥。声明的桥接发布可在 `src-tauri/updater-bridge-pubkeys.json` 列出旧公钥（仅当 `bridgeVersion` 精确等于本次发布版本时生效），用于“新包内嵌新公钥、但由旧私钥签名”的轮换桥接；桥接发布后必须在下一个发布 PR 中移除旧公钥，否则信任窗口无法关闭。发布状态机、取消/回滚与密钥轮换步骤的唯一归口是 [RELEASING.md](../community/RELEASING.md)，此处只固定客户端与脚本的信任规则。macOS 发布门对真实构建出的 `.app` 运行 `codesign --verify --deep --strict`、`codesign -dv` 与 `spctl -a -vvv` 并上传证据；未签名构建只能以 `unsigned` 声明通过该门（证据必须显示 codesign 失败且 Gatekeeper 拒绝），`signed`/`notarized` 声明缺少对应证据即失败，不得把未签名包描述为已签名。
 
 具体平台支持矩阵和发布步骤属于社区工程文档，不在本文复制。
 
@@ -112,7 +140,15 @@ flowchart LR
 ## 代码锚点
 
 - `src-tauri/src/security/`
+- `src-tauri/platform-matrix.json` 与 `scripts/platform-matrix.mjs`（支持矩阵唯一定义与公开表生成/校验）
+- `src-tauri/src/platform_profile.rs`（运行期平台能力唯一来源，失败即关闭）
+- `src-tauri/src/runtime_health.rs`（启动三态：Fatal / Degraded / Ok）
+- `src-tauri/src/app_identity.rs`（构建模式标识与数据根隔离）
+- `src-tauri/src/fault_injection.rs`（仅 debug/E2E 的启动故障注入）
+- `src-tauri/src/updater_policy.rs`（更新器运行资格与通道策略）
 - `src-tauri/src/virtual_port/`
+- `src-tauri/src/plugins/local_shell/elevated.rs`
+- `src-tauri/src/plugins/local_shell/elevated_policy.rs`
 - `src-tauri/src/bin/`
 - `src-tauri/src/crash_diagnostics.rs`
 - `src-tauri/src/kernel/process.rs`
@@ -122,6 +158,13 @@ flowchart LR
 - `scripts/stage-release.js`
 - `scripts/assemble-release.js`
 - `scripts/check-windows-spawn.mjs`
+- `scripts/check-linux-udev.mjs`
+- `src-tauri/linux/udev/`
+- `src-tauri/tauri.linux.conf.json`
+- `src-tauri/updater-bridge-pubkeys.json`
+- `scripts/lib/updater-trust.js`
+- `scripts/publish-release.mjs`
+- `scripts/verify-macos-signing.sh`
 - `.github/workflows/release.yml`
 
 ## 何时更新本文

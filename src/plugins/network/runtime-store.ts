@@ -4,6 +4,7 @@ import { appendFrame, appendPacket, bytesToHex, createNetworkPresentation, decod
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { PluginRuntimeStore, PluginSendContext } from "../../core/plugin-registry";
+import { frontendError } from "../../utils/localError";
 
 export interface NetworkPeerEntry {
   peerId: string;
@@ -271,7 +272,7 @@ export const networkRuntimeStore: PluginRuntimeStore = {
 export async function prepareNetworkRuntime(sessionId: string): Promise<void> {
   connection(sessionId);
   await ensureListeners();
-  if (!listenerReady) throw new Error("Network event listeners are unavailable");
+  if (!listenerReady) throw frontendError("ui_network_listeners_unavailable");
 }
 
 export function getNetworkRuntime(sessionId: string): NetworkRuntimeSnapshot {
@@ -380,12 +381,12 @@ export async function sendNetworkData(context: PluginSendContext): Promise<void>
   const binding = connections.get(sessionId);
   const runtimeId = context.runtimeId;
   const isCurrent = () => connections.get(sessionId) === binding && isNetworkRuntimeCurrent(sessionId, runtimeId);
-  if (!isCurrent()) throw new Error("Network session runtime is not connected");
+  if (!isCurrent()) throw frontendError("ui_network_runtime_not_connected");
 
   if (transport === "udp") {
     if (role === "server") {
       const target = snapshot.manualTarget.trim();
-      if (!target) throw new Error("无可用发送目标");
+      if (!target) throw frontendError("ui_network_no_send_target");
       const written = await invoke<number[]>("network_udp_send_to", {
         sessionId,
         runtimeId,
@@ -427,5 +428,5 @@ export async function sendNetworkData(context: PluginSendContext): Promise<void>
     await send(peers[0].peerId);
     return;
   }
-  throw new Error("无可用发送目标");
+  throw frontendError("ui_network_no_send_target");
 }

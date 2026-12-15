@@ -75,6 +75,17 @@ Channel 刷新通过共享 target worker 使用当前 Session/Core 与原定位�
 
 该 backend 按显式 Channel 列表建立 loopback 连接，并遵循 SEGGER RTT TELNET Channel 选择协议。它只报告真实可用能力，不声称支持 probe 枚举、Control Block 定位、完整 Channel metadata 或直接目标控制。
 
+### 探针设备权限
+
+Native backend 通过 `probe-rs` 访问 USB 调试探针。Linux 上普通用户默认不能读写 USB 设备节点，因此 deb/rpm 安装包携带 udev 规则；这是设备级权限，不引入特权服务，也不要求主程序以 root 运行。已有 J-Link TELNET backend 不打开 USB 探针，不受该规则影响。
+
+- 规则文件的唯一来源是 `src-tauri/linux/udev/70-tauterm-probes.rules`。`src-tauri/tauri.linux.conf.json` 通过 Tauri v2 平台配置覆盖层的 `bundle.linux.deb.files` / `bundle.linux.rpm.files` 将其安装为 `/lib/udev/rules.d/70-tauterm-probes.rules`；映射方向是“包内目标路径 → 相对 `tauri.conf.json` 的构建机源路径”。AppImage 不写系统目录，不包含该规则。
+- 规则只匹配锁定版本 `probe-rs` 实际支持并列入允许列表的 USB 探针：SEGGER J-Link（1366）、ST-LINK（0483 的受支持 PID）、FTDI/Olimex、Espressif USB JTAG、WCH-Link/CH347、Infineon KitProg、NXP mbed，以及一条仅匹配 `CMSIS-DAP` 产品字符串的规则。不得加入厂商通配、PID 通配、子系统级兜底或 other 可写模式。Black Magic、SifliUART 等串口探针依赖系统 tty 设备权限，Glasgow 由外部工具配置，均不在该 USB udev 规则范围内。
+- 每条规则使用 `MODE="0660"`、`GROUP="dialout"` 与 `TAG+="uaccess"`：活动本地会话由 systemd 的 uaccess ACL 授权（systemd-logind 与 systemd-udevd 协作；因此规则使用 `70-` 前缀，并对除 `remove` 外的 action 生效）；无本地 seat 的会话依赖用户属于 `dialout` 组。`dialout` 同时存在于 Debian/Ubuntu 与 Fedora/RHEL 基线；不授予 other 写权限。重新登录使组变更生效，重新插拔使 udev 规则作用于已插入设备。
+- 权限失败语义：probe-rs 打开探针返回 permission/access 错误时，映射为 `DebugProbeOpenError::PermissionDenied` → RTT 稳定错误码 `probe_permission_denied`。probe-rs 0.32 的 `Display` 只输出类别句（如 `USB Communication Error`），底层 USB/OS 原因只在 error source 链中；`embedded_debug` 必须沿 source 链合并原因后再分类并保留在诊断消息里，避免权限失败被误报为 `backend_fault`。RTT 在既有连接失败提示与探针枚举失败提示处附带本地化修复指引（`rtt.probePermissionFix`）：Linux 检查 deb/rpm 规则与 `dialout` 组、AppImage 需手动安装规则；macOS 不使用 udev，通常无需额外驱动或用户组，应排查探针是否被其他调试器占用。该路径不新增 Rust 错误码，也不改变已有错误分类。
+- AppImage 或手动安装场景下，用户需从项目仓库 `src-tauri/linux/udev/70-tauterm-probes.rules`（或从 deb/rpm 包中提取）取得规则，放入 `/etc/udev/rules.d/` 或 `/lib/udev/rules.d/`，并执行 `udevadm control --reload-rules`、`udevadm trigger` 后重新插拔探针。macOS 不存在 udev；probe-rs 官方说明 J-Link、CMSIS-DAP、ST-Link 无需额外驱动，因此 UI 只给出占用与 USB 连接检查指引，不虚构 macOS 用户组要求。
+- `npm run check:linux-udev` 锁定规则文件存在性、无 world-writable、允许列表与规则条目双向一致、deb/rpm 打包映射以及 AppImage 不受影响。升级 `probe-rs`、调整支持探针集合或规则时必须同步更新规则文件与允许列表。
+
 ## 连接诊断与系统日志
 
 RTT 的连接建立不是黑盒操作。System Log 必须记录足够的结构化阶段信息，使现场问题能够区分“探针/目标 attach”“RTT 定位”“Control Block/Channel 校验”和“运行期 I/O”：
@@ -189,6 +200,9 @@ SuperWatch/实时变量和 SystemView/RTOS Trace 共享“probe/target 所有权
 - `src-tauri/src/embedded_debug/`
 - `src-tauri/src/plugins/rtt/`
 - `src/plugins/rtt/`
+- `src-tauri/linux/udev/70-tauterm-probes.rules`
+- `src-tauri/tauri.linux.conf.json`
+- `scripts/check-linux-udev.mjs`
 - `src-tauri/src/session/io.rs`
 - `src-tauri/src/kernel/log_engine.rs`
 - `src-tauri/src/kernel/log_writer.rs`
@@ -196,6 +210,6 @@ SuperWatch/实时变量和 SystemView/RTOS Trace 共享“probe/target 所有权
 
 ## 何时更新本文
 
-修改 RTT backend、probe 所有权、固件符号/Control Block 定位、Channel/source/target 模型、canonical frame、调度、历史/丢失语义与预算、Session Data Log、后台生命周期、工作区或 RTT 终端接入共享 Terminal surface 的方式时必须同步更新本文。
+修改 RTT backend、probe 所有权、探针设备权限/udev 打包与权限修复指引、固件符号/Control Block 定位、Channel/source/target 模型、canonical frame、调度、历史/丢失语义与预算、Session Data Log、后台生命周期、工作区或 RTT 终端接入共享 Terminal surface 的方式时必须同步更新本文。
 
 外部语义与上游接口依据见 [嵌入式调试权威索引](../knowledge/EMBEDDED_DEBUG.md)。

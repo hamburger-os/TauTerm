@@ -22,7 +22,7 @@ import {
   isSymlink,
 } from "./entryKind";
 
-/** 链接解析错误类别；与后端 `SftpErrorCode`（含 `loop`）保持一致。 */
+/** 链接解析错误类别；与后端 `SftpErrorCode`（无前缀 snake_case）保持一致。 */
 export type EntryResolutionErrorCode = SftpErrorCode;
 
 /**
@@ -87,9 +87,8 @@ export function resolutionErrorKey(
       return "fileManager.linkTargetPermissionDenied";
     case "unsupported":
       return "fileManager.linkTargetUnsupported";
-    case "loop":
-      return "fileManager.linkTargetTooDeep";
     default:
+      // `rejected`（含 ELOOP）、`limit_exceeded`、`closed`、`io`、`protocol` 等统一按不可解析提示。
       return "fileManager.linkTargetUnresolvable";
   }
 }
