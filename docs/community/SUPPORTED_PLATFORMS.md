@@ -53,6 +53,13 @@ manual release checklist are owned by [TESTING.md](TESTING.md).
 - **DPI scaling changes, multi-monitor moves, sleep/resume and GPU/WebView compositor memory
   behavior.** Contract tests cover cell-grid replanning and backlog bounds; they do not exercise
   the real display/GPU stack.
+- **Rendering/throughput baselines on self-hosted runners and non-Windows WebViews.** The
+  real-WebView render gate has a recorded developer Windows 11 baseline (WebView2 159.0.4402.55)
+  and a recorded `windows-2025` hosted baseline (WebView2 158.0.4370.61, one hard-floor-only
+  recording run); no self-hosted runner exists in this repository, so the self-hosted-runner
+  baseline required by decision 18 remains open. Linux/macOS WebKit rendering performance, direct
+  WebGL paint observation, and GPU/display-scaling diversity are not covered by this gate and
+  remain manual validation.
 - **macOS Gatekeeper/notarization on real hardware.** Current packages are unsigned and
   unnotarized; the release gate records the real `codesign` / `spctl` outcome instead of
   claiming a signed build.
