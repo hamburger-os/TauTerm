@@ -723,7 +723,13 @@ function Assert-UninstallCleanup {
         Write-Log ("processes at install-dir timeout: " + ($processes -join ', '))
     }
     Assert-That ([bool]$installDirGone) "install directory is removed after uninstall ($Label)" $InstallDir
-    Assert-That ($null -eq (Get-InstalledState)) "HKLM uninstall registration is removed after uninstall ($Label)"
+    # The generated template can remove $INSTDIR just before it deletes the HKLM uninstall key,
+    # and the real cleanup continues asynchronously in the %TEMP% copy after the launcher exits.
+    # Do not treat "install dir gone" as proof that the registry cleanup has finished.
+    $registrationGone = Wait-Until {
+        if ($null -eq (Get-InstalledState)) { $true } else { $null }
+    } -TimeoutSeconds 90
+    Assert-That ([bool]$registrationGone) "HKLM uninstall registration is removed after uninstall ($Label)"
     $serviceGone = Wait-Until {
         $snapshot = Get-ServiceSnapshot 'TauTermService'
         if ($snapshot.Exists) { $null } else { $true }
