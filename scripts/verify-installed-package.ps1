@@ -538,6 +538,84 @@ function Copy-AppLogs {
     return $copied
 }
 
+function Get-ProcessWindows {
+    <# Enumerate top-level windows owned by a process. Process.MainWindowHandle is not usable for
+       TauTerm: the single-instance plugin owns a visible layered helper window named
+       `<identifier>-siw`, which .NET reports as the process main window even though it is a
+       transparent tool window. The real application window is the visible top-level window
+       titled `TauTerm`. #>
+    param([int]$ProcessId)
+    if (-not ('TauTermVerify.WindowProbe' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace TauTermVerify {
+    public sealed class WindowInfo {
+        public long Handle;
+        public string Title;
+        public string ClassName;
+        public bool Visible;
+        public bool Responding;
+    }
+
+    public static class WindowProbe {
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder text, int maxCount);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassNameW(IntPtr hWnd, StringBuilder text, int maxCount);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+
+        public static List<WindowInfo> ForProcess(int processId) {
+            var windows = new List<WindowInfo>();
+            EnumWindows((hWnd, lParam) => {
+                uint owner;
+                GetWindowThreadProcessId(hWnd, out owner);
+                if (owner == (uint)processId) {
+                    var title = new StringBuilder(512);
+                    GetWindowTextW(hWnd, title, title.Capacity);
+                    var className = new StringBuilder(256);
+                    GetClassNameW(hWnd, className, className.Capacity);
+                    IntPtr result;
+                    bool responding = SendMessageTimeoutW(hWnd, 0, IntPtr.Zero, IntPtr.Zero, 2, 1000, out result) != IntPtr.Zero;
+                    windows.Add(new WindowInfo {
+                        Handle = hWnd.ToInt64(),
+                        Title = title.ToString(),
+                        ClassName = className.ToString(),
+                        Visible = IsWindowVisible(hWnd),
+                        Responding = responding,
+                    });
+                }
+                return true;
+            }, IntPtr.Zero);
+            return windows;
+        }
+
+        /// <summary>Post WM_CLOSE to one specific top-level window (0x0010).</summary>
+        public static bool PostClose(long handle) {
+            return PostMessageW(new IntPtr(handle), 0x0010, IntPtr.Zero, IntPtr.Zero);
+        }
+    }
+}
+'@
+    }
+    return @([TauTermVerify.WindowProbe]::ForProcess($ProcessId) | ForEach-Object {
+        [pscustomobject]@{
+            Handle = ('0x{0:X}' -f $_.Handle)
+            HandleValue = [long]$_.Handle
+            Title = $_.Title
+            ClassName = $_.ClassName
+            Visible = [bool]$_.Visible
+            Responding = [bool]$_.Responding
+        }
+    })
+}
+
 function Invoke-AppLaunchChecks {
     param([string]$Label, [string]$ExpectedVersion)
     $state = Get-InstalledState
@@ -567,19 +645,23 @@ function Invoke-AppLaunchChecks {
             Stop-Gate "TauTerm process stays alive until its main window appears ($Label)" "exited early with code $($process.ExitCode); stderr: $($earlyStderr.Trim())"
         }
         $process.Refresh()
-        if ($process.MainWindowHandle -ne [IntPtr]::Zero -and -not [string]::IsNullOrWhiteSpace($process.MainWindowTitle)) {
+        $candidates = @(Get-ProcessWindows -ProcessId $process.Id)
+        $main = $candidates | Where-Object { $_.Visible -and $_.Title -eq 'TauTerm' } | Select-Object -First 1
+        if ($null -ne $main) {
             $window = [pscustomobject]@{
-                Handle = ('0x{0:X}' -f $process.MainWindowHandle.ToInt64())
-                Title = $process.MainWindowTitle
-                Responding = $process.Responding
+                Handle = $main.Handle
+                HandleValue = $main.HandleValue
+                Title = $main.Title
+                Responding = $main.Responding
             }
+            Add-Check 'info' "top-level windows for installed TauTerm ($Label)" (($candidates | ForEach-Object { "$($_.Title) [$($_.ClassName)] visible=$($_.Visible) responding=$($_.Responding)" }) -join '; ')
             break
         }
         Start-Sleep -Milliseconds 500
     }
     Assert-That ($null -ne $window) "main window appears for the installed TauTerm ($Label)" 'no main window with a title appeared within 60s'
     Assert-That ($window.Title -eq 'TauTerm') "main window title is TauTerm ($Label)" "title=$($window.Title) handle=$($window.Handle)"
-    Assert-That (-not $process.HasExited -and $process.Responding) "TauTerm process is alive and responding after the main window appears ($Label)" "pid=$($process.Id) responding=$($process.Responding)"
+    Assert-That (-not $process.HasExited -and $window.Responding) "TauTerm process is alive and responding after the main window appears ($Label)" "pid=$($process.Id) windowResponding=$($window.Responding) processResponding=$($process.Responding)"
 
     $nodeArguments = @(
         $script:NodeScript, 'verify-logs',
@@ -602,7 +684,7 @@ function Invoke-AppLaunchChecks {
     $copied = Copy-AppLogs -Label $Label -LogDirs $logDirs -LaunchEpoch $launchEpoch
     Assert-That ($copied -gt 0) "captured application log file(s) for evidence ($Label)" "copied=$copied"
 
-    Assert-That (-not $process.HasExited -and $process.Responding) "TauTerm process remains alive and responding after log verification ($Label)" "pid=$($process.Id)"
+    Assert-That (-not $process.HasExited -and $window.Responding) "TauTerm process remains alive and responding after log verification ($Label)" "pid=$($process.Id) windowResponding=$($window.Responding)"
     $details = @{
         pid = $process.Id
         launchEpoch = $launchEpoch
@@ -612,8 +694,10 @@ function Invoke-AppLaunchChecks {
     }
     $script:Details["launch-$Label"] = $details
 
-    $closed = $process.CloseMainWindow()
-    Assert-That ($closed -or $process.HasExited) "TauTerm main window accepts WM_CLOSE ($Label)" "CloseMainWindow=$closed"
+    # Process.CloseMainWindow targets Process.MainWindowHandle, which is the single-instance helper
+    # window, so post WM_CLOSE to the verified TauTerm window handle instead.
+    $closed = [TauTermVerify.WindowProbe]::PostClose([long]$window.HandleValue)
+    Assert-That ($closed -or $process.HasExited) "TauTerm main window accepts WM_CLOSE ($Label)" "PostMessage=$closed"
     $exited = $process.WaitForExit(30000)
     Assert-That ($exited) "TauTerm exits within 30s of closing its main window ($Label)" 'process still running 30s after WM_CLOSE'
     $noApp = Wait-Until {

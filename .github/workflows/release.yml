@@ -126,6 +126,9 @@ jobs:
     uses: ./.github/workflows/performance.yml
     with:
       ref: ${{ needs.prepare.outputs.source_sha }}
+      # Release qualification requires the recorded github-hosted-windows-2025 baseline:
+      # a missing/mismatched baseline fails instead of silently degrading to hard floors.
+      require_render_baseline: true
 
   reliability:
     name: Reliability Qualification Gate
