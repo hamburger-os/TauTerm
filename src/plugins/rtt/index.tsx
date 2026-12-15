@@ -1,6 +1,7 @@
 import { StatusBarBadge } from "../../components/Layout/StatusBarPrimitives";
 import { definePlugin, type PluginManifest } from "../../core/plugin-registry";
 import { usePluginRuntime } from "../../core/usePluginRuntime";
+import i18n from "../../i18n";
 import manifestJson from "../../plugin-manifests/rtt.json";
 import RttConnectForm from "./RttConnectForm";
 import RttSendTarget from "./RttSendTarget";
@@ -77,12 +78,24 @@ export const rttPlugin = definePlugin({
   },
   customView: RttSessionView,
   formatSessionError: error => {
-    if (error && typeof error === "object" && "message" in error) {
-      return String((error as { message: unknown }).message);
+    let message: string;
+    let code = "";
+    if (error && typeof error === "object") {
+      if ("code" in error) code = String((error as { code?: unknown }).code ?? "");
+      message = "message" in error ? String((error as { message: unknown }).message) : String(error);
+    } else {
+      const raw = String(error);
+      const match = raw.match(/(?:^|:\s)([a-z_]+):\s(.+)$/);
+      code = match?.[1] ?? "";
+      message = match?.[2] ?? raw;
     }
-    const raw = String(error);
-    const match = raw.match(/(?:^|:\s)([a-z_]+):\s(.+)$/);
-    return match?.[2] ?? raw;
+    // probe-rs permission failures use the stable RTT error code
+    // `probe_permission_denied`. Append the Linux/macOS permission-fix guidance
+    // where connect failures are already surfaced; other failures stay unchanged.
+    if (code === "probe_permission_denied") {
+      return `${message} ${i18n.t("rtt.probePermissionFix")}`;
+    }
+    return message;
   },
   statusBarItems: [
     {

@@ -1,4 +1,5 @@
 {
+  "identifier": "com.tauterm.desktop.dev",
   "bundle": {
     "createUpdaterArtifacts": false
   }

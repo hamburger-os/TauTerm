@@ -173,10 +173,46 @@ pub fn list_probes() -> Vec<DebugProbeInfo> {
         .collect()
 }
 
-fn map_open_error(error: probe_rs::probe::DebugProbeError) -> DebugProbeOpenError {
-    let message = error.to_string();
+/// probe-rs 0.32 renders only the category sentence from `Display` (for example
+/// "USB Communication Error"); the underlying USB/OS reason is only available
+/// through the error source chain. Join the chain so diagnostics keep the real
+/// cause and permission failures are not misclassified as a generic backend fault.
+fn error_message_with_sources(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![error.to_string().trim_end_matches('.').to_string()];
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_message = cause.to_string();
+        let trimmed = cause_message.trim_end_matches('.');
+        if !trimmed.is_empty() && !parts.iter().any(|part| part.contains(trimmed)) {
+            parts.push(trimmed.to_string());
+        }
+        source = cause.source();
+    }
+    parts.join(": ")
+}
+
+fn is_permission_error(error: &(dyn std::error::Error + 'static), message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("permission") || lower.contains("access") {
+    if lower.contains("permission") || lower.contains("access") || lower.contains("not permitted") {
+        return true;
+    }
+    let mut current = Some(error);
+    while let Some(err) = current {
+        if err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+fn map_open_error(error: probe_rs::probe::DebugProbeError) -> DebugProbeOpenError {
+    let message = error_message_with_sources(&error);
+    let lower = message.to_ascii_lowercase();
+    if is_permission_error(&error, &message) {
         DebugProbeOpenError::PermissionDenied(message)
     } else if lower.contains("busy") || lower.contains("in use") {
         DebugProbeOpenError::Busy(message)
@@ -214,5 +250,40 @@ mod tests {
             speed_khz: None,
         };
         assert_eq!(config.wire_protocol, DebugWireProtocol::Swd);
+    }
+
+    #[test]
+    fn probe_open_error_permission_is_read_from_the_source_chain() {
+        let error = probe_rs::probe::DebugProbeError::ProbeCouldNotBeCreated(
+            probe_rs::probe::ProbeCreationError::Usb(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13)",
+            )),
+        );
+        match map_open_error(error) {
+            DebugProbeOpenError::PermissionDenied(message) => {
+                assert!(
+                    message.contains("Permission denied (os error 13)"),
+                    "message was: {message}"
+                );
+            }
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_open_error_keeps_other_failures_as_open_with_source_detail() {
+        let error = probe_rs::probe::DebugProbeError::Usb(std::io::Error::other(
+            "error while opening the USB device: No such device (os error 19)",
+        ));
+        match map_open_error(error) {
+            DebugProbeOpenError::Open(message) => {
+                assert!(
+                    message.contains("No such device (os error 19)"),
+                    "message was: {message}"
+                );
+            }
+            other => panic!("expected Open, got {other:?}"),
+        }
     }
 }

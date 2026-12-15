@@ -136,4 +136,4 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 
 `npm run build` is part of the baseline because it ends with the production-artifact gates (currently `check:terminal-bundle`): some defects only exist after minification and downleveling, so source-level checks alone cannot see them.
 
-Use `npm run tauri dev` for end-to-end desktop smoke testing when behavior requires it. Package and release commands are defined in `package.json` and documented in `docs/community/`; do not copy them into new rule files.
+Use `npm run tauri dev` for end-to-end desktop smoke testing when behavior requires it; that entry merges `src-tauri/tauri.dev.conf.json` automatically and uses the isolated `com.tauterm.desktop.dev` identifier. Do not point a debug build at the production identifier — it fails closed with a Fatal `identity` startup item rather than using production data. Package and release commands are defined in `package.json` and documented in `docs/community/`; do not copy them into new rule files.

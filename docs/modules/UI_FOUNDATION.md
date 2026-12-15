@@ -67,6 +67,14 @@ React 应用由全局上下文和通用组件组成：
 
 主题清单拥有 UI 的主题 ID、默认项和标签键。终端调色板在编译时覆盖全部主题 ID，主题合同检查从清单核对 CSS 主题令牌。共享样式拥有表面材质、控件状态和数据呈现规则，模块只定义布局、内容和操作语义。外观设置和工作区工具复用同一分段选择组件，传输、发送和更新复用同一进度组件。系统视觉偏好通过共享样式作用于普通组件和 Portal。分屏、侧栏与发送栏各自计算拖拽几何，实际手柄持有拖拽生命周期，文档级交互状态由共享逻辑协调。材质规则与验收条件由 [主题规范](../../.agents/skills/tauterm-theme/SKILL.md) 维护。
 
+终端 RX 呈现有界：窗口隐藏时 `requestAnimationFrame` 不运行而 `session-data` 仍在到达，未交给 xterm 的积压按 Session 设硬上限（8 MiB 线上字节数，按 `data.byteLength` 计；低于 xterm 单次写入的拒绝阈值），超限时丢弃新到达的字节并在恢复输出时向终端写入一条含丢弃字节数的显式标记——不静默丢字节，也不把"慢"当成"死"。交给 xterm 的数据按 256 KiB 分片、文本分片不切开代理对。写管线的停摆宽限在积压开始或最近一次解析推进时按当时的未解析字节数计算（`pipelineStallBudgetMs`），随后冻结；只有解析回调证明还在推进时才重算，因此持续新到达的输出既不能把已经死掉的解析器"续命"，也不会因为合法的 8 MiB 追赶被 5 s 固定阈值误杀。固定 5 s 只用于空闲或小积压；只有 `terminal.write` 抛错或冻结的宽限真正耗尽才进入需要用户重建的失败状态。相关纯函数与契约见 `src/core/terminal-backlog.ts` 与 `npm run check:terminal-backlog`。
+
+终端 TX 的 IPC 载荷双向使用 base64（`src/utils/byteCodec.ts` ↔ `ipc_transport::write_data`），不用 JSON 数字数组——后者每字节要 5 字节 JSON，一次多兆字节粘贴会把 WebView 主线程卡住数秒。同一 Session 的写入在前端按调用顺序串行（promise 链），快速连续按键不会因为没有等待前一次 ACK 而乱序到达传输层。
+
+显示缩放与恢复：窗口被移动到 DPR 不同的显示器、或从隐藏/睡眠恢复（`visibilitychange`、`focus`）时重跑 `applyCellGrid` 与 fit，不再依赖"切一次标签"才修正。xterm 自己会重测单元格，但宿主的整数行高规划是按旧 DPR 算的，半像素行会被宿主的 `overflow: clip` 切掉。隐藏时释放 WebGL addon 是有意为之：Chromium 对每页存活 WebGL 上下文有上限并会驱逐最旧的（上下文丢失 → 永久 DOM 回退），保留每个池化终端的上下文只会把"切换时重建的闪烁"换成"标签多了之后静默降级"。
+
+IPC 错误统一为 `AppError { code, detail }` 信封（`src-tauri/src/app_error.rs`）：`code` 是稳定、与语言无关的分类，前端 `formatAppError` 只按 code 取本地化文案，`detail` 仅作辅助技术提示（例如状态栏项的 tooltip）与日志上下文，不作主文案。迁移逐模块进行：尚未迁移的命令经 `From<String>` 归为 `unknown`（UI 仍显示通用句）；新命令与已迁移模块（平台/虚拟串口管理）返回明确 code。禁止新增 `Result<_, String>` 命令。
+
 ## 关键关系
 
 ```mermaid

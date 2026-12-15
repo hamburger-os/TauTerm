@@ -1,5 +1,6 @@
 //! Platform/virtual-port Tauri commands.
 
+use crate::app_error::AppError;
 use crate::virtual_port::backend::VirtualPortBackend;
 use crate::AppState;
 use tauri::{AppHandle, Emitter, Manager};
@@ -14,21 +15,20 @@ fn driver_installed(backend: &dyn VirtualPortBackend) -> bool {
     backend.detect_driver()
 }
 
-async fn with_virtual_port_backend<T, F>(app: AppHandle, operation: F) -> Result<T, String>
+async fn with_virtual_port_backend<T, F>(app: AppHandle, operation: F) -> Result<T, AppError>
 where
     T: Send + 'static,
-    F: FnOnce(&mut dyn VirtualPortBackend) -> Result<T, String> + Send + 'static,
+    F: FnOnce(&mut dyn VirtualPortBackend) -> Result<T, AppError> + Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let mut backend = state
-            .virtual_port_manager
-            .lock()
-            .map_err(|error| error.to_string())?;
+        let mut backend = state.virtual_port_manager.lock().map_err(|error| {
+            AppError::internal(format!("virtual-port backend mutex poisoned: {error}"))
+        })?;
         operation(backend.as_mut())
     })
     .await
-    .map_err(|error| format!("virtual-port worker task failed: {error}"))?
+    .map_err(|error| AppError::internal(format!("virtual-port worker task failed: {error}")))?
 }
 
 // ── 虚拟串口驱动管理 ────────────────────────────────
@@ -39,7 +39,7 @@ where
 /// 且仍待回收的资源数量。不得把驱动中任意 com0com bus 计入其中。
 /// Windows 的驱动安装状态只查询 SCM；普通状态刷新不得启动 `setupc.exe`。
 #[tauri::command]
-pub async fn check_virtual_port_driver(app: AppHandle) -> Result<serde_json::Value, String> {
+pub async fn check_virtual_port_driver(app: AppHandle) -> Result<serde_json::Value, AppError> {
     with_virtual_port_backend(app, |backend| {
         Ok(serde_json::json!({
             "files_present": backend.are_files_present(),
@@ -52,23 +52,28 @@ pub async fn check_virtual_port_driver(app: AppHandle) -> Result<serde_json::Val
 
 /// 安装/初始化虚拟串口后端。
 #[tauri::command]
-pub async fn install_virtual_port_driver(app: AppHandle) -> Result<String, String> {
-    let worker_app = app.clone();
-    let outcome = with_virtual_port_backend(worker_app, |backend| {
+pub async fn install_virtual_port_driver(app: AppHandle) -> Result<String, AppError> {
+    let outcome = with_virtual_port_backend(app.clone(), |backend| {
         if driver_installed(backend) {
             log::info!("虚拟串口驱动已就绪，无需重复安装");
             return Ok("already_installed".to_string());
         }
         if !backend.are_files_present() {
-            return Err("com0com driver files missing — please reinstall TauTerm".into());
+            return Err(AppError::new(
+                "vport_files_missing",
+                "com0com driver files are missing from the installation",
+            ));
         }
 
         log::info!("尝试初始化虚拟串口驱动...");
-        backend.install_driver()?;
+        backend
+            .install_driver()
+            .map_err(|error| AppError::new("vport_install_failed", error))?;
         if !driver_installed(backend) {
-            return Err(
-                "Driver initialization completed but the driver is still unavailable".into(),
-            );
+            return Err(AppError::new(
+                "vport_driver_unavailable",
+                "driver installation completed but the driver is still unavailable",
+            ));
         }
         Ok("installed".to_string())
     })
@@ -88,17 +93,13 @@ pub async fn install_virtual_port_driver(app: AppHandle) -> Result<String, Strin
 /// - 这是用户显式动作；Windows direct-UAC 后端只在这里启动一次窄类型 helper；
 /// - 普通启动与 Session 断开路径不会执行 setupc，也不会弹 UAC。
 #[tauri::command]
-pub async fn cleanup_virtual_ports(app: AppHandle) -> Result<serde_json::Value, String> {
+pub async fn cleanup_virtual_ports(app: AppHandle) -> Result<serde_json::Value, AppError> {
     with_virtual_port_backend(app, |backend| {
-        let cleaned = backend.cleanup_orphans()?;
-        Ok(serde_json::json!({
-            "cleaned": cleaned,
-            "message": if cleaned == 0 {
-                "没有需要清理的残留端口对".to_string()
-            } else {
-                format!("已清理 {cleaned} 个残留端口对")
-            },
-        }))
+        let cleaned = backend
+            .cleanup_orphans()
+            .map_err(|error| AppError::new("vport_cleanup_failed", error))?;
+        // The count is the fact; the sentence is the UI's job (it knows the language).
+        Ok(serde_json::json!({ "cleaned": cleaned }))
     })
     .await
 }

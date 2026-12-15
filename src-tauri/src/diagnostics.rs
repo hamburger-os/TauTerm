@@ -2,12 +2,16 @@
 //!
 //! Diagnostic bundles contain health/shape metadata only. They intentionally exclude credentials,
 //! session endpoints, session names, raw payloads, System Log contents and Session Data Log files.
+//!
+//! Since schema 3 the bundle carries the platform profile (OS/WebView versions and capabilities),
+//! the startup three-state report, the updater installation identity and the log directory path.
+//! Log *contents* and crash dump bodies stay out; the paths tell support where to look.
 
 use crate::kernel::session_store::SessionState;
 use crate::AppState;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Debug, Serialize)]
@@ -62,6 +66,10 @@ struct DiagnosticBundle {
     app_version: &'static str,
     os: &'static str,
     arch: &'static str,
+    platform: crate::platform_profile::PlatformProfile,
+    startup_health: crate::runtime_health::StartupHealth,
+    updater: serde_json::Value,
+    log_dir: Option<String>,
     config_store_ready: bool,
     credential: CredentialDiagnostic,
     logging: LogDiagnostic,
@@ -163,12 +171,34 @@ pub async fn export_diagnostics(
         native_minidump_enabled: crate::crash_diagnostics::native_minidump_enabled(),
     };
 
+    let platform = crate::platform_profile::PlatformProfile::build();
+    let startup_health = match state.startup_health.lock() {
+        Ok(health) => health.clone(),
+        Err(error) => crate::runtime_health::StartupHealth::lock_unavailable(format!(
+            "startup health state lock poisoned: {error}"
+        )),
+    };
+    let updater = app
+        .try_state::<crate::updater_policy::UpdaterPolicy>()
+        .and_then(|policy| serde_json::to_value(policy.inner().clone()).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let log_dir = state
+        .log_engine
+        .lock()
+        .ok()
+        .and_then(|engine| engine.get_config().ok())
+        .map(|config| config.log_dir.to_string_lossy().into_owned());
+
     let bundle = DiagnosticBundle {
-        schema_version: 2,
+        schema_version: 3,
         generated_at: chrono::Utc::now().to_rfc3339(),
         app_version: env!("CARGO_PKG_VERSION"),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
+        platform,
+        startup_health,
+        updater,
+        log_dir,
         config_store_ready: state.config_store.persistence_ready(),
         credential,
         logging,

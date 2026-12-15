@@ -12,6 +12,7 @@ This document is the repository source of truth for automated verification level
 | Rust unit/integration | Session/I/O, persistence, security, protocol algorithms and localhost sockets | Every PR + release exact SHA | Verify core lifecycle and error semantics |
 | Protocol fixtures | Reusable Telnet/Serial/TRDP test peers and fixture self-tests | Every PR where practical | Keep deterministic simulated devices healthy |
 | Runtime E2E | Real TauTerm desktop app driven through Tauri WebDriver on Windows/Linux | Every PR + release exact SHA | Verify user-visible application paths in an actual WebView |
+| Package lifecycle | Real release installers built with the release commands, installed, launched, upgraded and uninstalled on hosted runners | Package Verification workflow (packaging-path PRs, master pushes, weekly, manual, release `workflow_call`) | Verify the shipped package, not just its raw artifacts |
 | Performance contract | Release-mode I/O dispatch and persistence benchmark with JSON artifact | Scheduled/manual + release exact SHA | Track performance trends and keep release evidence current |
 | Reliability soak | Repeated create/write/shutdown I/O lifecycle for configurable duration | Scheduled/manual + release exact SHA | Find leaks, hangs and lifecycle accumulation |
 | Dependency security | npm + RustSec advisory reports and Dependabot | Every PR + master push + scheduled/manual + release exact SHA | Keep dependency risk visible before release qualification |
@@ -55,15 +56,20 @@ Fixture text entry uses the shared `fill` helper: Linux WebKitWebDriver inputs a
 
 Build the test application with `npm run test:e2e:build`, then run `npm run test:e2e`. The build uses `tests/e2e/tauri.conf.json` to select the separate `com.tauterm.e2e` application identifier and stages the executable under `.cache/e2e/app/`. The suite checks that identifier through the regular read-only Tauri app API before changing any Session, so pointing it at a normal TauTerm binary fails before the tests write user data. It creates uniquely named test Sessions and removes only those Sessions through the normal UI.
 
+The `com.tauterm.e2e` identifier also scopes the test app's credential vault, crash artifacts and keyring service (`<local-app-data>/com.tauterm.e2e`, crash under `com.tauterm.e2e/crash`, keyring `com.tauterm.e2e.credentials`); the E2E build therefore cannot read or write production user data.
+
 Install the locked test dependencies with `npm ci --prefix tests/e2e --no-audit --no-fund`. The external driver defaults to the Cargo bin directory; `TAUTERM_E2E_DRIVER` and `TAUTERM_E2E_NATIVE_DRIVER` can select explicit existing driver executables. `TAUTERM_E2E_BINARY` overrides the staged application path and still requires the E2E identifier. The driver waits for readiness before creating a WebView session; test failures preserve screenshots locally under `.cache/e2e/artifacts/`. All network fixtures bind only `127.0.0.1`, choose ephemeral ports, and release sockets even when an assertion fails. They require no hardware, driver changes, remote account, or authentication secrets.
 
-Windows and Linux are the automated real-WebView targets for this direct external-driver path. Linux is a hard real-WebView gate. On GitHub-hosted Windows runners, WebView2 Runtime 150+ currently blocks the remote-debugging port when the host is elevated. The workflow therefore records one of three explicit Windows outcomes:
+Windows and Linux are the automated real-WebView targets for this direct external-driver path. Both are hard gates with exactly two outcomes:
 
-- `passed`: the real Windows WebView smoke assertions executed successfully;
-- `blocked`: only the exact Runtime 150+ `DevToolsActivePort file doesn't exist` hosted-runner limitation occurred, so no Windows UI assertion is counted as passed;
-- `failed`: any other Windows E2E failure, which remains fatal.
+- `passed`: the real WebView smoke assertions executed and the result gate proved it;
+- `failed`: anything else, including a session that was never created or a suite that executed zero tests.
 
-A PR may remain green when Windows is `blocked` so an upstream hosted-runner limitation does not stop normal development. Release still re-runs Runtime E2E against the exact release SHA and preserves `blocked` as an explicit warning, but that narrowly recognized hosted-runner condition does not require a manual SHA input and does not stop package builds. Any other Windows E2E failure remains fatal. Remove this exception when the upstream WebView2/WRY limitation is resolved.
+`node scripts/check-e2e-results.mjs <log>` is what turns a driver log into evidence. It fails unless the log shows at least one executed test, zero failing, zero pending/skipped tests, and no session-creation, IPC-bridge or app-root failure marker. WebdriverIO exits 0 when zero tests run, so the exit code alone is not accepted. `npm run check:e2e-gate` tests those rejection rules.
+
+There is no environment-based exemption. On GitHub-hosted Windows runners the host process is elevated, and WebView2 ignores `WEBVIEW2_*` environment overrides for elevated hosts — which is the channel the `msedgedriver` handshake relies on by default, so session creation can fail before any assertion runs. That is a harness defect, not a reason to count the run as anything other than `failed`. The failure uploads the driver log, failure screenshots (`.cache/e2e/artifacts/`) and the application's own logs (`.cache/e2e/app/logs/`), and the workflow prints the WebView2 runtime version it ran against.
+
+The E2E-only build (`tests/e2e/tauri.conf.json`) therefore opens the DevTools port programmatically through `additionalBrowserArgs` (`--remote-debugging-port=0`) — the channel WebView2 honours for elevated hosts — while keeping wry's default `--disable-features`. `npm run check:e2e-config` fails if that affordance, wry's defaults' omission, or any security-weakening flag appears anywhere near the shipped configuration. Local evidence (2026-12-15, this configuration): the suite executed 23 tests, all passing, against WebView2 159.0.4402.55 on a non-elevated Windows host. Whether the elevated hosted runner now completes a session is decided by the CI run itself and is not assumed here.
 
 macOS remains covered by build/Rust checks and manual release validation until a no-production-backdoor native automation path is adopted.
 
@@ -84,6 +90,12 @@ Protocol fixtures should model peer behavior, not duplicate TauTerm protocol imp
 Core I/O tests deliberately exercise abnormal paths such as partial async writes, injected write failure, cancellation, graceful Shutdown and repeated channel create/write/shutdown cycles.
 
 When a new Session resource owns a thread, task, subprocess, native handle, transfer, listener or VM, tests should cover interruption during an active operation whenever practical.
+
+### Startup fault injection (debug/E2E builds only)
+
+`TAUTERM_FAULT_INJECT=service_down,driver_missing,webview_old` simulates startup health inputs in debug builds (the E2E build is a debug build): `service_down` forces the `virtual_port_privilege` report to Degraded, `driver_missing` forces the driver file probe to missing (emitting the normal degraded report and `com0com-driver-missing` event), and `webview_old` lowers the reported WebView below the floor so startup takes the real Fatal path. Unknown tokens make startup fatal instead of being ignored. The module is declared under `#[cfg(debug_assertions)]` and is not compiled into release builds.
+
+Evidence is layered: Rust unit tests cover token parsing and overrides; `npm run check:fault-injection` checks the source boundary; the Runtime E2E workflow runs a second real-WebView invocation (`TAUTERM_E2E_FAULT_INJECTION=1`, `TAUTERM_FAULT_INJECT=service_down`) that asserts `get_startup_health` reports the injected Degraded item and that the persistent banner is displayed and click-through; and `scripts/stage-release.js` scans the actual release executable for the environment variable and injected-detail strings, failing staging if they appear. The real Fatal dialog path is not automated (it blocks on a native dialog); it is covered by the unit-level profile override plus the shared startup decision, and remains a manual check.
 
 ## Performance contract
 
@@ -119,7 +131,7 @@ Security reports are stored as workflow artifacts for review. The workflow runs 
 
 Settings → About → Diagnostics can export a sanitized JSON support bundle. It contains build/runtime health, plugin metadata, aggregated Session state, log loss counters, and only the count/capability status of local crash artifacts.
 
-It excludes credentials, endpoint values, Session names, raw Session payloads, System Log contents, Session Data Log contents, and crash dump contents. Rust panic reports and Windows native minidumps remain local under the current user's local application-data `TauTerm/crash` directory (with a PID-scoped temporary fallback only when a user directory cannot be resolved) and are never automatically included or uploaded. Windows native dumps are written by a pre-started, unprivileged same-binary crash helper rather than from the already-faulting GUI process. The native save dialog is opened by Rust so the WebView does not receive the destination path. Diagnostics are support evidence, not an Engineering Recording.
+It excludes credentials, endpoint values, Session names, raw Session payloads, System Log contents, Session Data Log contents, and crash dump contents. Rust panic reports and Windows native minidumps remain local under the current user's local application-data `TauTerm/crash` directory for release builds (E2E uses its own `com.tauterm.e2e/crash` root; with a PID-scoped temporary fallback only when a user directory cannot be resolved) and are never automatically included or uploaded. Windows native dumps are written by a pre-started, unprivileged same-binary crash helper rather than from the already-faulting GUI process. The native save dialog is opened by Rust so the WebView does not receive the destination path. Diagnostics are support evidence, not an Engineering Recording.
 
 ## Manual validation that still matters
 
@@ -129,11 +141,34 @@ Automation intentionally does not pretend to replace real environment testing. B
 - Windows com0com/UAC/privileged-service behavior;
 - real SSH servers, agents/key formats and remote journald/SFTP environments;
 - Npcap/libpcap live capture permissions and real TRDP networks;
-- OS-specific installer/updater/reputation behavior;
+- OS-specific installer/updater/reputation behavior that hosted package verification cannot exercise (interactive UAC, SmartScreen, the NSIS wizard, FUSE-mounted AppImage, signed/notarized macOS distribution);
 - visual judgment across GPUs, scaling factors and accessibility settings.
 
 For a release that changes Windows virtual-port ownership, bridge I/O, or installer/uninstaller behavior, the Windows validation should cover the affected lifecycle rather than only launching the app: create/remove TauTerm-owned endpoints, preserve unrelated pre-existing com0com resources, exercise privileged-service recovery where applicable, and verify upgrade/uninstall ownership semantics. Bridge-I/O changes additionally require repeated external COM open/close, open-without-reading, sustained bidirectional traffic, peer close during active write, parent Serial disconnect while the peer is active, and repeated reconnect/shutdown cycles. `scripts/test-vport-stress.ps1 -Port COMxx` provides the repeatable external-peer half of this real-driver validation. A stalled or crashing peer must never stop sibling VPorts or leave a detached bridge handle owner. When reproducing a process-level failure, preserve the generated local panic report/minidump together with the matching System Log.
 
-These manual checks are still valuable release practice for OS and hardware boundaries, but they are not represented by a Release workflow SHA-attestation field.
+Unattended install/upgrade/uninstall and com0com ownership behavior are now covered by the Package Verification workflow; the manual checks above remain for interactive OS policy, hardware and visual boundaries and are not represented by a Release workflow SHA-attestation field.
+
+## Installer hooks and release payload checks
+
+The Windows installer hooks are only compiled during a release bundle build, so CI also compiles them out-of-band: `npm run check:nsis-hooks` runs `makensis` over `src-tauri/windows/hooks-stub.nsi`, which expands every hook macro and fails when the constants `driver-mutation-lock.nsh` scrapes from the Rust source come back empty. The real hooks additionally fail the build on an empty mutex name/SDDL instead of silently skipping the driver transaction. `makensis` can be pointed at with `TAUTERM_NSIS_MAKENSIS`; on a machine where Tauri has bundled an NSIS installer before, the CLI's cached compiler lives under `%LOCALAPPDATA%\tauri\NSIS\makensis.exe`. CI installs `nsis` and never skips this check (`TAUTERM_NSIS_OPTIONAL=1` is for local convenience only).
+
+`scripts/stage-release.js` additionally verifies that the staged Windows installer contains every file the runtime opens: `tauterm.exe`, all seven com0com driver files, the bundled ConPTY payload (`conpty.dll`, `OpenConsole.exe`), the TRDP bridge and the licence/notice files. Whether the installed package actually launches, upgrades and uninstalls cleanly is checked by the Package Verification workflow below.
+
+Compile-only NSIS checks cannot see runtime register or command-line mistakes, so the Windows CI job also runs `scripts/test-nsis-hooks-runtime.ps1` against a throwaway installer in `%TEMP%`: it builds a fake `setupc.exe` and `tauterm-setupc.exe`, then proves that `RunSetupcTimed` preserves exit code 3 and stderr text, treats an empty `list` as empty, forwards non-empty list output, and that `RemoveTreeNoFollow` deletes a junction as a link while leaving the junction target's files untouched. The probe never touches an installed TauTerm or the real com0com driver.
+
+## Package-level verification
+
+`.github/workflows/package-verification.yml` builds the real release installers on hosted runners with the same Tauri bundle commands as Release and an ephemeral per-run updater signing key (never release secrets), stages them through `scripts/stage-release.js`, verifies every `.sig`/trusted comment with the pure-Node minisign verifier, then exercises the installed lifecycle. It runs on packaging-surface pull requests, pushes to `master`, a weekly schedule, manual dispatch and `workflow_call`; Release calls it as a gate (see [RELEASING.md](RELEASING.md)). The Windows, Linux and macOS installers are built and tested on their own runners; evidence (`verify.log`, `summary.json`, app logs, installer output, raw `codesign`/`spctl` output) is uploaded as `package-verification-*` artifacts.
+
+Baseline selection (`scripts/verify-installed-package.mjs resolve-baseline`) picks the newest published stable release older than `package.json`'s version that has the platform's installer assets and verifies the downloaded files against the published `SHA256SUMS`. The lifecycle scripts run only when `TAUTERM_PACKAGE_VERIFY=1` **and** `GITHUB_ACTIONS=true`; they refuse to run on a developer machine and never install over the local TauTerm.
+
+- **Windows (`verify-installed-package.ps1`)**: installs the previous stable NSIS package, launches it, installs the current package over it, asserts the installed `ProductVersion`/`FileVersion`, service `binPath`/delayed-auto state and running PID, absence of crash artifacts and of panic/fatal markers, then plants vault/ledger/bundle-id canaries and silently uninstalls. It asserts the install directory, `TauTermService` and its process, an owned driver with no pairs, the ProgramData ledger, `%LOCALAPPDATA%\TauTerm`, the bundle-id app dirs, `HKLM\Software\TauTerm`, the shortcut and uninstall registration are gone. Two separate scenarios prove third-party com0com pairs are reused/never claimed/preserved, and that a TauTerm-owned driver with a port pair is kept (only the ownership marker is cleared) when the driver cannot be removed safely.
+- **Linux (`verify-installed-package.sh`)**: upgrades the previous `.deb`/`.rpm` to the current one, asserts metadata, installed udev rules and files, launches under Xvfb and checks a viewable window plus clean logs, then removes the package and asserts that user data is retained (the packages ship no postrm hook) before the verifier removes it itself. The AppImage runs in `APPIMAGE_EXTRACT_AND_RUN=1` mode and is "uninstalled" by removing the artifact.
+- **macOS (`verify-installed-package.mjs macos`)**: mounts the DMG, runs the real `codesign --verify --deep --strict`, `codesign -dv`, `spctl -a -vvv` checks, verifies the updater archive/Info.plist/architecture/licences and byte identity with the DMG app, copies the app to `/Applications`, launches it and probes for a CoreGraphics window owner, then quits and removes it.
+- **Log rules**: `[ERROR]` lines are recorded but do not fail (an offline auto-update check logs one); panics, `[FATAL]`/`[CRITICAL]`, `TauTerm failed to start.`, native-fault markers, a missing/mismatched startup banner or any crash artifact fail closed.
+
+`npm run check:package-verification` runs the 26 local self-tests (baseline selection, checksum/log/transcript logic, minisign verification, CLI commands); the PowerShell verifier also has a `-SelfTest` mode (14 pure checks). These do not replace a hosted run.
+
+Not covered by this workflow: interactive UAC prompts, SmartScreen and the NSIS wizard; the uninstaller's "service still running" ledger-preservation branch (the normal service-exited path is exercised; the branch is decided by `test-nsis-hooks-runtime.ps1` logic and the hook source); FUSE-mounted AppImage; rpm dependency resolution (the Ubuntu runner uses `rpm -Uvh --nodeps`, recorded as info); signed/notarized macOS acceptance until signing is enabled; and real GUI creation of vault/ledger data (canaries are planted after the real launches).
 
 The goal is to reduce manual testing to cases where real hardware, OS policy or human visual judgment is genuinely necessary, while making those remaining cases explicit rather than hiding them behind a green workflow result.

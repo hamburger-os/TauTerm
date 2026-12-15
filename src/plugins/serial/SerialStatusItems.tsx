@@ -30,6 +30,7 @@ export function SerialVirtualPortStatus({ sessionId, activeTab }: StatusBarConte
     driverInstalling,
     cleaningPorts,
     orphanCount,
+    actionError,
     handleRetryVPort,
     handleCleanupVPorts,
   } = useCom0comStatus();
@@ -139,6 +140,12 @@ export function SerialVirtualPortStatus({ sessionId, activeTab }: StatusBarConte
             {cleaningPorts ? t("serial.virtualPort.cleaning") : t("serial.virtualPort.cleanup")}
           </StatusBarAction>
         </>
+      ) : null}
+
+      {actionError ? (
+        <StatusBarText tone="warning" title={actionError}>
+          <Icon name="warning" size="xs" /> {t("serial.virtualPort.actionFailed")}
+        </StatusBarText>
       ) : null}
     </StatusBarGroup>
   );

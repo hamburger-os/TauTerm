@@ -33,7 +33,13 @@ export const config = {
   hostname: "127.0.0.1",
   port,
   runner: "local",
-  specs: ["./specs/**/*.spec.js"],
+  // The fault-injection spec needs a non-default environment, so it runs as its own invocation
+  // (TAUTERM_E2E_FAULT_INJECTION=1) against the same real WebView build.
+  specs: [
+    process.env.TAUTERM_E2E_FAULT_INJECTION === "1"
+      ? "./specs/fault-injection.spec.js"
+      : "./specs/runtime.spec.js",
+  ],
   maxInstances: 1,
   logLevel: "warn",
   capabilities: [

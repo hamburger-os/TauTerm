@@ -27,6 +27,8 @@ pub(crate) mod conpty_engine;
 mod driver;
 #[cfg(windows)]
 pub(crate) mod elevated;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod elevated_policy;
 
 use crate::kernel::plugin_adapter::{
     ChannelOpenMode, EndpointInfo, ProtocolAdapter, ProtocolConnection, SessionChannelFactory,
@@ -44,6 +46,8 @@ const MAX_ARGUMENTS: usize = 64;
 const MAX_ARGUMENT_LENGTH: usize = 4096;
 const MAX_ENV_VARS: usize = 64;
 const MAX_ENV_VAR_LENGTH: usize = 8192;
+/// 工作目录长度上限（UTF-8/WTF-8 字节）；父进程校验与提权 helper 二次校验共用。
+const MAX_CWD_LENGTH: usize = 32_768;
 
 /// One environment variable injected into the spawned shell process.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,6 +111,11 @@ impl LocalShellConfig {
         }
         if self.executable.contains('\0') || self.cwd.contains('\0') {
             return Err("Shell executable and working directory cannot contain NUL".into());
+        }
+        if self.cwd.len() > MAX_CWD_LENGTH {
+            return Err(format!(
+                "Local shell working directory cannot exceed {MAX_CWD_LENGTH} bytes"
+            ));
         }
         if self.args.len() + self.preset_args.len() > MAX_ARGUMENTS {
             return Err(format!(
@@ -249,6 +258,11 @@ impl LocalShellConfig {
                 ),
             });
         }
+        // 始终把绝对路径交给驱动/helper：提权 helper 的进程工作目录与 GUI 不同，相对 cwd
+        // 必须在两侧指向同一位置。`absolute` 只做路径规范化，不访问文件系统、不解析链接。
+        let cwd = std::path::absolute(&cwd).map_err(|error| SessionError::ConnectionFailed {
+            reason: format!("Unable to resolve local shell working directory: {error}"),
+        })?;
 
         let label = if self.shell_label.trim().is_empty() {
             shell_display_label(&executable)
@@ -349,11 +363,8 @@ impl LocalShellAdapter {
         if let Some(probe) = resolved.wsl_cwd_probe.clone() {
             check_wsl_working_directory_blocking(probe).await?;
         }
-        let elevated_supported = cfg!(windows) && config.shell_kind != "wsl";
-        let factory = std::sync::Arc::new(LocalShellFactory {
-            resolved,
-            elevated_supported,
-        });
+        let elevated = elevated_access(&config, &resolved);
+        let factory = std::sync::Arc::new(LocalShellFactory { resolved, elevated });
         if !factory.supports_mode(mode) {
             return Err(SessionError::CapabilityDenied {
                 capability: "elevated_shell".into(),
@@ -371,10 +382,38 @@ impl LocalShellAdapter {
     }
 }
 
+/// 计算一份配置的提权资格。判定在创建 factory 时完成，因此 `open_channel(Elevated)`
+/// 在发起 UAC 之前就会拒绝不合格的 Shell。只有 Windows 非 WSL 配置进入白名单判定；
+/// 其余平台/WSL 保持 `Unavailable`，沿用既有能力拒绝语义。
+fn elevated_access(
+    config: &LocalShellConfig,
+    resolved: &ResolvedLocalShellConfig,
+) -> elevated_policy::ElevatedAccess {
+    #[cfg(windows)]
+    {
+        if config.shell_kind == "wsl" {
+            return elevated_policy::ElevatedAccess::Unavailable;
+        }
+        match elevated::classify_shell_config(
+            &config.shell_kind,
+            &resolved.executable,
+            &resolved.args,
+        ) {
+            Ok(shell) => elevated_policy::ElevatedAccess::Allowed(shell),
+            Err(reason) => elevated_policy::ElevatedAccess::Rejected(reason),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (config, resolved);
+        elevated_policy::ElevatedAccess::Unavailable
+    }
+}
+
 #[derive(Clone)]
 struct LocalShellFactory {
     resolved: ResolvedLocalShellConfig,
-    elevated_supported: bool,
+    elevated: elevated_policy::ElevatedAccess,
 }
 
 #[async_trait::async_trait]
@@ -392,17 +431,32 @@ impl SessionChannelFactory for LocalShellFactory {
                 .map_err(SessionError::Io)?;
                 Ok(DataPlaneRuntime::spawn(Box::new(channel)))
             }
-            ChannelOpenMode::Elevated if self.elevated_supported => {
+            ChannelOpenMode::Elevated => {
                 #[cfg(windows)]
                 {
-                    let driver = elevated::ElevatedShellDriver::spawn(
-                        &executable,
-                        &self.resolved.args,
-                        &self.resolved.cwd,
-                        &self.resolved.env,
-                    )
-                    .map_err(SessionError::Io)?;
-                    Ok(DataPlaneRuntime::spawn(Box::new(driver)))
+                    match &self.elevated {
+                        elevated_policy::ElevatedAccess::Allowed(shell) => {
+                            let driver = elevated::ElevatedShellDriver::spawn(
+                                *shell,
+                                &self.resolved.cwd,
+                                &self.resolved.env,
+                            )
+                            .map_err(SessionError::Io)?;
+                            Ok(DataPlaneRuntime::spawn(Box::new(driver)))
+                        }
+                        // 不合格的内置/自定义配置在发起 UAC 之前就以明确、可本地化的
+                        // 白名单错误拒绝（不是泛化的能力拒绝）。
+                        elevated_policy::ElevatedAccess::Rejected(reason) => {
+                            Err(SessionError::ConnectionFailed {
+                                reason: reason.clone(),
+                            })
+                        }
+                        elevated_policy::ElevatedAccess::Unavailable => {
+                            Err(SessionError::CapabilityDenied {
+                                capability: "elevated_shell".into(),
+                            })
+                        }
+                    }
                 }
                 #[cfg(not(windows))]
                 {
@@ -411,15 +465,16 @@ impl SessionChannelFactory for LocalShellFactory {
                     })
                 }
             }
-            ChannelOpenMode::Elevated => Err(SessionError::CapabilityDenied {
-                capability: "elevated_shell".into(),
-            }),
         }
     }
 
     fn supports_mode(&self, mode: ChannelOpenMode) -> bool {
+        // `Rejected` 仍在这一粗粒度检查中返回 true，让 `open_channel`（以及 `open_channel`
+        // 命令的预检查）走到 factory 内的白名单错误，而不是只看到泛化的能力拒绝文案。
+        // 非 Windows 与 WSL 仍是 `Unavailable`。
         mode == ChannelOpenMode::Standard
-            || (mode == ChannelOpenMode::Elevated && self.elevated_supported)
+            || (mode == ChannelOpenMode::Elevated
+                && !matches!(self.elevated, elevated_policy::ElevatedAccess::Unavailable))
     }
 
     fn child_name_prefix(&self) -> &'static str {

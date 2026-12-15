@@ -8,6 +8,12 @@
 //! helper is started during normal initialization and blocks on a private inherited pipe. The
 //! exception filter only writes one fixed-size packet and waits briefly for that helper to exit;
 //! the helper opens the crashing process and writes the minidump out-of-process.
+//!
+//! The artifact directory comes from the runtime identity (`app_identity`): production keeps
+//! `BaseDirs::data_local_dir()/TauTerm/crash`, development/E2E builds use their identifier-scoped
+//! root, and a rejected identifier uses a PID-scoped temporary root. A Windows crash helper
+//! receives that already-resolved directory from its validated parent instead of deriving one
+//! from its own PID.
 
 use std::backtrace::Backtrace;
 use std::path::{Path, PathBuf};
@@ -66,7 +72,7 @@ pub fn install() {
     install_panic_hook();
 
     #[cfg(target_os = "windows")]
-    match start_native_crash_helper() {
+    match start_native_crash_helper(&directory) {
         Ok(()) => unsafe {
             use windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter;
             SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
@@ -89,13 +95,16 @@ pub fn maybe_run_helper() -> bool {
     let expected_pid = args
         .next()
         .and_then(|value| value.to_string_lossy().parse::<u32>().ok());
-    if let Some(expected_pid) = expected_pid {
+    // The parent resolves the identity-derived crash directory before spawning this helper. The
+    // helper must not derive a path itself: a rejected identity root is PID-scoped, and this child
+    // has a different PID. The validated parent argument is the only directory it will write to.
+    let directory = args.next().map(PathBuf::from);
+    if let (Some(expected_pid), Some(directory)) = (expected_pid, directory) {
         match crash_helper_parent_pid() {
             Ok(parent_pid) if parent_pid == expected_pid => {
                 use std::io::Write;
                 let mut stdout = std::io::stdout();
                 if stdout.write_all(&[CRASH_HELPER_READY]).is_ok() && stdout.flush().is_ok() {
-                    let directory = crash_directory();
                     let _ = run_native_crash_helper(expected_pid, &directory);
                 }
             }
@@ -180,8 +189,12 @@ pub fn native_minidump_enabled() -> bool {
 fn crash_directory() -> PathBuf {
     CRASH_DIR
         .get_or_init(|| {
-            directories::BaseDirs::new()
-                .map(|dirs| dirs.data_local_dir().join("TauTerm").join("crash"))
+            // `install()` runs after `app_identity::initialize()`, so the identity provider is the
+            // single source for the crash root. If identity was never resolved (unit tests or a
+            // stray helper start-up), use a PID-scoped temporary directory: crash diagnostics
+            // must never write into an unverified production location.
+            crate::app_identity::current()
+                .map(|identity| identity.crash_dir.clone())
                 .unwrap_or_else(|| {
                     std::env::temp_dir().join(format!("TauTerm-crash-{}", std::process::id()))
                 })
@@ -294,7 +307,7 @@ fn prune_old_artifacts(directory: &Path) {
 }
 
 #[cfg(target_os = "windows")]
-fn start_native_crash_helper() -> Result<(), String> {
+fn start_native_crash_helper(directory: &Path) -> Result<(), String> {
     if CRASH_CHANNEL.get().is_some() {
         return Ok(());
     }
@@ -308,6 +321,7 @@ fn start_native_crash_helper() -> Result<(), String> {
     let mut child = crate::kernel::process::hidden_command(executable)
         .arg(CRASH_HELPER_ARG)
         .arg(std::process::id().to_string())
+        .arg(directory.as_os_str())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -481,14 +495,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crash_artifacts_use_a_user_local_directory() {
+    fn crash_artifacts_never_default_to_an_unverified_production_directory() {
+        // Unit tests never initialize the runtime identity, so `directory()` must fall back to a
+        // PID-scoped temporary directory instead of writing into the production crash root.
         let directory = crash_directory();
-        assert!(
-            directory.ends_with(Path::new("TauTerm").join("crash"))
-                || directory
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("TauTerm-crash-"))
+        assert_eq!(
+            directory,
+            std::env::temp_dir().join(format!("TauTerm-crash-{}", std::process::id()))
         );
     }
 

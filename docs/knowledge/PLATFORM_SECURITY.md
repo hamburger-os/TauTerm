@@ -14,6 +14,21 @@
 
 TauTerm 的 IPC 能力、CSP、资源打包、sidecar/updater 等设计必须与当前 Tauri v2 文档一致。平台专属配置覆盖规则也要按 Tauri 配置合并语义核对，不能假设数组/资源一定自动合并。
 
+## Linux USB 调试探针权限（udev）
+
+RTT native backend 通过 `probe-rs` 访问 USB 调试探针；Linux 上普通用户访问 `/dev/bus/usb/*`、hidraw 等设备节点需要 udev 授权。相关规则、打包映射和用户指引必须以下列一手资料为准：
+
+- probe-rs Probe Setup：https://probe.rs/docs/getting-started/probe-setup/ 。非 root 访问 Linux 调试探针需安装 udev 规则，放入规则目录后执行 `udevadm control --reload` 与 `udevadm trigger`；仍有问题时才尝试把用户加入 `plugdev` 组（systemd > v258 要求该组为 system group）。同页说明 macOS 上 CMSIS-DAP、ST-Link、J-Link、FTDI 均无需额外驱动。
+- probe-rs 上游 udev 规则：https://probe.rs/files/69-probe-rs.rules 。该文件按 probe-rs 支持的探针维护 VID/PID 列表，文件头注明基于 OpenOCD 规则、GPL-2.0。TauTerm 不复制其正文，只依据锁定版本 `probe-rs` 的驱动匹配与该列表中的 VID/PID 事实编写自己的规则（MIT OR Apache-2.0）。
+- SEGGER J-Link Linux 资料：https://www.segger.com/downloads/jlink/ 、https://kb.segger.com/J-Link_cannot_connect_to_the_CPU （Linux 包与 USB 连接权限步骤）；J-Link 安装包自带 `99-jlink.rules` 的背景见 https://kb.segger.com/Using_J-Link_VCOM_functionality 。
+- systemd udev 规则语义：https://www.freedesktop.org/software/systemd/man/latest/udev.html 。`ATTRS{...}` 沿设备父链匹配，`MODE`/`GROUP` 设置节点权限，`TAG` 为设备打标签，`GOTO`/`LABEL` 控制规则流。该页列出的系统规则目录为 `/usr/lib/udev/rules.d`、`/usr/local/lib/udev/rules.d`、`/run/udev/rules.d` 与 `/etc/udev/rules.d`；Ubuntu 22.04、Debian 12 与 Fedora 等 merged-/usr 系统中 `/lib` 指向 `/usr/lib`，因此 deb/rpm 安装到 `/lib/udev/rules.d/` 会落入 udev 读取的目录。
+- `uaccess` 标签语义与 systemd 版本行为：https://www.freedesktop.org/software/systemd/man/latest/sd-login.html （标签把设备访问绑定到活动 seat）；systemd v258 起 `uaccess` ACL 由 systemd-udevd 应用，设置该标签的规则文件名必须以小于 73 的数字开头，且应对除 `remove` 外的 action 生效：https://raw.githubusercontent.com/systemd/systemd/v258/NEWS 。因此 TauTerm 规则采用 `70-` 前缀，并用 `ACTION=="remove", GOTO=...` 保留 add/change 事件。
+- Tauri v2 平台配置与 JSON Merge Patch：https://v2.tauri.app/develop/configuration-files/#platform-specific-configuration 。`tauri.linux.conf.json` 自动与主配置合并；对象按键合并，数组整体替换。
+- Tauri v2 Debian 自定义文件：https://v2.tauri.app/distribute/debian/#custom-files 。`bundle.linux.deb.files` 的键是包内目标路径，值是按 `tauri.conf.json` 所在目录解析的构建机源文件路径。
+- Tauri v2 RPM 配置：https://v2.tauri.app/reference/config/#rpmconfig 与 bundler 实现 https://github.com/tauri-apps/tauri/blob/dev/crates/tauri-bundler/src/bundle/linux/rpm.rs 。`bundle.linux.rpm.files` 同样是“包内路径 → 构建机源文件”映射；`bundle.linux.appimage.files` 只作用于 AppImage，不应承载需要安装到宿主机的 udev 规则。
+
+TauTerm 的 udev 规则以 `MODE="0660"` + `TAG+="uaccess"` 授权，不授予 other 写权限，也不引入 root 守护进程或特权 helper。规则只允许明确列出的受支持探针 VID/PID 与一条精确的 CMSIS-DAP 产品串匹配，禁止厂商通配、PID 通配或子系统级兜底；支持探针集合、规则文件与打包映射由 `npm run check:linux-udev` 共同锁定。当前规则使用 `dialout` 组作为无本地 seat 会话（如 SSH）的回退组。deb/rpm 自动安装该规则；AppImage 不安装宿主机文件，用户需从仓库取得规则并手动放入 `/etc/udev/rules.d/` 或 `/lib/udev/rules.d/` 后重载 udev。
+
 ## Windows 权限与服务
 
 涉及以下能力时，应使用 Microsoft Learn 的对应 Win32/Service/Named Pipe 文档：

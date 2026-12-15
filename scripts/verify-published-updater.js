@@ -1,9 +1,10 @@
 import { createWriteStream, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { decodeTauriSignature, assertSignedArtifact } from "./lib/minisign-signature.js";
+import { loadUpdaterTrust, verifyUpdaterSignature } from "./lib/updater-trust.js";
 
 const root = resolve(import.meta.dirname, "..");
 const [manifestUrl, version, tag] = process.argv.slice(2);
@@ -21,27 +22,16 @@ if (tag !== `v${version}`) {
 const expectedTargets = new Map(JSON.parse(readFileSync(resolve(root, "src-tauri/updater-targets.json"), "utf8"))
   .map(({ target, suffix }) => [target, suffix]));
 
-const config = JSON.parse(readFileSync(resolve(root, "src-tauri/tauri.conf.json"), "utf8"));
-const decodedKey = Buffer.from(config.plugins?.updater?.pubkey ?? "", "base64").toString("utf8");
-const publicKey = decodedKey.split(/\r?\n/).filter(Boolean).at(-1);
-if (!publicKey?.startsWith("RW")) {
-  throw new Error("Invalid Tauri updater public key.");
-}
-
-function decodeTauriSignature(encoded, label) {
-  const compact = encoded.trim();
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact) || compact.length % 4 !== 0) {
-    throw new Error(`Updater signature is not valid base64: ${label}`);
-  }
-  const decoded = Buffer.from(compact, "base64").toString("utf8");
-  if (
-    !decoded.startsWith("untrusted comment:") ||
-    !decoded.includes("\ntrusted comment:")
-  ) {
-    throw new Error(`Updater signature does not contain a valid minisign signature box: ${label}`);
-  }
-  return decoded;
-}
+// Normal releases trust only the active key embedded in tauri.conf.json.
+// A declared bridge release may additionally trust the previous key(s) listed
+// in src-tauri/updater-bridge-pubkeys.json for that exact version.
+const trust = loadUpdaterTrust({ root, version });
+console.log(
+  `Updater trust: active key ${trust.activeKey.keyId ?? "(unknown key id)"}` +
+    (trust.isBridge
+      ? `; declared bridge release ${trust.bridgeVersion} also trusts previous key(s) ${trust.previousKeys.map((key) => key.keyId ?? "(unknown key id)").join(", ")}.`
+      : "."),
+);
 
 function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
@@ -155,15 +145,23 @@ try {
       "utf8",
     );
 
-    const verify = spawnSync(
-      "minisign",
-      ["-Vm", artifactPath, "-P", publicKey, "-x", signaturePath],
-      { stdio: "inherit" },
-    );
-    if (verify.error) throw verify.error;
-    if (verify.status !== 0) {
-      throw new Error(`Published updater signature verification failed for ${target} (${name}).`);
+    const verified = verifyUpdaterSignature({
+      trust,
+      artifactPath,
+      signaturePath,
+      label: `${target} (${name})`,
+    });
+    if (verified.usedBridgeKey) {
+      console.log(
+        `🔁 ${target}: ${name} verified with declared bridge key ${verified.key.keyId ?? "(unknown key id)"}; the active key did not verify it.`,
+      );
     }
+    // Mirror the runtime rule: the published signature must cover this version and file name.
+    assertSignedArtifact(readFileSync(signaturePath, "utf8"), {
+      label: `${target} manifest signature`,
+      version,
+      file: name,
+    });
     console.log(`✅ ${target}: ${name}`);
   }
 } finally {

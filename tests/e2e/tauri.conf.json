@@ -1,3 +1,18 @@
 {
-  "identifier": "com.tauterm.e2e"
+  "identifier": "com.tauterm.e2e",
+  "app": {
+    "windows": [
+      {
+        "title": "TauTerm",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 800,
+        "minHeight": 600,
+        "resizable": true,
+        "visible": false,
+        "decorations": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port=0"
+      }
+    ]
+  }
 }

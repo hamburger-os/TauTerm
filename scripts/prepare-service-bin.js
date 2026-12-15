@@ -13,7 +13,7 @@
  */
 
 import { copyFileSync, mkdirSync, existsSync } from 'fs';
-import { join, dirname } from 'path';
+import { join, dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { spawnSync } from 'child_process';
 
@@ -131,17 +131,31 @@ if (process.platform !== 'win32') {
   process.exit(0);
 }
 
-const src = join(root, 'src-tauri', 'target', 'release', 'tauterm-service.exe');
+// Resolve the Windows helper binaries from the profile and target directory the current build
+// used. Hard-coding `target/release` staged a stale binary into installers built with
+// `--debug` or `--target <triple>` (and failed outright when no previous release build existed).
+// `tauterm-setupc.exe` is the bounded setupc runner used by the NSIS hooks.
+const profile = process.env.TAURI_ENV_DEBUG === 'true' ? 'debug' : 'release';
+const targetTriple = process.env.TAURI_ENV_TARGET_TRIPLE;
+const targetRoot = process.env.CARGO_TARGET_DIR
+  ? resolve(root, process.env.CARGO_TARGET_DIR)
+  : join(root, 'src-tauri', 'target');
 const binDir = join(root, 'src-tauri', 'binaries');
-const dst = join(binDir, 'tauterm-service.exe');
-
-if (!existsSync(src)) {
-  console.error(`❌ ERROR: service binary not found: ${src}`);
-  console.error('     Ensure `cargo build --release` produced tauterm-service.exe first.');
-  process.exit(1);
-}
-
 mkdirSync(binDir, { recursive: true });
-signWindowsBinary(src);
-copyFileSync(src, dst);
-console.log(`✅ Copied service binary -> ${dst}`);
+for (const binary of ['tauterm-service.exe', 'tauterm-setupc.exe']) {
+  const candidates = [
+    targetTriple ? join(targetRoot, targetTriple, profile, binary) : null,
+    join(targetRoot, profile, binary),
+  ].filter(Boolean);
+  const src = candidates.find((candidate) => existsSync(candidate));
+  const dst = join(binDir, binary);
+  if (!src) {
+    console.error(`❌ ERROR: ${binary} not found for profile "${profile}".`);
+    for (const candidate of candidates) console.error(`     looked in: ${candidate}`);
+    console.error(`     Ensure the same build produced ${binary} first.`);
+    process.exit(1);
+  }
+  signWindowsBinary(src);
+  copyFileSync(src, dst);
+  console.log(`✅ Copied ${binary} -> ${dst}`);
+}

@@ -9,6 +9,7 @@ use crate::kernel::log_engine::{
 };
 use crate::session::{DisconnectInfo, RuntimeId, RuntimeIdentity};
 use crate::AppState;
+use base64::Engine as _;
 use chrono::Local;
 use tauri::{AppHandle, Emitter, State};
 
@@ -16,14 +17,20 @@ use tauri::{AppHandle, Emitter, State};
 ///
 /// Text payloads are encoded by SessionIo before dispatch. The exact wire bytes are returned so TX
 /// rendering and logging remain truthful while the ACK wait stays off the Tauri main thread.
+///
+/// Both directions use base64 rather than a JSON number array: a number array is ~5 bytes of JSON
+/// per payload byte and blocked the WebView main thread for seconds on multi-megabyte pastes.
 #[tauri::command]
 pub async fn write_data(
     state: State<'_, AppState>,
     session_id: String,
     runtime_id: RuntimeId,
-    data: Vec<u8>,
+    data: String,
     transcode: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<String, String> {
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(data.as_bytes())
+        .map_err(|error| format!("invalid base64 payload: {error}"))?;
     let identity = RuntimeIdentity {
         session_id: session_id.clone(),
         runtime_id,
@@ -83,7 +90,7 @@ pub async fn write_data(
             );
         }
     }
-    Ok(data_out)
+    Ok(base64::engine::general_purpose::STANDARD.encode(&data_out))
 }
 
 /// Resize a terminal-capable DataPlane without blocking the application main thread.

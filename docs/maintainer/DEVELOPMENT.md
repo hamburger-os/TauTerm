@@ -17,19 +17,31 @@
 
 | 命令 | 什么时候用 |
 |---|---|
-| `npm run tauri dev` | **最常用开发入口。** 构建 TRDP native helper 后启动完整桌面应用 |
+| `npm run tauri dev` | **最常用开发入口。** 构建 TRDP native helper 后启动完整桌面应用；`scripts/tauri-cli.mjs` 自动合并 `src-tauri/tauri.dev.conf.json`（`com.tauterm.desktop.dev`），vault/crash/keyring 与 Tauri 应用数据均落在开发专用目录，不读写生产数据 |
+| `npm run tauri -- <子命令>` | 透传到本地 `@tauri-apps/cli`（`scripts/tauri-cli.mjs`）。仅 `dev` 在未显式传 `--config`/`-c` 时追加 `--config src-tauri/tauri.dev.conf.json`；`build`/`bundle`/`signer`/`--version` 等原样透传并保持退出码；发布与 E2E 构建继续显式传各自的 `--config` |
 | `npm run dev` | 只需要 Vite 前端时使用；不代表完整 TauTerm |
 | `npm run build` | TypeScript 检查并生成前端生产资源 |
 | `npm run test:e2e:build` | 构建独立测试标识的桌面应用；流程与外部驱动准备见 [测试文档](../community/TESTING.md#runtime-e2e) |
 | `npm run test:e2e` | 执行真实 WebView 的会话创建、回环收发、异常断开与重连回归 |
 | `npm run check:agents` | 校验根 `AGENTS.md`、`.agents/skills/*/SKILL.md` frontmatter、命名、行数与按需参考资料引用 |
 | `npm run check:updater` | 验证更新器权限投影、自动/手动检查并发、分离下载安装、失败恢复与资源生命周期 |
+| `npm run check:release-signatures` | 校验发布脚本的更新签名解析：拒绝未在 trusted comment 里记录 version/file、版本不符或文件名不符的签名 |
+| `npm run check:updater-trust` | 校验 updater 签名信任策略：普通发布只信 active key；仅声明的 bridge 版本可额外信任 bridge 文件列出的旧 key；过期/重复/畸形/未知 key 均 fail-closed |
+| `npm run check:release-publish` | 用模拟的 gh/git 结果测试发布状态机：部分上传或丢失响应的草稿回滚、tag 对象所有权、仅空草稿清理、非空草稿阻断、SIGINT/SIGTERM 回滚与退出码保持 |
+| `npm run check:macos-signing` | 用伪造 codesign/spctl 输出测试 macOS 签名证据门：unsigned/signed/notarized 声明与证据不符即失败，并生成证据与摘要（需 Linux/macOS/WSL 的 bash） |
+| `npm run check:nsis-hooks` | 用 `makensis` 编译真实安装器 hooks（含从 Rust 源码抓取互斥锁常量的校验）。本地无 NSIS 时可设 `TAUTERM_NSIS_OPTIONAL=1` 跳过；CI 不跳过 |
+| `npm run check:e2e-gate` | 校验 E2E 结果门自身：零用例、有跳过/挂起、有失败或未建立 WebDriver 会话的日志都必须被拒绝 |
+| `npm run check:package-verification` | 本地运行包级验证自测：版本/日志/发布基线解析、`SHA256SUMS` 校验、纯 Node minisign 验签与 `verify-logs`/`verify-artifacts` 等 CLI 夹具；不安装任何软件。真实安装/升级/卸载生命周期只在 GitHub 托管 runner 的 Package Verification workflow 中执行，见 [测试文档](../community/TESTING.md) |
+| `npm run check:platform-matrix` | 校验 `src-tauri/platform-matrix.json` 的结构，并确认 `SUPPORTED_PLATFORMS.md` 的生成表格与矩阵一致（改矩阵后运行 `node scripts/platform-matrix.mjs --write`） |
+| `npm run check:linux-udev` | 校验 Linux 调试探针 udev 规则（逐设备 VID/PID 允许列表、MODE/GROUP/uaccess、无通配规则），以及 deb/rpm 的 `/lib/udev/rules.d/70-tauterm-probes.rules` 打包映射与 AppImage 不受影响 |
+| `npm run check:terminal-backlog` | 校验终端 RX 积压契约：上限低于 xterm 单次写入拒绝阈值、文本分片不切开代理对、停摆宽限随积压增长、溢出标记含丢弃字节数 |
+| `npm run check:e2e-config` | 校验 E2E 专用调试端口只存在于 `tests/e2e/tauri.conf.json`：生产配置与平台覆盖不得含 `additionalBrowserArgs`/`remote-debugging`/devtools，E2E 配置必须保留 wry 默认 `--disable-features` 且不得放宽安全开关 |
+| `npm run check:fault-injection` | 校验 `TAUTERM_FAULT_INJECT` 故障注入只存在于 `#[cfg(debug_assertions)]` 模块与文档/测试中；可附加 release 二进制路径扫描注入标记，发布 staging 也会扫描实际可执行文件 |
 | `npm run preview` | 本地预览已经生成的前端生产资源 |
 | `npm run docs:check` | 检查文档层级、链接、资产引用、README 对齐等 |
 | `npm run license:check` | 检查第三方许可证、来源记录和分发 notice 契约 |
 | `npm run license:cargo` | 读取完整 Cargo dependency metadata，检查缺失或需人工复核的许可证表达式 |
 | `npm run trdp:build` | 单独诊断 TRDP native helper / vendored TCNOpen 构建 |
-| `npm run tauri:build` | Windows 开发打包配置下生成 NSIS 安装包 |
 | `npm run build:release` | 正式发布前执行完整 release build |
 | `npm run toolchain:check` | 检查 Rust 工具链是否与仓库锁定值一致 |
 | `npm run version:check` | 检查各处版本号是否一致 |
@@ -106,5 +118,5 @@
 3. 版本/工具链检查通过，`package.json`、npm lock、Tauri、Cargo manifest 与 `Cargo.lock` 版本一致；
 4. CI 三平台与 PR Runtime E2E 已完成；
 5. 正式 Release 会在 exact SHA 上重新执行 CI、TRDP Native、Runtime E2E、依赖安全、性能合同与 release reliability qualification，不使用旧 workflow 结果替代；
-6. hosted Windows Runtime E2E 的 `blocked` / `failed` 发布处理直接遵循 [社区发布文档](../community/RELEASING.md) 的唯一规则，本手册不维护第二套 SHA attestation 流程；
+6. Windows Runtime E2E 只有 `passed` / `failed` 两种结果，发布处理直接遵循 [社区发布文档](../community/RELEASING.md) 的唯一规则，本手册不维护第二套 SHA attestation 流程；
 7. 第三方源码、许可证和二进制分发方式没有在本版本中发生未记录变化。

@@ -1,0 +1,547 @@
+name: Package Verification
+
+# Package-level install / upgrade / uninstall verification on GitHub-hosted runners.
+#
+# Each platform job builds the real release installers with the same Tauri build commands as the
+# Release workflow, using an ephemeral updater signing key generated in that job (never a release
+# secret). It stages the artifacts with scripts/stage-release.js, verifies the updater signatures
+# and trusted-comment metadata, then installs, launches, upgrades and uninstalls the package on the
+# runner and uploads the evidence (verify.log, summary.json, app logs, installer output, raw
+# codesign/spctl output) as an artifact.
+#
+# It refuses to install anything on a developer machine: the lifecycle scripts run only on
+# GitHub-hosted runners and require TAUTERM_PACKAGE_VERIFY=1, which is set below.
+#
+# Not covered here (kept explicit, see docs/community/TESTING.md):
+#   - interactive UAC prompts / SMSS / SmartScreen and the real user-facing NSIS wizard;
+#   - a hung service or forced driver-removal failure inside the uninstaller (the service-exited
+#     ledger-cleanup path is exercised, the service-was-still-running preservation branch is not);
+#   - Linux package removal is asserted to retain user data (packages ship no postrm hook);
+#   - AppImage runs in its documented extract-and-run mode because hosted runners cannot rely on
+#     FUSE; the FUSE mount path is not exercised;
+#   - the macOS app is unsigned/not notarized today: the job runs the real codesign/spctl checks,
+#     requires no Developer ID authority and a Gatekeeper rejection, records the raw output (an
+#     ad-hoc signature, if any, is recorded explicitly), and flips to signed only with
+#     --expected-signing signed once signing is enabled.
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/package-verification.yml'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'rust-toolchain.toml'
+      - 'scripts/verify-installed-package.*'
+      - 'scripts/test-package-verification.mjs'
+      - 'scripts/lib/**'
+      - 'scripts/stage-release.js'
+      - 'scripts/assemble-release.js'
+      - 'scripts/bundle-macos-release.sh'
+      - 'scripts/build-release.js'
+      - 'scripts/prepare-service-bin.js'
+      - 'scripts/generate-third-party-notices.js'
+      - 'resources/com0com/**'
+      - 'src-tauri/tauri*.json'
+      - 'src-tauri/windows/**'
+      - 'src-tauri/linux/**'
+      - 'src-tauri/updater-targets.json'
+      - 'src-tauri/platform-matrix.json'
+      - 'src-tauri/Cargo.toml'
+      - 'src-tauri/Cargo.lock'
+      - 'src-tauri/build.rs'
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/package-verification.yml'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'rust-toolchain.toml'
+      - 'scripts/verify-installed-package.*'
+      - 'scripts/test-package-verification.mjs'
+      - 'scripts/lib/**'
+      - 'scripts/stage-release.js'
+      - 'scripts/assemble-release.js'
+      - 'scripts/bundle-macos-release.sh'
+      - 'scripts/build-release.js'
+      - 'scripts/prepare-service-bin.js'
+      - 'scripts/generate-third-party-notices.js'
+      - 'resources/com0com/**'
+      - 'src-tauri/tauri*.json'
+      - 'src-tauri/windows/**'
+      - 'src-tauri/linux/**'
+      - 'src-tauri/updater-targets.json'
+      - 'src-tauri/platform-matrix.json'
+      - 'src-tauri/Cargo.toml'
+      - 'src-tauri/Cargo.lock'
+      - 'src-tauri/build.rs'
+  schedule:
+    - cron: '37 5 * * 2'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit or ref to validate
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit or ref to validate
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-verification-${{ github.event.pull_request.number || inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  self-test:
+    name: Package verification self-tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Syntax-check verification scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check scripts/verify-installed-package.mjs
+          node --check scripts/lib/package-verification.js
+          node --check scripts/lib/minisign-verify.js
+          node --check scripts/test-package-verification.mjs
+          bash -n scripts/verify-installed-package.sh
+
+      - name: Run package verification self-tests (pure logic + CLI, no installs)
+        run: npm run check:package-verification
+
+  prepare:
+    name: Resolve versions and upgrade baseline
+    needs: self-test
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.baseline.outputs.version }}
+      baseline_version: ${{ steps.baseline.outputs.previous_version }}
+      baseline_tag: ${{ steps.baseline.outputs.previous_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Resolve current version and previous published baseline
+        id: baseline
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p package-evidence
+          VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Current package.json version: $VERSION"
+          # The upgrade baseline is the newest published stable release older than the current
+          # version that has every artifact needed by the Windows and Linux upgrade scenarios.
+          node scripts/verify-installed-package.mjs resolve-baseline \
+            --current-version "$VERSION" \
+            --repository "$REPOSITORY" \
+            --require-suffix _x64-setup.exe \
+            --require-suffix .deb \
+            --require-suffix .rpm \
+            --github-output \
+            --json-out package-evidence/baseline.json
+          cat package-evidence/baseline.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-verification-baseline
+          path: package-evidence/baseline.json
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Windows NSIS package lifecycle
+    needs: prepare
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      TAUTERM_PACKAGE_VERIFY: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            src-tauri/target
+          key: release-rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock') }}
+          restore-keys: release-rust-${{ runner.os }}-
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Create evidence directory and validate PowerShell verifier syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path package-evidence/windows | Out-Null
+          $errors = $null
+          $tokens = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PWD 'scripts/verify-installed-package.ps1'), [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Host "::error::$($_.Message)" }
+            throw 'scripts/verify-installed-package.ps1 does not parse'
+          }
+          "PowerShell parse OK ($($tokens.Count) tokens)"
+
+      - name: Run PowerShell verifier self-test (pure helpers only, no installs)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -File scripts/verify-installed-package.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate ephemeral updater signing key
+        shell: pwsh
+        run: node scripts/verify-installed-package.mjs generate-signing-key --out-dir "$env:RUNNER_TEMP"
+
+      - name: Build NSIS bundle
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY_PATH: ${{ runner.temp }}\tauri-updater-signing.key
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: npm run tauri -- build --bundles nsis
+
+      - name: Stage and smoke-test Windows release files
+        run: node scripts/stage-release.js windows release-stage
+
+      - name: Verify updater artifacts against the ephemeral signing key
+        shell: pwsh
+        env:
+          CURRENT_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/verify-installed-package.mjs verify-artifacts --dir release-stage --platform windows --version "$env:CURRENT_VERSION" --json-out package-evidence/windows/updater-artifacts.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download previous published Windows installer and verify its checksum
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE_TAG: ${{ needs.prepare.outputs.baseline_tag }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path previous | Out-Null
+          gh release download "$env:BASELINE_TAG" --repo "$env:REPOSITORY" --pattern '*_x64-setup.exe' --pattern 'SHA256SUMS' --dir previous
+          if ($LASTEXITCODE -ne 0) { throw 'gh release download failed' }
+          $installers = @(Get-ChildItem -LiteralPath previous -Filter '*_x64-setup.exe' -File)
+          if ($installers.Count -ne 1) { throw "Expected exactly one previous installer, found $($installers.Count)" }
+          node scripts/verify-installed-package.mjs verify-checksums --dir previous --manifest previous/SHA256SUMS --require $installers[0].Name --json-out package-evidence/windows/baseline-checksums.json
+          if ($LASTEXITCODE -ne 0) { throw 'baseline checksum verification failed' }
+
+      - name: Verify installed NSIS package lifecycle
+        shell: pwsh
+        env:
+          CURRENT_VERSION: ${{ needs.prepare.outputs.version }}
+          BASELINE_VERSION: ${{ needs.prepare.outputs.baseline_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $current = @(Get-ChildItem -LiteralPath release-stage -Filter '*_x64-setup.exe' -File)
+          $previous = @(Get-ChildItem -LiteralPath previous -Filter '*_x64-setup.exe' -File)
+          if ($current.Count -ne 1 -or $previous.Count -ne 1) { throw 'Expected exactly one current and one previous installer' }
+          pwsh -NoProfile -File scripts/verify-installed-package.ps1 `
+            -CurrentInstaller $current[0].FullName `
+            -CurrentVersion "$env:CURRENT_VERSION" `
+            -PreviousInstaller $previous[0].FullName `
+            -PreviousVersion "$env:BASELINE_VERSION" `
+            -EvidenceDir package-evidence/windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish Windows package verification summary
+        if: always()
+        run: node scripts/verify-installed-package.mjs step-summary --summary package-evidence/windows/summary.json --github-step-summary
+
+      - name: Upload Windows package verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-verification-windows
+          path: package-evidence/windows
+          if-no-files-found: warn
+          retention-days: 14
+
+  linux:
+    name: Linux deb/rpm/AppImage lifecycle
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      TAUTERM_PACKAGE_VERIFY: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            src-tauri/target
+          key: release-rust-${{ runner.os }}-22-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock') }}
+          restore-keys: release-rust-${{ runner.os }}-22-
+
+      - name: Install system dependencies (build + Xvfb window checks)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
+            libssl-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+            libudev-dev rpm xvfb x11-utils
+
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Create evidence directory and generate ephemeral updater signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p package-evidence/linux
+          node scripts/verify-installed-package.mjs generate-signing-key --out-dir "$RUNNER_TEMP"
+
+      - name: Build Linux bundles
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY_PATH: ${{ runner.temp }}/tauri-updater-signing.key
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: npm run tauri -- build --bundles deb,rpm,appimage
+
+      - name: Stage Linux release files and updater signatures
+        run: node scripts/stage-release.js linux release-stage
+
+      - name: Verify updater artifacts against the ephemeral signing key
+        shell: bash
+        env:
+          CURRENT_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/verify-installed-package.mjs verify-artifacts --dir release-stage --platform linux --version "$CURRENT_VERSION" --json-out package-evidence/linux/updater-artifacts.json
+
+      - name: Download previous published Linux packages and verify their checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE_TAG: ${{ needs.prepare.outputs.baseline_tag }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p previous
+          gh release download "$BASELINE_TAG" --repo "$REPOSITORY" --pattern '*.deb' --pattern '*.rpm' --pattern 'SHA256SUMS' --dir previous
+          mapfile -t prev_debs < <(find previous -maxdepth 1 -type f -name '*.deb')
+          mapfile -t prev_rpms < <(find previous -maxdepth 1 -type f -name '*.rpm')
+          if [[ "${#prev_debs[@]}" -ne 1 || "${#prev_rpms[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one previous .deb and one previous .rpm, found ${#prev_debs[@]} and ${#prev_rpms[@]}"
+            exit 1
+          fi
+          node scripts/verify-installed-package.mjs verify-checksums --dir previous --manifest previous/SHA256SUMS \
+            --require "$(basename "${prev_debs[0]}")" --require "$(basename "${prev_rpms[0]}")" \
+            --json-out package-evidence/linux/baseline-checksums.json
+
+      - name: Verify installed deb/rpm/AppImage lifecycle under Xvfb
+        shell: bash
+        env:
+          CURRENT_VERSION: ${{ needs.prepare.outputs.version }}
+          BASELINE_VERSION: ${{ needs.prepare.outputs.baseline_version }}
+        run: |
+          set -euo pipefail
+          mapfile -t debs < <(find release-stage -maxdepth 1 -type f -name '*.deb')
+          mapfile -t rpms < <(find release-stage -maxdepth 1 -type f -name '*.rpm')
+          mapfile -t appimages < <(find release-stage -maxdepth 1 -type f -name '*.AppImage')
+          mapfile -t prev_debs < <(find previous -maxdepth 1 -type f -name '*.deb')
+          mapfile -t prev_rpms < <(find previous -maxdepth 1 -type f -name '*.rpm')
+          if [[ "${#debs[@]}" -ne 1 || "${#rpms[@]}" -ne 1 || "${#appimages[@]}" -ne 1 || "${#prev_debs[@]}" -ne 1 || "${#prev_rpms[@]}" -ne 1 ]]; then
+            echo "::error::Unexpected staged/previous Linux artifact counts: deb=${#debs[@]} rpm=${#rpms[@]} appimage=${#appimages[@]} prev_deb=${#prev_debs[@]} prev_rpm=${#prev_rpms[@]}"
+            exit 1
+          fi
+          # Xvfb gives the GTK/WebKitGTK window a real display; xwininfo asserts a viewable TauTerm window.
+          xvfb-run -a -s "-screen 0 1600x1000x24" bash scripts/verify-installed-package.sh \
+            --deb "${debs[0]}" --rpm "${rpms[0]}" --appimage "${appimages[0]}" \
+            --previous-deb "${prev_debs[0]}" --previous-rpm "${prev_rpms[0]}" \
+            --current-version "$CURRENT_VERSION" \
+            --previous-version "$BASELINE_VERSION" \
+            --evidence-dir package-evidence/linux
+
+      - name: Publish Linux package verification summary
+        if: always()
+        run: node scripts/verify-installed-package.mjs step-summary --summary package-evidence/linux/summary.json --github-step-summary
+
+      - name: Upload Linux package verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-verification-linux
+          path: package-evidence/linux
+          if-no-files-found: warn
+          retention-days: 14
+
+  macos:
+    name: macOS DMG lifecycle and signing evidence
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      TAUTERM_PACKAGE_VERIFY: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            src-tauri/target
+          key: release-rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock') }}
+          restore-keys: release-rust-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Create evidence directory and generate ephemeral updater signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p package-evidence/macos
+          node scripts/verify-installed-package.mjs generate-signing-key --out-dir "$RUNNER_TEMP"
+
+      - name: Compile macOS application
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY_PATH: ${{ runner.temp }}/tauri-updater-signing.key
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: npm run tauri -- build --no-bundle
+
+      - name: Build macOS bundles
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY_PATH: ${{ runner.temp }}/tauri-updater-signing.key
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: bash scripts/bundle-macos-release.sh
+
+      - name: Stage Apple Silicon release files
+        run: node scripts/stage-release.js macos-arm release-stage
+
+      - name: Verify updater artifacts against the ephemeral signing key
+        shell: bash
+        env:
+          CURRENT_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/verify-installed-package.mjs verify-artifacts --dir release-stage --platform macos-arm --version "$CURRENT_VERSION" --json-out package-evidence/macos/updater-artifacts.json
+
+      - name: Verify DMG mount, signing evidence, updater archive and launch lifecycle
+        shell: bash
+        env:
+          CURRENT_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mapfile -t dmgs < <(find release-stage -maxdepth 1 -type f -name '*_aarch64.dmg')
+          mapfile -t archives < <(find release-stage -maxdepth 1 -type f -name '*.app.tar.gz')
+          if [[ "${#dmgs[@]}" -ne 1 || "${#archives[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one aarch64 DMG and one updater archive, found ${#dmgs[@]} and ${#archives[@]}"
+            exit 1
+          fi
+          # Current release policy: the app is unsigned and not notarized. The verifier runs the
+          # real codesign/spctl commands, requires no Developer ID authority and a Gatekeeper
+          # rejection, records the raw output (including any ad-hoc signature) as evidence, and
+          # fails if the package starts claiming a trust state the workflow does not declare.
+          # Change --expected-signing to signed once signing is enabled.
+          node scripts/verify-installed-package.mjs macos \
+            --dmg "${dmgs[0]}" \
+            --updater-archive "${archives[0]}" \
+            --version "$CURRENT_VERSION" \
+            --expected-signing unsigned \
+            --evidence-dir package-evidence/macos
+
+      - name: Publish macOS package verification summary
+        if: always()
+        run: node scripts/verify-installed-package.mjs step-summary --summary package-evidence/macos/summary.json --github-step-summary
+
+      - name: Upload macOS package verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-verification-macos
+          path: package-evidence/macos
+          if-no-files-found: warn
+          retention-days: 14

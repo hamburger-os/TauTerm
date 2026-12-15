@@ -1,6 +1,18 @@
 !include "LogicLib.nsh"
 !searchparse /file "${__FILEDIR__}\..\src\virtual_port\driver_mutation_lock.rs" 'const MUTATION_LOCK_NAME: &str = r"' TAUTERM_MUTEX_NAME '";'
 !searchparse /file "${__FILEDIR__}\..\src\virtual_port\driver_mutation_lock.rs" 'const MUTATION_LOCK_SDDL: &str = "' TAUTERM_MUTEX_SDDL '";'
+
+; !searchparse yields an empty define (without error) when the Rust source no longer matches.
+; An empty SDDL would make ConvertStringSecurityDescriptor fail and the whole driver
+; transaction below would be skipped while the installer still reports success. Fail the
+; build instead.
+!if "${TAUTERM_MUTEX_NAME}" == ""
+  !error "TauTerm: could not read MUTATION_LOCK_NAME from src/virtual_port/driver_mutation_lock.rs"
+!endif
+!if "${TAUTERM_MUTEX_SDDL}" == ""
+  !error "TauTerm: could not read MUTATION_LOCK_SDDL from src/virtual_port/driver_mutation_lock.rs"
+!endif
+
 !define /math TAUTERM_SA_SIZE 3 * ${NSIS_PTR_SIZE}
 
 ; Perform a complete driver transaction only while the service/helper mutex is

@@ -16,6 +16,12 @@ import { useToast } from "../../context/ToastContext";
 import { shortcutRegistry } from "../../shortcuts/registry";
 import { copyToClipboard, readClipboardText } from "../../utils/clipboard";
 import { analyzeTerminalPaste } from "../../utils/terminalClipboard";
+import {
+  beginStallWatch,
+  noteStallProgress,
+  stallExpired,
+  utf8ByteLength,
+} from "../../core/terminal-backlog";
 import ContextMenu from "../common/ContextMenu";
 import type { ContextMenuItem } from "../common/ContextMenu";
 import GlassButton from "../common/GlassButton";
@@ -58,15 +64,14 @@ import styles from "./terminalSurface.module.css";
 const SCROLL_BOTTOM_TOLERANCE = 5;
 
 /**
- * 终端写管线的健康判据：字节已经交给 xterm，但解析在这么久内没有任何进展。
+ * 判定间隔：只在有未解析字节时才会被安排，空闲终端不产生轮询。
  *
  * xterm 的 WriteBuffer 只有一个消费者：`_innerWrite()` 同步抛异常后不会重排，
  * 之后的 `write()` 因为队列非空也不会再调度——解析循环就此永久停摆，屏幕定格，
- * 而 PTY 仍在运行（v0.6.11 的 vim 冻结就是这个形态）。这个阈值必须显著高于
- * 大块输出时的正常解析间隔，否则会把 `cat 大文件` 误判成故障。
+ * 而 PTY 仍在运行（v0.6.11 的 vim 冻结就是这个形态）。宽限的计算与冻结规则
+ * 属于 `src/core/terminal-backlog.ts`（`beginStallWatch` / `noteStallProgress` /
+ * `stallExpired`），本组件只提供时间与积压量。
  */
-const PIPELINE_STALL_MS = 5_000;
-/** 判定间隔：只在有未解析字节时才会被安排，空闲终端不产生轮询。 */
 const PIPELINE_STALL_CHECK_MS = 500;
 
 /**
@@ -168,6 +173,11 @@ function applyCellGrid(term: XTerm): boolean {
  * or a lost GPU context degrades to the DOM renderer instead of breaking. Pooled
  * hidden terminals stay on the DOM renderer, which keeps the number of live
  * WebGL contexts bounded by the visible Pane count instead of the tab count.
+ *
+ * Disposing on hide is deliberate, not an oversight: Chromium caps live WebGL
+ * contexts per page and evicts the oldest (context loss → permanent DOM
+ * fallback). Keeping every pooled terminal's context alive would trade a
+ * recreate-on-switch flicker for silent downgrades once enough tabs exist.
  *
  * Returns the renderer that is now driving the surface. The downgrade is
  * reported instead of swallowed: `customGlyphs` only exists on the WebGL path,
@@ -441,12 +451,17 @@ const TerminalSurface = ({
       let detachSource: (() => void) | null = null;
 
       // 写管线健康状态：只属于当前 xterm 实例，重建后从零开始。
-      // 两个时钟缺一不可：`oldestQueuedAt` 是当前积压开始交付的时刻（空闲终端
-      // 收到第一块输出时必须重新给足 5s 宽限），`lastProgressAt` 是最近一次解析
-      // 完成的时刻（大块输出连续排空时靠它证明"还在推进"）。
+      // `oldestQueuedAt` 是当前积压开始交付的时刻，只用于失败说明；停摆判定使用
+      // `stallWatch`：宽限在积压开始或最近一次解析推进时固定，之后的到达量不会
+      // 无限延长已经死掉的解析器的截止时间。
       let queuedChunks = 0;
+      // Bytes handed to xterm but not yet parsed. The stall allowance scales with this: a
+      // large backlog (e.g. flushed after the window was hidden) legitimately takes longer
+      // than a fixed five-second window, and treating "slow" as "dead" permanently stopped
+      // reading output.
+      let queuedBytes = 0;
       let oldestQueuedAt = 0;
-      let lastProgressAt = performance.now();
+      let stallWatch = beginStallWatch(performance.now());
       let stallTimer: number | null = null;
 
       const clearStallTimer = () => {
@@ -474,12 +489,9 @@ const TerminalSurface = ({
         stallTimer = null;
         if (pipelineFailedRef.current || queuedChunks === 0) return;
         const now = performance.now();
-        if (
-          now - oldestQueuedAt >= PIPELINE_STALL_MS &&
-          now - lastProgressAt >= PIPELINE_STALL_MS
-        ) {
+        if (stallExpired(stallWatch, now)) {
           failPipeline(
-            `terminal output pipeline stalled for ${Math.round(now - oldestQueuedAt)}ms with ${queuedChunks} chunk(s) queued`,
+            `terminal output pipeline made no progress for ${Math.round(now - stallWatch.lastProgressAt)}ms (budget ${Math.round(stallWatch.budgetMs)}ms) with ${queuedChunks} chunk(s), ${queuedBytes} byte(s) queued`,
           );
           return;
         }
@@ -544,8 +556,9 @@ const TerminalSurface = ({
               pipelineFailedRef.current = false;
               setPipelineFailed(false);
               queuedChunks = 0;
+              queuedBytes = 0;
               oldestQueuedAt = 0;
-              lastProgressAt = performance.now();
+              stallWatch = beginStallWatch(performance.now());
               if (focusAfterRebuildRef.current) {
                 focusAfterRebuildRef.current = false;
                 focusTerminalOnActivation(() => xtermRef.current);
@@ -603,16 +616,23 @@ const TerminalSurface = ({
               detachSource = sourceRef.current.attach((data) => {
                 if (xtermRef.current !== terminal) return;
                 if (pipelineFailedRef.current) return;
-                if (queuedChunks === 0) oldestQueuedAt = performance.now();
+                if (queuedChunks === 0) {
+                  oldestQueuedAt = performance.now();
+                  stallWatch = beginStallWatch(oldestQueuedAt);
+                }
                 queuedChunks += 1;
+                const chunkBytes = typeof data === "string" ? utf8ByteLength(data) : data.byteLength;
+                queuedBytes += chunkBytes;
                 armStallCheck();
                 try {
                   terminal.write(data, () => {
-                    lastProgressAt = performance.now();
                     if (queuedChunks > 0) queuedChunks -= 1;
+                    queuedBytes = Math.max(0, queuedBytes - chunkBytes);
+                    stallWatch = noteStallProgress(performance.now(), queuedBytes);
                   });
                 } catch (error) {
                   queuedChunks = 0;
+                  queuedBytes = 0;
                   failPipeline(`terminal.write threw: ${String(error)}`);
                 }
               });
@@ -669,6 +689,59 @@ const TerminalSurface = ({
 
     // 当标签页变为活跃时重新调整终端尺寸。
     // 外层 rAF 等待 Pane 布局提交，scheduleFit 再合并到统一的下一帧 fit。
+
+    // Display scale and resume recovery.
+    //
+    // Moving the window to a monitor with a different scale factor (or waking from sleep)
+    // changes how many device pixels one CSS pixel is. xterm re-measures its own cells, but the
+    // host's integer-row plan (`applyCellGrid`) was computed from the old DPR and only used to
+    // be recomputed on tab activation — so rows landed on half pixels and the host's
+    // `overflow: clip` cut TUI borders and the last row until the user switched tabs.
+    //
+    // `matchMedia('(resolution: Xdppx)')` fires when the effective DPR changes; it is re-armed
+    // for the new value each time. Visibility/focus are treated as a resume signal: both a
+    // wake from sleep and a return from a hidden window need the same re-measure + fit.
+    useEffect(() => {
+      let disposeMedia: (() => void) | null = null;
+      let pending = 0;
+
+      const refresh = () => {
+        if (pending) return;
+        pending = requestAnimationFrame(() => {
+          pending = 0;
+          const term = xtermRef.current;
+          if (!term) return;
+          applyCellGrid(term);
+          scheduleFit();
+        });
+      };
+
+      const subscribeDpr = () => {
+        disposeMedia?.();
+        const query = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+        const onChange = () => {
+          subscribeDpr();
+          refresh();
+        };
+        query.addEventListener("change", onChange, { once: true });
+        disposeMedia = () => query.removeEventListener("change", onChange);
+      };
+
+      const onVisibility = () => {
+        if (!document.hidden) refresh();
+      };
+
+      subscribeDpr();
+      document.addEventListener("visibilitychange", onVisibility);
+      window.addEventListener("focus", refresh);
+      return () => {
+        disposeMedia?.();
+        document.removeEventListener("visibilitychange", onVisibility);
+        window.removeEventListener("focus", refresh);
+        if (pending) cancelAnimationFrame(pending);
+      };
+    }, [scheduleFit]);
+
     useEffect(() => {
       if (!isActive) return;
       const raf = requestAnimationFrame(() => {

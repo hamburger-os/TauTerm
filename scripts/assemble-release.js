@@ -9,7 +9,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { decodeTauriSignature, assertSignedArtifact } from "./lib/minisign-signature.js";
+import { loadUpdaterTrust, verifyUpdaterSignature } from "./lib/updater-trust.js";
 
 const root = resolve(import.meta.dirname, "..");
 const [tag, version, assetsArg = "release-assets"] = process.argv.slice(2);
@@ -42,21 +43,6 @@ function findOne(suffix) {
   return matches[0];
 }
 
-function decodeTauriSignature(encoded, label) {
-  const compact = encoded.trim();
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact) || compact.length % 4 !== 0) {
-    throw new Error(`Updater signature is not valid base64: ${label}`);
-  }
-  const decoded = Buffer.from(compact, "base64").toString("utf8");
-  if (
-    !decoded.startsWith("untrusted comment:") ||
-    !decoded.includes("\ntrusted comment:")
-  ) {
-    throw new Error(`Updater signature does not contain a valid minisign signature box: ${label}`);
-  }
-  return decoded;
-}
-
 for (const suffix of [
   "_x64-setup.exe",
   "_x64-setup.exe.sig",
@@ -73,12 +59,16 @@ for (const suffix of [
   findOne(suffix);
 }
 
-const config = JSON.parse(readFileSync(resolve(root, "src-tauri/tauri.conf.json"), "utf8"));
-const decodedKey = Buffer.from(config.plugins?.updater?.pubkey ?? "", "base64").toString("utf8");
-const publicKey = decodedKey.split(/\r?\n/).filter(Boolean).at(-1);
-if (!publicKey?.startsWith("RW")) {
-  throw new Error("Invalid Tauri updater public key.");
-}
+// Normal releases trust only the active key embedded in tauri.conf.json.
+// A declared bridge release may additionally trust the previous key(s) listed
+// in src-tauri/updater-bridge-pubkeys.json for that exact version.
+const trust = loadUpdaterTrust({ root, version });
+console.log(
+  `Updater trust: active key ${trust.activeKey.keyId ?? "(unknown key id)"}` +
+    (trust.isBridge
+      ? `; declared bridge release ${trust.bridgeVersion} also trusts previous key(s) ${trust.previousKeys.map((key) => key.keyId ?? "(unknown key id)").join(", ")}.`
+      : "."),
+);
 
 // Publish only catalogued exact bundle targets; never add generic fallback keys.
 const updaterTargets = JSON.parse(readFileSync(resolve(root, "src-tauri/updater-targets.json"), "utf8"))
@@ -105,17 +95,25 @@ try {
       "utf8",
     );
 
-    const verify = spawnSync(
-      "minisign",
-      ["-Vm", artifact, "-P", publicKey, "-x", decodedSignaturePath],
-      { stdio: "inherit" },
-    );
-    if (verify.error) throw verify.error;
-    if (verify.status !== 0) {
-      throw new Error(`Updater signature verification failed for ${basename(artifact)}.`);
+    const name = basename(artifact);
+    const verified = verifyUpdaterSignature({
+      trust,
+      artifactPath: artifact,
+      signaturePath: decodedSignaturePath,
+      label: basename(artifact),
+    });
+    if (verified.usedBridgeKey) {
+      console.log(
+        `🔁 ${name} verified with declared bridge key ${verified.key.keyId ?? "(unknown key id)"}; the active key did not verify it.`,
+      );
     }
 
-    const name = basename(artifact);
+    // The updater enforces `requireSignedVersion`, so publish only artifacts whose signature
+    // covers exactly this version and file name.
+    assertSignedArtifact(
+      readFileSync(decodedSignaturePath, "utf8"),
+      { label: basename(signaturePath), version, file: name },
+    );
     platforms[target] = {
       signature: encodedSignature,
       url: `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/${tag}/${name}`,

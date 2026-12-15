@@ -2,22 +2,12 @@ import { useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import Icon from "../common/Icon";
+import { usePlatform } from "../../context/platform-context";
+import { needsCustomWindowControls } from "../../platform/platform-profile";
 import styles from "./TitleBar.module.css";
 
 interface TitleBarProps {
   isMaximized: boolean;
-}
-
-/** 同步检测当前平台是否需要自定义窗口控制。 */
-export function needsCustomTitleBar(): boolean {
-  // 优先使用 User-Agent Client Hints API。
-  if ("userAgentData" in navigator && (navigator as any).userAgentData?.platform) {
-    return (navigator as any).userAgentData.platform !== "macOS";
-  }
-  // 降级：使用 navigator.platform。
-  if (navigator.platform?.startsWith("Mac")) return false;
-  // 最后兜底：使用 userAgent。
-  return !/Mac/i.test(navigator.userAgent);
 }
 
 /**
@@ -27,7 +17,8 @@ export function needsCustomTitleBar(): boolean {
  */
 export default function TitleBar({ isMaximized }: TitleBarProps) {
   const { t } = useTranslation();
-  const needsControls = useMemo(() => needsCustomTitleBar(), []);
+  const platform = usePlatform();
+  const needsControls = useMemo(() => needsCustomWindowControls(platform), [platform]);
 
   const handleMinimize = useCallback(() => {
     getCurrentWindow().minimize();

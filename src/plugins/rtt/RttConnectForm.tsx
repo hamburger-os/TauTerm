@@ -26,6 +26,13 @@ function optionalPositiveNumber(params: Record<string, unknown>, key: string): n
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : "";
 }
 
+function describeCause(cause: unknown): string {
+  if (cause && typeof cause === "object" && "message" in cause) {
+    return String((cause as { message: unknown }).message);
+  }
+  return String(cause);
+}
+
 export default function RttConnectForm({ params, onChange, disabled }: ConnectFormProps) {
   const { t } = useTranslation();
   const normalized = normalizeRttParams(params);
@@ -45,7 +52,7 @@ export default function RttConnectForm({ params, onChange, disabled }: ConnectFo
       if (items.length === 0) setProbeError(t("rtt.noProbes"));
     } catch (cause) {
       setProbes([]);
-      setProbeError(`${t("rtt.discoverFailed")}: ${String(cause)}`);
+      setProbeError(`${t("rtt.discoverFailed")}: ${describeCause(cause)}`);
     } finally {
       setLoading(false);
     }
@@ -122,6 +129,7 @@ export default function RttConnectForm({ params, onChange, disabled }: ConnectFo
               </button>
             </div>
             {probeError && <small className={styles.error}>{probeError}</small>}
+            {probeError && <small className={styles.hint}>{t("rtt.probePermissionFix")}</small>}
           </div>
 
           <div className={styles.grid2}>

@@ -135,6 +135,13 @@ jobs:
       ref: ${{ needs.prepare.outputs.source_sha }}
       duration_seconds: "900"
 
+  package-verification:
+    name: Package Verification Gate
+    needs: prepare
+    uses: ./.github/workflows/package-verification.yml
+    with:
+      ref: ${{ needs.prepare.outputs.source_sha }}
+
   runtime-policy:
     name: Runtime E2E Release Policy
     needs: [prepare, runtime-e2e]
@@ -148,15 +155,15 @@ jobs:
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
         run: |
           set -euo pipefail
+          # A release ships only after the Windows WebView smoke actually executed and passed.
+          # There is no environment-based exemption: if the harness cannot drive a real WebView,
+          # the release fails and the harness gets fixed.
           case "$WINDOWS_STATUS" in
             passed)
               echo "Windows hosted Runtime E2E executed and passed for $SOURCE_SHA."
               ;;
-            blocked)
-              echo "::warning::Windows hosted Runtime E2E was BLOCKED by the known WebView2 hosted-runner limitation; continuing release without manual SHA attestation."
-              ;;
             *)
-              echo "::error::Unexpected Windows Runtime E2E status: ${WINDOWS_STATUS:-<empty>}"
+              echo "::error::Windows Runtime E2E did not execute and pass for $SOURCE_SHA (status: ${WINDOWS_STATUS:-<empty>})."
               exit 1
               ;;
           esac
@@ -279,6 +286,12 @@ jobs:
     needs: [prepare, quality, trdp-native, runtime-policy, dependency-security, performance, reliability]
     runs-on: macos-15
     timeout-minutes: 90
+    env:
+      # Current Apple packages are unsigned and not notarized (tech preview).
+      # The signing gate verifies this declaration against real codesign/spctl
+      # output. Change it only together with real Developer ID signing and
+      # notarization credentials, and update docs/community/RELEASING.md.
+      MACOS_SIGNING_STATE: unsigned
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -317,6 +330,20 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: bash scripts/bundle-macos-release.sh
+      - name: Verify macOS signing evidence
+        id: macos_signing
+        shell: bash
+        env:
+          GITHUB_SHA: ${{ needs.prepare.outputs.source_sha }}
+        run: bash scripts/verify-macos-signing.sh
+      - name: Upload macOS signing evidence
+        if: ${{ always() && steps.macos_signing.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-signing-evidence
+          path: macos-signing-evidence/*
+          if-no-files-found: error
+          retention-days: 7
       - name: Stage Apple Silicon release files
         run: node scripts/stage-release.js macos-arm release-stage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -328,7 +355,7 @@ jobs:
 
   assemble:
     name: Verify and attest release artifacts
-    needs: [prepare, build-windows, build-linux, build-macos-arm]
+    needs: [prepare, build-windows, build-linux, build-macos-arm, package-verification]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -406,118 +433,16 @@ jobs:
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq minisign
       - name: Create, verify and promote release
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
-        run: |
-          set -euo pipefail
-          CREATED_TAG=false
-          CREATED_RELEASE=false
-          FINALIZED=false
-          cleanup() {
-            code=$?
-            if [ "$code" -ne 0 ] && [ "$FINALIZED" != "true" ]; then
-              echo '::warning::Release validation failed; rolling back the release created by this run.'
-              if [ "$CREATED_RELEASE" = "true" ]; then
-                gh release delete "$TAG" --yes --cleanup-tag=false >/dev/null 2>&1 || true
-              fi
-              if [ "$CREATED_TAG" = "true" ]; then
-                git push origin ":refs/tags/$TAG" >/dev/null 2>&1 || true
-              fi
-            fi
-            exit "$code"
-          }
-          trap cleanup EXIT
-
-          REMOTE_MASTER="$(git ls-remote origin refs/heads/master | awk '{print $1}')"
-          test "$REMOTE_MASTER" = "$SOURCE_SHA" || { echo '::error::master advanced during release builds.'; exit 1; }
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            echo "::error::$TAG already exists."
-            exit 1
-          fi
-
-          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | \
-            jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag and .draft == true and (.assets | length) == 0) | .id' | \
-            while read -r id; do
-              if [ -n "$id" ]; then
-                gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/$id"
-              fi
-            done
-
-          BLOCKING="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | jq --arg tag "$TAG" '[.[] | select(.tag_name == $tag)] | length')"
-          if [ "$BLOCKING" -ne 0 ]; then
-            echo "::error::A GitHub Release already exists for $TAG."
-            exit 1
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" "$SOURCE_SHA" -m "TauTerm $TAG"
-          git push origin "refs/tags/$TAG"
-          CREATED_TAG=true
-
-          node scripts/release-notes.js "$VERSION" > /tmp/tauterm-release-notes.md
-          CREATE_ARGS=("$TAG" --target "$SOURCE_SHA" --title "$TAG" --notes-file /tmp/tauterm-release-notes.md --draft)
-          if [ "$PRERELEASE" = "true" ]; then
-            CREATE_ARGS+=(--prerelease)
-          fi
-          gh release create "${CREATE_ARGS[@]}" release-assets/*
-          CREATED_RELEASE=true
-
-          REMOTE_RELEASE=/tmp/tauterm-release.json
-          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | \
-            jq --arg tag "$TAG" --argjson prerelease "$PRERELEASE" -e '
-              [.[] | select(
-                .tag_name == $tag and
-                .draft == true and
-                .prerelease == $prerelease
-              )] |
-              if length == 1 then .[0]
-              else error("expected exactly one matching draft release")
-              end
-            ' > "$REMOTE_RELEASE"
-          jq --arg tag "$TAG" --argjson prerelease "$PRERELEASE" -e '
-            .draft == true and
-            .prerelease == $prerelease and
-            .tag_name == $tag and
-            all(.assets[]; .size > 0)
-          ' "$REMOTE_RELEASE" >/dev/null
-
-          find release-assets -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort > /tmp/local-assets.txt
-          jq -r '.assets[].name' "$REMOTE_RELEASE" | LC_ALL=C sort > /tmp/remote-assets.txt
-          if ! diff -u /tmp/local-assets.txt /tmp/remote-assets.txt; then
-            echo '::error::Uploaded release asset set differs from the verified local artifact set.'
-            exit 1
-          fi
-
-          RELEASE_ID="$(jq -r .id "$REMOTE_RELEASE")"
-          test -n "$RELEASE_ID"
-
-          if [ "$PRERELEASE" = "true" ]; then
-            # Pre-releases intentionally do not participate in the stable /releases/latest updater channel.
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
-              -F draft=false -F prerelease=true -f make_latest=false >/dev/null
-            FINALIZED=true
-          else
-            # Make tag-scoped assets public first, but keep the previous stable
-            # release as /releases/latest until the public bytes are verified.
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
-              -F draft=false -F prerelease=false -f make_latest=false >/dev/null
-
-            TAG_MANIFEST="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/latest.json"
-            node scripts/verify-published-updater.js "$TAG_MANIFEST" "$VERSION" "$TAG"
-
-            # Only a fully verified stable release may become the updater target.
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
-              -f make_latest=true >/dev/null
-
-            test "$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)" = "$TAG"
-
-            LATEST_MANIFEST="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/latest.json"
-            node scripts/verify-published-updater.js "$LATEST_MANIFEST" "$VERSION" "$TAG"
-            FINALIZED=true
-          fi
+        # State machine + ownership-based rollback + cancellation handling live
+        # in scripts/publish-release.mjs and are unit-tested by
+        # scripts/test-release-publish.mjs. Do not inline publishing again.
+        run: node scripts/publish-release.mjs

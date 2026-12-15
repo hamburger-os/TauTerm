@@ -973,8 +973,17 @@ describe("TauTerm runtime smoke", () => {
       peer.clients[0].socket.write(`\n${request[1]} 1700000000\r`);
       peer.clients[0].socket.write("\n");
       const output = await visibleTestId("automation-script-output");
-      await expect(output).toHaveText(expect.stringContaining("device minus computer"));
-      await expect(output).toHaveText(expect.stringContaining("Compare only."));
+      // The output panel is a 120px scroll box that auto-scrolls to the newest line.
+      // WebDriver's getText() only reports the lines currently visible in that viewport (the
+      // long comparison line wraps and pushes the header line out of view), so read the full
+      // innerText and require both lines to be present rather than weakening the assertion.
+      await browser.waitUntil(async () => {
+        const text = await browser.execute(el => el.innerText, output);
+        return text.includes("device minus computer") && text.includes("Compare only.");
+      }, {
+        timeout: 10_000,
+        timeoutMsg: "Script output did not contain both the comparison result and the compare-only line",
+      });
       await (await visibleTestId("sendbar-mode-basic")).waitForEnabled();
       expect(peer.clients[0].received).not.toContain("date -u -s");
     }, async () => {
@@ -1071,7 +1080,7 @@ describe("TauTerm runtime smoke", () => {
       const staleWrite = await browser.executeAsync(async (id, runtimeId, done) => {
         try {
           await window.__TAURI_INTERNALS__.invoke("write_data", {
-            sessionId: id, runtimeId, data: Array.from(new TextEncoder().encode("STALE-WRITE")), transcode: false,
+            sessionId: id, runtimeId, data: btoa("STALE-WRITE"), transcode: false,
           });
           done("accepted");
         } catch { done("rejected"); }

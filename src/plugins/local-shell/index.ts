@@ -51,6 +51,15 @@ function formatLocalShellError(error: unknown): string {
   if (raw.includes("User cancelled the UAC elevation prompt")) {
     return i18n.t("localShell.elevationCancelled");
   }
+  if (raw.includes("Elevated Local Shell does not accept custom startup arguments")) {
+    return i18n.t("localShell.elevationArgsUnsupported");
+  }
+  if (
+    raw.includes("Elevated Local Shell only supports")
+    || raw.includes("Elevated Local Shell only allows trusted system installations")
+  ) {
+    return i18n.t("localShell.elevationUnsupportedShell");
+  }
   if (raw.includes("Environment variable names may only contain")) {
     return i18n.t("localShell.envKeyInvalid");
   }

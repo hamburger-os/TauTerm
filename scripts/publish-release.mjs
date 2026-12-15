@@ -1,0 +1,861 @@
+#!/usr/bin/env node
+// Publish a fully verified GitHub Release with fail-closed rollback.
+//
+// Ownership rules (the whole point of this script):
+// - A release is owned by this run only when its body carries this run's marker
+//   comment (`<!-- tauterm-release-run: <run-id>-<run-attempt> -->`). The marker
+//   is written before `gh release create` starts, so a draft that exists despite
+//   the command failing (partial upload, lost response, timeout) is still found
+//   and deleted on rollback. Success of `gh release create` is never trusted as
+//   the first evidence that the release exists.
+// - A tag is owned by this run only when the remote ref still points at the
+//   exact annotated tag object created in this run. Pre-existing tags are never
+//   deleted, and rollback never removes a foreign tag.
+// - Releases without the marker are never deleted or overwritten. An existing
+//   published release, or a draft with assets, blocks publishing outright. Only
+//   stale drafts with zero assets are removed, before anything is created and
+//   after re-checking the release list.
+// - SIGINT/SIGTERM before finalization runs the same rollback and exits with
+//   128+signal (130/143). Rollback problems are warnings; they never replace the
+//   original failure or cancellation exit status.
+
+import { spawn } from "node:child_process";
+import {
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = resolve(import.meta.dirname, "..");
+const MARKER_PREFIX = "tauterm-release-run";
+
+export class PublishError extends Error {
+  constructor(message, exitCode = 1) {
+    super(message);
+    this.name = "PublishError";
+    this.exitCode = Number.isInteger(exitCode) && exitCode > 0 ? exitCode : 1;
+  }
+}
+
+export class CancelledError extends Error {
+  constructor(signal) {
+    super(`Cancelled by ${signal}`);
+    this.name = "CancelledError";
+    this.signal = signal;
+  }
+}
+
+class NonRetryableError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "NonRetryableError";
+  }
+}
+
+export function signalExitCode(signal) {
+  switch (signal) {
+    case "SIGINT":
+      return 130;
+    case "SIGTERM":
+      return 143;
+    default:
+      return 1;
+  }
+}
+
+const processSignals = {
+  on(signal, handler) {
+    process.on(signal, handler);
+  },
+  off(signal, handler) {
+    process.off(signal, handler);
+  },
+};
+
+function formatCommand(command, args) {
+  return [command, ...args]
+    .map((part) => (/[\s"'$`\\]/.test(part) ? JSON.stringify(part) : part))
+    .join(" ");
+}
+
+function summarize(text) {
+  return String(text ?? "")
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .slice(-8)
+    .join("\n");
+}
+
+function compareNames(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function readEnvironment(env) {
+  for (const key of ["GITHUB_REPOSITORY", "TAG", "VERSION", "SOURCE_SHA", "PRERELEASE"]) {
+    if (!String(env[key] ?? "").trim()) {
+      throw new PublishError(`Missing required environment variable ${key}.`);
+    }
+  }
+  const repo = String(env.GITHUB_REPOSITORY).trim();
+  if (!/^[^/\s]+\/[^/\s]+$/.test(repo)) {
+    throw new PublishError(`GITHUB_REPOSITORY must be owner/repo, got: ${repo}`);
+  }
+  const tag = String(env.TAG).trim();
+  const version = String(env.VERSION).trim();
+  const sourceSha = String(env.SOURCE_SHA).trim();
+  if (!/^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$/.test(version)) {
+    throw new PublishError(`Unsupported release version: ${version}`);
+  }
+  if (tag !== `v${version}`) {
+    throw new PublishError(`TAG (${tag}) must equal v${version}.`);
+  }
+  if (!/^[0-9a-f]{40,64}$/i.test(sourceSha)) {
+    throw new PublishError(`SOURCE_SHA is not a full commit id: ${sourceSha || "<empty>"}`);
+  }
+  if (env.PRERELEASE !== "true" && env.PRERELEASE !== "false") {
+    throw new PublishError(`PRERELEASE must be "true" or "false", got: ${String(env.PRERELEASE)}`);
+  }
+  const runToken = `${String(env.GITHUB_RUN_ID ?? "").trim() || "local"}-${String(env.GITHUB_RUN_ATTEMPT ?? "").trim() || "1"}`;
+  if (!/^[A-Za-z0-9._-]+$/.test(runToken)) {
+    throw new PublishError(`Unsupported release run token: ${runToken}`);
+  }
+  return {
+    repo,
+    tag,
+    version,
+    sourceSha,
+    prerelease: env.PRERELEASE === "true",
+    runToken,
+    marker: `<!-- ${MARKER_PREFIX}: ${runToken} -->`,
+  };
+}
+
+function readLocalAssets(releaseAssetsDir) {
+  let entries;
+  try {
+    entries = readdirSync(releaseAssetsDir, { withFileTypes: true });
+  } catch (error) {
+    throw new PublishError(`Release assets directory is not readable (${releaseAssetsDir}): ${error.message}`);
+  }
+  const names = entries
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+    .sort(compareNames);
+  if (names.length === 0) {
+    throw new PublishError(`Release assets directory contains no files: ${releaseAssetsDir}`);
+  }
+  for (const name of names) {
+    if (statSync(join(releaseAssetsDir, name)).size <= 0) {
+      throw new PublishError(`Release asset is empty: ${name}`);
+    }
+  }
+  return names;
+}
+
+function parseReleaseList(stdout) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(stdout ?? "").trim() || "[]");
+  } catch (error) {
+    throw new PublishError(`GitHub Releases response is not valid JSON: ${error.message}`);
+  }
+  if (!Array.isArray(parsed)) {
+    throw new PublishError("GitHub Releases response must be a JSON array.");
+  }
+  // `gh api --paginate --slurp` returns an array of pages; tolerate a flat
+  // release array as well so the parser is easy to exercise in isolation.
+  const releases = parsed.every((entry) => Array.isArray(entry)) ? parsed.flat() : parsed;
+  if (!releases.every((release) => release && typeof release === "object" && typeof release.tag_name === "string")) {
+    throw new PublishError("GitHub Releases response contains an unexpected entry.");
+  }
+  return releases;
+}
+
+function parseRemoteRefs(stdout) {
+  const refs = new Map();
+  for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const [sha, ref] = line.split(/\s+/);
+    if (!sha || !ref) throw new PublishError(`Unexpected git ls-remote output: ${line}`);
+    refs.set(ref, sha);
+  }
+  return refs;
+}
+
+function describeReleases(releases) {
+  return releases
+    .map(
+      (release) =>
+        `id=${release.id ?? "?"} draft=${release.draft === true} assets=${
+          Array.isArray(release.assets) ? release.assets.length : "unknown"
+        }`,
+    )
+    .join("; ");
+}
+
+function isDeletableEmptyDraft(release) {
+  return (
+    release.draft === true &&
+    Array.isArray(release.assets) &&
+    release.assets.length === 0 &&
+    (typeof release.id === "number" || typeof release.id === "string")
+  );
+}
+
+function defaultCommandRunner() {
+  return function run(command, args, { cwd, env, signal } = {}) {
+    return new Promise((resolvePromise, reject) => {
+      let child;
+      try {
+        child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const cleanup = () => {
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const finish = (value, error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (error) reject(error);
+        else resolvePromise(value);
+      };
+      const onAbort = () => {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // The child already exited.
+        }
+      };
+      child.stdout?.setEncoding("utf8");
+      child.stderr?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr?.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      if (signal) {
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }
+      child.on("error", (error) => finish(null, error));
+      child.on("close", (code, closeSignal) =>
+        finish({
+          status: typeof code === "number" ? code : 1,
+          stdout,
+          stderr,
+          signal: closeSignal ?? null,
+        }),
+      );
+    });
+  };
+}
+
+/**
+ * Publish the verified release.
+ *
+ * @param {object} [options]
+ * @param {Record<string,string>} [options.env]
+ * @param {string} [options.root] repository root (also the command cwd)
+ * @param {string} [options.releaseAssetsDir] local verified artifacts directory
+ * @param {(command: string, args: string[], context: object) => Promise<{status:number,stdout:string,stderr:string}>} [options.run]
+ * @param {{on(signal: string, handler: Function): void, off(signal: string, handler: Function): void}} [options.signals]
+ * @param {Function} [options.log]
+ * @param {(ms: number) => Promise<void>} [options.sleep]
+ * @param {number} [options.retryDelayMs]
+ * @param {number} [options.maxRollbackAttempts]
+ */
+export async function publishRelease(options = {}) {
+  const env = options.env ?? process.env;
+  const root = options.root ?? REPO_ROOT;
+  const log = options.log ?? ((line) => process.stdout.write(`${line}\n`));
+  const signals = options.signals ?? processSignals;
+  const run = options.run ?? defaultCommandRunner();
+  const sleep = options.sleep ?? ((ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms)));
+  const retryDelayMs = options.retryDelayMs ?? 2000;
+  const maxRollbackAttempts = options.maxRollbackAttempts ?? 3;
+  const releaseAssetsDir = options.releaseAssetsDir ?? resolve(root, env.RELEASE_ASSETS_DIR || "release-assets");
+
+  const outcome = {
+    status: "failed",
+    exitCode: 1,
+    error: null,
+    rollback: { attempted: false, removedReleaseIds: [], deletedTag: false, warnings: [] },
+  };
+
+  let config;
+  try {
+    config = readEnvironment(env);
+  } catch (error) {
+    log(`::error::${error.message}`);
+    outcome.error = error.message;
+    return outcome;
+  }
+
+  const state = {
+    cancelledSignal: null,
+    finalized: false,
+    tagObjectSha: null,
+    tagPushAttempted: false,
+    releaseCreateAttempted: false,
+  };
+
+  const abortController = new AbortController();
+  const onSignal = (signal) => {
+    if (state.cancelledSignal) return;
+    state.cancelledSignal = signal;
+    log(
+      `::warning::Release publish received ${signal}; aborting the active command and rolling back objects created by this run.`,
+    );
+    abortController.abort();
+  };
+  signals.on("SIGINT", onSignal);
+  signals.on("SIGTERM", onSignal);
+
+  let tempDir = null;
+
+  const hasMarker = (release) =>
+    typeof release?.body === "string" && release.body.includes(config.marker);
+
+  // Rollback helper: never throws, never checks cancellation, never uses the
+  // abort signal. Returns { status, stdout, stderr } for every command.
+  const rawExec = async (command, args) => {
+    log(`$ ${formatCommand(command, args)}`);
+    try {
+      const result = await run(command, args, { cwd: root, env, signal: undefined });
+      if (!result || typeof result.status !== "number") {
+        return { status: 1, stdout: "", stderr: "command runner returned an invalid result" };
+      }
+      return result;
+    } catch (error) {
+      return { status: 1, stdout: "", stderr: String(error?.message ?? error) };
+    }
+  };
+
+  // Publish helper: cancellation turns any in-flight or next command into a
+  // CancelledError once the runner settles.
+  const exec = async (command, args) => {
+    if (state.cancelledSignal) throw new CancelledError(state.cancelledSignal);
+    log(`$ ${formatCommand(command, args)}`);
+    let result;
+    try {
+      result = await run(command, args, { cwd: root, env, signal: abortController.signal });
+    } catch (error) {
+      if (state.cancelledSignal) throw new CancelledError(state.cancelledSignal);
+      throw new PublishError(`Failed to run ${command}: ${error.message}`);
+    }
+    if (state.cancelledSignal) throw new CancelledError(state.cancelledSignal);
+    if (!result || typeof result.status !== "number") {
+      throw new PublishError(`Command runner returned an invalid result for ${command}.`);
+    }
+    return result;
+  };
+
+  const mustRun = async (command, args, label) => {
+    const result = await exec(command, args);
+    if (result.status !== 0) {
+      throw new PublishError(
+        `${label} failed with exit status ${result.status}${result.stderr?.trim() ? `:\n${summarize(result.stderr)}` : ""}`,
+        result.status || 1,
+      );
+    }
+    return result;
+  };
+
+  async function listReleases(executor) {
+    const result = await executor("gh", [
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/${config.repo}/releases?per_page=100`,
+    ]);
+    if (result.status !== 0) {
+      throw new PublishError(
+        `Listing GitHub Releases failed with exit status ${result.status}${result.stderr?.trim() ? `:\n${summarize(result.stderr)}` : ""}`,
+        result.status || 1,
+      );
+    }
+    return parseReleaseList(result.stdout);
+  }
+
+  async function readRemoteTag(executor, tag) {
+    const result = await executor("git", ["ls-remote", "origin", `refs/tags/${tag}`]);
+    if (result.status !== 0) {
+      throw new PublishError(
+        `Checking remote tag ${tag} failed with exit status ${result.status}${result.stderr?.trim() ? `:\n${summarize(result.stderr)}` : ""}`,
+        result.status || 1,
+      );
+    }
+    const refs = parseRemoteRefs(result.stdout);
+    const objectSha = refs.get(`refs/tags/${tag}`) ?? null;
+    const peeledSha = refs.get(`refs/tags/${tag}^{}`) ?? null;
+    return { objectSha, peeledSha, exists: objectSha !== null };
+  }
+
+  async function readRemoteMaster(executor) {
+    const result = await executor("git", ["ls-remote", "origin", "refs/heads/master"]);
+    if (result.status !== 0) {
+      throw new PublishError(
+        `Checking remote master failed with exit status ${result.status}${result.stderr?.trim() ? `:\n${summarize(result.stderr)}` : ""}`,
+        result.status || 1,
+      );
+    }
+    const refs = parseRemoteRefs(result.stdout);
+    const sha = refs.get("refs/heads/master");
+    if (!sha) {
+      throw new PublishError("Remote master ref was not returned; refusing to publish from an unverifiable source.");
+    }
+    return sha;
+  }
+
+  async function preflight() {
+    const masterSha = await readRemoteMaster(exec);
+    if (masterSha !== config.sourceSha) {
+      throw new PublishError(
+        `master advanced to ${masterSha} during release builds; expected ${config.sourceSha}. Refusing to publish.`,
+      );
+    }
+    const existingTag = await readRemoteTag(exec, config.tag);
+    if (existingTag.exists) {
+      throw new PublishError(
+        `Remote tag ${config.tag} already exists (${existingTag.objectSha}). Release tags are immutable; this run will not delete or move a tag it did not create.`,
+      );
+    }
+
+    let releases = await listReleases(exec);
+    let matching = releases.filter((release) => release.tag_name === config.tag);
+    const blockers = matching.filter((release) => !isDeletableEmptyDraft(release));
+    if (blockers.length > 0) {
+      throw new PublishError(
+        `A GitHub Release for ${config.tag} already exists and will not be deleted or overwritten (${describeReleases(blockers)}). ` +
+          "Clean it up manually only after confirming no release run owns it.",
+      );
+    }
+
+    // Explicit stale-empty-draft cleanup. Nothing has been created by this run
+    // yet; only drafts with zero assets are removed, never published releases
+    // and never drafts that carry assets.
+    for (const draft of matching) {
+      const id = encodeURIComponent(String(draft.id));
+      log(
+        `Removing stale empty draft release ${draft.id} for ${config.tag} (draft with zero assets, present before this run created anything).`,
+      );
+      await mustRun(
+        "gh",
+        ["api", "--method", "DELETE", `repos/${config.repo}/releases/${id}`],
+        `Deleting stale empty draft release ${draft.id}`,
+      );
+    }
+    if (matching.length > 0) {
+      releases = await listReleases(exec);
+      matching = releases.filter((release) => release.tag_name === config.tag);
+      if (matching.length > 0) {
+        throw new PublishError(
+          `A GitHub Release for ${config.tag} exists after stale empty-draft cleanup (${describeReleases(matching)}); ` +
+            "refusing to create a tag or release while it may belong to another run.",
+        );
+      }
+    }
+  }
+
+  async function createAndPushTag() {
+    await mustRun("git", ["config", "user.name", "github-actions[bot]"], "Configuring git user.name");
+    await mustRun(
+      "git",
+      ["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"],
+      "Configuring git user.email",
+    );
+    await mustRun(
+      "git",
+      ["tag", "-a", config.tag, config.sourceSha, "-m", `TauTerm ${config.tag}`],
+      `Creating annotated tag ${config.tag}`,
+    );
+    const local = await mustRun(
+      "git",
+      ["rev-parse", `refs/tags/${config.tag}`],
+      `Reading local tag object ${config.tag}`,
+    );
+    const tagObjectSha = local.stdout.trim();
+    if (!/^[0-9a-f]{40,64}$/i.test(tagObjectSha)) {
+      throw new PublishError(`Unexpected local tag object id: ${tagObjectSha || "<empty>"}`);
+    }
+    state.tagObjectSha = tagObjectSha;
+    state.tagPushAttempted = true;
+
+    const push = await exec("git", ["push", "origin", `refs/tags/${config.tag}`]);
+    if (push.status !== 0) {
+      throw new PublishError(
+        `Pushing tag ${config.tag} failed with exit status ${push.status}${push.stderr?.trim() ? `:\n${summarize(push.stderr)}` : ""}`,
+        push.status || 1,
+      );
+    }
+    const remote = await readRemoteTag(exec, config.tag);
+    if (!remote.exists) {
+      throw new PublishError(`Tag ${config.tag} is not present on the remote after push.`);
+    }
+    if (remote.objectSha !== state.tagObjectSha) {
+      throw new PublishError(
+        `Remote tag ${config.tag} points to ${remote.objectSha}, not the tag object created by this run (${state.tagObjectSha}); refusing to treat it as ours.`,
+      );
+    }
+    if (remote.peeledSha && remote.peeledSha !== config.sourceSha) {
+      throw new PublishError(
+        `Tag ${config.tag} peels to ${remote.peeledSha}, expected ${config.sourceSha}.`,
+      );
+    }
+  }
+
+  async function verifyDraftRelease(localAssets) {
+    const releases = await listReleases(exec);
+    const matching = releases.filter((release) => release.tag_name === config.tag);
+    const owned = matching.filter((release) => hasMarker(release));
+    if (matching.length !== 1 || owned.length !== 1) {
+      throw new PublishError(
+        `Expected exactly one draft release for ${config.tag} carrying this run's marker; found ${matching.length} release(s) for the tag and ${owned.length} owned by this run.`,
+      );
+    }
+    const release = owned[0];
+    if (release.draft !== true) {
+      throw new PublishError(`Release ${config.tag} is not a draft after creation.`);
+    }
+    if (release.prerelease !== config.prerelease) {
+      throw new PublishError(
+        `Draft release ${config.tag} has prerelease=${String(release.prerelease)}, expected ${String(config.prerelease)}.`,
+      );
+    }
+    if (typeof release.id !== "number" && typeof release.id !== "string") {
+      throw new PublishError(`Draft release ${config.tag} has no usable id.`);
+    }
+    if (!Array.isArray(release.assets)) {
+      throw new PublishError(`Draft release ${config.tag} response has no assets array.`);
+    }
+    if (release.assets.some((asset) => !asset || !(asset.size > 0))) {
+      throw new PublishError(`Draft release ${config.tag} contains a zero-byte or malformed asset.`);
+    }
+    const remoteNames = release.assets.map((asset) => String(asset.name ?? "")).sort(compareNames);
+    const localNames = [...localAssets].sort(compareNames);
+    if (JSON.stringify(remoteNames) !== JSON.stringify(localNames)) {
+      throw new PublishError(
+        `Uploaded release asset set differs from the verified local artifact set. Local: [${localNames.join(", ")}]; remote: [${remoteNames.join(", ")}].`,
+      );
+    }
+    return release;
+  }
+
+  async function promoteRelease(release) {
+    const releaseEndpoint = `repos/${config.repo}/releases/${encodeURIComponent(String(release.id))}`;
+    if (config.prerelease) {
+      await mustRun(
+        "gh",
+        [
+          "api",
+          "--method",
+          "PATCH",
+          releaseEndpoint,
+          "-F",
+          "draft=false",
+          "-F",
+          "prerelease=true",
+          "-f",
+          "make_latest=false",
+        ],
+        `Publishing pre-release ${config.tag}`,
+      );
+      state.finalized = true;
+      return;
+    }
+
+    // Make tag-scoped assets public first, but keep the previous stable
+    // release as /releases/latest until the public bytes are verified.
+    await mustRun(
+      "gh",
+      ["api", "--method", "PATCH", releaseEndpoint, "-F", "draft=false", "-F", "prerelease=false", "-f", "make_latest=false"],
+      `Making ${config.tag} public without changing latest`,
+    );
+
+    await mustRun(
+      "node",
+      [
+        "scripts/verify-published-updater.js",
+        `https://github.com/${config.repo}/releases/download/${config.tag}/latest.json`,
+        config.version,
+        config.tag,
+      ],
+      "Verifying the tag-scoped public updater endpoint",
+    );
+
+    // Only a fully verified stable release may become the updater target.
+    await mustRun(
+      "gh",
+      ["api", "--method", "PATCH", releaseEndpoint, "-f", "make_latest=true"],
+      `Promoting ${config.tag} to latest`,
+    );
+
+    const latestResult = await mustRun("gh", ["api", `repos/${config.repo}/releases/latest`], "Reading /releases/latest");
+    let latest;
+    try {
+      latest = JSON.parse(latestResult.stdout);
+    } catch (error) {
+      throw new PublishError(`GitHub /releases/latest response is not valid JSON: ${error.message}`);
+    }
+    if (latest?.tag_name !== config.tag) {
+      throw new PublishError(
+        `/releases/latest is ${String(latest?.tag_name ?? "<missing>")}, expected ${config.tag}.`,
+      );
+    }
+
+    await mustRun(
+      "node",
+      [
+        "scripts/verify-published-updater.js",
+        `https://github.com/${config.repo}/releases/latest/download/latest.json`,
+        config.version,
+        config.tag,
+      ],
+      "Verifying the /releases/latest updater endpoint",
+    );
+    state.finalized = true;
+  }
+
+  async function retryRollback(label, attemptFn) {
+    let lastError;
+    for (let attempt = 1; attempt <= maxRollbackAttempts; attempt += 1) {
+      try {
+        const value = await attemptFn(attempt);
+        return { ok: true, value };
+      } catch (error) {
+        lastError = error;
+        if (error instanceof NonRetryableError) break;
+        if (attempt < maxRollbackAttempts) {
+          log(
+            `::warning::Rollback ${label} attempt ${attempt}/${maxRollbackAttempts} failed: ${error.message}`,
+          );
+          await sleep(retryDelayMs);
+        }
+      }
+    }
+    return { ok: false, error: lastError };
+  }
+
+  function isNotFound(result) {
+    return /HTTP 404\b|\b404 Not Found\b|\bNot Found\b/i.test(`${result.stderr ?? ""}\n${result.stdout ?? ""}`);
+  }
+
+  async function rollbackOwnedObjects() {
+    const rollback = { attempted: true, removedReleaseIds: [], deletedTag: false, warnings: [] };
+    const warn = (message) => {
+      rollback.warnings.push(message);
+    };
+    let ownedReleaseCleanupFailed = false;
+
+    // 1. Delete releases owned by this run; the marker is in the body, so even
+    //    a release created by a `gh release create` call that exited non-zero
+    //    (or whose response was lost) is found here.
+    if (state.releaseCreateAttempted) {
+      let releases = null;
+      try {
+        releases = await listReleases(rawExec);
+      } catch (error) {
+        ownedReleaseCleanupFailed = true;
+        warn(`Could not list GitHub Releases while rolling back: ${error.message}`);
+      }
+      if (releases) {
+        const owned = releases.filter(
+          (release) => release.tag_name === config.tag && hasMarker(release),
+        );
+        for (const release of owned) {
+          if (typeof release.id !== "number" && typeof release.id !== "string") {
+            ownedReleaseCleanupFailed = true;
+            warn(`Owned release for ${config.tag} has no usable id; could not delete it.`);
+            continue;
+          }
+          const id = encodeURIComponent(String(release.id));
+          const deleted = await retryRollback(`delete release ${release.id}`, async () => {
+            const result = await rawExec("gh", [
+              "api",
+              "--method",
+              "DELETE",
+              `repos/${config.repo}/releases/${id}`,
+            ]);
+            if (result.status === 0 || isNotFound(result)) return;
+            throw new PublishError(
+              `gh release delete failed with exit status ${result.status}${result.stderr?.trim() ? `: ${summarize(result.stderr)}` : ""}`,
+              result.status || 1,
+            );
+          });
+          if (deleted.ok) {
+            rollback.removedReleaseIds.push(release.id);
+            log(`Rolled back release ${release.id} created by this run (tag ${release.tag_name}).`);
+          } else {
+            ownedReleaseCleanupFailed = true;
+            warn(`Failed to delete release ${release.id} created by this run: ${deleted.error.message}`);
+          }
+        }
+      }
+    }
+
+    // 2. Delete the tag only when this run created the exact tag object and no
+    //    owned release still needs it. Never delete a foreign or moved tag.
+    if (state.tagPushAttempted && state.tagObjectSha) {
+      if (ownedReleaseCleanupFailed) {
+        warn(
+          `Skipped remote tag ${config.tag} cleanup because a release created by this run could not be removed; remove the leftover release and then the tag manually.`,
+        );
+      } else {
+        const deleted = await retryRollback(`delete tag ${config.tag}`, async () => {
+          const before = await readRemoteTag(rawExec, config.tag);
+          if (!before.exists) return false;
+          if (before.objectSha !== state.tagObjectSha) {
+            throw new NonRetryableError(
+              `Remote tag ${config.tag} now points to ${before.objectSha}, not the tag object created by this run (${state.tagObjectSha}); leaving it untouched.`,
+            );
+          }
+          const result = await rawExec("git", ["push", "origin", `:refs/tags/${config.tag}`]);
+          if (result.status === 0) return true;
+          const after = await readRemoteTag(rawExec, config.tag);
+          if (!after.exists) return true;
+          if (after.objectSha !== state.tagObjectSha) {
+            throw new NonRetryableError(
+              `Remote tag ${config.tag} changed while rolling back; leaving it untouched.`,
+            );
+          }
+          throw new PublishError(
+            `git push --delete ${config.tag} failed with exit status ${result.status}${result.stderr?.trim() ? `: ${summarize(result.stderr)}` : ""}`,
+            result.status || 1,
+          );
+        });
+        if (deleted.ok) {
+          if (deleted.value === true) {
+            rollback.deletedTag = true;
+            log(`Rolled back remote tag ${config.tag} created by this run.`);
+          }
+        } else {
+          warn(`Failed to delete remote tag ${config.tag} created by this run: ${deleted.error.message}`);
+        }
+      }
+    }
+
+    return rollback;
+  }
+
+  try {
+    // Local validation before any remote mutation.
+    const localAssets = readLocalAssets(releaseAssetsDir);
+    const notesResult = await mustRun(
+      "node",
+      ["scripts/release-notes.js", config.version],
+      "Generating release notes from CHANGELOG.md",
+    );
+    if (!notesResult.stdout.trim()) {
+      throw new PublishError("release-notes.js produced empty release notes; refusing to publish.");
+    }
+    tempDir = mkdtempSync(join(tmpdir(), "tauterm-publish-"));
+    const notesFile = join(tempDir, "release-notes.md");
+    // Append the ownership marker before any remote object exists. The marker
+    // is an HTML comment, hidden in rendered release notes, and lets rollback
+    // identify this run's draft independently of command exit status.
+    writeFileSync(notesFile, `${notesResult.stdout.trimEnd()}\n\n${config.marker}\n`, "utf8");
+
+    await preflight();
+    await createAndPushTag();
+
+    state.releaseCreateAttempted = true;
+    const createArgs = [
+      config.tag,
+      "--target",
+      config.sourceSha,
+      "--title",
+      config.tag,
+      "--notes-file",
+      notesFile,
+      "--draft",
+    ];
+    if (config.prerelease) createArgs.push("--prerelease");
+    for (const name of localAssets) createArgs.push(join(releaseAssetsDir, name));
+
+    const created = await exec("gh", ["release", "create", ...createArgs]);
+    if (created.status !== 0) {
+      throw new PublishError(
+        `Creating draft release ${config.tag} failed with exit status ${created.status}${created.stderr?.trim() ? `:\n${summarize(created.stderr)}` : ""}`,
+        created.status || 1,
+      );
+    }
+
+    const release = await verifyDraftRelease(localAssets);
+    await promoteRelease(release);
+
+    state.finalized = true;
+    outcome.status = "published";
+    outcome.exitCode = 0;
+    log(`Published ${config.prerelease ? "pre-release" : "stable release"} ${config.tag}.`);
+  } catch (error) {
+    const cancelled =
+      error instanceof CancelledError || (!(error instanceof PublishError) && state.cancelledSignal);
+    if (cancelled) {
+      const signal = state.cancelledSignal ?? error.signal ?? "SIGTERM";
+      outcome.status = "cancelled";
+      outcome.exitCode = signalExitCode(signal);
+      outcome.error = `Release publish cancelled by ${signal}.`;
+      log(`::warning::Release publish cancelled by ${signal}; preserving exit status ${outcome.exitCode}.`);
+    } else {
+      outcome.status = "failed";
+      outcome.exitCode = error instanceof PublishError ? error.exitCode : 1;
+      outcome.error = error?.message ?? String(error);
+      log(`::error::${outcome.error}`);
+    }
+
+    if (!state.finalized && (state.releaseCreateAttempted || state.tagPushAttempted)) {
+      log(
+        `::warning::Rolling back objects created by this run; the original exit status ${outcome.exitCode} is preserved.`,
+      );
+      const rollback = await rollbackOwnedObjects();
+      outcome.rollback = rollback;
+      for (const warning of rollback.warnings) log(`::warning::${warning}`);
+      log(
+        `Rollback finished: removed release(s) [${rollback.removedReleaseIds.join(", ") || "none"}], deleted tag=${rollback.deletedTag}, warnings=${rollback.warnings.length}.`,
+      );
+    } else if (!state.finalized) {
+      log("Nothing created by this run to roll back.");
+    }
+  } finally {
+    signals.off("SIGINT", onSignal);
+    signals.off("SIGTERM", onSignal);
+    if (tempDir) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {
+        // Temporary notes cleanup must never affect the publish result.
+      }
+    }
+  }
+
+  return outcome;
+}
+
+async function main() {
+  const result = await publishRelease();
+  if (result.status !== "published") {
+    process.exitCode = result.exitCode;
+  }
+}
+
+const invokedPath = process.argv[1] ? resolve(process.argv[1]) : "";
+if (invokedPath === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(`Unexpected release publish failure: ${error?.stack ?? error}`);
+    process.exitCode = 1;
+  });
+}

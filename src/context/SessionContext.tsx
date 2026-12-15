@@ -5,6 +5,7 @@ import { pluginRegistry } from "../core/plugin-registry";
 import { releaseSessionStore } from "../hooks/usePluginSessionStore";
 import i18n from "../i18n";
 import { AsyncRequestScope } from "../core/session-lifecycle";
+import { decodeBase64, encodeBase64 } from "../utils/byteCodec";
 
 // ── Types ───────────────────────────────────────────
 
@@ -14,14 +15,6 @@ import {
   type ConnectionStatus, type DisconnectInfo, type ConnectOptions, type ConnectionTypeInfo, type EndpointInfo,
 } from "../core/session-state";
 export type { TabInfo, SessionStats, ConnectionStatus, DisconnectInfo, ConnectOptions, ConnectionTypeInfo, EndpointInfo } from "../core/session-state";
-
-function decodeBase64(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
 
 interface SessionContextValue {
   state: SessionState;
@@ -351,23 +344,38 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     if (!identity) throw new Error("Session runtime is not connected");
     const isText = typeof data === "string";
     const bytes = isText ? new TextEncoder().encode(data) : data;
-    const written = await invoke<number[]>("write_data", { sessionId, runtimeId: identity, data: Array.from(bytes), transcode: isText });
-    const writtenBytes = new Uint8Array(written);
+    // Base64 instead of a JSON number array: the array form is ~5x larger and blocked the
+    // WebView main thread for seconds on a multi-megabyte paste.
+    const written = await invoke<string>("write_data", { sessionId, runtimeId: identity, data: encodeBase64(bytes), transcode: isText });
+    const writtenBytes = decodeBase64(written);
     if (tabsRef.current.find(tab => tab.id === owner.id)?.runtimeId !== identity) return writtenBytes;
     sentDataCallbackRef.current?.(sessionId, writtenBytes);
     sentDataSubscribersRef.current.forEach(callback => callback(sessionId, writtenBytes));
     return writtenBytes;
   }, []);
 
-  const sendData = useCallback(async (sessionId: string, data: string | Uint8Array) => {
+  /**
+   * Writes are serialized per session in call order. Firing independent IPC invokes and
+   * awaiting them later lets two keystrokes reach the transport out of order; a promise chain
+   * keeps ordering while still allowing callers to await their own write.
+   */
+  const txQueuesRef = useRef<Map<string, Promise<unknown>>>(new Map());
+  const sendData = useCallback((sessionId: string, data: string | Uint8Array): Promise<void> => {
     const tab = tabsRef.current.find(item => item.id === sessionId);
-    if (!tab || tab.state !== "connected") return;
-    try {
-      await writeData(sessionId, data, tab);
-    } catch (error) {
-      dispatch({ type: "SET_ERROR", error: `发送失败: ${error}` });
-      throw error;
-    }
+    if (!tab || tab.state !== "connected") return Promise.resolve();
+    const previous = txQueuesRef.current.get(sessionId) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(async () => {
+        await writeData(sessionId, data, tab);
+      })
+      .catch((error) => {
+        dispatch({ type: "SET_ERROR", error: `发送失败: ${error}` });
+        throw error;
+      });
+    // Keep the chain alive after a rejection; the caller still observes its own failure.
+    txQueuesRef.current.set(sessionId, next.catch(() => undefined));
+    return next;
   }, [writeData]);
 
   const switchTab = useCallback(async (sessionId: string | null) => {
