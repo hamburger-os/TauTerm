@@ -293,6 +293,7 @@ jobs:
             -CurrentVersion "$env:CURRENT_VERSION" `
             -PreviousInstaller $previous[0].FullName `
             -PreviousVersion "$env:BASELINE_VERSION" `
+            -HostedLifecycleOnly `
             -EvidenceDir package-evidence/windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -46,6 +46,11 @@ param(
     [Parameter(ParameterSetName = 'Verify', Mandatory = $true)][string]$PreviousInstaller,
     [Parameter(ParameterSetName = 'Verify', Mandatory = $true)][string]$PreviousVersion,
     [Parameter(ParameterSetName = 'Verify', Mandatory = $true)][string]$EvidenceDir,
+    # GitHub-hosted Windows images are Server builds: the published 0.6.15 installer blocks
+    # forever in the untimed `ExecWait setupc install`, and Server's setupc does not exit after
+    # creating the driver/pair. Hosted runs therefore exercise the current package install ->
+    # launch -> uninstall only; the full three-scenario suite needs a real Windows 10/11 host.
+    [Parameter(ParameterSetName = 'Verify')][switch]$HostedLifecycleOnly,
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot)
 )
 
@@ -845,6 +850,72 @@ function Invoke-BestEffortCleanup {
     try { Reset-TestState -Stage 'final-cleanup' } catch { Write-Log "Cleanup: best-effort user data cleanup failed: $($_.Exception.Message)" }
 }
 
+function Invoke-ScenarioHostedCurrent {
+    <# Install the current package, launch it, plant cleanup canaries, uninstall and assert the
+       cleanup contract. Driver-ownership and baseline-upgrade scenarios are excluded because the
+       hosted Server image cannot run the published baseline installer or complete setupc. #>
+    Write-Log ''
+    Write-Log "=== Hosted lifecycle: install current $CurrentVersion, launch, uninstall cleanup ==="
+    Write-Log 'Hosted Server image: upgrade from the published baseline and driver-ownership scenarios are not run; see TESTING.md.'
+    Reset-TestState -Stage 'hosted'
+    Assert-CleanBaseline -Stage 'hosted'
+
+    $installed = Install-TauTerm -Installer $CurrentInstaller -Label 'hosted-install' -ExpectedVersion $CurrentVersion
+    Assert-InstalledVersion -Label 'hosted-install' -ExpectedVersion $CurrentVersion
+    Assert-TauTermService -Label 'hosted-install' -InstallDir $installed.InstallDir
+    Invoke-AppLaunchChecks -Label 'hosted' -ExpectedVersion $CurrentVersion
+
+    $driverBefore = Get-Com0comState -InstalledDir $installed.InstallDir
+    Add-Check 'info' 'hosted: com0com state before uninstall' "service=$($driverBefore.ServiceExists) owner=$($driverBefore.OwnerValue) pairs=$($driverBefore.Pairs.Count)"
+    $ownedBefore = ($null -ne $driverBefore.OwnerValue) -and ([string]$driverBefore.OwnerValue -eq '1')
+
+    # Plant canaries for the data the uninstaller must remove even when the service never created
+    # the files (the Server image may not complete the com0com driver transaction).
+    $vaultFile = Join-Path $env:LOCALAPPDATA 'TauTerm\TauTerm\data\credentials.vault.json'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $vaultFile) | Out-Null
+    Set-Content -LiteralPath $vaultFile -Value '{"canary":"tauterm-package-verify-vault"}' -Encoding utf8
+    $ledgerDir = Join-Path $env:ProgramData 'TauTerm\virtual-port'
+    New-Item -ItemType Directory -Force -Path $ledgerDir | Out-Null
+    $ledgerFile = Join-Path $ledgerDir 'com0com_state.json'
+    $ledgerBackup = Join-Path $ledgerDir 'com0com_state.json.20260101T000000Z.bak'
+    Set-Content -LiteralPath $ledgerFile -Value '{"schema_version":2,"owned_endpoints":[]}' -Encoding utf8
+    Set-Content -LiteralPath $ledgerBackup -Value 'canary backup' -Encoding utf8
+    $bundleDataCanaries = @()
+    foreach ($bundleDataDir in @((Join-Path $env:APPDATA 'com.tauterm.desktop'), (Join-Path $env:LOCALAPPDATA 'com.tauterm.desktop'))) {
+        New-Item -ItemType Directory -Force -Path $bundleDataDir | Out-Null
+        Set-Content -LiteralPath (Join-Path $bundleDataDir 'package-verification-canary.txt') -Value 'canary' -Encoding utf8
+        $bundleDataCanaries += $bundleDataDir
+    }
+    Assert-That ((Test-Path -LiteralPath $vaultFile) -and (Test-Path -LiteralPath $ledgerFile) -and (Test-Path -LiteralPath $ledgerBackup)) 'hosted: vault and endpoint-ledger canaries exist before uninstall' $ledgerDir
+
+    Invoke-UninstallTauTerm -Label 'hosted-uninstall' -InstallDir $installed.InstallDir
+    Assert-UninstallCleanup -Label 'hosted-uninstall' -InstallDir $installed.InstallDir
+    foreach ($bundleDataDir in $bundleDataCanaries) {
+        Assert-That (-not (Test-Path -LiteralPath $bundleDataDir)) "bundle-id canary directory is removed by silent uninstall ($bundleDataDir)"
+    }
+
+    if ((Get-ServiceSnapshot 'com0com').Exists) {
+        if ($ownedBefore) {
+            Assert-That $false 'hosted: owned com0com driver is removed by uninstall' 'driver service still exists after uninstall'
+        }
+        else {
+            Add-Check 'info' 'hosted: uninstall preserved an unowned com0com driver' 'the installed driver transaction timed out on the Server image, so TauTerm never recorded ownership; the harness removes it before the final baseline check'
+            $tools = Join-Path $script:WorkDir 'com0com-tools'
+            if (-not (Test-Path -LiteralPath (Join-Path $tools 'setupc.exe'))) {
+                New-Item -ItemType Directory -Force -Path $tools | Out-Null
+                Copy-Item -Path (Join-Path $script:RepoCom0comDir '*') -Destination $tools -Recurse -Force
+            }
+            [void](Invoke-Setupc -Directory $tools -Arguments @('--silent', 'remove', '0') -Name 'hosted-cleanup-remove-pair' -TimeoutSeconds 120)
+            [void](Invoke-Setupc -Directory $tools -Arguments @('--silent', 'uninstall') -Name 'hosted-cleanup-uninstall' -TimeoutSeconds 180)
+            $gone = Wait-Until { if ((Get-ServiceSnapshot 'com0com').Exists) { $null } else { $true } } -TimeoutSeconds 90
+            Assert-That ([bool]$gone) 'hosted: harness removed the unowned com0com driver left by the timed-out install'
+        }
+    }
+    Reset-TestState -Stage 'hosted-cleanup'
+    Assert-CleanBaseline -Stage 'hosted-cleanup'
+    Write-Log 'Hosted lifecycle scenario passed.'
+}
+
 function Write-Summary {
     $totals = [ordered]@{ pass = 0; fail = 0; info = 0 }
     foreach ($check in $script:Checks) { $totals[$check.Status] += 1 }
@@ -957,9 +1028,14 @@ try {
     Reset-TestState -Stage 'startup'
     Assert-CleanBaseline -Stage 'startup'
 
-    Invoke-ScenarioThirdParty
-    Invoke-ScenarioOwnedPair
-    Invoke-ScenarioUpgrade
+    if ($HostedLifecycleOnly) {
+        Invoke-ScenarioHostedCurrent
+    }
+    else {
+        Invoke-ScenarioThirdParty
+        Invoke-ScenarioOwnedPair
+        Invoke-ScenarioUpgrade
+    }
 
     $exitCode = if ($script:Failures.Count -eq 0) { 0 } else { 1 }
 }

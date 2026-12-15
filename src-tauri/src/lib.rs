@@ -298,9 +298,21 @@ pub fn run() {
                     Some(dir)
                 };
 
-                let exe_candidate = std::env::current_exe()
-                    .ok()
-                    .and_then(|path| path.parent().map(|dir| dir.join("logs")));
+                // An AppImage runs from a throwaway extraction directory (`APPIMAGE`/`APPDIR` are
+                // set by the runtime). Writing logs next to that executable would make every log
+                // vanish with the extraction dir, so AppImage always uses the durable app-data
+                // directory. Installed deb/rpm builds already fall back there because the
+                // system-wide install directory is not writable for a normal user; portable
+                // Windows/macOS builds keep the exe-adjacent directory.
+                let appimage = std::env::var_os("APPIMAGE").is_some()
+                    || std::env::var_os("APPDIR").is_some();
+                let exe_candidate = if appimage {
+                    None
+                } else {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|path| path.parent().map(|dir| dir.join("logs")))
+                };
                 if let Some(dir) = exe_candidate.and_then(&writable) {
                     dir
                 } else {

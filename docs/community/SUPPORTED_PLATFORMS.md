@@ -43,8 +43,11 @@ manual release checklist are owned by [TESTING.md](TESTING.md).
   WebKitGTK 2.36.0 and WKWebView on macOS 12 are declared compatibility floors, not measured
   passes.
 - **Windows standard-user install/update/uninstall and UAC prompts.** The real-WebView smoke now
-  runs on the hosted elevated Windows runner; standard-user UAC/consent flows and interactive
-  installers are not automated.
+  runs on the hosted elevated Windows runner and hosted package verification covers installing,
+  launching and uninstalling the current package on a Server image. Upgrading from the published
+  baseline and the com0com ownership/preservation scenarios need the full verifier mode on a real
+  Windows 10/11 host (Server `setupc` does not exit after creating the driver pair); standard-user
+  UAC/consent flows and interactive installers are not automated.
 - **DPI scaling changes, multi-monitor moves, sleep/resume and GPU/WebView compositor memory
   behavior.** Contract tests cover cell-grid replanning and backlog bounds; they do not exercise
   the real display/GPU stack.
