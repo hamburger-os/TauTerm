@@ -37,12 +37,14 @@ These cases are **not** covered by current automated evidence; they remain expli
 release checks or known gaps rather than implied support. The verification layers and the
 manual release checklist are owned by [TESTING.md](TESTING.md).
 
-- **WebView versions at the declared floors.** Automated real-WebView E2E has only run against
-  WebView2 159.0.4402.55. WebView2 131.0.2903.86, WebKitGTK 2.36.0 and WKWebView on macOS 12 are
-  declared compatibility floors, not measured passes.
-- **Windows standard-user install/update/uninstall and UAC prompts.** Hosted runners execute
-  elevated; the elevated-host WebView session that this requires is itself still being validated
-  by CI, and standard-user UAC/consent flows are not automated.
+- **WebView versions at the declared floors.** Automated real-WebView E2E has run against
+  WebView2 158.0.4370.61 (hosted elevated runner) and 159.0.4402.55 (local non-elevated host), and
+  on the hosted Ubuntu 22.04 runner with its current WebKitGTK. WebView2 131.0.2903.86,
+  WebKitGTK 2.36.0 and WKWebView on macOS 12 are declared compatibility floors, not measured
+  passes.
+- **Windows standard-user install/update/uninstall and UAC prompts.** The real-WebView smoke now
+  runs on the hosted elevated Windows runner; standard-user UAC/consent flows and interactive
+  installers are not automated.
 - **DPI scaling changes, multi-monitor moves, sleep/resume and GPU/WebView compositor memory
   behavior.** Contract tests cover cell-grid replanning and backlog bounds; they do not exercise
   the real display/GPU stack.

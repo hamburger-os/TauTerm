@@ -115,6 +115,9 @@ function loadModule(path, requireMock) {
 }
 const noImports = name => { throw new Error(`Unexpected import: ${name}`); };
 const lifecycle = loadModule("../src/core/session-lifecycle.ts", noImports);
+// SessionContext encodes IPC payloads with the production base64 helpers; load the real module
+// so the session-data frames in this test still decode exactly as they do at runtime.
+const byteCodec = loadModule("../src/utils/byteCodec.ts", noImports);
 
 // Run the production event ingress, with only React scheduling and Tauri boundaries replaced.
 const sessionHandlers = new Map();
@@ -131,6 +134,7 @@ const sessionContext = loadModule("../src/context/SessionContext.tsx", name => {
   };
   if (name === "react/jsx-runtime") return { jsx: (_type, props) => ({ props }) };
   if (name.includes("session-lifecycle")) return lifecycle;
+  if (name.includes("byteCodec")) return byteCodec;
   if (name.includes("session-state")) return { initialSessionState, sessionReducer };
   if (name.includes("plugin-registry")) return { pluginRegistry: { get: () => undefined, resolveSessionOptions: () => ({}) } };
   if (name.includes("usePluginSessionStore")) return { releaseSessionStore: () => {} };

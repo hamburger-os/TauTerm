@@ -245,9 +245,6 @@ jobs:
 
       - name: Build NSIS bundle
         shell: pwsh
-        env:
-          TAURI_SIGNING_PRIVATE_KEY_PATH: ${{ runner.temp }}\tauri-updater-signing.key
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
         run: npm run tauri -- build --bundles nsis
 
       - name: Stage and smoke-test Windows release files
@@ -366,9 +363,6 @@ jobs:
 
       - name: Build Linux bundles
         shell: bash
-        env:
-          TAURI_SIGNING_PRIVATE_KEY_PATH: ${{ runner.temp }}/tauri-updater-signing.key
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
         run: npm run tauri -- build --bundles deb,rpm,appimage
 
       - name: Stage Linux release files and updater signatures
@@ -486,16 +480,10 @@ jobs:
 
       - name: Compile macOS application
         shell: bash
-        env:
-          TAURI_SIGNING_PRIVATE_KEY_PATH: ${{ runner.temp }}/tauri-updater-signing.key
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
         run: npm run tauri -- build --no-bundle
 
       - name: Build macOS bundles
         shell: bash
-        env:
-          TAURI_SIGNING_PRIVATE_KEY_PATH: ${{ runner.temp }}/tauri-updater-signing.key
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
         run: bash scripts/bundle-macos-release.sh
 
       - name: Stage Apple Silicon release files

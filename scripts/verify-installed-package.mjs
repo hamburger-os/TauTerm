@@ -578,14 +578,18 @@ function commandGenerateSigningKey(argv) {
   }
   const publicKey = readFileSync(publicPath, "utf8").trim();
   parseMinisignPublicKey(publicKey); // fail closed on an unexpected key format
+  // Tauri's bundler reads the private key *content* from TAURI_SIGNING_PRIVATE_KEY (it does not
+  // accept a path there: only `tauri signer sign` honours TAURI_SIGNING_PRIVATE_KEY_PATH). The
+  // generated key file is a single base64 line, so it can be exported through GITHUB_ENV as-is.
+  const privateKey = readFileSync(keyPath, "utf8").trim();
+  if (!privateKey || /\r|\n/.test(privateKey)) {
+    fail("the ephemeral updater private key is not a single-line base64 value");
+  }
   if (process.env.GITHUB_ENV) {
     writeFileSync(
       process.env.GITHUB_ENV,
       [
-        // Tauri's TAURI_SIGNING_PRIVATE_KEY is the key *content*; the _PATH variant is the file.
-        // Handing the CLI a path through the content variable fails to decode (verified against
-        // tauri-cli 2.12.6), so the ephemeral key is exported through the path variable.
-        `TAURI_SIGNING_PRIVATE_KEY_PATH=${keyPath}`,
+        `TAURI_SIGNING_PRIVATE_KEY=${privateKey}`,
         "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=",
         `TAURI_VERIFY_PUBKEY_B64=${publicKey}`,
         "",
@@ -594,7 +598,7 @@ function commandGenerateSigningKey(argv) {
     );
   }
   console.log(`Generated ephemeral updater signing key: ${keyPath}`);
-  console.log(`Public key: ${publicPath} (exported TAURI_SIGNING_PRIVATE_KEY_PATH, TAURI_SIGNING_PRIVATE_KEY_PASSWORD and TAURI_VERIFY_PUBKEY_B64 to GITHUB_ENV).`);
+  console.log(`Public key: ${publicPath} (exported TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD and TAURI_VERIFY_PUBKEY_B64 to GITHUB_ENV).`);
 }
 
 // ── macOS DMG lifecycle ───────────────────────────────────────────────────────────────────────
