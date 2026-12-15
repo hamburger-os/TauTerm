@@ -17,7 +17,10 @@ const root = resolve(import.meta.dirname, "..");
 const stub = resolve(root, "src-tauri/windows/hooks-stub.nsi");
 const makensis = process.env.TAUTERM_NSIS_MAKENSIS || "makensis";
 
-const probe = spawnSync(makensis, ["/VERSION"], { encoding: "utf8" });
+// makensis accepts `-`-prefixed options on every platform. `/VERSION` is parsed as an absolute
+// file path on POSIX builds (Ubuntu's apt package), so the probe failed there with exit 1 and
+// the whole compile gate was reported as "makensis is unavailable".
+const probe = spawnSync(makensis, ["-VERSION"], { encoding: "utf8" });
 if (probe.error?.code === "ENOENT" || probe.status !== 0) {
   const message =
     `makensis is unavailable (${probe.error?.message ?? `exit ${probe.status}`}). ` +
@@ -33,7 +36,7 @@ if (probe.error?.code === "ENOENT" || probe.status !== 0) {
 const work = mkdtempSync(join(tmpdir(), "tauterm-nsis-hooks-"));
 try {
   const outfile = join(work, "hooks-check.exe");
-  const result = spawnSync(makensis, ["/V2", "/NOCD", `/DTAUTERM_NSIS_OUTFILE=${outfile}`, stub], {
+  const result = spawnSync(makensis, ["-V2", "-NOCD", `-DTAUTERM_NSIS_OUTFILE=${outfile}`, stub], {
     cwd: root,
     encoding: "utf8",
   });
