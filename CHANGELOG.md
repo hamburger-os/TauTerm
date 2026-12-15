@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.17] — 2026-12-15
+
 ### Added
 
 - Package-level lifecycle verification on hosted runners (`.github/workflows/package-verification.yml`, called as a Release gate): builds the installers with the release commands and an ephemeral updater key, then verifies install/launch/upgrade/uninstall behavior. Linux upgrades `.deb`/`.rpm` from the previous published stable baseline and runs the AppImage under Xvfb (including udev rules and retained user data on package removal); macOS mounts the DMG, records real `codesign`/`spctl` evidence, verifies the updater archive and launches the app. Windows hosted runs (`windows-2022`) cover installing, launching and uninstalling the current NSIS package (service, ProgramData ledger, vault/crash and bundle-id cleanup); the full verifier mode adds the published-baseline upgrade, third-party com0com preservation and TauTerm-owned driver removal on a real Windows 10/11 host, because Server's `setupc` does not exit after creating the driver pair and the published `0.6.15` installer waits on it forever. Also fixes AppImage logs being written into the temporary extraction directory. Evidence is uploaded as artifacts; local self-tests (`npm run check:package-verification`, PowerShell `-SelfTest`) cover the pure logic, and the lifecycle scripts refuse to run outside a GitHub-hosted runner.
