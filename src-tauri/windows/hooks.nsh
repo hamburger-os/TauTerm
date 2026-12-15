@@ -149,16 +149,16 @@ Var TauTermDeleteAppData    ; 1 = remove Tauri app data, done with the reparse-s
 
     ; updater 通过 ShellExecute 启动安装器后才退出当前 GUI 进程。这里再次
     ; 结束主进程和 TauTerm 专属 WebView2 子进程，消除启动/退出之间的竞态。
-    ExecWait '"taskkill.exe" /IM tauterm.exe /F /T' $0
-    ExecWait '"taskkill.exe" /F /IM msedgewebview2.exe /FI "COMMANDLINE eq *TauTerm*" /T' $0
+    ExecWait '"$SYSDIR\taskkill.exe" /IM tauterm.exe /F /T' $0
+    ExecWait '"$SYSDIR\taskkill.exe" /F /IM msedgewebview2.exe /FI "COMMANDLINE eq *TauTerm*" /T' $0
 
     ; 服务是 LocalSystem 常驻进程，必须在复制 tauterm-service.exe 前停止。
     ; 此处只停止进程以释放文件锁，不提前删除 SCM 注册：删除动作留到
     ; POSTINSTALL，避免 service marked-for-deletion 状态横跨文件复制阶段。
-    ExecWait 'sc.exe stop TauTermService' $0
+    ExecWait '"$SYSDIR\sc.exe" stop TauTermService' $0
     StrCpy $R7 0
     ${Do}
-      ExecWait '"taskkill.exe" /F /IM tauterm-service.exe /T' $0
+      ExecWait '"$SYSDIR\taskkill.exe" /F /IM tauterm-service.exe /T' $0
       Sleep 300
       IntOp $R7 $R7 + 1
     ${LoopWhile} $R7 < 5
@@ -183,16 +183,16 @@ Var TauTermDeleteAppData    ; 1 = remove Tauri app data, done with the reparse-s
   DetailPrint "TauTerm: Registering TauTermService..."
   ; 若服务已存在（升级中断/残留注册），其 binPath 可能指向旧版本或已删除的
   ; 二进制。先 stop + delete 重建，确保指向当前安装目录。
-  ExecWait 'sc.exe query TauTermService' $2
+  ExecWait '"$SYSDIR\sc.exe" query TauTermService' $2
   ${If} $2 == 0
-    ExecWait 'sc.exe stop TauTermService' $2
-    ExecWait 'sc.exe delete TauTermService' $2
+    ExecWait '"$SYSDIR\sc.exe" stop TauTermService' $2
+    ExecWait '"$SYSDIR\sc.exe" delete TauTermService' $2
 
     ; sc delete 可能短暂进入 MARKED_FOR_DELETE 状态；在 create 之前等待 SCM
     ; 真正确认旧服务消失，否则紧接着 sc create 会偶发 1072。
     StrCpy $R7 0
     ${Do}
-      ExecWait 'sc.exe query TauTermService' $2
+      ExecWait '"$SYSDIR\sc.exe" query TauTermService' $2
       ${If} $2 <> 0
         ${Break}
       ${EndIf}
@@ -201,14 +201,14 @@ Var TauTermDeleteAppData    ; 1 = remove Tauri app data, done with the reparse-s
     ${LoopWhile} $R7 < 20
   ${EndIf}
 
-  ExecWait 'sc.exe create TauTermService binPath= "$INSTDIR\tauterm-service.exe" start= delayed-auto' $2
+  ExecWait '"$SYSDIR\sc.exe" create TauTermService binPath= "$INSTDIR\tauterm-service.exe" start= delayed-auto' $2
   ${If} $2 != 0
     MessageBox MB_ICONEXCLAMATION \
       "Failed to register TauTermService (exit code $2).$\n\
        Virtual serial port feature will not be available."
   ${Else}
-    ExecWait 'sc.exe failure TauTermService reset= 86400 actions= restart/5000/restart/5000/restart/5000' $2
-    ExecWait 'sc.exe start TauTermService' $2
+    ExecWait '"$SYSDIR\sc.exe" failure TauTermService reset= 86400 actions= restart/5000/restart/5000/restart/5000' $2
+    ExecWait '"$SYSDIR\sc.exe" start TauTermService' $2
     ${If} $2 != 0
       MessageBox MB_ICONEXCLAMATION \
         "Failed to start TauTermService (exit code $2).$\n\
@@ -239,8 +239,8 @@ Var TauTermDeleteAppData    ; 1 = remove Tauri app data, done with the reparse-s
   ; 先结束 GUI，让服务端观察到客户端管道关闭并有机会按 ownership 释放本次
   ; 会话创建的端口；不要在这里同时强杀服务，否则会打断正常资源回收。
   DetailPrint "TauTerm: Terminating running application processes..."
-  ExecWait '"taskkill.exe" /IM tauterm.exe /F /T' $0
-  ExecWait '"taskkill.exe" /F /IM msedgewebview2.exe /FI "COMMANDLINE eq *TauTerm*" /T' $0
+  ExecWait '"$SYSDIR\taskkill.exe" /IM tauterm.exe /F /T' $0
+  ExecWait '"$SYSDIR\taskkill.exe" /F /IM msedgewebview2.exe /FI "COMMANDLINE eq *TauTerm*" /T' $0
   Sleep 1000
 
   ; ── 停止并删除特权服务（LocalSystem，binPath 指向安装目录）──
@@ -250,13 +250,18 @@ Var TauTermDeleteAppData    ; 1 = remove Tauri app data, done with the reparse-s
   ; 回收一对端口最多要 3 次 30 s 的驱动重试，过去固定等待 1.5 s 后删账本会在
   ; 端口仍存在时抹掉唯一的归属证据，重装后再也无法认领这些端口。因此这里
   ; 轮询服务进程是否真正退出，而不是采样一个固定时间窗。
-  ExecWait 'sc.exe stop TauTermService' $0
+  ExecWait '"$SYSDIR\sc.exe" stop TauTermService' $0
   StrCpy $TauTermServiceStillAlive 0
   StrCpy $R7 0
   ${Do}
-    nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq tauterm-service.exe" /NH /FO CSV'
+    nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq tauterm-service.exe" /NH /FO CSV'
     Pop $R6
     Pop $R5
+    ${If} $R6 != "0"
+      ; tasklist itself failed: never infer that the service exited.
+      StrCpy $TauTermServiceStillAlive 1
+      ${Break}
+    ${EndIf}
     StrCpy $R4 $R5 21
     ${If} $R4 != '"tauterm-service.exe"'
       ${Break}
@@ -274,11 +279,11 @@ Var TauTermDeleteAppData    ; 1 = remove Tauri app data, done with the reparse-s
   ; 兜底：仍未退出则强制结束，避免卸载器无法删除被占用的二进制。
   StrCpy $R7 0
   ${Do}
-    ExecWait '"taskkill.exe" /F /IM tauterm-service.exe /T' $0
+    ExecWait '"$SYSDIR\taskkill.exe" /F /IM tauterm-service.exe /T' $0
     Sleep 300
     IntOp $R7 $R7 + 1
   ${LoopWhile} $R7 < 3
-  ExecWait 'sc.exe delete TauTermService' $0
+  ExecWait '"$SYSDIR\sc.exe" delete TauTermService' $0
 
   ${If} $UpdateMode <> 1
     !insertmacro WithDriverMutationLock RemoveCom0comState

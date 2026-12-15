@@ -163,14 +163,14 @@ export function summarize(values, { digits = 2 } = {}) {
 /**
  * Absolute limits: independent of any baseline and of the runner class.
  *
- * They are intentionally loose: this repository has no self-hosted runner and
- * the only recorded baseline is a developer desktop (see
- * tests/e2e/perf/baselines/). The floors are derived from that measured
- * baseline with a wide safety factor so they catch pathological stalls (a dead
- * write pipeline, a synchronous multi-second block, a run that never paints)
- * without turning shared hosted-runner variance into red builds. Tighter
- * relative limits are enforced only against a baseline recorded on the same
- * environment class.
+ * They are intentionally loose: the recorded baselines are a developer Windows
+ * 11 host, the `github-hosted-windows-2025` runner and the
+ * `selfhosted-windows-x64` class (see tests/e2e/perf/baselines/). The floors are
+ * derived from those measured baselines with a wide safety factor so they catch
+ * pathological stalls (a dead write pipeline, a synchronous multi-second
+ * block, a run that never paints) without turning shared hosted-runner
+ * variance into red builds. Tighter relative limits are enforced only against
+ * a baseline recorded on the same environment class.
  */
 export const HARD_FLOORS = Object.freeze({
   flood: Object.freeze({

@@ -16,8 +16,11 @@
 //      workload is an environment mismatch and fails closed.
 //   5. If no baseline exists for the measured class, the gate reports
 //      `hard-floor-only` (exit 0 unless --require-baseline): it never claims a
-//      relative-regression pass. There is currently no baseline recorded on a
-//      GitHub-hosted runner; the only baseline is a developer desktop.
+//      relative-regression pass. Recorded baselines exist for the developer
+//      Windows 11 host, the `github-hosted-windows-2025` runner and the
+//      `selfhosted-windows-x64` class, so hosted and Release runs normally match
+//      a baseline and apply the relative limits; Release additionally requires
+//      the hosted baseline (`--require-baseline`).
 //
 // Measurements and checks are printed before exiting, on success and on failure,
 // and are written to the report JSON (and optional Markdown summary).

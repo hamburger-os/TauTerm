@@ -44,9 +44,10 @@ enum UpdaterMode {
 
 /// Explicit updater channel compiled into the build via `plugins.updater.endpoints`.
 ///
-/// Stable builds embed `/releases/latest/download/latest.json`; prerelease builds
-/// are compiled with `src-tauri/tauri.prerelease.conf.json` and embed the dedicated
-/// `updater-prerelease` channel manifest. Any other endpoint list is a custom
+/// Stable builds embed the canonical `/releases/latest/download/latest.json` URL;
+/// prerelease builds are compiled with `src-tauri/tauri.prerelease.conf.json` and
+/// embed the dedicated `updater-prerelease` channel manifest. Any other endpoint
+/// list (including a single mirror that merely shares the path suffix) is a custom
 /// override and is never treated as either built-in channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,14 +58,19 @@ enum UpdaterChannel {
 }
 
 impl UpdaterChannel {
+    const STABLE_ENDPOINT: &'static str =
+        "https://github.com/hamburger-os/TauTerm/releases/latest/download/latest.json";
+    const PRERELEASE_ENDPOINT: &'static str =
+        "https://github.com/hamburger-os/TauTerm/releases/download/updater-prerelease/prerelease.json";
+
     fn from_endpoints(endpoints: &[String]) -> Self {
         if endpoints.len() != 1 {
             return Self::Custom;
         }
         let endpoint = endpoints[0].trim().trim_end_matches('/');
-        if endpoint.ends_with("/releases/latest/download/latest.json") {
+        if endpoint == Self::STABLE_ENDPOINT {
             Self::Stable
-        } else if endpoint.ends_with("/releases/download/updater-prerelease/prerelease.json") {
+        } else if endpoint == Self::PRERELEASE_ENDPOINT {
             Self::Prerelease
         } else {
             Self::Custom
@@ -281,6 +287,25 @@ mod tests {
         assert_eq!(
             UpdaterChannel::from_endpoints(&["https://example.invalid/latest.json".to_string()]),
             UpdaterChannel::Custom
+        );
+        // A custom mirror that merely copies the canonical path suffix is still a custom
+        // override: only the exact built-in endpoints select a built-in channel.
+        assert_eq!(
+            UpdaterChannel::from_endpoints(&[
+                "https://mirror.example/releases/latest/download/latest.json".to_string()
+            ]),
+            UpdaterChannel::Custom
+        );
+        assert_eq!(
+            UpdaterChannel::from_endpoints(&[
+                "https://mirror.example/releases/download/updater-prerelease/prerelease.json"
+                    .to_string()
+            ]),
+            UpdaterChannel::Custom
+        );
+        assert_eq!(
+            UpdaterChannel::from_endpoints(&[format!("{stable}/")]),
+            UpdaterChannel::Stable
         );
         // Multiple endpoints are fallback lists, not an explicit channel choice.
         assert_eq!(

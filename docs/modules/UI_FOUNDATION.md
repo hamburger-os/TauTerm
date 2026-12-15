@@ -20,7 +20,7 @@
 
 React 应用由全局上下文和通用组件组成：
 
-- `App.tsx` 负责桌面应用壳与顶层组合；
+- `App.tsx` 负责桌面应用壳与顶层组合；窗口装饰由平台档案决定：macOS 使用原生窗口装饰与系统标题栏（`src-tauri/tauri.macos.conf.json` 的 `decorations: true`），Windows/Linux 保持无边框窗口并由 `TitleBar` 自绘最小化/最大化/关闭控件；`TitleBar` 通过 `needsCustomWindowControls(platform)` 判断是否渲染自绘按钮，不用 UA 嗅探，也不在系统已提供原生控件的平台重复绘制；
 - `TabContentDispatcher` / Workspace 将 Session 映射到 Pane；
 - renderer 层统一承载 Terminal、Custom 和文件浏览内容；Pane 是显示槽位而不是 Session 实例身份，`CustomRenderer` 以 `pluginId + sessionId` 给插件视图建立 React identity，同一 Pane 被重新分配到另一个 custom Session 时必须重建插件视图，不能把组件本地状态泄漏给新的 Session；
 - Session 列表与 Pane Header 采用统一的双层身份模型：第一行 `Session.name` 是稳定、可显式重命名的会话身份，默认名称仅在创建时计算一次；第二行是当前配置摘要，允许随 host/port/串口/角色等参数变化。协议默认名与摘要由 `PluginRegistration.sessionPresentation` 声明；需要宿主能力计算默认名时使用 `resolveDefaultSessionName`，应用壳不维护 built-in 协议格式。新建会话配置页的名称输入在用户留空时保持“使用自动默认名”的语义，并以 placeholder 实时预览当前参数会生成的默认名称；异步默认名与最终保存必须复用同一 Registry resolver，参数变化后的过期解析结果不能覆盖当前预览。新建会话按插件声明分组，宽窗双列、窄窗单列。入口与配置标题根据插件 ID 读取同一双语类型名。新建入口、配置标题与分屏标题的图标来自同一插件清单。两步共用模态焦点管理，返回选择时聚焦之前的条目，关闭后恢复到打开弹窗的位置；

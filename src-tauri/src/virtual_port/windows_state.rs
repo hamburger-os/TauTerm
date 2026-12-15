@@ -20,7 +20,8 @@ use windows_sys::Win32::Security::{
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
@@ -154,8 +155,9 @@ pub fn verify_ownership_state_file(path: &Path) -> Result<(), String> {
     let attributes = file_attributes(path)
         .ok_or_else(|| format!("failed to read attributes of {}", path.display()))?;
     let is_reparse_point = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let is_directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
     let owner = file_owner_sid(path)?;
-    match ledger_provenance_error(&owner, is_reparse_point) {
+    match ledger_provenance_error(&owner, is_reparse_point, is_directory) {
         Some(reason) => Err(format!("{}: {reason}", path.display())),
         None => Ok(()),
     }
@@ -169,9 +171,16 @@ fn is_privileged_owner_sid(sid: &str) -> bool {
 ///
 /// Pure so the rejection rules are unit-tested without depending on the test process's
 /// elevation level.
-fn ledger_provenance_error(owner_sid: &str, is_reparse_point: bool) -> Option<String> {
+fn ledger_provenance_error(
+    owner_sid: &str,
+    is_reparse_point: bool,
+    is_directory: bool,
+) -> Option<String> {
     if is_reparse_point {
         return Some("is a reparse point, not a regular ownership file".into());
+    }
+    if is_directory {
+        return Some("is a directory, not a regular ownership file".into());
     }
     if !is_privileged_owner_sid(owner_sid) {
         return Some(format!(
@@ -357,15 +366,20 @@ mod tests {
 
     #[test]
     fn user_owned_or_redirected_ledgers_are_rejected() {
-        assert!(ledger_provenance_error("S-1-5-18", false).is_none());
-        assert!(ledger_provenance_error("S-1-5-32-544", false).is_none());
+        assert!(ledger_provenance_error("S-1-5-18", false, false).is_none());
+        assert!(ledger_provenance_error("S-1-5-32-544", false, false).is_none());
         // The forged-ledger case: a standard user created the file before the first privileged run.
-        assert!(ledger_provenance_error("S-1-5-21-1-2-3-1001", false)
+        assert!(ledger_provenance_error("S-1-5-21-1-2-3-1001", false, false)
             .unwrap()
             .contains("not SYSTEM or Administrators"));
         // A junction/symlink would redirect the protected ledger to attacker-controlled content.
-        assert!(ledger_provenance_error("S-1-5-32-544", true)
+        assert!(ledger_provenance_error("S-1-5-32-544", true, false)
             .unwrap()
             .contains("reparse point"));
+        // A directory at the ledger path is not a regular ownership file even when its owner
+        // looks privileged; quarantine must remove it instead of letting every read fail.
+        assert!(ledger_provenance_error("S-1-5-32-544", false, true)
+            .unwrap()
+            .contains("directory"));
     }
 }
