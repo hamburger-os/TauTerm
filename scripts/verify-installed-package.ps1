@@ -627,7 +627,17 @@ function Invoke-AppLaunchChecks {
 
 function Assert-UninstallCleanup {
     param([string]$Label, [string]$InstallDir)
-    $installDirGone = Wait-Until { if (Test-Path -LiteralPath $InstallDir) { $null } else { $true } } -TimeoutSeconds 90
+    # The uninstaller copies itself to %TEMP% and the original process can exit before the real
+    # cleanup finishes; the tree walk over WebView2 profile data also takes time on Server images.
+    $installDirGone = Wait-Until { if (Test-Path -LiteralPath $InstallDir) { $null } else { $true } } -TimeoutSeconds 300
+    if (-not $installDirGone) {
+        $leftovers = @(Get-ChildItem -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue |
+            Select-Object -First 25 | ForEach-Object { $_.FullName.Substring($InstallDir.Length).TrimStart('\') })
+        Write-Log ("install dir leftovers after 300s: " + ($leftovers -join ', '))
+        $processes = @(Get-Process -Name 'tauterm', 'tauterm-service', 'setupc', 'tauterm-setupc', 'uninst' -ErrorAction SilentlyContinue |
+            ForEach-Object { "$($_.ProcessName):$($_.Id)" })
+        Write-Log ("processes at install-dir timeout: " + ($processes -join ', '))
+    }
     Assert-That ([bool]$installDirGone) "install directory is removed after uninstall ($Label)" $InstallDir
     Assert-That ($null -eq (Get-InstalledState)) "HKLM uninstall registration is removed after uninstall ($Label)"
     $serviceGone = Wait-Until {
@@ -840,6 +850,13 @@ function Invoke-BestEffortCleanup {
             [void](Wait-Until { if (Test-Path -LiteralPath $state.InstallDir) { $null } else { $true } } -TimeoutSeconds 60)
         }
         catch { Write-Log "Cleanup: best-effort uninstall failed: $($_.Exception.Message)" }
+    }
+    if (Test-Path -LiteralPath $script:InstallDirDefault) {
+        Write-Log 'Cleanup: install directory remains after uninstall; removing test-owned leftovers.'
+        try {
+            Remove-Item -LiteralPath $script:InstallDirDefault -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        catch { Write-Log "Cleanup: removing leftover install directory failed: $($_.Exception.Message)" }
     }
     if ((Get-ServiceSnapshot 'com0com').Exists) {
         # The baseline assertion guarantees this driver was created by this verification run.
