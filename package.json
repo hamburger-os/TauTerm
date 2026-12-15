@@ -52,7 +52,7 @@
     "check:terminal-backlog": "node --experimental-strip-types scripts/test-terminal-backlog.mjs",
     "check:e2e-config": "node scripts/check-e2e-config.mjs",
     "check:fault-injection": "node scripts/check-fault-injection.mjs",
-    "check:runtime-errors": "node scripts/check-runtime-error-contract.mjs",
+    "check:runtime-errors": "node scripts/check-runtime-error-contract.mjs && node --experimental-strip-types scripts/test-runtime-diagnostics.mjs",
     "check:terminal-clipboard": "node --experimental-strip-types scripts/test-terminal-clipboard.mjs",
     "check:shortcuts": "node --experimental-strip-types scripts/test-shortcut-binding.mjs",
     "check:conpty": "node scripts/check-conpty-engine.js",

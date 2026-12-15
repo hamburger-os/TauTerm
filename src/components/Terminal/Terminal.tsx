@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { toAppError } from "../../utils/appError";
 import { reportFrontendError } from "../../utils/runtimeDiagnostics";
 import TerminalSurface from "./TerminalSurface";
 import type { TerminalSurfaceSource } from "./TerminalSurface";
@@ -102,6 +103,12 @@ const TerminalInstance = ({
         // 失败不再静默吞掉：尺寸不一致是"全屏应用整体错位"的直接原因。
         // 清掉去重键让下一次（已防抖的）fit 重试；首个尺寸的判定不回退。
         sentSizeRef.current = null;
+        // A connected session can legitimately have no primary data plane yet (a Local Shell
+        // parent renders its terminal through the child channel). There is no geometry to
+        // update in that case, so a resize is a no-op rather than a user-visible failure.
+        // Real resize failures (session_resize_failed / session_not_connected / ...) still
+        // reach the diagnostics bridge.
+        if (toAppError(error).code === "session_io_unavailable") return;
         reportFrontendError("terminal.resize", error, `${sessionId} ${cols}x${rows}`);
       });
     }, [sessionId]);
