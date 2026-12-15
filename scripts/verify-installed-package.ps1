@@ -741,16 +741,22 @@ function Assert-UninstallCleanup {
     Assert-That ($appProcesses.Count -eq 0) "no tauterm.exe process remains after uninstall ($Label)" (($appProcesses | ForEach-Object { $_.Id }) -join ',')
     $vaultGone = Wait-Until { if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TauTerm')) { $null } else { $true } } -TimeoutSeconds 30
     Assert-That ([bool]$vaultGone) "%LOCALAPPDATA%\TauTerm (credential vault and crash artifacts) is removed by uninstall ($Label)" (Join-Path $env:LOCALAPPDATA 'TauTerm')
-    Assert-That (-not (Test-Path -LiteralPath (Join-Path $env:ProgramData 'TauTerm'))) "%ProgramData%\TauTerm is removed after the service exited ($Label)" (Join-Path $env:ProgramData 'TauTerm')
-    $desktopShortcut = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'TauTerm.lnk'
-    Assert-That (-not (Test-Path -LiteralPath $desktopShortcut)) "desktop shortcut is removed after uninstall ($Label)" $desktopShortcut
-    # A silent uninstall has no "delete application data" checkbox; the hooks treat that as
-    # "remove app data", so the template's bundle-id directories and the install-location key go
-    # too (the interactive opt-out path is covered by scripts/test-nsis-hooks-runtime.ps1).
-    foreach ($bundleDataDir in @((Join-Path $env:APPDATA 'com.tauterm.desktop'), (Join-Path $env:LOCALAPPDATA 'com.tauterm.desktop'))) {
-        Assert-That (-not (Test-Path -LiteralPath $bundleDataDir)) "bundle-id application data is removed by silent uninstall ($Label)" $bundleDataDir
+    foreach ($pathProbe in @(
+        @{ Path = (Join-Path $env:ProgramData 'TauTerm'); TimeoutSeconds = 90; Message = "%ProgramData%\TauTerm is removed after the service exited ($Label)" },
+        @{ Path = (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'TauTerm.lnk'); TimeoutSeconds = 60; Message = "desktop shortcut is removed after uninstall ($Label)" },
+        @{ Path = (Join-Path $env:APPDATA 'com.tauterm.desktop'); TimeoutSeconds = 120; Message = "bundle-id application data is removed by silent uninstall ($Label)" },
+        @{ Path = (Join-Path $env:LOCALAPPDATA 'com.tauterm.desktop'); TimeoutSeconds = 120; Message = "bundle-id application data is removed by silent uninstall ($Label)" },
+        @{ Path = 'HKLM:\Software\TauTerm'; TimeoutSeconds = 90; Message = "HKLM\Software\TauTerm install-location key is removed by silent uninstall ($Label)" }
+    )) {
+        # The real uninstaller keeps running in its %TEMP% copy after the launcher returns.
+        # POSTUNINSTALL removes the vault, ProgramData ledger, bundle-id data and the install
+        # location key in sequence after the registry uninstall entry, so each observation must
+        # wait for the asynchronous cleanup rather than sampling one instant.
+        $removed = Wait-Until {
+            if (Test-Path -LiteralPath $pathProbe.Path) { $null } else { $true }
+        } -TimeoutSeconds $pathProbe.TimeoutSeconds
+        Assert-That ([bool]$removed) $pathProbe.Message $pathProbe.Path
     }
-    Assert-That (-not (Test-Path -LiteralPath 'HKLM:\Software\TauTerm')) "HKLM\Software\TauTerm install-location key is removed by silent uninstall ($Label)"
 }
 
 function Invoke-UninstallTauTerm {
