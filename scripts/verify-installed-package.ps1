@@ -323,6 +323,10 @@ function Invoke-Setupc {
     $result = Invoke-Captured -FilePath $setupc -Arguments $Arguments -WorkingDirectory $Directory -TimeoutSeconds $TimeoutSeconds
     Write-Log ("setupc {0} -> exit {1} (timeout={2})" -f ($Arguments -join ' '), $result.ExitCode, $result.TimedOut)
     if ($result.StdErr.Trim()) { Write-Log ("  stderr: {0}" -f $result.StdErr.Trim()) }
+    if ($result.StdOut.Trim()) {
+        $stdoutTail = ($result.StdOut.Trim() -split "`r?`n" | Select-Object -Last 8) -join ' | '
+        Write-Log ("  stdout: {0}" -f $stdoutTail)
+    }
     return $result
 }
 

@@ -618,7 +618,8 @@ run_deb_scenario() {
 }
 
 expect_run_deb_install() {
-  local label="$1" file="$2" logfile="$EVIDENCE_DIR/install-$label.log"
+  local label="$1" file="$2"
+  local logfile="$EVIDENCE_DIR/install-$label.log"
   local status=0
   as_root env DEBIAN_FRONTEND=noninteractive dpkg -i "$file" >"$logfile" 2>&1 || status=$?
   if [[ "$status" -ne 0 ]]; then
@@ -693,7 +694,8 @@ run_rpm_scenario() {
 }
 
 expect_run_rpm() {
-  local label="$1" file="$2" logfile="$EVIDENCE_DIR/install-$label.log"
+  local label="$1" file="$2"
+  local logfile="$EVIDENCE_DIR/install-$label.log"
   local status=0
   as_root rpm -Uvh --nodeps "$file" >"$logfile" 2>&1 || status=$?
   if [[ "$status" -ne 0 ]]; then

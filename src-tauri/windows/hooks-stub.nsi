@@ -7,18 +7,17 @@
 ;
 ; Keep this file compiling the *whole* hooks file: every macro is expanded here.
 
+Unicode true
 !include "LogicLib.nsh"
+
+; Mirror the real Tauri NSIS template order: hooks are included after Unicode is selected and
+; before PRODUCTNAME/BUNDLEID/Var/Name/OutFile are declared. Uninstaller functions
+; (`Function un.*`) are allowed before Name/OutFile; installer Functions and header-affecting
+; instructions are not, so this ordering catches that class of error at compile time.
+!include "${__FILEDIR__}\hooks.nsh"
 
 !define PRODUCTNAME "TauTerm"
 !define BUNDLEID "com.tauterm.desktop"
-
-; The Tauri NSIS template defines Unicode/Name/OutFile before including the hooks, because
-; hooks may define Functions (not only macros). Mirror that order here.
-Unicode true
-Name "TauTerm hooks compile check"
-OutFile "${TAUTERM_NSIS_OUTFILE}"
-InstallDir "$TEMP\TauTermNsisHooksCompile"
-RequestExecutionLevel user
 
 ; Provided by the Tauri NSIS template in a real build.
 Var UpdateMode
@@ -26,7 +25,10 @@ Var PassiveMode
 Var DeleteAppDataCheckbox
 Var DeleteAppDataCheckboxState
 
-!include "${__FILEDIR__}\hooks.nsh"
+Name "TauTerm hooks compile check"
+OutFile "${TAUTERM_NSIS_OUTFILE}"
+InstallDir "$TEMP\TauTermNsisHooksCompile"
+RequestExecutionLevel user
 
 ; driver-mutation-lock.nsh reads these from src/virtual_port/driver_mutation_lock.rs
 ; with !searchparse, which fails silently on a formatting change. An empty value

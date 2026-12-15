@@ -178,7 +178,10 @@ jobs:
   windows:
     name: Windows NSIS package lifecycle
     needs: prepare
-    runs-on: windows-2025
+    # Server 2022 shares the Windows 10 21H2 kernel generation with the Windows 10 22H2 support
+    # baseline (the 2025 image's stricter driver policy blocked the bundled com0com driver before
+    # it could be exercised). The real-WebView E2E still runs on windows-2025.
+    runs-on: windows-2022
     timeout-minutes: 120
     env:
       TAUTERM_PACKAGE_VERIFY: '1'
@@ -503,8 +506,11 @@ jobs:
           CURRENT_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          mapfile -t dmgs < <(find release-stage -maxdepth 1 -type f -name '*_aarch64.dmg')
-          mapfile -t archives < <(find release-stage -maxdepth 1 -type f -name '*.app.tar.gz')
+          # macOS ships bash 3.2, which has no mapfile; build the arrays portably.
+          dmgs=()
+          while IFS= read -r file; do dmgs+=("$file"); done < <(find release-stage -maxdepth 1 -type f -name '*_aarch64.dmg')
+          archives=()
+          while IFS= read -r file; do archives+=("$file"); done < <(find release-stage -maxdepth 1 -type f -name '*.app.tar.gz')
           if [[ "${#dmgs[@]}" -ne 1 || "${#archives[@]}" -ne 1 ]]; then
             echo "::error::Expected exactly one aarch64 DMG and one updater archive, found ${#dmgs[@]} and ${#archives[@]}"
             exit 1
