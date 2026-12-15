@@ -73,7 +73,7 @@ React 应用由全局上下文和通用组件组成：
 
 显示缩放与恢复：窗口被移动到 DPR 不同的显示器、或从隐藏/睡眠恢复（`visibilitychange`、`focus`）时重跑 `applyCellGrid` 与 fit，不再依赖"切一次标签"才修正。xterm 自己会重测单元格，但宿主的整数行高规划是按旧 DPR 算的，半像素行会被宿主的 `overflow: clip` 切掉。隐藏时释放 WebGL addon 是有意为之：Chromium 对每页存活 WebGL 上下文有上限并会驱逐最旧的（上下文丢失 → 永久 DOM 回退），保留每个池化终端的上下文只会把"切换时重建的闪烁"换成"标签多了之后静默降级"。
 
-IPC 错误统一为 `AppError { code, detail }` 信封（`src-tauri/src/app_error.rs`）：`code` 是稳定、与语言无关的分类，前端 `formatAppError` 只按 code 取本地化文案，`detail` 仅作辅助技术提示（例如状态栏项的 tooltip）与日志上下文，不作主文案。迁移逐模块进行：尚未迁移的命令经 `From<String>` 归为 `unknown`（UI 仍显示通用句）；新命令与已迁移模块（平台/虚拟串口管理）返回明确 code。禁止新增 `Result<_, String>` 命令。
+IPC 错误统一为 `AppError { code, params, detail }` 信封（`src-tauri/src/app_error.rs`）：`code` 是稳定、与语言无关的分类，前端 `formatAppError` 只按 code 取前端 i18n 文案并把 `params` 插值进去，**不把 `detail` 拼进主文案**；`detail` 仅作辅助技术提示（例如状态栏项的 `title`/tooltip）与日志上下文，通过 `appErrorDetail` 读取。`params` 为空时不出现在 wire 上，因此没有动态值的 code 仍是 `{code, detail}`。迁移逐模块进行：尚未迁移的命令经 `From<String>` 归为 `unknown`（UI 仍显示通用句）；新命令与已迁移模块（平台/虚拟串口管理、AppError 迁移模块）在出错点给明确 code。禁止新增 `Result<_, String>` 命令；禁止在前端用错误文案子串分类（用 code）。错误文案只存在于 `src/i18n/locales/*.json` 的 `appErrors.*` 或各功能自己的 `i18n` key。
 
 ## 关键关系
 

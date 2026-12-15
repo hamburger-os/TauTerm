@@ -1,14 +1,15 @@
 //! The single IPC error envelope.
 //!
 //! Tauri commands return `Result<T, AppError>`. `code` is stable and language-independent — the
-//! UI maps it to localized text. `detail` is technical context for logs and diagnostics and is
-//! never presented as the primary message.
+//! UI maps it to localized text, interpolating the optional `params` map. `detail` is technical
+//! context for logs, diagnostics and tooltips and is never presented as the primary message.
 //!
 //! Migration note: `From<String>` exists so a command that still returns a bare string can be
 //! adopted without rewriting its internals; it reports `unknown`. Commands should assign a
 //! specific code at the site that knows what failed.
 
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// The command failed for a reason the caller should not see as a raw message.
 pub const UNKNOWN: &str = "unknown";
@@ -21,6 +22,10 @@ pub const PERMISSION_DENIED: &str = "permission_denied";
 #[serde(rename_all = "camelCase")]
 pub struct AppError {
     pub code: &'static str,
+    /// Values interpolated into the localized sentence for `code` (for example a port name or
+    /// path). Empty for codes whose copy has no dynamic part; omitted from the wire in that case.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<&'static str, String>,
     pub detail: String,
 }
 
@@ -28,8 +33,21 @@ impl AppError {
     pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
+            params: BTreeMap::new(),
             detail: detail.into(),
         }
+    }
+
+    /// Attach an interpolated parameter for the localized sentence.
+    pub fn param(mut self, key: &'static str, value: impl Into<String>) -> Self {
+        self.params.insert(key, value.into());
+        self
+    }
+
+    /// Attach several interpolated parameters at once.
+    pub fn with_params(mut self, params: impl IntoIterator<Item = (&'static str, String)>) -> Self {
+        self.params.extend(params);
+        self
     }
 
     pub fn internal(detail: impl Into<String>) -> Self {
@@ -92,6 +110,26 @@ mod tests {
             value,
             serde_json::json!({ "code": "vport_install_failed", "detail": "exit code 5" })
         );
+    }
+
+    #[test]
+    fn params_are_serialized_only_when_present() {
+        let value = serde_json::to_value(
+            AppError::new("vport_pair_failed", "setupc exit 3")
+                .param("port", "CNCA0")
+                .param("exit_code", "3"),
+        )
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "code": "vport_pair_failed",
+                "params": { "port": "CNCA0", "exit_code": "3" },
+                "detail": "setupc exit 3"
+            })
+        );
+        let without = serde_json::to_value(AppError::new("unknown", "x")).unwrap();
+        assert!(without.get("params").is_none());
     }
 
     #[test]
