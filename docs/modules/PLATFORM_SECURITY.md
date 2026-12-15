@@ -140,6 +140,12 @@ flowchart LR
 ## 代码锚点
 
 - `src-tauri/src/security/`
+- `src-tauri/platform-matrix.json` 与 `scripts/platform-matrix.mjs`（支持矩阵唯一定义与公开表生成/校验）
+- `src-tauri/src/platform_profile.rs`（运行期平台能力唯一来源，失败即关闭）
+- `src-tauri/src/runtime_health.rs`（启动三态：Fatal / Degraded / Ok）
+- `src-tauri/src/app_identity.rs`（构建模式标识与数据根隔离）
+- `src-tauri/src/fault_injection.rs`（仅 debug/E2E 的启动故障注入）
+- `src-tauri/src/updater_policy.rs`（更新器运行资格与通道策略）
 - `src-tauri/src/virtual_port/`
 - `src-tauri/src/plugins/local_shell/elevated.rs`
 - `src-tauri/src/plugins/local_shell/elevated_policy.rs`

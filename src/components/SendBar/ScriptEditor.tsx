@@ -58,8 +58,15 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
   const run = useScriptRun(sessionId, phase => {
     dispatch({ type: "SET_SCRIPT_RUNNING", running: phase === "running" || phase === "stopping" });
     onRunningChange?.(phase !== "idle");
-  }, message => {
-    dispatch({ type: "APPEND_SCRIPT_LOG", message });
+  }, error => {
+    const localized = formatAppError(error);
+    const detail = appErrorDetail(error);
+    // The output panel is a diagnostic log: keep the localized sentence and append the technical
+    // Lua detail (for example the syntax-error location) rather than dropping it from the log.
+    dispatch({
+      type: "APPEND_SCRIPT_LOG",
+      message: detail && detail !== localized ? `${localized}: ${detail}` : localized,
+    });
     setOutputExpanded(true);
   });
   const isTransitioning = run.phase === "starting" || run.phase === "stopping";

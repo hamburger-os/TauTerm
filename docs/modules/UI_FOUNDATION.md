@@ -73,9 +73,9 @@ React 应用由全局上下文和通用组件组成：
 
 显示缩放与恢复：窗口被移动到 DPR 不同的显示器、或从隐藏/睡眠恢复（`visibilitychange`、`focus`）时重跑 `applyCellGrid` 与 fit，不再依赖"切一次标签"才修正。xterm 自己会重测单元格，但宿主的整数行高规划是按旧 DPR 算的，半像素行会被宿主的 `overflow: clip` 切掉。隐藏时释放 WebGL addon 是有意为之：Chromium 对每页存活 WebGL 上下文有上限并会驱逐最旧的（上下文丢失 → 永久 DOM 回退），保留每个池化终端的上下文只会把"切换时重建的闪烁"换成"标签多了之后静默降级"。
 
-IPC 错误统一为 `AppError { code, params, detail }` 信封（`src-tauri/src/app_error.rs`）：`code` 是稳定、与语言无关的分类，前端 `formatAppError` 只按 code 取前端 i18n 文案并把 `params` 插值进去，**不把 `detail` 拼进主文案**；`detail` 仅作辅助技术提示（例如状态栏项的 `title`/tooltip）与日志上下文，通过 `appErrorDetail` 读取。`params` 为空时不出现在 wire 上，因此没有动态值的 code 仍是 `{code, detail}`。迁移状态：全部 `#[tauri::command]` 命令与各插件 `session_connector` / `connect_session` 路径已在出错点返回明确 code（不再有 `Result<_, String>` 命令；`From<String>` 仅保留给内部/共享 helper 边界）；256 个后端 code 与 30 个 `ui_*` 前端 code 由 `check:app-error-contract` 与文案目录锁定。事件 payload 的原始 `error` 字段见下一段，属于已记录的后续项。禁止新增 `Result<_, String>` 命令；禁止在前端用错误文案子串分类（用 code）。错误文案只存在于 `src/i18n/locales/*.json` 的 `appErrors.*` 或各功能自己的 `i18n` key。
+IPC 错误统一为 `AppError { code, params, detail }` 信封（`src-tauri/src/app_error.rs`）：`code` 是稳定、与语言无关的分类，前端 `formatAppError` 只按 code 取前端 i18n 文案并把 `params` 插值进去，**不把 `detail` 拼进主文案**；`detail` 仅作辅助技术提示（例如状态栏项的 `title`/tooltip）与日志上下文，通过 `appErrorDetail` 读取。`params` 为空时不出现在 wire 上，因此没有动态值的 code 仍是 `{code, detail}`。迁移状态：全部 `#[tauri::command]` 命令与各插件 `session_connector` / `connect_session` 路径已在出错点返回明确 code（不再有 `Result<_, String>` 命令；`From<String>` 仅保留给内部/共享 helper 边界）；270 个后端 code 与 33 个 `ui_*` 前端 code 由 `check:app-error-contract` 与文案目录锁定。事件 payload 的 `error` 字段（`file-transfer:finished` 的 `error` 与 `results[].error`、`file-transfer:progress.file_error`、`iperf-server-status` / `iperf-test-done`、`trdp-event`、`script-run-state`、`tftp-transfer-done` / `tftp-server-status`）与命令拒绝使用同一信封：失败时是 `{code, params?, detail}`，成功/无错误时保持 `null` 或缺省；`trdp-event` 的桥接自由 JSON 在 Rust 转发边界把字符串/未知 `error` 归一为 `trdp_event_failed`，其余桥接字段原样保留。取消保持可区分：`file-transfer:finished.cancelled` 与 `transfer_cancelled`、客户端测速 `iperf_test_cancelled`、服务端中断 `iperf_server_stopped`、TFTP 服务端停止时传输错误使用共享 `cancelled`；脚本取消由 `status: "cancelled"` 且 `error: null` 表达，不得折叠成通用失败。禁止新增 `Result<_, String>` 命令；禁止在前端用错误文案子串分类（用 code）。错误文案只存在于 `src/i18n/locales/*.json` 的 `appErrors.*` 或各功能自己的 `i18n` key。
 
-前端消费约定（`npm run check:app-error-contract` 校验）：面向用户的命令拒绝一律经 `formatAppError(error)` 渲染本地化整句，或作为功能模板的 `{{error}}` 参数；技术提示才用 `appErrorDetail`，不得 `String(error)`、插值 `${error}` 或直接展示 `error.message`，公共错误页（`ErrorBoundary`）只消费 `runtimeErrors.*`。前端自己的校验/守卫失败抛 `frontendError("ui_*", params?)` 信封，文案同样在 `appErrors.*`；分类只按 code：Local Shell 只把 7 个 `localshell_*` 提权/参数/环境 code 映射到既有 `localShell.*` 文案，其余回落 `formatAppError`；`sftpErrors.ts` 把 `sftp_*` 归一化为无前缀语义类别（`unsupported` 进入不可用态、`not_found` 回退上次成功目录），`SftpAvailability.code` 优先于原始 `reason`；journald 命令拒绝与 `journald:error`/`journald:export-error` 事件、RTT 快照 `last_error` 都是 AppError 信封（`JournaldErrorPayload`、`RttErrorSnapshot`），不可用态只认 `journald_not_installed`；SSH 主机密钥确认只把 `ssh_host_key_request_stale` 视为过期；RTT 探针权限只认 `probe_permission_denied`；自动回复的脚本日志不再按“失败/错误/Error”文案子串弹错误提示，运行失败只经 `useScriptRun` 的结构化错误回调呈现。仍是原始字符串的错误出口——`file-transfer:*` 事件的 `payload.error`/`file_error`、`iperf-server-status`/`iperf-test-done`/`iperf-test-started` 的 `error`、`trdp-event` 的 `payload.error`、`script-run-state` 的 `error`——尚未包成 AppError 信封；前端仅在对应事件消费者（传输历史/按文件列表、iperf 服务端与记录错误、TRDP 错误横幅、脚本日志/错误提示）暂按原样显示，属于后续迁移项，不得再新增同类原始出口。契约检查要求每个 Rust `AppError` code（`AppError::new` 字面量/常量、模块前缀字面量，以及 `LocalShellError::new`、`RttErrorCode::as_str`、`SftpErrorCode::app_code` 等映射字面量）与每个 `frontendError("ui_*")` 都在 en-US/zh-CN `appErrors` 有非空文案、两份 locale 的 `appErrors` 键集合与 `{{param}}` 集合一致，拒绝迁移面上的原始错误转换，并拒绝分类站点中的错误/日志文案子串判断；允许列表仅限信封实现与纯诊断/日志 helper。
+前端消费约定（`npm run check:app-error-contract` 校验）：面向用户的命令拒绝一律经 `formatAppError(error)` 渲染本地化整句，或作为功能模板的 `{{error}}` 参数；技术提示才用 `appErrorDetail`，不得 `String(error)`、插值 `${error}` 或直接展示 `error.message`，公共错误页（`ErrorBoundary`）只消费 `runtimeErrors.*`。前端自己的校验/守卫失败抛 `frontendError("ui_*", params?)` 信封，文案同样在 `appErrors.*`；分类只按 code：Local Shell 只把 7 个 `localshell_*` 提权/参数/环境 code 映射到既有 `localShell.*` 文案，其余回落 `formatAppError`；`sftpErrors.ts` 把 `sftp_*` 归一化为无前缀语义类别（`unsupported` 进入不可用态、`not_found` 回退上次成功目录），`SftpAvailability.code` 优先于原始 `reason`；journald 命令拒绝与 `journald:error`/`journald:export-error` 事件、RTT 快照 `last_error` 都是 AppError 信封（`JournaldErrorPayload`、`RttErrorSnapshot`），不可用态只认 `journald_not_installed`；SSH 主机密钥确认只把 `ssh_host_key_request_stale` 视为过期；RTT 探针权限只认 `probe_permission_denied`；自动回复的脚本日志不再按“失败/错误/Error”文案子串弹错误提示，运行失败只经 `useScriptRun` 的结构化错误回调呈现。事件错误同样本地化渲染：传输任务/历史/逐文件条目保存 `AppError` 信封，`TransmissionPanel`、`PerFileList`、文件管理器进度条与 `App.tsx` toast 在渲染时调用 `formatAppError`，逐文件行把技术 `detail` 放在 `title`（`appErrorDetail`）里、主文案为本地化的 `transfer_file_failed`（参数 `file`）；`sftpErrors.ts` 的 `sftpErrorMessage` 一律走 `formatAppError`，不再透传普通 `Error.message`。iperf 记录/面板、TFTP 传输列表/服务端面板与 TRDP 错误横幅都在渲染时本地化事件信封，iperf 前端自有的看门狗超时/主动停止/断连状态使用 `ui_iperf_*` 信封；`useScriptRun` 把 AppError 信封交给回调：AutoReplyPanel 的 toast 用 `formatAppError`，ScriptEditor 的脚本输出日志写本地化句子并在其后附 `appErrorDetail` 的技术细节（保留 Lua 语法错误位置等信息）。`trdp-event.error` 的空缺/`null` 保持原状，已是带字符串 `code` 的信封则保留。契约检查要求每个 Rust `AppError` code（`AppError::new` 字面量/常量、模块前缀字面量，以及 `LocalShellError::new`、`RttErrorCode::as_str`、`SftpErrorCode::app_code` 等映射字面量）与每个 `frontendError("ui_*")` 都在 en-US/zh-CN `appErrors` 有非空文案、两份 locale 的 `appErrors` 键集合与 `{{param}}` 集合一致，拒绝迁移面上的原始错误转换，拒绝 Rust 事件 `"error":` 字段中的字符串字面量/`format!` 等非信封表达式（`#[cfg(test)]` 夹具除外），锁定上述事件消费者的本地化渲染并禁止回退到原始 payload 渲染，并拒绝分类站点中的错误/日志文案子串判断；允许列表仅限信封实现与纯诊断/日志 helper。
 
 ## 关键关系
 
@@ -123,6 +123,8 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 - Degraded 启动照常显示主窗口与降级横幅；此后的第二次启动与正常启动相同，恢复并聚焦该窗口。单实例机制不提升、不降低健康等级，也不作为启动健康项出现在横幅或诊断报告中。
 - 启动完成前不探测或操作窗口；启动完成后来请求聚焦时若主窗口已不存在，只记录告警并忽略本次请求，不 panic、不创建替代窗口，也不影响新进程退出。
 - 主窗口的显示仍只有启动流程这一个入口；单实例回调不是第二个显示入口，只能在窗口已允许显示之后恢复（取消最小化、显示、聚焦）它。
+
+平台已知边界：Windows 由命名互斥量与插件辅助窗口（`<identifier>-siw`）判定实例，辅助窗口是透明、不可激活的 tool window，不出现在任务栏；macOS 上插件以 `/tmp/<identifier>_si.sock` 约定套接字，若该路径被本机其他用户预先占用，第二次启动的实例转发会失败并退出（第一个实例仍正常运行），这是上游插件的本地边界，记录为已知低风险而不是本应用新增的行为。
 
 ## 更新器交互与生命周期
 
@@ -176,6 +178,8 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 - `src/components/Terminal/terminalCommandTarget.ts`
 - `src/hooks/useTerminalActions.ts`
 - `src/core/terminal-renderer.ts`
+- `src/core/terminal-backlog.ts`
+- `src-tauri/src/app_error.rs` 与 `src/utils/appError.ts` / `src/utils/localError.ts`（AppError 信封与前端渲染）
 - `src/core/plugin-registry.ts`
 - `src/components/Settings/`
 - `src/components/CommandPalette/`
@@ -186,6 +190,7 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 - `src/components/common/`
 - `src-tauri/src/single_instance.rs`（单实例接入与主窗口恢复）
 - `src-tauri/src/lib.rs`（单实例插件注册、启动完成后标记主窗口就绪）
+- `scripts/check-app-error-contract.mjs`（AppError code ↔ i18n ↔ 消费面契约门）
 
 ## 何时更新本文
 

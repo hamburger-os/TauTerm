@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useSession } from "../../context/SessionContext";
-import { formatAppError } from "../../utils/appError";
+import { toAppError, type AppErrorEnvelope } from "../../utils/appError";
 
 type RunPhase = "idle" | "starting" | "running" | "stopping";
 type RunResult = "completed" | "failed" | "cancelled" | "disconnected";
@@ -11,13 +11,14 @@ interface RunEvent {
   sessionId: string;
   runId: string;
   status: "running" | RunResult;
-  error?: string;
+  /** Failure envelope (`script_run_failed`); null for running/completed/cancelled/disconnected. */
+  error?: AppErrorEnvelope | null;
 }
 
 export function useScriptRun(
   sessionId: string,
   onPhase: (phase: RunPhase) => void,
-  onError: (error: string) => void,
+  onError: (error: AppErrorEnvelope) => void,
 ) {
   const { getSessionRuntimeId } = useSession();
   const connection = useRef<string | null>(null);
@@ -91,7 +92,7 @@ export function useScriptRun(
       runId.current = null;
       setResult("failed");
       update("idle");
-      callbacks.current.onError(formatAppError(error));
+      callbacks.current.onError(toAppError(error));
     }
   }
 
@@ -111,7 +112,7 @@ export function useScriptRun(
     } catch (error) {
       if (runId.current !== id) return;
       update(previous);
-      callbacks.current.onError(formatAppError(error));
+      callbacks.current.onError(toAppError(error));
     }
   }
 

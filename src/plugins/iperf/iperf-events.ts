@@ -5,6 +5,8 @@
  * `paramsFromBackend` 为唯一的 snake_case → camelCase 转换点。
  */
 
+import type { AppErrorEnvelope } from "../../utils/appError";
+
 // ═══════════════════════════════════════════════════════════════════
 // 基础类型（前端 camelCase）
 // ═══════════════════════════════════════════════════════════════════
@@ -65,7 +67,8 @@ export interface IperfRecord {
   direction: IperfDirection;
   startTime: number; // epoch ms
   status: "running" | "completed" | "failed";
-  error?: string;
+  /** Failure envelope (backend event error or a frontend `ui_iperf_*` state). */
+  error?: AppErrorEnvelope;
   /** 非致命警告（如 UDP 未收到服务器统计回报） */
   warning?: string;
   summary: IperfSummary | null;
@@ -128,7 +131,7 @@ export interface IperfServerStatusEvent {
   session_id: string;
   running: boolean;
   listen_addr?: string | null;
-  error?: string | null;
+  error?: AppErrorEnvelope | null;
 }
 
 export interface IperfTestStartedEvent {
@@ -170,7 +173,7 @@ export interface IperfDoneEvent {
   direction?: IperfDirection;
   protocol?: IperfProtocolStr | null;
   seq?: number;
-  error?: string | null;
+  error?: AppErrorEnvelope | null;
   /** 非致命警告（如 UDP 未收到服务器统计回报） */
   warning?: string | null;
   summary: IperfSummaryBackend | null;

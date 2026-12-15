@@ -34,9 +34,18 @@
  *    feature i18n templates and never convert a caught error with `String(error)`,
  *    `${error}` / `${error.message}`, or read `error.message` for display. The allowlist below is
  *    limited to the envelope implementation and diagnostic/log-only helpers; adding a file there
- *    requires a written reason. Event payload `error` fields that are still raw backend strings
- *    (`file-transfer:*`, `iperf-*`, `trdp-event`, `script-run-state`) are tracked separately in
- *    `docs/modules/UI_FOUNDATION.md` and are not matched by these conversion patterns.
+ *    requires a written reason.
+ *
+ * 5b. Event-payload errors. `file-transfer:finished` (`error`, `results[].error`),
+ *    `file-transfer:progress.file_error`, `iperf-server-status` / `iperf-test-done.error`,
+ *    `trdp-event.error`, `script-run-state.error`, `tftp-transfer-done.error` and
+ *    `tftp-server-status.error` use the same `AppError { code, params?, detail }` wire envelope as
+ *    command rejections. Rust event `"error":` fields must be an `AppError` expression (a typed
+ *    `error` variable, `AppError::new`, or a `*_error` mapping helper) — string literals, `format!`
+ *    and other raw expressions fail. `trdp-event` free-form bridge JSON is normalized at the Rust
+ *    forwarding boundary. Migrated event consumers must render through `formatAppError` /
+ *    `sftpErrorMessage`; the table below pins each consumer's localized call and bans raw payload
+ *    error rendering (see `EVENT_ERROR_CONSUMERS`).
  *
  * 6. Code-only classification. The former message-substring classification sites (Local Shell
  *    elevation/argument/environment errors, journald errors, SFTP errors, SSH host-key staleness,
@@ -210,6 +219,113 @@ export const FORBIDDEN_PATTERNS = [
     // `${error}`, `${String(error)}`, `${error.message}`, `${e}`, `${cause}`, ...
     regex: /\$\{\s*(?:String\(\s*)?(?:error|err|err2|cause|failure|problem|reason|e|[A-Za-z_$][A-Za-z0-9_$]*(?:Error|Err))(?:\.message)?\s*\)?\s*\}/g,
     message: "interpolate formatAppError(error) into feature i18n templates; never interpolate a raw error value",
+  },
+];
+
+/**
+ * Rust event payload `"error":` fields may only use these envelope-bearing expressions.
+ * A bare `error` (or `error.clone()`) is accepted because every producer types it as
+ * `AppError` / `Option<AppError>`; raw strings, `format!(...)`, and unrelated variables fail.
+ */
+const EVENT_ERROR_ENVELOPE_EXPRESSION =
+  /^(?:null|error(?:\.clone\(\))?|(?:Some\()?(?:AppError::(?:new|internal)|[A-Za-z0-9_:]+_error)\(.*)$/s;
+
+/**
+ * Migrated event consumers. Each entry requires the localized call that renders the event error
+ * and lists raw-rendering patterns that must not come back. Files absent from a fixture root are
+ * skipped, so partial fixtures still exercise the rest of the contract.
+ */
+export const EVENT_ERROR_CONSUMERS = [
+  {
+    file: "src/App.tsx",
+    require: /showToast\("error",\s*formatAppError\(transferState\.error\)\)/,
+    forbid: [{ regex: /showToast\("error",\s*transferState\.error\s*\)/g, message: "format the transfer error with formatAppError before showing it" }],
+  },
+  {
+    file: "src/context/TransferContext.tsx",
+    require: /throw payload\?\.error \?\? fallback/,
+    forbid: [{ regex: /new Error\(\s*payload\??\.error/g, message: "rethrow the AppError envelope instead of wrapping it in a plain Error" }],
+  },
+  {
+    file: "src/components/Transmission/TransmissionPanel.tsx",
+    require: /formatAppError\(error\)/,
+    forbid: [{ regex: /\{\s*error\s*\}/g, message: "render formatAppError(error) with appErrorDetail(error) in the title" }],
+  },
+  {
+    file: "src/components/FileTransfer/progress/PerFileList.tsx",
+    require: /formatAppError\(entry\.error\)/,
+    forbid: [{ regex: /\{\s*entry\.error\s*\}/g, message: "render formatAppError(entry.error) with appErrorDetail(entry.error) in the title" }],
+  },
+  {
+    file: "src/components/FileManager/TransferProgressBar.tsx",
+    require: /formatAppError\(error\)/,
+    forbid: [{ regex: /\{\s*error\s*\}/g, message: "render formatAppError(error) with appErrorDetail(error) in the title" }],
+  },
+  {
+    file: "src/services/sftpErrors.ts",
+    require: /formatAppError\(value\)/,
+    forbid: [{ regex: /return\s+value\.message/g, message: "pass the value through formatAppError instead of returning raw Error.message" }],
+  },
+  {
+    file: "src/plugins/iperf/IperfRecordList.tsx",
+    require: /formatAppError\(r\.error\)/,
+    forbid: [
+      { regex: /\br\.error\s*\|\|/g, message: "render formatAppError(r.error), not the raw event error" },
+      { regex: /\{\s*r\.error\s*\}/g, message: "render formatAppError(r.error), not the raw event error" },
+    ],
+  },
+  {
+    file: "src/plugins/iperf/IperfRecordDetail.tsx",
+    require: /formatAppError\(record\.error\)/,
+    forbid: [
+      { regex: /\{\s*record\.error\s*(?:\|\||\?\?)?\s*\}/g, message: "render formatAppError(record.error) with appErrorDetail(record.error) in the title" },
+      { regex: /\{\s*record\.error\s*\|\|/g, message: "render formatAppError(record.error), not the raw event error fallback" },
+    ],
+  },
+  {
+    file: "src/plugins/iperf/IperfClientPanel.tsx",
+    require: /formatAppError\(error\)/,
+    forbid: [{ regex: /\{\s*error\s*\}/g, message: "render formatAppError(error) with appErrorDetail(error) in the title" }],
+  },
+  {
+    file: "src/plugins/iperf/IperfServerPanel.tsx",
+    require: /formatAppError\(serverError\)/,
+    forbid: [{ regex: /\{\s*serverError\s*\}/g, message: "render formatAppError(serverError) with appErrorDetail(serverError) in the title" }],
+  },
+  {
+    file: "src/plugins/tftp/TftpTransferList.tsx",
+    require: /formatAppError\(tf\.error\)/,
+    forbid: [{ regex: /\{\s*tf\.error\s*\}/g, message: "render formatAppError(tf.error) with appErrorDetail(tf.error) in the title" }],
+  },
+  {
+    file: "src/plugins/tftp/TftpServerPanel.tsx",
+    require: /formatAppError\(serverError\)/,
+    forbid: [{ regex: /\{\s*serverError\s*\}/g, message: "render formatAppError(serverError) with appErrorDetail(serverError) in the title" }],
+  },
+  {
+    file: "src/plugins/trdp/TrdpMonitorView.tsx",
+    require: /setError\(formatAppError\(payload\.error\)\)/,
+    forbid: [{ regex: /setError\(\s*payload\.error\s*\)/g, message: "localize the event error with formatAppError(payload.error)" }],
+  },
+  {
+    file: "src/plugins/trdp/TrdpSessionView.tsx",
+    require: /setError\(formatAppError\(payload\.error\)\)/,
+    forbid: [{ regex: /setError\(\s*payload\.error\s*\)/g, message: "localize the event error with formatAppError(payload.error)" }],
+  },
+  {
+    file: "src/components/SendBar/useScriptRun.ts",
+    require: /onError\(payload\.error\)/,
+    forbid: [{ regex: /onError\(\s*formatAppError\(/g, message: "pass the AppError envelope to the consumer so each surface can localize and keep detail" }],
+  },
+  {
+    file: "src/components/SendBar/AutoReplyPanel.tsx",
+    require: /showToast\("error",\s*formatAppError\(error\)\)/,
+    forbid: [{ regex: /showToast\("error",\s*error\s*\)/g, message: "localize the script-run error before showing the toast" }],
+  },
+  {
+    file: "src/components/SendBar/ScriptEditor.tsx",
+    require: /appErrorDetail\(error\)/,
+    forbid: [{ regex: /APPEND_SCRIPT_LOG",\s*message:\s*error\b/g, message: "log formatAppError(error) with the technical appErrorDetail(error), not the raw envelope" }],
   },
 ];
 
@@ -414,6 +530,130 @@ export function findRawErrorRendering(root) {
   return failures;
 }
 
+/**
+ * Remove `#[cfg(test)] mod tests { ... }` blocks so fixture JSON in unit tests is not mistaken
+ * for a Rust event producer. Brace matching is string-aware (test fixtures embed JSON strings).
+ */
+export function stripRustTestModules(text) {
+  let output = "";
+  let cursor = 0;
+  while (cursor < text.length) {
+    const match = /#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+[A-Za-z0-9_]+\s*\{/.exec(text.slice(cursor));
+    if (!match) {
+      output += text.slice(cursor);
+      break;
+    }
+    const start = cursor + match.index;
+    output += text.slice(cursor, start);
+    let index = start + match[0].length - 1;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (; index < text.length; index += 1) {
+      const ch = text[index];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+    }
+    cursor = index + 1;
+  }
+  return output;
+}
+
+/** Extract the right-hand expression of every `"error":` field in Rust source. */
+function eventErrorExpressions(text) {
+  const results = [];
+  const marker = /"error"\s*:\s*/g;
+  let match;
+  while ((match = marker.exec(text))) {
+    const start = match.index + match[0].length;
+    let index = start;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (; index < text.length; index += 1) {
+      const ch = text[index];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "(" || ch === "{" || ch === "[") {
+        depth += 1;
+      } else if (ch === ")" || ch === "}" || ch === "]") {
+        if (depth === 0) break;
+        depth -= 1;
+      } else if (ch === "," && depth === 0) {
+        break;
+      }
+    }
+    results.push({ expression: text.slice(start, index).trim(), index: match.index });
+  }
+  return results;
+}
+
+/**
+ * Event `"error":` fields must carry an AppError expression, never a raw string/format value.
+ * Scans Rust sources outside `#[cfg(test)]` test modules; see `EVENT_ERROR_ENVELOPE_EXPRESSION`.
+ */
+export function findRawEventErrorFields(root) {
+  const rustRoot = path.join(root, "src-tauri", "src");
+  const files = walkFiles(rustRoot, file => file.endsWith(".rs"));
+  const failures = [];
+  let checked = 0;
+  for (const file of files) {
+    const rel = relative(root, file);
+    const text = stripRustTestModules(readFileSync(file, "utf8"));
+    for (const { expression, index } of eventErrorExpressions(text)) {
+      checked += 1;
+      if (EVENT_ERROR_ENVELOPE_EXPRESSION.test(expression)) continue;
+      failures.push(
+        `${rel}:${lineOf(text, index)}: event "error" field must carry an AppError envelope (got "${expression.slice(0, 80)}") — ` +
+        "use AppError::new, a *_error mapping helper, or a typed Option<AppError>",
+      );
+    }
+  }
+  return { failures, checked };
+}
+
+/** Migrated event consumers must render localized copy and never raw payload error values. */
+export function findRawEventErrorConsumers(root) {
+  const failures = [];
+  for (const consumer of EVENT_ERROR_CONSUMERS) {
+    const file = path.join(root, ...consumer.file.split("/"));
+    if (!existsSync(file)) continue;
+    const text = readFileSync(file, "utf8");
+    if (!consumer.require.test(text)) {
+      failures.push(
+        `${consumer.file}: missing localized event-error rendering — render event errors with formatAppError(...)`,
+      );
+    }
+    for (const { regex, message } of consumer.forbid) {
+      regex.lastIndex = 0;
+      for (const match of text.matchAll(regex)) {
+        failures.push(
+          `${consumer.file}:${lineOf(text, match.index)}: raw event error rendering "${match[0].trim()}" — ${message}`,
+        );
+      }
+    }
+  }
+  return failures;
+}
+
 /** Reject error/log message-substring classification in the migrated classification modules. */
 export function findMessageTextClassification(root) {
   const failures = [];
@@ -504,6 +744,9 @@ export function checkAppErrorContract(root) {
   const frontend = extractFrontendErrorCodes(root);
   errors.push(...frontend.problems);
   errors.push(...findRawErrorRendering(root));
+  const eventErrorFields = findRawEventErrorFields(root);
+  errors.push(...eventErrorFields.failures);
+  errors.push(...findRawEventErrorConsumers(root));
   errors.push(...findMessageTextClassification(root));
 
   const en = catalogs["en-US"] ?? {};
@@ -529,6 +772,8 @@ export function checkAppErrorContract(root) {
       nonCodeLiterals: NON_CODE_LITERALS.size,
       rawAllowlist: RAW_ERROR_ALLOWLIST.size,
       classificationFiles: CODE_CLASSIFICATION_FILES.length,
+      eventErrorFields: eventErrorFields.checked,
+      eventErrorConsumers: EVENT_ERROR_CONSUMERS.length,
     },
   };
 }
@@ -567,7 +812,9 @@ if (invokedDirectly) {
       `AppError contract passed: ${stats.backendCodes} backend codes + ${stats.frontendCodes} frontend codes covered by ` +
       `${stats.localeKeys} aligned appErrors keys across en-US / zh-CN; ${stats.rustFiles} Rust files scanned; ` +
       `no raw error rendering outside ${stats.rawAllowlist} documented diagnostic helpers; ` +
-      `${stats.classificationFiles} classification surfaces are code-only.`,
+      `${stats.classificationFiles} classification surfaces are code-only; ` +
+      `${stats.eventErrorFields} Rust event "error" fields are AppError expressions; ` +
+      `${stats.eventErrorConsumers} migrated event consumers render localized copy only.`,
     );
   } catch (error) {
     console.error(`AppError contract check failed to run: ${error.message}`);

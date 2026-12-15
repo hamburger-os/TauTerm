@@ -16,7 +16,22 @@ use std::sync::{Arc, Mutex};
 
 use tauri::Emitter;
 
-use super::{IperfClientResult, IperfDynamicParams, IperfSummary, IperfVersion};
+use crate::app_error::AppError;
+
+use super::{
+    test_cancelled_event_error, test_failed_event_error, IperfClientResult, IperfDynamicParams,
+    IperfSummary, IperfVersion,
+};
+
+/// Failure classification for a client test: an abort issued by the user is a cancellation, never
+/// a generic failure sentence.
+fn client_test_error(detail: String, cancelled: bool) -> AppError {
+    if cancelled {
+        test_cancelled_event_error(detail)
+    } else {
+        test_failed_event_error(detail)
+    }
+}
 
 /// 运行一次客户端测速（瞬态任务）。
 ///
@@ -30,7 +45,7 @@ pub async fn run_iperf_client<R: tauri::Runtime>(
     abort_flag: Arc<AtomicBool>,
     client_test_running: Arc<AtomicBool>,
     last_summary: Arc<Mutex<Option<IperfSummary>>>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let version = params.version;
     // 运行标志由调用方（iperf_client_run）在重跑守卫通过后同步置位（闭合
     // TOCTOU 窗口）；中止标志亦由调用方在确认上一轮收尾后复位（若在此复位，
@@ -57,6 +72,8 @@ pub async fn run_iperf_client<R: tauri::Runtime>(
     let app2 = app.clone();
     let sid = session_id.clone();
     let target = target_host.clone();
+    // 读取中止状态以区分用户取消与真实失败；中止标志本身仍归运行中的引擎所有。
+    let cancelled_after_run = abort_flag.clone();
     // catch_unwind 兜底：引擎 panic 也返回 Err，统一走 done 收尾
     let joined = tokio::task::spawn_blocking(move || {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match version {
@@ -79,11 +96,15 @@ pub async fn run_iperf_client<R: tauri::Runtime>(
     // 注意：运行标志在 done 事件发出后才复位（见下方两分支）——上一轮的
     // done 与下一轮的 started 必须保持先后顺序（客户端事件无 seq，重跑守卫
     // 依赖该顺序防止两轮事件在前端错配）
-    let result: Result<IperfClientResult, String> = match joined {
+    let failure =
+        |detail: String| client_test_error(detail, cancelled_after_run.load(Ordering::Relaxed));
+    let result: Result<IperfClientResult, AppError> = match joined {
         Ok(Ok(Ok(result))) => Ok(result),
-        Ok(Ok(Err(e))) => Err(e),
-        Ok(Err(_)) => Err("客户端测速内部错误（已中止）".into()),
-        Err(e) => Err(format!("测速任务异常: {}", e)),
+        Ok(Ok(Err(detail))) => Err(failure(detail)),
+        Ok(Err(_)) => Err(failure(
+            "client test panicked before it produced a result".into(),
+        )),
+        Err(e) => Err(failure(format!("client test worker failed: {e}"))),
     };
 
     match result {
@@ -125,21 +146,36 @@ pub async fn run_iperf_client<R: tauri::Runtime>(
             log::info!("[iperf] 客户端测速完成 (session={})", session_id);
             Ok(())
         }
-        Err(e) => {
+        Err(error) => {
+            log::warn!("[iperf] 客户端测速失败 (session={}): {}", session_id, error);
             let _ = app.emit(
                 "iperf-test-done",
                 serde_json::json!({
                     "session_id": session_id,
                     "success": false,
-                    "error": e,
+                    "error": error.clone(),
                     "role": "client",
                     "direction": "fwd",
                     "summary": null,
                 }),
             );
             client_test_running.store(false, Ordering::Relaxed);
-            log::warn!("[iperf] 客户端测速失败 (session={}): {}", session_id, e);
-            Err(e)
+            Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_client_test_is_not_reported_as_a_generic_failure() {
+        let cancelled = client_test_error("interrupt - test terminated".into(), true);
+        assert_eq!(cancelled.code, "iperf_test_cancelled");
+        assert!(cancelled.detail.contains("interrupt - test terminated"));
+        let failed = client_test_error("connection refused".into(), false);
+        assert_eq!(failed.code, "iperf_test_failed");
+        assert_eq!(failed.detail, "connection refused");
     }
 }

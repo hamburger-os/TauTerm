@@ -5,7 +5,7 @@ import {
   type ManagedTransferPhase,
   type ManagedTransferTask,
 } from "../../../context/TransferContext";
-import { formatAppError } from "../../../utils/appError";
+import { toAppError, type AppErrorEnvelope } from "../../../utils/appError";
 
 export type TransferPhase = ManagedTransferPhase;
 
@@ -20,7 +20,8 @@ export interface TransferProgressState {
   phase: TransferPhase;
   speed: number | null;
   completedAt: number | null;
-  error: string | null;
+  /** Failure envelope for the compact bar; render with `formatAppError`, detail via `appErrorDetail`. */
+  error: AppErrorEnvelope | null;
   fileIndex: number;
   totalFiles: number;
   aggregateBytes: number;
@@ -60,7 +61,7 @@ function displayFileName(rawName: string): string {
   return rawName;
 }
 
-function toProgress(task: ManagedTransferTask, error: string | null): TransferProgressState {
+function toProgress(task: ManagedTransferTask, error: AppErrorEnvelope | null): TransferProgressState {
   return {
     visible: true,
     transferId: task.transferId,
@@ -92,7 +93,7 @@ export function useSftpProgress(sessionId: string, protocol: "ftp" | "sftp" = "s
   const sftpTask = task?.protocol === protocol ? task : undefined;
   const [visible, setVisible] = useState(false);
   const [dismissedTransferId, setDismissedTransferId] = useState<string | null>(null);
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<AppErrorEnvelope | null>(null);
   const autoHideTimerRef = useRef<number | null>(null);
   const autoHideDeadlineRef = useRef<number | null>(null);
   const autoHideRemainingRef = useRef(SUCCESS_AUTO_HIDE_MS);
@@ -226,7 +227,7 @@ export function useSftpProgress(sessionId: string, protocol: "ftp" | "sftp" = "s
     try {
       await cancelTask(sessionId, sftpTask.transferId);
     } catch (error) {
-      setLocalError(formatAppError(error));
+      setLocalError(toAppError(error));
     }
   }, [cancelTask, clearAutoHideTimer, sessionId, sftpTask]);
 

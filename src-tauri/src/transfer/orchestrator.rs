@@ -12,6 +12,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+use crate::app_error::AppError;
 use crate::kernel::file_transfer::{
     FileTransfer, FileTransferError, FileTransferOptions, UnifiedProgress,
 };
@@ -22,7 +23,7 @@ use crate::transfer::config::{ReceiveProtocolOptions, SendProtocolOptions};
 use crate::transfer::panic_guard::PanicGuard;
 use crate::transfer::protocol::SerialTransferProtocol;
 use crate::transfer::serial_transfer::SerialFileTransfer;
-use crate::transfer::types::{BatchFileResult, FileInfo};
+use crate::transfer::types::{BatchFileResult, BatchFileStatus, FileInfo};
 use crate::AppState;
 
 pub struct SendContext {
@@ -122,9 +123,34 @@ fn release_transfer_slot(
     }
 }
 
+/// Map a transfer-level failure to the event error envelope.
+///
+/// Cancellation keeps its own code (and the `cancelled` flag stays set) so the UI can never turn
+/// a user cancel into a generic failure sentence. `detail` keeps the technical protocol/I/O text.
+fn transfer_failure(error: &FileTransferError) -> AppError {
+    match error {
+        FileTransferError::Cancelled => {
+            AppError::new("transfer_cancelled", "transfer cancelled by user")
+        }
+        FileTransferError::Protocol(detail) => {
+            AppError::new("transfer_failed", format!("protocol error: {detail}"))
+        }
+        FileTransferError::Io(detail) if detail.kind() == std::io::ErrorKind::PermissionDenied => {
+            AppError::new("permission_denied", detail.to_string())
+        }
+        FileTransferError::Io(detail) => {
+            AppError::new("transfer_failed", format!("i/o error: {detail}"))
+        }
+        FileTransferError::Session(detail) => {
+            AppError::new("transfer_failed", format!("session error: {detail}"))
+        }
+        FileTransferError::Other(detail) => AppError::new("transfer_failed", detail.clone()),
+    }
+}
+
 fn transfer_terminal_summary(
     result: &Result<Vec<BatchFileResult>, FileTransferError>,
-) -> (bool, bool, Option<String>) {
+) -> (bool, bool, Option<AppError>) {
     match result {
         Ok(results) => {
             let failed = results
@@ -139,19 +165,50 @@ fn transfer_terminal_summary(
                     .filter(|item| item.status == "failed")
                     .filter_map(|item| item.error.as_deref())
                     .next()
-                    .unwrap_or("部分文件传输失败");
+                    .unwrap_or("no per-file detail was reported");
+                let detail = format!(
+                    "{failed} of {} files failed; first failure: {first_error}",
+                    results.len()
+                );
                 (
                     false,
                     false,
-                    Some(format!("{} 个文件传输失败：{}", failed, first_error)),
+                    Some(
+                        AppError::new("transfer_partial_failure", detail)
+                            .param("failed", failed.to_string()),
+                    ),
                 )
             }
         }
-        Err(FileTransferError::Cancelled) => {
-            (false, true, Some(FileTransferError::Cancelled.to_string()))
-        }
-        Err(error) => (false, false, Some(error.to_string())),
+        Err(error @ FileTransferError::Cancelled) => (false, true, Some(transfer_failure(error))),
+        Err(error) => (false, false, Some(transfer_failure(error))),
     }
+}
+
+/// Per-file result as emitted inside `file-transfer:finished.results`.
+///
+/// The field set is unchanged from `BatchFileResult`; only `error` becomes an `AppError` envelope.
+#[derive(Debug, Clone, Serialize)]
+struct TransferFinishedResult {
+    file_name: String,
+    status: BatchFileStatus,
+    size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<AppError>,
+}
+
+fn finished_results(results: &[BatchFileResult]) -> Vec<TransferFinishedResult> {
+    results
+        .iter()
+        .map(|item| TransferFinishedResult {
+            file_name: item.file_name.clone(),
+            status: item.status,
+            size: item.size,
+            error: item.error.as_deref().map(|detail| {
+                AppError::new("transfer_file_failed", detail).param("file", item.file_name.clone())
+            }),
+        })
+        .collect()
 }
 
 fn emit_transfer_finished(
@@ -163,7 +220,7 @@ fn emit_transfer_finished(
     result: &Result<Vec<BatchFileResult>, FileTransferError>,
 ) {
     let (success, cancelled, error) = transfer_terminal_summary(result);
-    let results = result.as_ref().ok();
+    let results = result.as_ref().ok().map(|items| finished_results(items));
     let _ = app.emit(
         "file-transfer:finished",
         serde_json::json!({
@@ -720,5 +777,120 @@ impl TransferOrchestrator for AuxiliaryTransferOrchestrator {
         );
         let _ = start_tx.send(());
         Ok(ack)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed_result(name: &str, detail: &str) -> BatchFileResult {
+        BatchFileResult {
+            file_name: name.into(),
+            status: BatchFileStatus::Failed,
+            size: 0,
+            error: Some(detail.into()),
+        }
+    }
+
+    fn completed_result(name: &str) -> BatchFileResult {
+        BatchFileResult {
+            file_name: name.into(),
+            status: BatchFileStatus::Completed,
+            size: 8,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn partial_failure_summary_carries_failed_count_and_first_detail() {
+        let result = Ok(vec![
+            completed_result("ok.bin"),
+            failed_result("bad.bin", "remote closed the connection"),
+        ]);
+        let (success, cancelled, error) = transfer_terminal_summary(&result);
+        assert!(!success);
+        assert!(!cancelled);
+        let error = error.expect("partial failure must carry an error envelope");
+        assert_eq!(error.code, "transfer_partial_failure");
+        assert_eq!(error.params.get("failed").map(String::as_str), Some("1"));
+        assert!(error
+            .detail
+            .contains("first failure: remote closed the connection"));
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            serde_json::json!({
+                "code": "transfer_partial_failure",
+                "params": { "failed": "1" },
+                "detail": error.detail,
+            })
+        );
+    }
+
+    #[test]
+    fn successful_batch_has_no_error_envelope() {
+        let result = Ok(vec![completed_result("ok.bin")]);
+        assert_eq!(transfer_terminal_summary(&result), (true, false, None));
+    }
+
+    #[test]
+    fn cancelled_transfer_keeps_a_dedicated_code_and_the_cancelled_flag() {
+        let result: Result<Vec<BatchFileResult>, FileTransferError> =
+            Err(FileTransferError::Cancelled);
+        let (success, cancelled, error) = transfer_terminal_summary(&result);
+        assert!(!success);
+        assert!(cancelled);
+        let error = error.expect("cancelled transfer must carry an error envelope");
+        assert_eq!(error.code, "transfer_cancelled");
+        assert!(!error.code.contains("failed"));
+    }
+
+    #[test]
+    fn protocol_and_io_failures_use_transfer_failed_or_permission_denied() {
+        let protocol: Result<Vec<BatchFileResult>, FileTransferError> =
+            Err(FileTransferError::Protocol("checksum mismatch".into()));
+        let (_, cancelled, error) = transfer_terminal_summary(&protocol);
+        assert!(!cancelled);
+        let error = error.unwrap();
+        assert_eq!(error.code, "transfer_failed");
+        assert!(error.detail.contains("checksum mismatch"));
+
+        let denied: Result<Vec<BatchFileResult>, FileTransferError> = Err(FileTransferError::Io(
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied"),
+        ));
+        let (_, _, error) = transfer_terminal_summary(&denied);
+        assert_eq!(error.unwrap().code, "permission_denied");
+    }
+
+    #[test]
+    fn finished_results_project_per_file_errors_to_envelopes_without_changing_fields() {
+        let results = vec![
+            completed_result("ok.bin"),
+            failed_result("bad.bin", "disk full"),
+            BatchFileResult {
+                file_name: "skip.bin".into(),
+                status: BatchFileStatus::Skipped,
+                size: 0,
+                error: None,
+            },
+        ];
+        let value = serde_json::to_value(finished_results(&results)).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!([
+                { "file_name": "ok.bin", "status": "completed", "size": 8 },
+                {
+                    "file_name": "bad.bin",
+                    "status": "failed",
+                    "size": 0,
+                    "error": {
+                        "code": "transfer_file_failed",
+                        "params": { "file": "bad.bin" },
+                        "detail": "disk full",
+                    },
+                },
+                { "file_name": "skip.bin", "status": "skipped", "size": 0 },
+            ])
+        );
     }
 }

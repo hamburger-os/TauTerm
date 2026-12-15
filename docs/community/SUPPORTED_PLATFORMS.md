@@ -53,10 +53,13 @@ manual release checklist are owned by [TESTING.md](TESTING.md).
 - **DPI scaling changes, multi-monitor moves, sleep/resume and GPU/WebView compositor memory
   behavior.** Contract tests cover cell-grid replanning and backlog bounds; they do not exercise
   the real display/GPU stack.
+- **Windows multi-user uninstall cleanup.** The elevated uninstaller removes the vault, crash,
+  ledger and bundle-id data of the user profile running the uninstall (`SetShellVarContext current`);
+  other local users' profiles on the same machine are intentionally not enumerated or deleted.
 - **Rendering/throughput baselines on self-hosted runners and non-Windows WebViews.** The
   real-WebView render gate has a recorded developer Windows 11 baseline (WebView2 159.0.4402.55)
-  and a recorded `windows-2025` hosted baseline (WebView2 158.0.4370.61, one hard-floor-only
-  recording run); no self-hosted runner exists in this repository, so the self-hosted-runner
+  and a recorded `windows-2025` hosted baseline (WebView2 158.0.4370.61, recorded from a
+  hard-floor-only run and enforced relatively by later runs); no self-hosted runner exists in this repository, so the self-hosted-runner
   baseline required by decision 18 remains open. Linux/macOS WebKit rendering performance, direct
   WebGL paint observation, and GPU/display-scaling diversity are not covered by this gate and
   remain manual validation.

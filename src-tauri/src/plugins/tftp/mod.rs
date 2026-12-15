@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::app_error::AppError;
 use crate::kernel::plugin_adapter::{
     ProtocolAdapter, ProtocolConnection, SessionAttach, SessionService,
 };
@@ -432,6 +433,32 @@ pub fn try_start_server(
     Ok(())
 }
 
+// ── Event error envelopes ─────────────────────────────────
+//
+// `tftp-transfer-done` and `tftp-server-status` carry the same AppError envelope as command
+// rejections. Success events keep omitting `error`.
+
+/// Failure of one TFTP transfer (client GET/PUT or server RRQ/WRQ).
+///
+/// Reuses `tftp_transfer_failed` (already parameterized by `file`) for failures. A user-initiated
+/// server stop surfaces the shared `cancelled` code so it is not reported as a failed transfer.
+pub(crate) fn transfer_done_event_error(
+    detail: impl Into<String>,
+    file: &str,
+    cancelled: bool,
+) -> AppError {
+    if cancelled {
+        AppError::new("cancelled", detail)
+    } else {
+        AppError::new("tftp_transfer_failed", detail).param("file", file)
+    }
+}
+
+/// The TFTP server stopped because of a runtime error (currently read-timeout setup).
+pub(crate) fn server_failed_event_error(detail: impl Into<String>) -> AppError {
+    AppError::new("tftp_server_failed", detail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +494,35 @@ mod tests {
         let ip: IpAddr = "::1".parse().unwrap();
         let addr = SocketAddr::new(ip, 69);
         assert_eq!(addr.to_string(), "[::1]:69");
+    }
+
+    #[test]
+    fn transfer_done_errors_are_app_error_envelopes() {
+        let failed = transfer_done_event_error("timed out waiting for ACK", "firmware.bin", false);
+        assert_eq!(failed.code, "tftp_transfer_failed");
+        assert_eq!(
+            serde_json::to_value(&failed).unwrap(),
+            serde_json::json!({
+                "code": "tftp_transfer_failed",
+                "params": { "file": "firmware.bin" },
+                "detail": "timed out waiting for ACK",
+            })
+        );
+        let cancelled = transfer_done_event_error("transfer aborted", "firmware.bin", true);
+        assert_eq!(cancelled.code, "cancelled");
+        assert!(cancelled.params.is_empty());
+    }
+
+    #[test]
+    fn server_failure_event_error_is_an_app_error_envelope() {
+        let error = server_failed_event_error("set_read_timeout failed: invalid argument");
+        assert_eq!(error.code, "tftp_server_failed");
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            serde_json::json!({
+                "code": "tftp_server_failed",
+                "detail": "set_read_timeout failed: invalid argument",
+            })
+        );
     }
 }

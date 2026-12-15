@@ -91,7 +91,9 @@ pub fn spawn_tftp_server(context: TftpServerContext) {
             serde_json::json!({
                 "session_id": session_id,
                 "running": false,
-                "error": format!("设置读超时失败: {}", e),
+                "error": super::server_failed_event_error(format!(
+                    "set_read_timeout failed: {e}"
+                )),
             }),
         );
         return;
@@ -396,6 +398,11 @@ fn handle_rrq(
             );
         }
         Err(e) => {
+            let error = super::transfer_done_event_error(
+                e.clone(),
+                filename,
+                abort.load(Ordering::Relaxed),
+            );
             log::error!("[TFTP Server] RRQ 失败 [{}]: {}", transfer_id, e);
             let _ = app.emit(
                 "tftp-transfer-done",
@@ -404,7 +411,7 @@ fn handle_rrq(
                     "transfer_id": transfer_id,
                     "filename": filename,
                     "success": false,
-                    "error": e,
+                    "error": error,
                     "is_server": true,
                 }),
             );
@@ -538,6 +545,11 @@ fn handle_wrq(
             );
         }
         Err(e) => {
+            let error = super::transfer_done_event_error(
+                e.clone(),
+                filename,
+                abort.load(Ordering::Relaxed),
+            );
             log::error!("[TFTP Server] WRQ 失败 [{}]: {}", transfer_id, e);
             // 清理不完整文件
             if params.clean_on_error {
@@ -550,7 +562,7 @@ fn handle_wrq(
                     "transfer_id": transfer_id,
                     "filename": filename,
                     "success": false,
-                    "error": e,
+                    "error": error,
                     "is_server": true,
                 }),
             );

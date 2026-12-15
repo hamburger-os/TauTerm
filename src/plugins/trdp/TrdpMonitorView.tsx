@@ -267,7 +267,7 @@ export default function TrdpMonitorView({ sessionId }: { sessionId: string }) {
         scheduleFlush();
       }
 
-      if (payload.error) setError(payload.error);
+      if (payload.error) setError(formatAppError(payload.error));
     });
 
     return () => {

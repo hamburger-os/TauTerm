@@ -10,7 +10,7 @@ const source = (relativePath) => readFile(path.join(ROOT, relativePath), "utf8")
 const context = (await source("src/context/TransferContext.tsx")) + "\n" + (await source("src/core/transfer-state.ts"));
 assert.match(context, /tasksById:\s*Record<string, ManagedTransferTask>/);
 assert.match(context, /taskIdsBySession:\s*Record<string, string\[\]>/);
-assert.match(context, /startErrorsBySession:\s*Record<string, string>/);
+assert.match(context, /startErrorsBySession:\s*Record<string, AppErrorEnvelope>/);
 assert.match(context, /TASK_STARTED/);
 assert.match(context, /TASK_PROGRESS/);
 assert.match(context, /TASK_FINISHED/);
@@ -99,7 +99,22 @@ assert.doesNotMatch(
 const frontendTypes = await source("src/types/transfer.ts");
 assert.match(frontendTypes, /export type TransferProgressKind[\s\S]*"file_start"[\s\S]*"progress"[\s\S]*"file_complete"[\s\S]*"batch_complete"/);
 assert.match(frontendTypes, /interface UnifiedTransferProgressPayload[\s\S]*kind:\s*TransferProgressKind/);
+assert.match(
+  frontendTypes,
+  /interface UnifiedTransferProgressPayload[\s\S]*file_error:\s*AppErrorEnvelope \| null/,
+  "progress file_error must be an AppError envelope, not a raw backend string",
+);
 assert.match(frontendTypes, /interface TransferFinishedPayload[\s\S]*transfer_id:\s*string[\s\S]*protocol:\s*string[\s\S]*cancelled:\s*boolean[\s\S]*results:\s*BatchFileResult\[\] \| null/);
+assert.match(
+  frontendTypes,
+  /interface TransferFinishedPayload[\s\S]*error:\s*AppErrorEnvelope \| null/,
+  "finished error must be an AppError envelope; cancellation stays in the separate cancelled flag",
+);
+assert.match(
+  frontendTypes,
+  /interface BatchFileResult[\s\S]*error\?:\s*AppErrorEnvelope \| null/,
+  "results[].error must be an AppError envelope",
+);
 assert.doesNotMatch(frontendTypes, /is_file_start|is_file_complete|is_batch_complete|__batch_complete__/);
 assert.match(frontendTypes, /export type SendProtocolOptions[\s\S]*protocol: "ymodem"[\s\S]*protocol: "xmodem"[\s\S]*protocol: "zmodem"[\s\S]*protocol: "auxiliary"/);
 assert.match(frontendTypes, /export type ReceiveProtocolOptions[\s\S]*checkMode: XmodemReceiveCheckMode[\s\S]*crcCapability: ZmodemReceiveCrcCapability/);
@@ -163,6 +178,26 @@ assert.match(transmission, /clearError\(sessionId\)/);
 assert.match(transmission, /task\?\.files \?\? \[\]/);
 assert.doesNotMatch(transmission, /state\.activeSessionId|state\.activeProtocol/);
 assert.match(transmission, /<ProtocolConfigForm config=\{config\} onChange=\{setConfig\}/);
+assert.match(transmission, /formatAppError\(error\)/, "transfer errors must render localized event-error sentences");
+assert.match(transmission, /title=\{appErrorDetail\(error\)\}/, "technical event-error detail belongs in the tooltip");
+assert.doesNotMatch(transmission, /\{\s*error\s*\}/, "raw event-error text must not be rendered directly");
+
+const perFileList = await source("src/components/FileTransfer/progress/PerFileList.tsx");
+assert.match(perFileList, /formatAppError\(entry\.error\)/, "per-file failures render localized copy");
+assert.match(perFileList, /title=\{appErrorDetail\(entry\.error\)\}/, "per-file technical detail stays in the title");
+assert.doesNotMatch(perFileList, /\{\s*entry\.error\s*\}/, "per-file rows must not render raw backend strings");
+
+const transferContext = await source("src/context/TransferContext.tsx");
+assert.match(
+  transferContext,
+  /throw payload\?\.error \?\? fallback/,
+  "startFileTransferAndWait must rethrow the finished-event envelope",
+);
+assert.doesNotMatch(transferContext, /new Error\(\s*payload\??\.error/, "finished errors must not be rewrapped as raw message Errors");
+
+const sftpErrors = await source("src/services/sftpErrors.ts");
+assert.match(sftpErrors, /formatAppError\(value\)/);
+assert.doesNotMatch(sftpErrors, /value instanceof Error|\{\s*return value\.message/, "transfer/download catches must localize event envelopes");
 assert.match(context, /protocolOptions: sendProtocolOptions\(config\)/);
 assert.match(context, /protocolOptions: receiveProtocolOptions\(config\)/);
 assert.doesNotMatch(context, /request\.blockSize/);

@@ -6,6 +6,7 @@
  */
 import { useTranslation } from "react-i18next";
 import { formatRate } from "../../utils/format";
+import { appErrorDetail, formatAppError, type AppErrorEnvelope } from "../../utils/appError";
 import Icon from "../common/Icon";
 import type { TransferPhase } from "./hooks/useSftpProgress";
 import { isTransferTerminalPhase } from "./hooks/useSftpProgress";
@@ -25,7 +26,7 @@ interface TransferProgressBarProps {
   phase: TransferPhase;
   /** 后端 SFTP I/O 层测得的速率；null 表示暂无可靠样本。 */
   speed: number | null;
-  error?: string | null;
+  error?: AppErrorEnvelope | null;
   fileIndex?: number;
   totalFiles?: number;
   aggregatePercent?: number;
@@ -62,7 +63,7 @@ export default function TransferProgressBar({
 
   const detail = (() => {
     if (error && phase !== "completed" && phase !== "cancelled") {
-      return error;
+      return formatAppError(error);
     }
     switch (phase) {
       case "preparing":
@@ -123,7 +124,7 @@ export default function TransferProgressBar({
 
       <span
         className={`${styles.detailText} ${phase === "transferring" ? styles.liveSpeed : ""}`}
-        title={error || detail}
+        title={appErrorDetail(error) ?? detail}
       >
         {detail}
       </span>

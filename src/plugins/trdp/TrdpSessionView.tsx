@@ -368,7 +368,7 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
           mdRequestStartedUs.current.delete(payload.md_session_id);
         }
       }
-      if (payload.error) setError(payload.error);
+      if (payload.error) setError(formatAppError(payload.error));
     });
 
     return () => {

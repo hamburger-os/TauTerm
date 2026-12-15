@@ -20,7 +20,7 @@
 | `npm run tauri dev` | **最常用开发入口。** 构建 TRDP native helper 后启动完整桌面应用；`scripts/tauri-cli.mjs` 自动合并 `src-tauri/tauri.dev.conf.json`（`com.tauterm.desktop.dev`），vault/crash/keyring 与 Tauri 应用数据均落在开发专用目录，不读写生产数据 |
 | `npm run tauri -- <子命令>` | 透传到本地 `@tauri-apps/cli`（`scripts/tauri-cli.mjs`）。仅 `dev` 在未显式传 `--config`/`-c` 时追加 `--config src-tauri/tauri.dev.conf.json`；`build`/`bundle`/`signer`/`--version` 等原样透传并保持退出码；发布与 E2E 构建继续显式传各自的 `--config` |
 | `npm run dev` | 只需要 Vite 前端时使用；不代表完整 TauTerm |
-| `npm run build` | TypeScript 检查并生成前端生产资源 |
+| `npm run build` | TypeScript 检查并生成前端生产资源，结尾以 `check:terminal-bundle` 加载真实压缩产物校验 xterm 解析管线（不能只靠源码级检查替代） |
 | `npm run test:e2e:build` | 构建独立测试标识的桌面应用；流程与外部驱动准备见 [测试文档](../community/TESTING.md#runtime-e2e) |
 | `npm run test:e2e` | 执行真实 WebView 的会话创建、回环收发、异常断开与重连回归 |
 | `npm run test:e2e:perf` | 在真实 WebView 中运行渲染/吞吐基准（10,000 行终端 flood 的解析/绘制耗时、rAF 帧间隔、SendBar 输入回显），写出带环境溯源的 measurement JSON；不改变默认 23 项与故障注入 2 项 E2E 选择，规则见 [测试文档](../community/TESTING.md#renderthroughput-performance-gate-real-webview) |
@@ -68,7 +68,7 @@
 | `npm run check:shortcuts` | 检查快捷键绑定契约：无修饰键、终端保留键与冲突绑定被拒绝，匹配层对无修饰键 fail closed（持久化过滤与页面接线由 `check:terminal-clipboard` 锁定） |
 | `npm run test:terminal-theme` | 单元测试终端主题构造器：三主题背景恒为 `rgba(0, 0, 0, 0)`、16 色 ANSI 完整、缺失四色 token 必须抛错 |
 | `npm run check:i18n-usage` | 检查核心 UI 静态 i18n key 是否同时存在于 en-US / zh-CN（插件与运行时合并命名空间除外） |
-| `npm run check:app-error-contract` | 校验 `AppError` 前后端契约：Rust 发出的每个错误 code（含 `AppError::new` 字面量/常量与 `LocalShellError::new`、`RttErrorCode::as_str`、`SftpErrorCode::app_code` 等映射字面量）及每个 `frontendError("ui_*")` 在 en-US / zh-CN `appErrors` 都有文案且占位符/键集合一致；拒绝迁移面上的 `String(error)`、`${error}`、`error.message` 原始渲染（允许列表仅限信封实现与纯诊断 helper）以及分类站点中的错误/日志文案子串判断；附带通过/失败夹具自测 |
+| `npm run check:app-error-contract` | 校验 `AppError` 前后端契约：Rust 发出的每个错误 code（含 `AppError::new` 字面量/常量与 `LocalShellError::new`、`RttErrorCode::as_str`、`SftpErrorCode::app_code` 等映射字面量）及每个 `frontendError("ui_*")` 在 en-US / zh-CN `appErrors` 都有文案且占位符/键集合一致；拒绝迁移面上的 `String(error)`、`${error}`、`error.message` 原始渲染（允许列表仅限信封实现与纯诊断 helper）、Rust 事件 `"error":` 字段的原始字符串/`format!` 表达式（`#[cfg(test)]` 夹具除外）以及迁移后事件消费者对 payload 错误的原始渲染；拒绝分类站点中的错误/日志文案子串判断；附带通过/失败夹具自测 |
 | `npm run check:engineering-tools` | 检查 CRC 标准向量、严格数值/位运算转换以及 Modbus/AT 协议解析合同 |
 | `npm run check:sendbar` | 检查发送 payload、循环发送背压、SendBar 会话态/工程资产边界、运行快照与统一确认弹窗合同 |
 | `npm run check:status-bar` | 检查底部状态栏字节/速率格式化、会话切换生命周期与传输状态本地化合同 |

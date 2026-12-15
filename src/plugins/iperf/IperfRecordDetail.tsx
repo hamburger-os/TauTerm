@@ -10,6 +10,7 @@ import IperfBandwidthChart from "./IperfBandwidthChart";
 import IperfIntervalTable from "./IperfIntervalTable";
 import { isChartInterval } from "./iperf-chart";
 import type { IperfRecord } from "./iperf-events";
+import { appErrorDetail, formatAppError } from "../../utils/appError";
 import styles from "./IperfSessionView.module.css";
 
 interface Props {
@@ -45,7 +46,12 @@ export default function IperfRecordDetail({ record }: Props) {
           <span className={styles.statusFailed}>{record.warning}</span>
         )}
         {record.status === "failed" && (
-          <span className={styles.statusFailed}>{record.error || t("iperf.testFailed")}</span>
+          <span
+            className={styles.statusFailed}
+            title={record.error ? appErrorDetail(record.error) : undefined}
+          >
+            {record.error ? formatAppError(record.error) : t("iperf.testFailed")}
+          </span>
         )}
       </div>
 

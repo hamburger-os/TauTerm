@@ -286,6 +286,7 @@ pub async fn tftp_client_get(
             Ok(())
         }
         Ok(Err(e)) => {
+            let error = super::transfer_done_event_error(e.clone(), &fname, false);
             let _ = app.emit(
                 "tftp-transfer-done",
                 serde_json::json!({
@@ -293,7 +294,7 @@ pub async fn tftp_client_get(
                     "transfer_id": transfer_id,
                     "filename": fname,
                     "success": false,
-                    "error": e,
+                    "error": error,
                     "is_server": false,
                 }),
             );
@@ -301,6 +302,7 @@ pub async fn tftp_client_get(
         }
         Err(e) => {
             let msg = format!("TFTP GET panic: {}", e);
+            let error = super::transfer_done_event_error(msg.clone(), &fname, false);
             let _ = app.emit(
                 "tftp-transfer-done",
                 serde_json::json!({
@@ -308,7 +310,7 @@ pub async fn tftp_client_get(
                     "transfer_id": transfer_id,
                     "filename": fname,
                     "success": false,
-                    "error": msg,
+                    "error": error,
                     "is_server": false,
                 }),
             );
@@ -472,6 +474,7 @@ pub async fn tftp_client_put(
             Ok(())
         }
         Ok(Err(e)) => {
+            let error = super::transfer_done_event_error(e.clone(), &fname, false);
             let _ = app.emit(
                 "tftp-transfer-done",
                 serde_json::json!({
@@ -479,7 +482,7 @@ pub async fn tftp_client_put(
                     "transfer_id": transfer_id,
                     "filename": fname,
                     "success": false,
-                    "error": e,
+                    "error": error,
                     "is_server": false,
                 }),
             );
@@ -487,6 +490,7 @@ pub async fn tftp_client_put(
         }
         Err(e) => {
             let msg = format!("TFTP PUT panic: {}", e);
+            let error = super::transfer_done_event_error(msg.clone(), &fname, false);
             let _ = app.emit(
                 "tftp-transfer-done",
                 serde_json::json!({
@@ -494,7 +498,7 @@ pub async fn tftp_client_put(
                     "transfer_id": transfer_id,
                     "filename": fname,
                     "success": false,
-                    "error": msg,
+                    "error": error,
                     "is_server": false,
                 }),
             );

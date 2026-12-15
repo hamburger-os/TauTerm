@@ -19,6 +19,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::app_error::AppError;
+
 /// 传输方向
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -64,7 +66,10 @@ pub struct UnifiedProgress {
     pub aggregate_total: u64,
     pub direction: TransferDirection,
     pub file_success: Option<bool>,
-    pub file_error: Option<String>,
+    /// Per-file failure as the same `AppError` envelope used by command rejections and
+    /// `file-transfer:finished` results. `detail` stays technical; the localized sentence is
+    /// `appErrors.transfer_file_failed` interpolated with the `file` parameter.
+    pub file_error: Option<AppError>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -288,6 +293,8 @@ impl UnifiedProgress {
             aggregate_bytes,
             aggregate_total,
         } = position;
+        let file_error = error
+            .map(|detail| AppError::new("transfer_file_failed", detail).param("file", file_name));
         Self {
             session_id: String::new(),
             runtime_id: crate::session::RuntimeId(0),
@@ -304,7 +311,7 @@ impl UnifiedProgress {
             aggregate_total,
             direction,
             file_success: Some(success),
-            file_error: error,
+            file_error,
         }
     }
 
@@ -491,5 +498,52 @@ mod tests {
         );
         assert_eq!(progress.bytes_done, 1024);
         assert_eq!(progress.bytes_total, 0);
+    }
+
+    #[test]
+    fn failed_file_complete_carries_the_app_error_envelope() {
+        let progress = UnifiedProgress::file_complete(
+            "sftp",
+            "firmware.bin",
+            1024,
+            ProgressPosition {
+                file_index: 0,
+                total_files: 1,
+                aggregate_bytes: 1024,
+                aggregate_total: 0,
+            },
+            TransferDirection::Receive,
+            false,
+            Some("remote closed the connection".into()),
+        );
+        let value = serde_json::to_value(&progress).unwrap();
+        assert_eq!(
+            value["file_error"],
+            serde_json::json!({
+                "code": "transfer_file_failed",
+                "params": { "file": "firmware.bin" },
+                "detail": "remote closed the connection",
+            })
+        );
+    }
+
+    #[test]
+    fn successful_file_complete_keeps_file_error_absent() {
+        let progress = UnifiedProgress::file_complete(
+            "ymodem",
+            "ok.bin",
+            7,
+            ProgressPosition {
+                file_index: 0,
+                total_files: 1,
+                aggregate_bytes: 7,
+                aggregate_total: 7,
+            },
+            TransferDirection::Send,
+            true,
+            None,
+        );
+        let value = serde_json::to_value(&progress).unwrap();
+        assert_eq!(value["file_error"], serde_json::Value::Null);
     }
 }

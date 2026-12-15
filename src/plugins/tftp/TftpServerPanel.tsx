@@ -6,6 +6,7 @@
  */
 import Icon from "../../components/common/Icon";
 import type { PendingRequest } from "./TftpSessionView";
+import { appErrorDetail, formatAppError, type AppErrorEnvelope } from "../../utils/appError";
 import styles from "./TftpSessionView.module.css";
 import { useTranslation } from "react-i18next";
 
@@ -15,6 +16,7 @@ interface Props {
   fileRoot: string;
   listenAddr: string;
   pendingRequests: PendingRequest[];
+  serverError: AppErrorEnvelope | null;
 }
 
 export default function TftpServerPanel({
@@ -23,6 +25,7 @@ export default function TftpServerPanel({
   fileRoot,
   listenAddr,
   pendingRequests,
+  serverError,
 }: Props) {
   const { t } = useTranslation();
 
@@ -47,6 +50,11 @@ export default function TftpServerPanel({
         <span className={styles.configLabel}>{t("tftp.fileRoot")}</span>
         <span className={styles.configValue}>{fileRoot || "—"}</span>
       </div>
+      {serverError && (
+        <div className={styles.tfErrorText} role="alert" title={appErrorDetail(serverError)}>
+          {formatAppError(serverError)}
+        </div>
+      )}
       {pendingRequests.length > 0 && (
         <div className={styles.requests}>
           <h4>{t("tftp.requests")}</h4>

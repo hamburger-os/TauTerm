@@ -5,9 +5,9 @@
  *   （例如 `sftp_not_found`）。展示一律走 `sftpErrorMessage`，按 code 取前端本地化文案；
  *   `code` 只用于区分重试、失效、不可用等语义（`sftpErrorCode` 归一化为无前缀类别）。
  * - 解析结果字段 `resolution_error_code`：后端仍直接返回无前缀的 `SftpErrorCode` 字符串。
- * - 传输事件（`file-transfer:*`）目前仍携带后端原始 `error` 字符串；`startFileTransferAndWait`
- *   会把它包成普通 `Error`。在事件契约迁移为 `AppError` 之前，这里保留该文本，属于
- *   「待迁移的原始错误出口」（见 docs/modules/UI_FOUNDATION.md）。
+ * - 传输事件（`file-transfer:*`）的 `error` / `file_error` 也是 AppError 信封；
+ *   `startFileTransferAndWait` 失败时直接抛出该信封，因此下载/上传的拦截分支同样走
+ *   `formatAppError`，不再有原始文本直通。
  */
 import { formatAppError, toAppError } from "../utils/appError";
 
@@ -55,10 +55,9 @@ export function sftpErrorCode(value: unknown): SftpErrorCode | null {
 /**
  * 把 SFTP/远程文档失败转换为用户可见文本。
  *
- * AppError 信封（含前端校验/解码 `ui_*` 信封）按 code 取本地化文案；普通 `Error` 只可能来自
- * 文件传输事件的原始 `error` 字段，事件迁移前保持原样显示（见文件头说明）。
+ * AppError 信封（含前端校验/解码 `ui_*` 信封与传输事件错误）按 code 取本地化文案；普通
+ * `Error` 仅作为未知错误归一为 `unknown`，其 message 不会作为主文案显示。
  */
 export function sftpErrorMessage(value: unknown): string {
-  if (value instanceof Error) return value.message;
   return formatAppError(value);
 }

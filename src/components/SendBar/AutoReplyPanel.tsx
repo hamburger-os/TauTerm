@@ -60,7 +60,7 @@ export default function AutoReplyPanel({ sessionId, onRunningChange }: AutoReply
     dispatch({ type: "SET_AUTO_REPLY_RUNNING", running: phase === "running" || phase === "stopping" });
     if (phase === "idle") setRunningConfig(null);
     onRunningChange?.(phase !== "idle");
-  }, error => showToast("error", error));
+  }, error => showToast("error", formatAppError(error)));
   const isLoading = run.phase === "starting" || run.phase === "stopping";
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState("");

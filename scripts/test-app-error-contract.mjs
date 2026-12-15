@@ -120,7 +120,8 @@ test("valid fixture passes (literal, const, internal, allowlisted non-code liter
         'export const invalid = () => { throw frontendError("ui_demo_invalid"); };\n',
       // Comparing the stable semantic code is allowed; only message-text matching is rejected.
       "src/services/sftpErrors.ts":
-        'export const isSftpCode = (code: string) => code.startsWith("sftp_");\n',
+        'export const isSftpCode = (code: string) => code.startsWith("sftp_");\n' +
+        "export const sftpErrorMessage = (value: unknown) => formatAppError(value);\n",
     },
     extraEn: { ui_demo_invalid: "The demo input is invalid." },
     extraZh: { ui_demo_invalid: "演示输入无效。" },
@@ -463,6 +464,115 @@ test("missing locale catalog fails", () => {
     assert.match(result.stderr, /AppError code "session_demo_failed".*missing from zh-CN appErrors/);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("raw string or format! event error fields fail the Rust producer scan", () => {
+  const rust = [
+    DEFAULT_RUST,
+    "fn emit_raw(app: &tauri::AppHandle) {",
+    '    let _ = app.emit("demo-event", serde_json::json!({ "error": "raw backend failure" }));',
+    "}",
+    "fn emit_formatted(app: &tauri::AppHandle) {",
+    '    let _ = app.emit("demo-event", serde_json::json!({ "error": format!("boom {}", 1) }));',
+    "}",
+    "",
+  ].join("\n");
+  const root = createFixture({ rust });
+  try {
+    const result = runChecker(root);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /event "error" field must carry an AppError envelope/);
+    assert.match(result.stderr, /raw backend failure/);
+    assert.match(result.stderr, /format!\("boom/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("typed envelope expressions pass the Rust event error scan and cfg(test) fixtures are ignored", () => {
+  const rust = [
+    DEFAULT_RUST,
+    "fn emit_typed(app: &tauri::AppHandle, error: crate::app_error::AppError) {",
+    '    let _ = app.emit("demo-event", serde_json::json!({ "error": error }));',
+    '    let _ = app.emit("demo-event", serde_json::json!({ "error": error.clone() }));',
+    '    let _ = app.emit("demo-event", serde_json::json!({ "error": Some(AppError::new("session_demo_failed", "d")) }));',
+    '    let _ = app.emit("demo-event", serde_json::json!({ "error": AppError::new("session_demo_failed", "d") }));',
+    '    let _ = app.emit("demo-event", serde_json::json!({ "error": demo_event_error(format!("detail {}", 1)) }));',
+    "}",
+    "#[cfg(test)]",
+    "mod tests {",
+    "    #[test]",
+    '    fn raw_fixture_is_not_a_producer() { let _ = serde_json::json!({ "error": "raw fixture" }); }',
+    "}",
+    "",
+  ].join("\n");
+  const root = createFixture({ rust });
+  try {
+    const result = runChecker(root);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("raw rendering of event error envelopes in migrated consumers fails", () => {
+  const root = createFixture({
+    ts: {
+      "src/plugins/trdp/TrdpMonitorView.tsx":
+        "export function handle(payload: any, setError: (message: string) => void) {\n" +
+        "  setError(payload.error);\n" +
+        "}\n",
+      "src/components/FileTransfer/progress/PerFileList.tsx":
+        "export const PerFileRow = ({ entry }: any) => <span>{entry.error}</span>;\n",
+    },
+  });
+  try {
+    const result = runChecker(root);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /src\/plugins\/trdp\/TrdpMonitorView\.tsx:2: raw event error rendering "setError\(payload\.error\)"/);
+    assert.match(result.stderr, /TrdpMonitorView\.tsx: missing localized event-error rendering/);
+    assert.match(result.stderr, /src\/components\/FileTransfer\/progress\/PerFileList\.tsx:1: raw event error rendering "\{entry\.error\}"/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("localized event consumers pass and raw Error.message passthrough in sftpErrors fails", () => {
+  const localized = createFixture({
+    ts: {
+      "src/plugins/trdp/TrdpMonitorView.tsx":
+        'import { formatAppError } from "../../utils/appError";\n' +
+        "export function handle(payload: any, setError: (message: string) => void) {\n" +
+        "  if (payload.error) setError(formatAppError(payload.error));\n" +
+        "}\n",
+      "src/components/FileTransfer/progress/PerFileList.tsx":
+        'import { appErrorDetail, formatAppError } from "../../../utils/appError";\n' +
+        "export const PerFileRow = ({ entry }: any) => (" +
+        "<span title={appErrorDetail(entry.error)}>{formatAppError(entry.error)}</span>);\n",
+    },
+  });
+  try {
+    const result = runChecker(localized);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    rmSync(localized, { recursive: true, force: true });
+  }
+  const passthrough = createFixture({
+    ts: {
+      "src/services/sftpErrors.ts":
+        "export function sftpErrorMessage(value: unknown) {\n" +
+        "  if (value instanceof Error) return value.message;\n" +
+        "  return formatAppError(value);\n" +
+        "}\n",
+    },
+  });
+  try {
+    const result = runChecker(passthrough);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /sftpErrors\.ts:2: raw event error rendering "return value\.message"/);
+  } finally {
+    rmSync(passthrough, { recursive: true, force: true });
   }
 });
 

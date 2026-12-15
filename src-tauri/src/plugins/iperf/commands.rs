@@ -148,12 +148,15 @@ async fn connect_session(
         *iperf::lock_or_recover(&runtime.dynamic_params, "dynamic_params") = merged;
     }
     if let Err(error) = iperf::try_start_server(&app, &runtime, &sid).await {
+        let error = iperf::server_start_failed_event_error(error);
         log::warn!("[iperf] 服务端自动启动失败 (session={}): {}", sid, error);
         let _ = app.emit(
             "iperf-server-status",
             serde_json::json!({
                 "session_id": sid,
-            "runtime_id": runtime_identity.runtime_id, "running": false, "error": error,
+                "runtime_id": runtime_identity.runtime_id,
+                "running": false,
+                "error": error,
             }),
         );
     }

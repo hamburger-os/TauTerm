@@ -16,8 +16,7 @@ import {
 } from "../services/transferService";
 import type { BatchFileEntry, FileTransferReceiveRequest, FileTransferSendRequest, ReceiveProtocolOptions, SendProtocolOptions, TransferConfig, TransferDirection, TransferFinishedPayload, TransferHistoryItem, TransferStartedPayload, TransferStartAck, TransferStatus, UnifiedTransferProgressPayload } from "../types/transfer";
 import { PROTOCOL_REGISTRY } from "../types/transfer";
-import i18n from "../i18n";
-import { formatAppError } from "../utils/appError";
+import { toAppError, type AppErrorEnvelope } from "../utils/appError";
 import { frontendError } from "../utils/localError";
 
 export type {
@@ -115,10 +114,14 @@ export function TransferProvider({ children }: { children: ReactNode }) {
       const buffered = early.get(transferId);
       if (buffered) settle(buffered);
       const payload = await finished;
-      // `payload.error` is a raw backend string from the file-transfer:finished event; it stays
-      // untouched until event payloads carry AppError envelopes (tracked in UI_FOUNDATION.md).
+      // `payload.error` is the AppError envelope from `file-transfer:finished`; throw it unchanged
+      // so callers localize via `sftpErrorMessage` / `formatAppError` and keep `detail` technical.
       if (!payload?.success) {
-        throw new Error(payload?.error ?? (payload?.cancelled ? i18n.t("transfer.cancelled") : i18n.t("transfer.failed")));
+        const fallback: AppErrorEnvelope = {
+          code: payload?.cancelled ? "transfer_cancelled" : "transfer_failed",
+          detail: "transfer finished without an error envelope",
+        };
+        throw payload?.error ?? fallback;
       }
       return payload;
     } finally {
@@ -182,11 +185,11 @@ export function TransferProvider({ children }: { children: ReactNode }) {
         });
         return ack;
       } catch (error) {
-        const message = formatAppError(error);
+        const envelope = toAppError(error);
         if (requestedRuntimeId && isSessionRuntimeCurrent(sessionId, requestedRuntimeId)) {
-          dispatch({ type: "TASK_START_FAILED", sessionId, error: message });
+          dispatch({ type: "TASK_START_FAILED", sessionId, error: envelope });
         }
-        throw error;
+        throw envelope;
       }
     },
     [getSessionRuntimeId, isSessionRuntimeCurrent],
@@ -236,7 +239,7 @@ export function TransferProvider({ children }: { children: ReactNode }) {
         sessionId,
         transferId,
         previousPhase,
-        error: formatAppError(error),
+        error: toAppError(error),
       });
       throw error;
     }

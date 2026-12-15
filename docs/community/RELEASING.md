@@ -66,7 +66,7 @@ Do not create the tag manually. The workflow verifies that the selected commit i
 - dependency advisory security gate;
 - release-mode performance contract;
 - 15-minute release-mode reliability qualification soak;
-- package-level lifecycle verification (Windows NSIS install/upgrade/uninstall, Linux deb/rpm/AppImage, macOS DMG) on hosted runners.
+- package-level lifecycle verification on hosted runners: Windows NSIS **install/launch/uninstall of the current package** in `-HostedLifecycleOnly` mode (upgrade from the published baseline and com0com-ownership scenarios need full mode on a real Windows 10/11 host), Linux deb/rpm/AppImage, and macOS DMG.
 
 The build jobs consume the same immutable source SHA used by these gates.
 
@@ -86,7 +86,7 @@ The publish job derives a temporary GitHub Release notes file from the correspon
 
 ## Package-level lifecycle gate
 
-The `package-verification` job calls `.github/workflows/package-verification.yml` for the exact release SHA, and `assemble` waits for it; a failure blocks assembly and therefore publish. It builds its own installers with the release bundle commands and an ephemeral per-run updater key, installs the previous published stable baseline and the current build, and exercises install → launch → upgrade → uninstall (Windows), deb/rpm/AppImage (Linux under Xvfb) and DMG + updater archive + real `codesign`/`spctl` evidence (macOS). Coverage, log rules, evidence artifacts, self-tests and the explicit uncovered list are owned by [TESTING.md](TESTING.md#package-level-verification). Because it rebuilds every installer, release wall-clock time grows by roughly one package-build run; the job runs in parallel with the normal build jobs and only gates assembly.
+The `package-verification` job calls `.github/workflows/package-verification.yml` for the exact release SHA, and `assemble` waits for it; a failure blocks assembly and therefore publish. It builds its own installers with the release bundle commands and an ephemeral per-run updater key, then exercises the hosted lifecycle: on Windows (`windows-2022`) install → launch → uninstall of the current package (`-HostedLifecycleOnly`); on Linux deb/rpm/AppImage under Xvfb; on macOS the DMG + updater archive + real `codesign`/`spctl` evidence. The previous-baseline upgrade and the third-party/owned-driver com0com scenarios are **not** part of the hosted Windows run: they require full mode on a real Windows 10/11 host because Server's `setupc` does not exit after creating the driver pair and the published `0.6.15` installer waits on it. Coverage, log rules, evidence artifacts, self-tests and the explicit uncovered list are owned by [TESTING.md](TESTING.md#package-level-verification). Because it rebuilds every installer, release wall-clock time grows by roughly one package-build run; the job runs in parallel with the normal build jobs and only gates assembly.
 
 ## macOS signing evidence gate
 

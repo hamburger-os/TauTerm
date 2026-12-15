@@ -38,6 +38,41 @@ pub struct TrdpCaptureInterface {
 type PendingRequest = mpsc::Sender<Result<Value, String>>;
 type PendingRequests = Arc<Mutex<HashMap<String, PendingRequest>>>;
 
+/// Stable code for an error reported by the native TRDP bridge on a forwarded event.
+pub(crate) const TRDP_EVENT_FAILED: &str = "trdp_event_failed";
+
+/// Rewrite a forwarded bridge event's top-level `error` into the `AppError` envelope.
+///
+/// The bridge forwards free-form JSON-lines payloads. A string (or any non-envelope value) in
+/// `error` must not reach the WebView as raw display text, so only that field is replaced with
+/// `{ code: "trdp_event_failed", detail }`; every other bridge field is preserved. An absent or
+/// `null` error stays as-is, and a value that is already an envelope with a string `code` is kept.
+fn normalize_trdp_event_error(payload: &mut Value) {
+    let Some(object) = payload.as_object_mut() else {
+        return;
+    };
+    let Some(current) = object.get("error") else {
+        return;
+    };
+    if current.is_null() {
+        return;
+    }
+    if current
+        .as_object()
+        .is_some_and(|map| map.get("code").and_then(Value::as_str).is_some())
+    {
+        return;
+    }
+    let detail = match current {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    object.insert(
+        "error".into(),
+        json!(AppError::new(TRDP_EVENT_FAILED, detail)),
+    );
+}
+
 pub struct TrdpRuntime {
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
@@ -620,6 +655,7 @@ impl TrdpRuntime {
                         serde_json::to_value(event_identity.runtime_id).unwrap_or(Value::Null),
                     );
                 }
+                normalize_trdp_event_error(&mut payload);
                 let _ = event_app.emit("trdp-event", payload);
             }
 
@@ -1800,5 +1836,69 @@ mod tests {
         let error = import_workspace(&missing.to_string_lossy())
             .expect_err("missing workspace must be rejected");
         assert_eq!(error.code, "trdp_workspace_io_failed");
+    }
+
+    #[test]
+    fn forwarded_bridge_error_strings_become_app_error_envelopes_without_dropping_fields() {
+        let mut payload = json!({
+            "event": "error",
+            "session_id": "session-1",
+            "command": "open",
+            "request_id": 9,
+            "error": "native bridge failed to open the interface",
+        });
+        normalize_trdp_event_error(&mut payload);
+        assert_eq!(
+            payload,
+            json!({
+                "event": "error",
+                "session_id": "session-1",
+                "command": "open",
+                "request_id": 9,
+                "error": {
+                    "code": "trdp_event_failed",
+                    "detail": "native bridge failed to open the interface",
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn forwarded_bridge_unknown_error_values_become_envelopes_with_json_detail() {
+        let mut numeric = json!({ "event": "error", "error": 42 });
+        normalize_trdp_event_error(&mut numeric);
+        assert_eq!(numeric["error"]["code"], TRDP_EVENT_FAILED);
+        assert_eq!(numeric["error"]["detail"], "42");
+
+        let mut object_without_code = json!({ "event": "error", "error": { "message": "bad" } });
+        normalize_trdp_event_error(&mut object_without_code);
+        assert_eq!(object_without_code["error"]["code"], TRDP_EVENT_FAILED);
+        assert_eq!(
+            object_without_code["error"]["detail"],
+            "{\"message\":\"bad\"}"
+        );
+    }
+
+    #[test]
+    fn forwarded_bridge_keeps_existing_envelopes_nulls_and_absent_errors() {
+        let envelope = json!({
+            "code": "trdp_request_failed",
+            "params": { "operation": "open" },
+            "detail": "already normalized",
+        });
+        let mut already = json!({ "event": "error", "error": envelope });
+        normalize_trdp_event_error(&mut already);
+        assert_eq!(already["error"], envelope);
+
+        let mut null_error = json!({ "event": "object_state", "error": null, "state": "error" });
+        normalize_trdp_event_error(&mut null_error);
+        assert_eq!(
+            null_error,
+            json!({ "event": "object_state", "error": null, "state": "error" })
+        );
+
+        let mut absent = json!({ "event": "packet", "com_id": 7 });
+        normalize_trdp_event_error(&mut absent);
+        assert!(absent.get("error").is_none());
     }
 }
