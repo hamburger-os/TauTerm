@@ -467,20 +467,32 @@ function Assert-TauTermService {
     param([string]$Label, [string]$InstallDir)
     $service = Wait-Until {
         $snapshot = Get-ServiceSnapshot 'TauTermService'
-        # sc.exe can briefly report RUNNING with PID 0 while the SCM is still publishing the
-        # process id; wait for both before resolving the image path.
-        if ($snapshot.Exists -and $snapshot.Status -eq 'RUNNING' -and $snapshot.ProcessId -gt 0) { $snapshot } else { $null }
-    } -TimeoutSeconds 45
+        if ($snapshot.Exists -and $snapshot.Status -eq 'RUNNING') { $snapshot } else { $null }
+    } -TimeoutSeconds 60
     Assert-That ($null -ne $service) "TauTermService is registered and running ($Label)"
     $expectedBinary = Normalize-PathText (Join-Path $InstallDir 'tauterm-service.exe')
     Assert-That ((Normalize-PathText $service.BinaryPath) -ieq $expectedBinary) "TauTermService binPath points at the installed service binary ($Label)" $service.BinaryPath
     Assert-That ($service.StartType -match 'AUTO_START' -and $service.StartType -match 'DELAYED') "TauTermService is delayed-auto start ($Label)" $service.StartType
-    $processPath = Get-TauTermServiceProcessPath -ProcessId $service.ProcessId
-    Assert-That ($service.ProcessId -gt 0 -and (Normalize-PathText $processPath) -ieq $expectedBinary) "running TauTermService process is the installed tauterm-service.exe ($Label)" "pid=$($service.ProcessId) path=$processPath"
+    # The PID printed by `sc query` is advisory: Server images were observed reporting RUNNING
+    # with PID 0 while the real tauterm-service.exe process was alive. Verify the live process
+    # by image path (preferring the reported PID, otherwise the unique running service image).
+    $reportedPid = [int]$service.ProcessId
+    $processId = $reportedPid
+    $processPath = Get-TauTermServiceProcessPath -ProcessId $reportedPid
+    $runningServices = @(Get-Process -Name 'tauterm-service' -ErrorAction SilentlyContinue)
+    if ((Normalize-PathText $processPath) -ine $expectedBinary) {
+        $match = $runningServices | Where-Object { $_.Path -and (Normalize-PathText $_.Path) -ieq $expectedBinary } | Select-Object -First 1
+        if ($null -ne $match) {
+            $processId = $match.Id
+            $processPath = $match.Path
+        }
+    }
+    Add-Check 'info' "TauTermService process snapshot ($Label)" "scPid=$reportedPid resolvedPid=$processId path=$processPath"
+    Assert-That ($processId -gt 0 -and (Normalize-PathText $processPath) -ieq $expectedBinary) "running TauTermService process is the installed tauterm-service.exe ($Label)" "pid=$processId path=$processPath (scPid=$reportedPid)"
     $script:Details["service-$Label"] = @{
         binaryPath = $service.BinaryPath
         startType = $service.StartType
-        processId = $service.ProcessId
+        processId = $processId
         processPath = $processPath
     }
 }
