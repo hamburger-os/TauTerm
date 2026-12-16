@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Clarified the unsigned macOS preview's first-launch behavior in [Supported Platforms](docs/community/SUPPORTED_PLATFORMS.md#macos-first-launch-unsigned-preview): Gatekeeper can report an intact, quarantined DMG as "damaged"; users must verify the official SHA-256 before using the temporary quarantine-removal workaround, and must not disable Gatekeeper globally. No signing or release-process behavior changed.
+
 ## [0.6.17] — 2026-12-15
 
 ### Added

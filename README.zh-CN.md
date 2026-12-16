@@ -69,6 +69,8 @@ TRDP 包含主动 PD/MD Node 与被动 Monitor/抓包分析，但**不声明** S
 
 当前发布目标包括 Windows x86_64、Linux x86_64 与 macOS Apple Silicon。安装包类型、签名状态和平台运行时依赖统一维护在 [支持平台](docs/community/SUPPORTED_PLATFORMS.md)。
 
+> **macOS 预览版：** 当前 macOS 包没有使用 Developer ID 签名，也未经过 Apple 公证。请先核对 DMG 的 SHA-256 与 Release 一致，再查看 [macOS 首次启动说明](docs/community/SUPPORTED_PLATFORMS.md#macos-first-launch-unsigned-preview) 中的临时办法。请勿全局关闭 Gatekeeper。
+
 ## 从源码构建
 
 常规开发入口：
