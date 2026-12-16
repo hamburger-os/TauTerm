@@ -81,10 +81,28 @@ TauTerm's Tauri updater artifacts are signed and verified by the release pipelin
 
 - Tauri updater signing is mandatory for published updater artifacts and is verified by the release pipeline.
 - Windows Authenticode publisher signing is **not enabled in the current development-stage release process**. Current NSIS packages and TauTerm-owned Windows binaries may therefore be unsigned at the publisher/Authenticode layer and can trigger Windows reputation/SmartScreen warnings. Authenticode + RFC 3161 timestamping remains a planned release-trust milestone before TauTerm is treated as a fully production-distributed Windows desktop product.
-- macOS remains a tech preview and may require a one-time manual open when the build is not notarized. The release workflow runs a fail-closed signing gate against the real built app (`codesign --verify`, `spctl -a -vvv`), records the actual results as evidence, and treats "unsigned" as a declared state rather than a verified signature. See [RELEASING.md](RELEASING.md).
+- macOS remains a tech preview: current `.app` and DMG packages have no Developer ID signature or Apple notarization. Tauri may emit only an ad-hoc signature for the bundle. Tauri updater signatures authenticate updates but do not replace Apple distribution signing or notarization. The release workflow runs a fail-closed signing gate against the real built app (`codesign --verify`, `spctl -a -vvv`), records the actual results as evidence, and treats "unsigned" as a declared state rather than a verified signature. See [RELEASING.md](RELEASING.md).
 - Linux packages use the Ubuntu 22.04 release environment as the current build baseline.
 
 The release workflow is the authority for the actual artifact set.
+
+### macOS first launch (unsigned preview)
+
+A Safari-downloaded macOS package carries the quarantine attribute, and Gatekeeper may block its first launch with a misleading "damaged" message even when the DMG is intact. This is the current release-trust limitation, not file corruption.
+
+Only when the downloaded DMG's SHA-256 matches the asset digest shown on its GitHub Release (or its `SHA256SUMS` asset):
+
+1. Check the downloaded file with `shasum -a 256 <downloaded.dmg>` and confirm the result matches the official digest.
+2. Open the DMG and drag `TauTerm.app` to `/Applications`.
+3. Remove the quarantine attribute from that installed app only:
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/TauTerm.app
+   ```
+
+4. Open `TauTerm` normally.
+
+Removing the attribute bypasses Gatekeeper's quarantine assessment for that app. Treat this as a temporary workaround for a checksum-verified official preview build, not as a repair: do not disable Gatekeeper globally or apply it to a mismatched or untrusted download. A permanent fix requires Developer ID signing and Apple notarization of the release artifacts.
 
 ## TRDP
 

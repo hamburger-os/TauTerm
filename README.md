@@ -69,6 +69,8 @@ Download packaged builds from [GitHub Releases](https://github.com/hamburger-os/
 
 Current release targets include Windows x86_64, Linux x86_64, and macOS Apple Silicon. Packaging, signing status, and platform-specific runtime requirements are maintained in [Supported Platforms](docs/community/SUPPORTED_PLATFORMS.md).
 
+> **macOS preview:** Current macOS packages are not Developer ID signed or Apple notarized. After confirming the DMG's SHA-256 against the Release, see [macOS first launch](docs/community/SUPPORTED_PLATFORMS.md#macos-first-launch-unsigned-preview) for a temporary workaround. Do not disable Gatekeeper globally.
+
 ## Build from source
 
 The normal development entry is:
