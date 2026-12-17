@@ -23,6 +23,11 @@ name: Package Verification
 #     requires no Developer ID authority and a Gatekeeper rejection, records the raw output (an
 #     ad-hoc signature, if any, is recorded explicitly), and flips to signed only with
 #     --expected-signing signed once signing is enabled.
+#   - the WebView2 online-bootstrapper branch (runtime absent) and minimum-version upgrade branch:
+#     hosted Windows images already ship a qualifying WebView2 runtime, so the missing-runtime
+#     branch needs a clean Windows 10/11 VM without WebView2 and the upgrade branch needs one with
+#     an older-than-floor runtime. Release staging statically locks the generated NSIS mode and
+#     minimum version; the manual release check is owned by TESTING.md.
 
 on:
   pull_request:

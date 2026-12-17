@@ -23,7 +23,7 @@ edit the matrix and run `node scripts/platform-matrix.mjs --write`.
 <!-- platform-matrix:start -->
 | 平台 | OS / 架构 | 安装包 | 最低 OS | 最低 WebView | 运行时依赖 |
 |---|---|---|---|---|---|
-| Windows 10 22H2 / Windows 11（x64） | windows / x86_64 | NSIS | `19045` (windows-build) | `131.0.2903.86` (webview2) | Microsoft Edge WebView2 Evergreen Runtime（随安装包的离线安装器安装）；实时抓包另需用户自备 Npcap |
+| Windows 10 22H2 / Windows 11（x64） | windows / x86_64 | NSIS | `19045` (windows-build) | `131.0.2903.86` (webview2) | Microsoft Edge WebView2 Evergreen Runtime（安装时若缺失，由安装器联网自动安装；已有合格运行时不会下载）；实时抓包另需用户自备 Npcap |
 | glibc ≥ 2.35 的 x64 发行版（Ubuntu 22.04 / Debian 12 基线） | linux / x86_64 | deb / rpm / AppImage | `2.35` (glibc) | `2.36.0` (webkit2gtk-4.1) | libwebkit2gtk-4.1-0、libgtk-3-0、libsoup-3.0-0、libjavascriptcoregtk-4.1-0；实时抓包需系统 libpcap；RTT 调试探针（J-Link、CMSIS-DAP、ST-Link 等 probe-rs 支持的探针）需 udev 规则（随 deb/rpm 安装；AppImage 需手动安装） |
 | macOS 12+（Apple Silicon） | macos / aarch64 | DMG / .app | `12.0` (macos-version) | `12.0` (wkwebview) | WKWebView 随系统提供；实时抓包需系统 libpcap；RTT 调试探针无需 udev，通常无需额外驱动 |
 <!-- platform-matrix:end -->
@@ -50,6 +50,11 @@ manual release checklist are owned by [TESTING.md](TESTING.md).
   baseline and the com0com ownership/preservation scenarios need the full verifier mode on a real
   Windows 10/11 host (Server `setupc` does not exit after creating the driver pair); standard-user
   UAC/consent flows and interactive installers are not automated.
+- **Windows WebView2 bootstrapper and minimum-version upgrade.** Hosted Windows runners already
+  provide a qualifying WebView2 runtime, so the installer's online-bootstrapper path (runtime
+  absent) requires a clean Windows 10 22H2 / Windows 11 VM without WebView2, and the Edge Update
+  path (runtime below the matrix floor) requires a machine with an older-than-floor runtime; see
+  [TESTING.md](TESTING.md#manual-validation-that-still-matters).
 - **DPI scaling changes, multi-monitor moves, sleep/resume and GPU/WebView compositor memory
   behavior.** Contract tests cover cell-grid replanning and backlog bounds; they do not exercise
   the real display/GPU stack.

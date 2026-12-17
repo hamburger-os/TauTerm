@@ -2,6 +2,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statS
 import { basename, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { faultInjectionMarkersIn } from "./lib/fault-injection-scan.js";
+import { validateGeneratedNsisWebview } from "./lib/windows-webview-policy.js";
 
 const root = resolve(import.meta.dirname, "..");
 const [platform, outputArg = "release-stage"] = process.argv.slice(2);
@@ -63,7 +64,33 @@ function findOne(files, suffix) {
   return matches[0];
 }
 
+function assertWindowsWebviewDistribution() {
+  const matrix = JSON.parse(readFileSync(resolve(root, "src-tauri/platform-matrix.json"), "utf8"));
+  const windows = (matrix.platforms ?? []).find((entry) => entry.os === "windows");
+  if (!windows) {
+    fail("platform-matrix.json has no Windows entry; cannot verify WebView2 distribution policy.");
+  }
+  const nsiPath = resolve(root, "src-tauri/target/release/nsis/x64/installer.nsi");
+  if (!existsSync(nsiPath)) {
+    fail(
+      `Generated NSIS installer script not found: ${nsiPath}. `
+        + "Refusing to stage a Windows package whose WebView2 distribution policy cannot be verified.",
+    );
+  }
+  const problems = validateGeneratedNsisWebview(readFileSync(nsiPath, "utf8"), {
+    installMode: windows.webviewInstallMode,
+    minimumVersion: windows.minWebview?.version,
+  });
+  if (problems.length > 0) {
+    fail(`Windows WebView2 distribution check failed:\n- ${problems.join("\n- ")}`);
+  }
+  console.log(
+    `🛡️  Windows WebView2 distribution: ${windows.webviewInstallMode}, minimum ${windows.minWebview.version}; no bundled offline runtime.`,
+  );
+}
+
 function smokeTestWindowsInstaller(files) {
+  assertWindowsWebviewDistribution();
   const installer = findOne(files, "_x64-setup.exe");
   const result = spawnSync("7z", ["l", installer], {
     encoding: "utf8",

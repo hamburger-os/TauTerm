@@ -48,6 +48,7 @@
     "check:render-perf": "node scripts/test-render-perf.mjs",
     "check:package-verification": "node scripts/test-package-verification.mjs",
     "check:platform-matrix": "node scripts/platform-matrix.mjs",
+    "check:windows-webview": "node scripts/test-windows-webview.mjs",
     "check:linux-udev": "node scripts/check-linux-udev.mjs",
     "check:terminal-backlog": "node --experimental-strip-types scripts/test-terminal-backlog.mjs",
     "check:e2e-config": "node scripts/check-e2e-config.mjs",
