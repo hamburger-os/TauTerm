@@ -37,7 +37,8 @@
 | `npm run check:nsis-hooks` | 用 `makensis` 编译真实安装器 hooks（含从 Rust 源码抓取互斥锁常量的校验）。本地无 NSIS 时可设 `TAUTERM_NSIS_OPTIONAL=1` 跳过；CI 不跳过 |
 | `npm run check:e2e-gate` | 校验 E2E 结果门自身：零用例、有跳过/挂起、有失败或未建立 WebDriver 会话的日志都必须被拒绝 |
 | `npm run check:package-verification` | 本地运行包级验证自测：版本/日志/发布基线解析、`SHA256SUMS` 校验、纯 Node minisign 验签与 `verify-logs`/`verify-artifacts` 等 CLI 夹具；不安装任何软件。真实安装/升级/卸载生命周期只在 GitHub 托管 runner 的 Package Verification workflow 中执行，见 [测试文档](../community/TESTING.md) |
-| `npm run check:platform-matrix` | 校验 `src-tauri/platform-matrix.json` 的结构，并确认 `SUPPORTED_PLATFORMS.md` 的生成表格与矩阵一致（改矩阵后运行 `node scripts/platform-matrix.mjs --write`） |
+| `npm run check:platform-matrix` | 校验 `src-tauri/platform-matrix.json` 的结构、Windows WebView2 分发策略与 Tauri 有效配置（含 `tauri.windows.conf.json` 覆盖）一致，并确认 `SUPPORTED_PLATFORMS.md` 的生成表格与矩阵一致（改矩阵后运行 `node scripts/platform-matrix.mjs --write`） |
+| `npm run check:windows-webview` | 校验 Windows WebView2 分发策略门禁自身：只接受在线 bootstrapper、矩阵与 Tauri 配置一致、生成 NSIS 模板的模式/最低版本匹配且未嵌入离线安装器载荷 |
 | `npm run check:linux-udev` | 校验 Linux 调试探针 udev 规则（逐设备 VID/PID 允许列表、MODE/GROUP/uaccess、无通配规则），以及 deb/rpm 的 `/lib/udev/rules.d/70-tauterm-probes.rules` 打包映射与 AppImage 不受影响 |
 | `npm run check:terminal-backlog` | 校验终端 RX 积压契约：上限低于 xterm 单次写入拒绝阈值、文本分片不切开代理对、停摆宽限随积压增长、溢出标记含丢弃字节数 |
 | `npm run check:e2e-config` | 校验 E2E 专用调试端口只存在于 `tests/e2e/tauri.conf.json`：生产配置与平台覆盖不得含 `additionalBrowserArgs`/`remote-debugging`/devtools，E2E 配置必须保留 wry 默认 `--disable-features` 且不得放宽安全开关 |

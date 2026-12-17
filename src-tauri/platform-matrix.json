@@ -10,8 +10,9 @@
       "label": "Windows 10 22H2 / Windows 11（x64）",
       "minOs": { "kind": "windows-build", "version": "19045" },
       "minWebview": { "kind": "webview2", "version": "131.0.2903.86" },
-      "runtimeDeps": "Microsoft Edge WebView2 Evergreen Runtime（随安装包的离线安装器安装）；实时抓包另需用户自备 Npcap",
-      "notes": "WebView2 地板 131.0.2903.86 是当前声明值：2026-12-15 的 hosted windows-2022 安装包验证在 WebView2 131.0.2903.86 上真实启动 TauTerm、显示主窗口并得到干净启动日志（升级/卸载断言仍在收敛，见未覆盖清单）。全量真实 WebView E2E 断言通过的运行时记录为 159.0.4402.55（本地非提升主机）与 158.0.4370.61（GitHub windows-2025 提升主机）。前端 JS 目标 chrome110 被该地板覆盖。"
+      "webviewInstallMode": "downloadBootstrapper",
+      "runtimeDeps": "Microsoft Edge WebView2 Evergreen Runtime（安装时若缺失，由安装器联网自动安装；已有合格运行时不会下载）；实时抓包另需用户自备 Npcap",
+      "notes": "WebView2 分发策略由本矩阵拥有：默认使用 downloadBootstrapper，不内嵌离线运行时；tauri.conf.json 的 webviewInstallMode 与 minimumWebview2Version 是构建镜像值，由 npm run check:platform-matrix 锁定一致。无网络且缺少运行时不能完成首次安装，离线首装需预装运行时或另行分发离线安装器（非默认交付承诺）。WebView2 地板 131.0.2903.86 是当前声明值：2026-12-15 的 hosted windows-2022 安装包验证在 WebView2 131.0.2903.86 上真实启动 TauTerm、显示主窗口并得到干净启动日志（升级/卸载断言仍在收敛，见未覆盖清单）。全量真实 WebView E2E 断言通过的运行时记录为 159.0.4402.55（本地非提升主机）与 158.0.4370.61（GitHub windows-2025 提升主机）。前端 JS 目标 chrome110 被该地板覆盖。"
     },
     {
       "id": "linux-x86_64",

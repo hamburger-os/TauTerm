@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Windows 安装包不再内嵌约 282 MB 的 WebView2 离线安装器，改用 `downloadBootstrapper`：目标机器缺少运行时才由安装器在安装期联网获取并安装 Evergreen Runtime，已有合格运行时的机器不下载运行时。`src-tauri/platform-matrix.json` 现在是 WebView2 分发策略与最低版本的唯一来源；`npm run check:platform-matrix` 校验 `tauri.conf.json`（含 Windows 平台覆盖按 JSON Merge Patch 合并后的有效值）的 `webviewInstallMode` 与 `minimumWebview2Version`，`scripts/stage-release.js` 校验实际生成的 NSIS 模板并拒绝嵌入离线安装器，`npm run check:windows-webview` 自测两者。Windows 安装包与更新资产从 299.8 MB 降至 14.35 MB；首次安装若缺运行时且无网络，安装器会因 WebView2 下载/安装失败而中止，离线首装需预装运行时或另行分发离线安装器。托管 Windows CI 已预装合格运行时，不覆盖缺失或旧版分支；变更分发策略或版本地板时，发布前需按 [TESTING.md](docs/community/TESTING.md#manual-validation-that-still-matters) 分别在无 WebView2 的干净 Windows 10/11 虚拟机（缺失分支）和装有低于地板运行时的机器（升级分支）上做手工验证并留证据。
 - Clarified the unsigned macOS preview's first-launch behavior in [Supported Platforms](docs/community/SUPPORTED_PLATFORMS.md#macos-first-launch-unsigned-preview): Gatekeeper can report an intact, quarantined DMG as "damaged"; users must verify the official SHA-256 before using the temporary quarantine-removal workaround, and must not disable Gatekeeper globally. No signing or release-process behavior changed.
 
 ## [0.6.17] — 2026-12-15

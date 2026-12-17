@@ -8,7 +8,7 @@
 
 ### 平台矩阵与运行时能力
 
-最低 OS 版本、最低 WebView 版本和运行时依赖只有一份机器可读来源：`src-tauri/platform-matrix.json`。Rust 在编译期把它嵌入二进制，启动时据此判断当前平台是否受支持；`docs/community/SUPPORTED_PLATFORMS.md` 的表格由 `scripts/platform-matrix.mjs` 从同一文件生成并在 CI 校验；社区文档不再手写版本号。
+最低 OS 版本、最低 WebView 版本、运行时依赖和 Windows 的 WebView2 分发策略只有一份机器可读来源：`src-tauri/platform-matrix.json`。Windows 条目以 `webviewInstallMode` 声明安装策略；Tauri 构建配置（含 `tauri.windows.conf.json` 按 JSON Merge Patch 合并后的有效值）中的 `webviewInstallMode.type` 与 `minimumWebview2Version` 只是镜像，`scripts/platform-matrix.mjs` 与 `npm run check:windows-webview` 锁定两者一致，禁止静默改回内嵌离线运行时。Rust 在编译期把它嵌入二进制，启动时据此判断当前平台是否受支持；`docs/community/SUPPORTED_PLATFORMS.md` 的表格由 `scripts/platform-matrix.mjs` 从同一文件生成并在 CI 校验；社区文档不再手写版本号。
 
 Rust 的 `PlatformProfile`（`src-tauri/src/platform_profile.rs`，IPC `get_platform_profile`）是前端唯一允许的平台事实来源：OS、架构、OS 版本、WebView 类型与版本（Windows 读 WebView2 注册表、Linux `dlopen` 读取 WebKitGTK 版本、macOS 取系统版本）、以及每项平台能力的静态可用性与运行时前提。前端通过 `PlatformContext` 消费它，**不得**用 `navigator.platform` / `userAgentData` / `userAgent` 判断行为。能力“未知”按不可用处理（fail-closed）；平台本身已在其上运行而无法测量版本时，profile 记录为未知但不据此判定不支持——只有矩阵中存在且实测低于 OS 地板的组合才判为 Fatal，矩阵中不存在的 OS/架构组合才直接判为不支持。前端构建的 JS 基线（`vite.config.ts` 的 `chrome110` / `safari15`）必须被矩阵声明的 WebView 地板覆盖，矩阵脚本校验两者一致。
 
@@ -91,7 +91,7 @@ WebView 静态 updater 权限仅允许查询。只有非调试且原生 bundle �
 
 正式更新清单只发布经过发布流水线验证的 exact bundle targets，例如 Windows NSIS 使用 `windows-x86_64-nsis`。[目标目录](../../src-tauri/updater-targets.json)是运行时策略、发布清单组装和公网产物验证共用的唯一来源，包含平台、架构、安装包身份、资产后缀与只读查询默认项。CI 必须持续验证 Rust/JS updater 版本配对、exact target 清单和签名产物，不能增加通用兼容键或用宽泛 fallback 掩盖安装身份与发布资产不一致。
 
-更新清单的传输本身没有签名，只有下载的产物有签名，因此运行时启用 `requireSignedVersion`：客户端插件（`tauri-plugin-updater` 2.14.0）只解析签名 trusted comment 中的 `version` 并与清单公告版本比较，缺失或不一致即拒绝安装，从而不能把旧版本的真实签名配上虚高的 version 强制降级；该版本插件**不**校验 trusted comment 里的 `file` 字段，因此不得声称客户端会校验文件名。发布脚本在组装与公网复验阶段同时校验 `version` 与 `file`，缺少任一字段或与公告不一致的签名在该版本被拒绝发布；这是发布侧的 fail-closed 边界。签名密钥轮换的桥接发布规则见 [RELEASING.md](../community/RELEASING.md)。安装权限仍只由 Rust 的安装身份判定授予（见 [UI_FOUNDATION.md](UI_FOUNDATION.md#更新器交互与生命周期)）。Windows 采用 perMachine 安装，更新时以 `passive` 模式请求一次管理员确认并自动重启；界面在确认前说明会中断当前连接并请求管理员权限。主安装包通过 `bundle.windows.webviewInstallMode = offlineInstaller` 内嵌 WebView2 离线安装器（约 +127 MB）；Tauri 文档注明更新器 bundle 使用 `DownloadBootstrapper`，而更新时应用已在运行、WebView2 必然存在。
+更新清单的传输本身没有签名，只有下载的产物有签名，因此运行时启用 `requireSignedVersion`：客户端插件（`tauri-plugin-updater` 2.14.0）只解析签名 trusted comment 中的 `version` 并与清单公告版本比较，缺失或不一致即拒绝安装，从而不能把旧版本的真实签名配上虚高的 version 强制降级；该版本插件**不**校验 trusted comment 里的 `file` 字段，因此不得声称客户端会校验文件名。发布脚本在组装与公网复验阶段同时校验 `version` 与 `file`，缺少任一字段或与公告不一致的签名在该版本被拒绝发布；这是发布侧的 fail-closed 边界。签名密钥轮换的桥接发布规则见 [RELEASING.md](../community/RELEASING.md)。安装权限仍只由 Rust 的安装身份判定授予（见 [UI_FOUNDATION.md](UI_FOUNDATION.md#更新器交互与生命周期)）。Windows 采用 perMachine 安装，更新时以 `passive` 模式请求一次管理员确认并自动重启；界面在确认前说明会中断当前连接并请求管理员权限。Windows 安装包不内嵌 WebView2 离线安装器：`bundle.windows.webviewInstallMode = downloadBootstrapper` 由矩阵锁定，只有目标机器缺少运行时，NSIS 安装器才在安装期联网下载 bootstrapper 并安装；已有合格运行时的机器不会下载运行时。`bundle.windows.minimumWebview2Version` 与矩阵地板一致：已安装但低于地板的运行时由安装器尝试通过 Edge Update 升级；升级失败或被忽略时，应用启动期仍按平台地板 fail-closed 退出。首次安装若缺少运行时且无网络，安装器会因 WebView2 下载/安装失败而中止并提示重新运行安装器；离线首装不是默认交付承诺，需要预装运行时或另行分发离线安装包。`scripts/stage-release.js` 校验实际生成的 `target/release/nsis/x64/installer.nsi` 使用矩阵声明的在线模式与最低版本、且不嵌入离线安装器（规则由 `npm run check:windows-webview` 自测）。2026-12-17 的 Windows 安装包实测由 299.8 MB 降至 14.4 MB；Windows 发布资产与 `latest.json` 的更新目标都是这一个安装包，因此自动更新同样只下载该小包。托管 Windows CI 已预装合格运行时，不覆盖无运行时首装与旧运行时升级这两个分支；变更分发策略或版本地板时，发布前必须按 [TESTING.md](../community/TESTING.md#manual-validation-that-still-matters) 分别在无 WebView2 的干净 Windows VM（缺失分支）和装有低于地板运行时的机器（升级分支）上做手工验证并留证据。
 
 Windows Authenticode 发布者签名当前尚未启用：开发阶段的 NSIS、主程序、service/setupc/TRDP helper 可能没有 publisher signature。这个限制必须在平台支持文档中明确披露；进入广泛生产分发前，需要恢复 Authenticode + RFC 3161 时间戳并在 CI 中验证 signer/timestamp。
 
@@ -141,6 +141,7 @@ flowchart LR
 
 - `src-tauri/src/security/`
 - `src-tauri/platform-matrix.json` 与 `scripts/platform-matrix.mjs`（支持矩阵唯一定义与公开表生成/校验）
+- `scripts/lib/windows-webview-policy.js` 与 `scripts/test-windows-webview.mjs`（Windows WebView2 分发策略门禁及自测）
 - `src-tauri/src/platform_profile.rs`（运行期平台能力唯一来源，失败即关闭）
 - `src-tauri/src/runtime_health.rs`（启动三态：Fatal / Degraded / Ok）
 - `src-tauri/src/app_identity.rs`（构建模式标识与数据根隔离）

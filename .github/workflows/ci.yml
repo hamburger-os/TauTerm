@@ -125,6 +125,9 @@ jobs:
       - name: Validate the platform support matrix
         run: npm run check:platform-matrix
 
+      - name: Validate Windows WebView2 distribution policy
+        run: npm run check:windows-webview
+
       - name: Validate Linux udev device-permission packaging
         run: npm run check:linux-udev
 

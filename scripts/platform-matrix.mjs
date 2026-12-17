@@ -1,13 +1,15 @@
 // Keep the human-readable platform document in sync with src-tauri/platform-matrix.json,
-// which is the single source of truth for support floors (also embedded by Rust at build time).
+// which is the single source of truth for support floors (also embedded by Rust at build time)
+// and the Windows WebView2 distribution policy (mirrored into Tauri's build config).
 //
 // Usage:
 //   node scripts/platform-matrix.mjs            # check
 //   node scripts/platform-matrix.mjs --write    # regenerate the marked block
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateWindowsWebviewPolicy } from "./lib/windows-webview-policy.js";
 
 const root = resolve(import.meta.dirname, "..");
 const matrixPath = resolve(root, "src-tauri/platform-matrix.json");
@@ -39,6 +41,22 @@ for (const entry of matrix.platforms ?? []) {
   if (seen.has(entry.id)) problems.push(`duplicate platform id ${entry.id}`);
   seen.add(entry.id);
 }
+
+// The Windows installer policy is owned by the matrix; Tauri's effective configuration may only
+// mirror it. Keeping the check here prevents a mode or version floor from being changed in one
+// place and silently shipping another (for example re-embedding the offline runtime installer).
+const tauriConfig = JSON.parse(readFileSync(resolve(root, "src-tauri/tauri.conf.json"), "utf8"));
+const windowsOverridePath = resolve(root, "src-tauri/tauri.windows.conf.json");
+const windowsOverrideConfig = existsSync(windowsOverridePath)
+  ? JSON.parse(readFileSync(windowsOverridePath, "utf8"))
+  : {};
+problems.push(
+  ...validateWindowsWebviewPolicy({
+    platforms: matrix.platforms,
+    tauriConfig,
+    windowsOverrideConfig,
+  }),
+);
 
 // The frontend build target is part of the same support contract: a JS level above what the
 // declared WebView floors provide would make "supported" installations unable to run the bundle.

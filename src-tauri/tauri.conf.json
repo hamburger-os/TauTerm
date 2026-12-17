@@ -35,8 +35,9 @@
     ],
     "windows": {
       "webviewInstallMode": {
-        "type": "offlineInstaller"
+        "type": "downloadBootstrapper"
       },
+      "minimumWebview2Version": "131.0.2903.86",
       "nsis": {
         "installMode": "perMachine",
         "installerHooks": "./windows/hooks.nsh"
