@@ -20,6 +20,11 @@ export function ftpServerProfile(params?: Record<string, unknown>): FtpProfile |
   return server && typeof server === "object" ? server as FtpProfile : null;
 }
 
+export function ftpClientProfile(params?: Record<string, unknown>): FtpProfile | null {
+  const client = params?.client;
+  return client && typeof client === "object" ? client as FtpProfile : null;
+}
+
 function splitBind(bind: unknown) {
   const value = String(bind);
   const separator = value.lastIndexOf(":");
@@ -33,7 +38,8 @@ export function normalizeServerParams(params: Record<string, unknown>) {
 }
 
 export function prepareServerParams(params: Record<string, unknown>) {
-  const { server } = normalizeServerParams(params);
+  const normalized = normalizeServerParams(params);
+  const { server } = normalized;
   const { ip } = splitBind(server.bind);
   const identity = server.identity;
   if (identity?.source === "generated") {
@@ -42,7 +48,10 @@ export function prepareServerParams(params: Record<string, unknown>) {
       host: identity.host.trim() || (ip === "0.0.0.0" || ip === "::" ? "localhost" : ip.trim()),
     };
   }
-  return { server, password: params.password };
+  // The shared editor submits the whole saved draft. Keep peer profiles and other top-level
+  // fields (for example the client profile or a future credential reference) while preparing the
+  // server form; a server-only save must not erase the asset's client configuration.
+  return { ...normalized, server, password: params.password };
 }
 
 export function ftpServerConfigValid(params: Record<string, unknown>, _endpoint?: string, savedParams?: Record<string, unknown>) {
@@ -187,7 +196,7 @@ export function FtpServerConnectForm({ params, savedParams, disabled, onChange }
   return <div className={fields.stack} data-testid="ftp-server-profile">
     <ProfileFields role="server" config={server} password={String(params.password ?? "")}
       savedUsername={ftpServerProfile(savedParams)?.username} disabled={disabled}
-      onChange={(config, password) => onChange({ server: config, password })} />
+      onChange={(config, password) => onChange({ ...params, server: config, password })} />
   </div>;
 }
 

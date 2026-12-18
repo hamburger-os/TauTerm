@@ -6,6 +6,7 @@
 pub(crate) mod config;
 pub(crate) mod files;
 pub(crate) mod platform;
+pub(crate) mod session_library;
 
 use crate::app_error::AppError;
 use crate::kernel::log_engine::{
@@ -14,17 +15,17 @@ use crate::kernel::log_engine::{
 use crate::kernel::plugin_adapter::{ChannelOpenMode, PluginId, TransferProtocolType};
 use crate::kernel::script_engine::codegen::{hex_to_bytes, interpret_escape_sequences};
 use crate::kernel::script_engine::sandbox::create_sandboxed_lua;
-use crate::kernel::session_store::{SessionState, SessionStore};
-use crate::plugin_application::{
-    ConnectSessionRequest, SessionConfigHandler, SessionConfigServices, SessionConnectHandler,
+use crate::kernel::session_store::{
+    InstanceSource, RuntimeGuardSummary, SessionState, ShutdownAllOutcome, ShutdownFailure,
 };
+use crate::plugin_application::{ConnectSessionRequest, SessionConnectHandler};
 use crate::security::credential_store::CredentialStoreError;
 use crate::session::{DisconnectInfo, RuntimeId, RuntimeIdentity};
 use crate::AppState;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 use tokio::sync::mpsc;
 
 // ── 数据结构 ────────────────────────────────────────
@@ -68,33 +69,15 @@ pub struct TabInfo {
     pub elevated: bool,
     #[serde(default)]
     pub is_container: bool,
+    /// Saved Session Library asset this tab is bound to (`null` for temporary instances). New
+    /// fields stay snake_case on the wire while the pre-existing fields above remain camelCase.
+    #[serde(rename = "saved_session_id")]
+    pub saved_session_id: Option<String>,
+    /// Captured engineering-definition revision of the instance (0 when it has none).
+    #[serde(rename = "definition_revision")]
+    pub definition_revision: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SavedSessionInfo {
-    pub id: String,
-    pub name: String,
-    pub connection_type: String,
-    pub endpoint: String,
-    pub params: Value,
-    pub timestamp: u64,
-    pub plugin_id: String,
-    pub transfer_enabled: bool,
-    pub transfer_protocol: Option<String>,
-    pub send_bar_enabled: bool,
-}
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveSessionConfigRequest {
-    pub endpoint: String,
-    pub params: Value,
-    pub name: Option<String>,
-    pub plugin_id: String,
-    pub transfer_enabled: bool,
-    pub transfer_protocol: Option<String>,
-    pub send_bar_enabled: bool,
-    pub session_id: Option<String>,
-}
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileTransferSendRequest {
@@ -197,6 +180,13 @@ pub async fn connect_session(
     state: State<'_, AppState>,
     request: ConnectSessionRequest,
 ) -> Result<String, AppError> {
+    // Resolution is the single place that decides between a preserved instance snapshot, the
+    // latest saved asset configuration, or a temporary request (and never infers a saved link
+    // from request fields). No runtime handle exists for the new generation yet.
+    let (request, saved_session_id) = session_library::resolve_connect_request(&state, request)?;
+    let runtime_session_id = request.session_id.clone().ok_or_else(|| {
+        AppError::internal("connect resolver did not assign a runtime session id")
+    })?;
     let plugin_id = parse_plugin_id(&request.plugin_id)?;
     let handler = state
         .plugins
@@ -209,7 +199,52 @@ pub async fn connect_session(
             .param("plugin_id", plugin_id.to_string())
         })?;
 
-    (handler.as_ref())(app, request).await
+    // Record the saved-asset link and engineering definition this runtime generation must capture.
+    // The connector keeps its own option struct; the pending source is consumed by the next
+    // `create_*` for this runtime SessionId.
+    {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let source = InstanceSource {
+            saved_session_id: saved_session_id.clone(),
+            definition: request.definition.clone().unwrap_or(Value::Null),
+            definition_revision: request.definition_revision.unwrap_or(0),
+        };
+        if let Err(error) = store.prepare_instance_source(&runtime_session_id, source) {
+            let still_active = store
+                .get_session(&runtime_session_id)
+                .is_some_and(|handle| handle.state != SessionState::Disconnected);
+            return Err(if still_active {
+                AppError::new("session_already_connected", error)
+            } else {
+                AppError::new("session_runtime_changed", error)
+            });
+        }
+    }
+
+    match (handler.as_ref())(app.clone(), request).await {
+        Ok(session_id) => {
+            if let Err(error) =
+                session_library::mark_connected_session_used(&app, &state, &session_id)
+            {
+                log::warn!("记录已保存会话最近使用失败: {}", error.detail);
+            }
+            if let Ok(mut store) = state.session_store.lock() {
+                store.clear_pending_instance_source(&runtime_session_id);
+            }
+            Ok(session_id)
+        }
+        Err(error) => {
+            // Failed connect attempts (including a failed publish/callback) must not leave a
+            // prepared binding behind for a later generation that reuses the runtime SessionId.
+            if let Ok(mut store) = state.session_store.lock() {
+                store.clear_pending_instance_source(&runtime_session_id);
+            }
+            Err(error)
+        }
+    }
 }
 // ── 命令：会话断开 ──────────────────────────────────
 
@@ -287,33 +322,6 @@ pub fn switch_active_session(
     Ok(())
 }
 
-/// 重命名会话
-#[tauri::command]
-pub async fn rename_session(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    session_id: String,
-    new_name: String,
-) -> Result<(), AppError> {
-    SessionStore::rename_config_on_disk_transactional(&app, &session_id, &new_name, || {
-        let mut store = state.session_store.lock().map_err(|e| e.to_string())?;
-        if store.get_session(&session_id).is_some() {
-            store.rename_session(&session_id, &new_name)?;
-        }
-        Ok(())
-    })
-    .map_err(|error| AppError::new("session_rename_failed", error))?;
-
-    let _ = app.emit(
-        "session-renamed",
-        serde_json::json!({
-            "session_id": session_id,
-            "name": new_name,
-        }),
-    );
-    Ok(())
-}
-
 /// 标签页重排序
 #[tauri::command]
 pub fn reorder_tabs(state: State<'_, AppState>, session_ids: Vec<String>) -> Result<(), AppError> {
@@ -356,6 +364,8 @@ pub fn get_tabs(state: State<'_, AppState>) -> Result<Vec<TabInfo>, AppError> {
                 channel_index: None,
                 elevated: false,
                 is_container: h.channel_factory.is_some(),
+                saved_session_id: h.saved_session_id.clone(),
+                definition_revision: h.definition_revision,
             })
         })
         .collect();
@@ -387,11 +397,85 @@ pub fn get_tabs(state: State<'_, AppState>) -> Result<Vec<TabInfo>, AppError> {
                     channel_index: Some(sub.channel_index),
                     elevated: sub.elevated,
                     is_container: false,
+                    saved_session_id: h.saved_session_id.clone(),
+                    definition_revision: h.definition_revision,
                 });
             }
         }
     }
     Ok(tabs)
+}
+
+// ── 运行任务摘要与退出统一关闭（D24/D25/D51）──────────
+
+/// Read-only snapshot of unfinished runtime activity per root instance (pending transfers,
+/// running scripts, child channels). Derived entirely from in-memory SessionStore state: it never
+/// reads or writes the Session Library and emits no library event. Used by disconnect/exit
+/// preflight surfaces; the frontend decides whether confirmation is needed.
+#[tauri::command]
+pub fn get_runtime_guard_summary(
+    state: State<'_, AppState>,
+) -> Result<RuntimeGuardSummary, AppError> {
+    let store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    Ok(store.runtime_guard_summary())
+}
+
+/// Result of the exit shutdown: number of roots that were successfully closed in the store, and
+/// per-session close/cleanup failures. Failures never abort the remaining teardown.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownAllResult {
+    pub closed_roots: usize,
+    pub failed: Vec<ShutdownFailure>,
+}
+
+/// Complete detached cleanups outside the SessionStore lock; cleanup failures are appended to the
+/// store's close failures rather than aborting the rest. Kept as a pure async helper so tests can
+/// drive it without Tauri state.
+async fn finish_shutdown_cleanups(outcome: ShutdownAllOutcome) -> ShutdownAllResult {
+    let ShutdownAllOutcome {
+        closed_roots,
+        cleanups,
+        mut failed,
+    } = outcome;
+    for cleanup in cleanups {
+        let session_id = cleanup.identity().session_id.clone();
+        if let Err(message) = cleanup.finish().await {
+            failed.push(ShutdownFailure {
+                session_id,
+                message,
+            });
+        }
+    }
+    ShutdownAllResult {
+        closed_roots,
+        failed,
+    }
+}
+
+/// Ordered shutdown of every live root (and its children) for application exit (D25/D51).
+///
+/// The store lock is held only while each live root is closed through `close_if_current` and its
+/// cleanup resources are detached. All data planes/scripts/transfers/services are then finished
+/// outside the lock, and per-root failures are reported in the result. Closed handles are skipped
+/// on repeat calls, so the command is idempotent. Session Library assets/folders/tags/definitions
+/// are never modified and no library events are emitted. The `RunEvent::Exit` fallback remains in
+/// place for exits that bypass the confirmation flow.
+#[tauri::command]
+pub async fn shutdown_all_sessions_for_exit(
+    state: State<'_, AppState>,
+) -> Result<ShutdownAllResult, AppError> {
+    let outcome = {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store.shutdown_all_sessions()
+    };
+    Ok(finish_shutdown_cleanups(outcome).await)
 }
 
 // ── SSH 子通道创建（共享逻辑）───────────────────────
@@ -465,160 +549,6 @@ pub async fn open_channel(
 
     log::info!("子终端已打开: {} (parent: {})", channel_id, session_id);
     Ok(channel_id)
-}
-
-// ── 会话持久化命令 ─────────────────────────────────
-
-#[tauri::command]
-pub async fn load_sessions(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Vec<SavedSessionInfo>, AppError> {
-    let path = SessionStore::sessions_file_path(&app)
-        .map_err(|error| AppError::new("session_load_failed", error))?;
-    let mut saved = SessionStore::load_from_disk(&path)
-        .map_err(|error| AppError::new("session_load_failed", error))?;
-    let mut changed = false;
-    for session in &mut saved {
-        if let Some(handler) = state
-            .plugins
-            .contribution_by_str::<SessionConfigHandler>(&session.plugin_id)
-        {
-            if let Some(sanitize) = handler.sanitize_saved {
-                changed |= sanitize(session)
-                    .map_err(|error| AppError::new("session_load_failed", error))?;
-            }
-        }
-    }
-    if changed {
-        SessionStore::replace_saved_sessions(&path, &saved)
-            .map_err(|error| AppError::new("session_save_failed", error))?;
-    }
-
-    Ok(saved
-        .into_iter()
-        .map(|s| SavedSessionInfo {
-            id: s.id,
-            name: s.name,
-            connection_type: s.plugin_id.clone(),
-            endpoint: s.endpoint,
-            params: s.params,
-            timestamp: s.timestamp,
-            plugin_id: s.plugin_id,
-            transfer_enabled: s.transfer_enabled,
-            transfer_protocol: s.transfer_protocol,
-            send_bar_enabled: s.send_bar_enabled,
-        })
-        .collect())
-}
-
-// ── 会话配置命令 ─────────────────────────────────────
-
-#[tauri::command]
-pub async fn save_session_config(
-    app: AppHandle,
-    request: SaveSessionConfigRequest,
-) -> Result<String, AppError> {
-    tauri::async_runtime::spawn_blocking(move || save_session_config_blocking(&app, request))
-        .await
-        .map_err(|error| {
-            AppError::internal(format!("save session config worker task failed: {error}"))
-        })?
-}
-
-fn save_session_config_blocking(
-    app: &AppHandle,
-    request: SaveSessionConfigRequest,
-) -> Result<String, AppError> {
-    let state = app.state::<AppState>();
-    let SaveSessionConfigRequest {
-        endpoint,
-        mut params,
-        name,
-        plugin_id,
-        transfer_enabled,
-        transfer_protocol,
-        send_bar_enabled,
-        session_id,
-    } = request;
-    let pid = plugin_id;
-    let id = if let Some(ref raw) = session_id {
-        if uuid::Uuid::parse_str(raw).is_err() {
-            return Err(AppError::new(
-                "session_invalid_id",
-                format!("invalid session_id format: {raw}"),
-            ));
-        }
-        raw.clone()
-    } else {
-        uuid::Uuid::new_v4().to_string()
-    };
-
-    let handler = state
-        .plugins
-        .contribution_by_str::<SessionConfigHandler>(&pid);
-    if let Some(validate) = handler.as_deref().and_then(|handler| handler.validate) {
-        validate(&params).map_err(|error| AppError::new("session_config_invalid", error))?;
-    }
-    let services = SessionConfigServices {
-        credential_store: &state.credential_store,
-        session_store: &state.session_store,
-    };
-    let prepared = if let Some(handler) = handler.as_deref() {
-        (handler.prepare)(&services, &id, &mut params)
-            .map_err(|error| AppError::new("session_config_prepare_failed", error))?
-    } else {
-        crate::plugin_application::unchanged_session_config(&services, &id, &mut params)
-            .map_err(|error| AppError::new("session_config_prepare_failed", error))?
-    };
-
-    let session_name = if let Some(name) = name.filter(|value| !value.trim().is_empty()) {
-        name
-    } else if let Some(default_name) = handler.as_deref().and_then(|handler| handler.default_name) {
-        default_name(&params, &endpoint)
-            .map_err(|error| AppError::new("session_config_invalid", error))?
-    } else {
-        format!("{} @ {}", pid, endpoint)
-    };
-    let saved = crate::kernel::session_store::SavedSession {
-        id: id.clone(),
-        name: session_name,
-        plugin_id: pid,
-        endpoint,
-        params,
-        timestamp: chrono::Utc::now().timestamp_millis() as u64,
-        transfer_enabled,
-        transfer_protocol,
-        send_bar_enabled,
-    };
-    SessionStore::save_config_to_disk_transactional(app, saved, || {
-        prepared.commit(&state.credential_store)
-    })
-    .map_err(|error| AppError::new("session_save_failed", error))?;
-    Ok(id)
-}
-
-/// 删除会话配置（从 sessions.json 中移除指定会话）
-#[tauri::command]
-pub async fn delete_session_config(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<(), AppError> {
-    SessionStore::delete_config_from_disk_transactional(&app, &session_id, |deleted_session| {
-        if let Some(saved) = deleted_session {
-            if let Some(handler) = state
-                .plugins
-                .contribution_by_str::<SessionConfigHandler>(&saved.plugin_id)
-            {
-                if let Some(delete) = handler.delete {
-                    delete(&state.credential_store, saved)?;
-                }
-            }
-        }
-        Ok(())
-    })
-    .map_err(|error| AppError::new("session_delete_failed", error))
 }
 
 // ── 凭据存储状态 ────────────────────────────────────
@@ -1450,6 +1380,154 @@ mod command_security_tests {
         assert_eq!(
             parse_plugin_id("local-shell").unwrap().as_str(),
             "local-shell"
+        );
+    }
+}
+
+#[cfg(test)]
+mod runtime_guard_command_tests {
+    use super::*;
+    use crate::kernel::session_store::{
+        ContainerSessionCreateOptions, ContainerSessionRuntime, RuntimeGuardActivity,
+        RuntimeGuardRoot, RuntimeGuardSummary, SessionStore,
+    };
+    use crate::session::RuntimeId;
+
+    #[test]
+    fn runtime_guard_summary_wire_shape_is_camel_case_and_nullable() {
+        let summary = RuntimeGuardSummary {
+            active_root_count: 1,
+            active_task_count: 3,
+            roots: vec![RuntimeGuardRoot {
+                session_id: "root-1".into(),
+                runtime_id: RuntimeId(7),
+                name: "Root one".into(),
+                plugin_id: "ssh".into(),
+                saved_session_id: None,
+                state: "connected".into(),
+                transfer_active: true,
+                pending_transfer_count: 1,
+                running_scripts: 2,
+                child_count: 2,
+                activities: vec![
+                    RuntimeGuardActivity {
+                        kind: "transfer".into(),
+                        label: None,
+                        count: 1,
+                    },
+                    RuntimeGuardActivity {
+                        kind: "script".into(),
+                        label: None,
+                        count: 2,
+                    },
+                ],
+            }],
+        };
+        let wire = serde_json::to_value(&summary).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "activeRootCount": 1,
+                "activeTaskCount": 3,
+                "roots": [{
+                    "sessionId": "root-1",
+                    "runtimeId": "7",
+                    "name": "Root one",
+                    "pluginId": "ssh",
+                    "savedSessionId": null,
+                    "state": "connected",
+                    "transferActive": true,
+                    "pendingTransferCount": 1,
+                    "runningScripts": 2,
+                    "childCount": 2,
+                    "activities": [
+                        { "kind": "transfer", "count": 1 },
+                        { "kind": "script", "count": 2 }
+                    ]
+                }]
+            })
+        );
+        let empty = RuntimeGuardSummary::default();
+        assert_eq!(
+            serde_json::to_value(&empty).unwrap(),
+            serde_json::json!({ "activeRootCount": 0, "activeTaskCount": 0, "roots": [] })
+        );
+    }
+
+    #[test]
+    fn finish_shutdown_cleanups_closes_real_roots_and_preserves_failures() {
+        let mut store = SessionStore::new();
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        for id in [&first, &second] {
+            store
+                .create_container_session(
+                    ContainerSessionCreateOptions {
+                        name: "exit-root".into(),
+                        plugin_id: "dummy".into(),
+                        endpoint: "loopback".into(),
+                        params: serde_json::json!({}),
+                        transfer_enabled: false,
+                        transfer_protocol: None,
+                        send_bar_enabled: false,
+                        id_override: Some(id.clone()),
+                    },
+                    ContainerSessionRuntime::default(),
+                )
+                .unwrap();
+        }
+        let outcome = store.shutdown_all_sessions();
+        assert_eq!(outcome.closed_roots, 2);
+        assert!(outcome.failed.is_empty());
+        let result = tauri::async_runtime::block_on(finish_shutdown_cleanups(outcome));
+        assert_eq!(
+            result,
+            ShutdownAllResult {
+                closed_roots: 2,
+                failed: Vec::new(),
+            }
+        );
+        assert_eq!(
+            store.session_state(&first),
+            Some(SessionState::Disconnected)
+        );
+        assert_eq!(
+            store.session_state(&second),
+            Some(SessionState::Disconnected)
+        );
+        assert_eq!(store.runtime_guard_summary().roots.len(), 0);
+
+        // Repeating the shutdown helper is a no-op.
+        let again = store.shutdown_all_sessions();
+        let again_result = tauri::async_runtime::block_on(finish_shutdown_cleanups(again));
+        assert_eq!(
+            again_result,
+            ShutdownAllResult {
+                closed_roots: 0,
+                failed: Vec::new(),
+            }
+        );
+
+        // Close failures reported by the store survive cleanup completion unchanged.
+        let close_failure = ShutdownFailure {
+            session_id: "root-x".into(),
+            message: "close failed".into(),
+        };
+        let outcome = ShutdownAllOutcome {
+            closed_roots: 1,
+            cleanups: Vec::new(),
+            failed: vec![close_failure.clone()],
+        };
+        let result = tauri::async_runtime::block_on(finish_shutdown_cleanups(outcome));
+        assert_eq!(result.closed_roots, 1);
+        assert_eq!(result.failed, vec![close_failure]);
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "closedRoots": 1,
+                "failed": [{ "sessionId": "root-x", "message": "close failed" }]
+            })
         );
     }
 }

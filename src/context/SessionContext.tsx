@@ -3,34 +3,90 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { pluginRegistry } from "../core/plugin-registry";
 import { formatAppError } from "../utils/appError";
-import { frontendError } from "../utils/localError";
 import { releaseSessionStore } from "../hooks/usePluginSessionStore";
 import i18n from "../i18n";
 import { AsyncRequestScope } from "../core/session-lifecycle";
 import { decodeBase64, encodeBase64 } from "../utils/byteCodec";
-
-// ── Types ───────────────────────────────────────────
+import { sessionLibraryService } from "../services/sessionLibraryService";
+import type { AssetSummaryPatch } from "./workspaceRestore";
+import {
+  evaluateDisconnectGuard,
+  resolveRootSessionId,
+  type DisconnectGuardDecision,
+  type DisconnectGuardOptions,
+} from "../core/runtime-guard";
+import { getRuntimeGuardSummary } from "../services/runtimeGuardService";
 
 import {
   initialSessionState, sessionReducer,
-  type SessionAction, type SessionState, type TabInfo, type SavedSessionConfig,
-  type ConnectionStatus, type DisconnectInfo, type ConnectOptions, type ConnectionTypeInfo, type EndpointInfo,
+  type SessionAction, type SessionState, type TabInfo,
+  type DisconnectInfo, type ConnectionTypeInfo, type EndpointInfo,
 } from "../core/session-state";
 export type { TabInfo, SessionStats, ConnectionStatus, DisconnectInfo, ConnectOptions, ConnectionTypeInfo, EndpointInfo } from "../core/session-state";
+export type { DisconnectGuardDecision, DisconnectGuardOptions } from "../core/runtime-guard";
+
+// ── Types ───────────────────────────────────────────
+
+export interface ConnectInstanceRequest {
+  /** Runtime SessionId (or a restored root placeholder id) this operation targets. */
+  sessionId: string;
+  savedSessionId?: string | null;
+  preserveCaptured?: boolean;
+  endpoint: string;
+  params: Record<string, unknown>;
+  name?: string;
+  pluginId: string;
+  transferEnabled?: boolean;
+  transferProtocol?: string;
+  sendBarEnabled?: boolean;
+  initialElevated?: boolean;
+  /** Connection group for a brand-new independent instance; existing rows keep theirs. */
+  instanceGroupId?: string | null;
+  configRevision?: number | null;
+  definitionRevision?: number | null;
+}
 
 interface SessionContextValue {
   state: SessionState;
   fetchConnectionTypes: () => Promise<void>;
   refreshEndpoints: (pluginId?: string, force?: boolean) => Promise<void>;
-  connect: (opts: ConnectOptions) => Promise<string | null>;
+  /** Low-level connect for a new/restored/disconnected instance (does not create assets). */
+  connectInstance: (request: ConnectInstanceRequest) => Promise<string | null>;
+  /** Reconnect a disconnected instance using its captured target (original semantics). */
   reconnectSession: (sessionId: string, initialElevated?: boolean) => Promise<string | null>;
-  createOfflineSession: (endpoint: string, params: Record<string, unknown>, name: string | undefined, pluginId: string, transferEnabled?: boolean, transferProtocol?: string, sendBarEnabled?: boolean) => Promise<string | null>;
-  disconnect: (sessionId: string) => Promise<boolean>;
-  deleteSession: (sessionId: string, skipDisconnect?: boolean) => Promise<void>;
+  /**
+   * Disconnect a live view through the unified active-task preflight (D25).
+   * `skipTaskGuard` is only for flows whose own dialog already confirmed
+   * stopping tasks (delete "disconnect and delete").
+   */
+  disconnect: (sessionId: string, options?: DisconnectGuardOptions) => Promise<boolean>;
+  /**
+   * Run only the shared task preflight (for workspace-owned menu disconnects
+   * that stop plugin roles before releasing the underlying Session handle).
+   */
+  confirmDisconnectGuard: (sessionId: string) => Promise<boolean>;
+  /** App registers the single shared task-confirm surface; null clears it. */
+  setDisconnectTaskConfirmHandler: (handler: ((decision: DisconnectGuardDecision) => Promise<boolean>) | null) => void;
+  /** Remove runtime/opened tabs and release their plugin stores (no library changes). */
+  removeInstanceTabs: (sessionIds: string[]) => void;
+  /** Remove one view tab and release store (quick-connect failure cleanup). */
+  removeTab: (sessionId: string) => void;
+  detachSavedAssets: (savedSessionIds: string[], options?: { removeInstances?: boolean }) => void;
+  bindInstanceToAsset: (
+    sessionId: string,
+    savedSessionId: string,
+    configRevision?: number | null,
+    definitionRevision?: number | null,
+  ) => Promise<boolean>;
+  patchTabMeta: (sessionId: string, patch: Partial<TabInfo>) => void;
+  registerOfflineInstance: (tab: TabInfo, activate?: boolean) => void;
+  restoreWorkspaceTabs: (tabs: TabInfo[], activeTabId: string | null) => void;
+  syncAssetSummaries: (assets: AssetSummaryPatch[]) => void;
+  setActiveTab: (sessionId: string | null, options?: { notifyBackend?: boolean }) => void;
   sendData: (sessionId: string, data: string | Uint8Array) => Promise<void>;
   switchTab: (sessionId: string | null) => Promise<void>;
-  renameTab: (sessionId: string, name: string) => Promise<void>;
   patchSessionParams: (sessionId: string, params: Record<string, unknown>) => void;
+  /** Compatibility helper for plugin-owned config normalization (Modbus); updates the asset without reconnecting. */
   reconfigureSession: (sessionId: string, endpoint: string, params: Record<string, unknown>, name?: string, transferEnabled?: boolean, transferProtocol?: string, sendBarEnabled?: boolean, pluginId?: string) => Promise<void>;
   openChannel: (parentSessionId: string, elevated?: boolean) => Promise<string | null>;
   closeChannel: (channelId: string, parentId: string) => Promise<void>;
@@ -55,6 +111,34 @@ interface SessionContextValue {
 
 const SessionContext = createContext<SessionContextValue | null>(null);
 
+interface SessionConnectedPayload {
+  session_id: string;
+  runtime_id: string;
+  saved_session_id?: string | null;
+  endpoint: string;
+  connection_type?: string;
+  plugin_id: string;
+  name?: string;
+  params?: Record<string, unknown>;
+  connected_at?: number | null;
+  transfer_enabled?: boolean;
+  transfer_protocol?: string | null;
+  send_bar_enabled?: boolean;
+  parent_id?: string | null;
+  channel_index?: number;
+  elevated?: boolean;
+  is_container?: boolean;
+  definition_revision?: number | null;
+  savedSessionId?: string | null;
+}
+
+interface SessionDisconnectedPayload {
+  session_id: string;
+  runtime_id: string;
+  reason?: string;
+  disconnect_info?: DisconnectInfo;
+}
+
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState(initialSessionState);
   const stateRef = useRef(state);
@@ -65,6 +149,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, []);
   const operationScopes = useRef(new Map<string, AsyncRequestScope>());
   const pendingOperations = useRef(new Set<string>());
+  const disconnectConfirmHandlerRef = useRef<((decision: DisconnectGuardDecision) => Promise<boolean>) | null>(null);
+  const disconnectPreflightRef = useRef(new Set<string>());
   const scopeFor = (sessionId: string) => {
     let scope = operationScopes.current.get(sessionId);
     if (!scope) { scope = new AsyncRequestScope(); operationScopes.current.set(sessionId, scope); }
@@ -78,7 +164,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const lastActiveChildRef = useRef<Map<string, string>>(new Map());
   const endpointRefreshesRef = useRef<Map<string, Promise<EndpointInfo[]>>>(new Map());
   const endpointRefreshCompletedAtRef = useRef<Map<string, number>>(new Map());
-  const catalogReadRef = useRef<Promise<SavedSessionConfig[]> | null>(null);
 
   useEffect(() => {
     const activeId = state.activeTabId;
@@ -159,142 +244,227 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }));
   }, []);
 
-  const connect = useCallback(async (opts: ConnectOptions) => {
-    const { endpoint, params, name, pluginId, transferEnabled, transferProtocol, sendBarEnabled, sessionId, initialElevated } = opts;
+  const connectInstance = useCallback(async (request: ConnectInstanceRequest): Promise<string | null> => {
+    const sessionId = request.sessionId;
+    const pluginId = request.pluginId;
     const plugin = pluginRegistry.get(pluginId);
-    const effectiveParams = plugin?.normalizeConnectionParams?.(params) ?? params;
+    const normalizedParams = plugin?.normalizeConnectionParams?.(request.params) ?? request.params;
     const sessionOptions = pluginRegistry.resolveSessionOptions(pluginId, {
-      transferEnabled,
-      transferProtocol,
-      sendBarEnabled,
+      transferEnabled: request.transferEnabled,
+      transferProtocol: request.transferProtocol,
+      sendBarEnabled: request.sendBarEnabled,
     });
-    if (sessionId && (pendingOperations.current.has(sessionId)
-      || tabsRef.current.find(tab => tab.id === sessionId)?.state !== "disconnected")) return null;
-    const isCurrent = sessionId ? scopeFor(sessionId).begin() : () => true;
-    if (sessionId) pendingOperations.current.add(sessionId);
+    const existingTab = tabsRef.current.find(tab => tab.id === sessionId);
+    if (pendingOperations.current.has(sessionId)) return null;
+    if (existingTab && existingTab.state !== "disconnected") return null;
+
+    const isCurrent = scopeFor(sessionId).begin();
+    pendingOperations.current.add(sessionId);
     dispatch({ type: "SET_ERROR", error: null });
-    if (sessionId) dispatch({ type: "SET_TAB_STATE", id: sessionId, state: "connecting" });
+
+    // Protocol-owned connection preflight runs before the runtime handle exists. Network uses it
+    // to install its session/runtime event cursors before the backend can emit connected, peer and
+    // early-data events; TFTP uses the same hook for its exposure confirmation. Skipping this on a
+    // freshly opened asset (as opposed to only on reconnect) loses early bytes and peer routing.
+    if (plugin?.reconnectGuard) {
+      try {
+        const guard = await plugin.reconnectGuard({
+          sessionId,
+          endpoint: request.endpoint,
+          params: normalizedParams,
+        });
+        if (!guard.ok) {
+          if (isCurrent()) dispatch({ type: "SET_ERROR", error: guard.message });
+          pendingOperations.current.delete(sessionId);
+          return null;
+        }
+      } catch (error) {
+        if (isCurrent()) {
+          dispatch({ type: "SET_ERROR", error: plugin.formatSessionError?.(error, "connect") ?? formatAppError(error) });
+        }
+        pendingOperations.current.delete(sessionId);
+        return null;
+      }
+    }
+
+    const savedSessionId = request.savedSessionId !== undefined
+      ? request.savedSessionId
+      : (existingTab?.savedSessionId ?? null);
+    const instanceGroupId = existingTab?.instanceGroupId
+      ?? request.instanceGroupId
+      ?? sessionId;
+    const name = request.name ?? existingTab?.name
+      ?? pluginRegistry.getSessionDefaultName(pluginId, normalizedParams, request.endpoint);
+    const connectingTab: TabInfo = {
+      ...(existingTab ?? {}),
+      id: sessionId,
+      runtimeId: existingTab?.runtimeId ?? null,
+      name,
+      connection_type: pluginId,
+      endpoint: request.endpoint,
+      state: "connecting",
+      pluginId,
+      params: normalizedParams,
+      stats: existingTab?.stats ?? { txBytes: 0, rxBytes: 0 },
+      connectedAt: existingTab?.connectedAt ?? null,
+      disconnectInfo: undefined,
+      transferEnabled: sessionOptions.transferEnabled,
+      transferProtocol: sessionOptions.transferProtocol,
+      sendBarEnabled: sessionOptions.sendBarEnabled,
+      parentId: existingTab?.parentId ?? null,
+      channelIndex: existingTab?.channelIndex,
+      elevated: request.initialElevated ? true : existingTab?.elevated,
+      isContainer: existingTab?.isContainer,
+      savedSessionId,
+      instanceGroupId,
+      restored: false,
+      offlineOpened: existingTab?.offlineOpened ?? false,
+      configRevision: request.configRevision !== undefined ? request.configRevision : (existingTab?.configRevision ?? null),
+      definitionRevision: request.definitionRevision !== undefined ? request.definitionRevision : (existingTab?.definitionRevision ?? null),
+    };
+    dispatch({ type: "TAB_CONNECTING", tab: connectingTab, activate: false });
+
     try {
       return await invoke<string>("connect_session", {
         request: {
-          endpoint,
-          params: effectiveParams,
+          endpoint: request.endpoint,
+          params: normalizedParams,
           name,
           pluginId,
           transferEnabled: sessionOptions.transferEnabled,
           transferProtocol: sessionOptions.transferProtocol ?? null,
           sendBarEnabled: sessionOptions.sendBarEnabled,
-          sessionId: sessionId || null,
-          initialElevated: initialElevated ?? false,
+          sessionId,
+          initialElevated: request.initialElevated ?? false,
+          savedSessionId,
+          preserveCaptured: request.preserveCaptured === true,
         },
       });
     } catch (e) {
-      if (isCurrent() && (!sessionId || tabsRef.current.find(tab => tab.id === sessionId)?.state === "connecting")) {
+      if (isCurrent() && tabsRef.current.find(tab => tab.id === sessionId)?.state === "connecting") {
+        if (existingTab) {
+          // Failed reconnect/restore returns to the exact pre-attempt instance so a
+          // preserved retry keeps its captured target and an offline-opened or
+          // restored placeholder keeps its original state/labels.
+          dispatch({ type: "PATCH_TAB_META", id: sessionId, patch: { ...existingTab, state: "disconnected", runtimeId: null } });
+        } else {
+          dispatch({ type: "SET_TAB_STATE", id: sessionId, state: "disconnected" });
+        }
         const error = plugin?.formatSessionError?.(e, "connect") ?? formatAppError(e);
         dispatch({ type: "SET_ERROR", error });
-        if (sessionId) dispatch({ type: "SET_TAB_STATE", id: sessionId, state: "disconnected" });
       }
       return null;
     } finally {
-      if (sessionId && isCurrent()) pendingOperations.current.delete(sessionId);
+      if (isCurrent()) pendingOperations.current.delete(sessionId);
     }
   }, []);
 
   const reconnectSession = useCallback(async (sessionId: string, initialElevated = false): Promise<string | null> => {
     const tab = tabsRef.current.find(item => item.id === sessionId);
-    if (!tab || tab.state !== "disconnected" || !tab.params) return null;
-
-    const params = tab.params as Record<string, unknown>;
-    const guard = pluginRegistry.get(tab.pluginId)?.reconnectGuard;
-    if (guard) {
-      const result = await guard({ sessionId: tab.id, endpoint: tab.endpoint, params });
-      if (!result.ok) {
-        dispatch({ type: "SET_ERROR", error: result.message });
+    if (!tab || tab.state !== "disconnected" || tab.restored || !tab.params) return null;
+    // A backend runtime handle only exists after a successful connection. Offline-
+    // opened workbenches and failed first attempts have no captured handle yet, so
+    // their first connect must use the latest saved config (or the supplied
+    // temporary params) instead of the preserved-capture mismatch path. Save As
+    // from a temporary instance binds that existing handle in the backend.
+    const hasCapturedHandle = tab.connectedAt !== null && tab.connectedAt !== undefined;
+    if (!hasCapturedHandle && tab.savedSessionId) {
+      try {
+        const detail = await sessionLibraryService.get(tab.savedSessionId);
+        const plugin = pluginRegistry.get(detail.pluginId);
+        const params = plugin?.normalizeConnectionParams?.(detail.params) ?? detail.params;
+        const options = pluginRegistry.resolveSessionOptions(detail.pluginId, {
+          transferEnabled: detail.transferEnabled,
+          transferProtocol: detail.transferProtocol ?? undefined,
+          sendBarEnabled: detail.sendBarEnabled,
+        });
+        return connectInstance({
+          sessionId: tab.id,
+          savedSessionId: tab.savedSessionId,
+          preserveCaptured: false,
+          endpoint: detail.endpoint,
+          params,
+          name: detail.name,
+          pluginId: detail.pluginId,
+          transferEnabled: options.transferEnabled,
+          transferProtocol: options.transferProtocol,
+          sendBarEnabled: options.sendBarEnabled,
+          initialElevated: initialElevated || tab.elevated === true,
+          instanceGroupId: tab.instanceGroupId ?? null,
+          configRevision: detail.revision,
+          definitionRevision: detail.definitionRevision,
+        });
+      } catch (error) {
+        dispatch({ type: "SET_ERROR", error: formatAppError(error) });
         return null;
       }
     }
-
-    return connect({
+    return connectInstance({
+      sessionId: tab.id,
+      savedSessionId: tab.savedSessionId ?? null,
+      preserveCaptured: hasCapturedHandle,
       endpoint: tab.endpoint,
-      params,
+      params: tab.params,
       name: tab.name,
       pluginId: tab.pluginId,
-      transferEnabled: initialElevated ? false : tab.transferEnabled,
+      transferEnabled: tab.transferEnabled,
       transferProtocol: tab.transferProtocol,
       sendBarEnabled: tab.sendBarEnabled,
-      sessionId: tab.id,
-      initialElevated,
+      initialElevated: initialElevated || tab.elevated === true,
+      instanceGroupId: tab.instanceGroupId ?? null,
+      configRevision: tab.configRevision ?? null,
+      definitionRevision: tab.definitionRevision ?? null,
     });
-  }, [connect]);
+  }, [connectInstance]);
 
-  const createOfflineSession = useCallback(async (
-    endpoint: string,
-    params: Record<string, unknown>,
-    name: string | undefined,
-    pluginId: string,
-    transferEnabled?: boolean,
-    transferProtocol?: string,
-    sendBarEnabled?: boolean,
-  ) => {
-    dispatch({ type: "SET_ERROR", error: null });
-    try {
-      const plugin = pluginRegistry.get(pluginId);
-      const normalizedParams = plugin?.normalizeConnectionParams?.(params) ?? params;
-      const sessionOptions = pluginRegistry.resolveSessionOptions(pluginId, {
-        transferEnabled,
-        transferProtocol,
-        sendBarEnabled,
-      });
-      const requestedName = name?.trim();
-      const generatedName = await pluginRegistry.resolveSessionDefaultName(
-        pluginId,
-        normalizedParams,
-        endpoint,
-      );
-      const effectiveName = requestedName || generatedName;
-      const sessionId = await invoke<string>("save_session_config", {
-        request: {
-          endpoint,
-          params: normalizedParams,
-          name: effectiveName,
-          pluginId,
-          transferEnabled: sessionOptions.transferEnabled,
-          transferProtocol: sessionOptions.transferProtocol ?? null,
-          sendBarEnabled: sessionOptions.sendBarEnabled,
-        },
-      });
-      const persistedParams = plugin?.persistedConnectionParams?.(normalizedParams, sessionId) ?? normalizedParams;
-      dispatch({
-        type: "ADD_TAB",
-        tab: {
-          id: sessionId,
-          runtimeId: null,
-          name: effectiveName,
-          connection_type: pluginId,
-          endpoint,
-          state: "disconnected",
-          pluginId,
-          params: persistedParams,
-          stats: { txBytes: 0, rxBytes: 0 },
-          connectedAt: null,
-          transferEnabled: sessionOptions.transferEnabled,
-          transferProtocol: sessionOptions.transferProtocol,
-          sendBarEnabled: sessionOptions.sendBarEnabled,
-        },
-      });
-      return sessionId;
-    } catch (e) {
-      dispatch({
-        type: "SET_ERROR",
-        error: i18n.t("session.createFailed", { error: formatAppError(e) }),
-      });
-      return null;
-    }
+  const setDisconnectTaskConfirmHandler = useCallback((handler: ((decision: DisconnectGuardDecision) => Promise<boolean>) | null) => {
+    disconnectConfirmHandlerRef.current = handler;
   }, []);
 
-  const disconnect = useCallback(async (sessionId: string): Promise<boolean> => {
+  const confirmDisconnectGuard = useCallback(async (sessionId: string): Promise<boolean> => {
+    if (disconnectPreflightRef.current.has(sessionId)) return false;
+    disconnectPreflightRef.current.add(sessionId);
+    try {
+      const rootSessionId = resolveRootSessionId(tabsRef.current, sessionId);
+      let summary: Awaited<ReturnType<typeof getRuntimeGuardSummary>>;
+      try {
+        summary = await getRuntimeGuardSummary();
+      } catch (error) {
+        dispatch({
+          type: "SET_ERROR",
+          error: i18n.t("session.guardCheckFailed", { error: formatAppError(error) }),
+        });
+        return false;
+      }
+      const decision = evaluateDisconnectGuard(summary, rootSessionId);
+      if (!decision.shouldPrompt) return true;
+      const handler = disconnectConfirmHandlerRef.current;
+      if (!handler) return false;
+      try {
+        return await handler(decision);
+      } catch (error) {
+        console.warn("Disconnect task confirmation failed:", error);
+        return false;
+      }
+    } finally {
+      disconnectPreflightRef.current.delete(sessionId);
+    }
+  }, [dispatch]);
+
+  const disconnect = useCallback(async (sessionId: string, options?: DisconnectGuardOptions): Promise<boolean> => {
+    const initialTab = tabsRef.current.find(item => item.id === sessionId);
+    if (initialTab?.state === "disconnected") return true;
+    if (!initialTab?.runtimeId || initialTab.state !== "connected" || pendingOperations.current.has(sessionId)) return false;
+    if (!options?.skipTaskGuard) {
+      const allowed = await confirmDisconnectGuard(sessionId);
+      if (!allowed) return false;
+      // The runtime may have disconnected/changed ownership while the task
+      // confirmation was open; reconcile against the latest local projection.
+      const latest = tabsRef.current.find(item => item.id === sessionId);
+      if (latest?.state === "disconnected") return true;
+      if (!latest?.runtimeId || latest.state !== "connected" || latest.runtimeId !== initialTab.runtimeId || pendingOperations.current.has(sessionId)) return false;
+    }
     const tab = tabsRef.current.find(item => item.id === sessionId);
-    if (tab?.state === "disconnected") return true;
     if (!tab?.runtimeId || tab.state !== "connected" || pendingOperations.current.has(sessionId)) return false;
     const isCurrent = scopeFor(sessionId).begin();
     pendingOperations.current.add(sessionId);
@@ -323,39 +493,88 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     } finally {
       if (isCurrent()) pendingOperations.current.delete(sessionId);
     }
+  }, [confirmDisconnectGuard]);
+
+  const removeInstanceTabs = useCallback((sessionIds: string[]) => {
+    if (sessionIds.length === 0) return;
+    const idSet = new Set(sessionIds);
+    const affected = tabsRef.current.filter(tab => idSet.has(tab.id) || (tab.parentId && idSet.has(tab.parentId)));
+    dispatch({ type: "REMOVE_TABS", ids: [...idSet] });
+    for (const tab of affected) {
+      try { pluginRegistry.get(tab.pluginId)?.runtimeStore?.release?.(tab.id); } catch { /* best effort */ }
+      releaseSessionStore(tab.id);
+      operationScopes.current.get(tab.id)?.invalidate();
+      operationScopes.current.delete(tab.id);
+      pendingOperations.current.delete(tab.id);
+    }
   }, []);
 
-  const deleteSession = useCallback(async (sessionId: string, skipDisconnect = false) => {
-    const tab = tabsRef.current.find(item => item.id === sessionId);
-    if (!skipDisconnect && tab?.state !== "disconnected" && !(await disconnect(sessionId))) return;
-    if (pendingOperations.current.has(sessionId)) return;
-    const isCurrent = scopeFor(sessionId).begin();
-    pendingOperations.current.add(sessionId);
-    try {
-      await invoke("delete_session_config", { sessionId });
-    } catch (e) {
-      dispatch({
-        type: "SET_ERROR",
-        error: i18n.t("session.deletePersistFailed", {
-          defaultValue: "Failed to delete the saved session: {{error}}. The session remains in the list so you can retry.",
-          error: formatAppError(e),
-        }),
-      });
-      if (isCurrent()) pendingOperations.current.delete(sessionId);
-      return;
+  const removeTab = useCallback((sessionId: string) => {
+    removeInstanceTabs([sessionId]);
+  }, [removeInstanceTabs]);
+
+  const detachSavedAssets = useCallback((savedSessionIds: string[], options: { removeInstances?: boolean } = {}) => {
+    if (savedSessionIds.length === 0) return;
+    const removeInstances = options.removeInstances === true;
+    const ids = new Set(savedSessionIds);
+    const affected = tabsRef.current.filter(tab => tab.savedSessionId && ids.has(tab.savedSessionId));
+    dispatch({ type: "DETACH_SAVED_ASSETS", savedSessionIds, removeInstances });
+    if (removeInstances) {
+      for (const tab of affected) {
+        try { pluginRegistry.get(tab.pluginId)?.runtimeStore?.release?.(tab.id); } catch { /* best effort */ }
+        releaseSessionStore(tab.id);
+        operationScopes.current.get(tab.id)?.invalidate();
+        operationScopes.current.delete(tab.id);
+        pendingOperations.current.delete(tab.id);
+      }
     }
-    if (!isCurrent()) return;
-    pendingOperations.current.delete(sessionId);
-    operationScopes.current.get(sessionId)?.invalidate();
-    operationScopes.current.delete(sessionId);
-    dispatch({ type: "REMOVE_TAB", id: sessionId });
-    tab && pluginRegistry.get(tab.pluginId)?.runtimeStore?.release?.(sessionId);
-    releaseSessionStore(sessionId);
-  }, [disconnect]);
+  }, []);
+
+  const bindInstanceToAsset = useCallback(async (
+    sessionId: string,
+    savedSessionId: string,
+    configRevision?: number | null,
+    definitionRevision?: number | null,
+  ): Promise<boolean> => {
+    try {
+      // Bind the backend runtime handle first: only then is the temporary
+      // instance really attached to the new asset (definition persistence and
+      // reconnect-original semantics depend on it).
+      const bound = await sessionLibraryService.bindInstance(sessionId, savedSessionId);
+      dispatch({
+        type: "BIND_INSTANCE_TO_ASSET",
+        sessionId,
+        savedSessionId,
+        configRevision,
+        definitionRevision: bound.revision ?? definitionRevision,
+      });
+      return true;
+    } catch (cause) {
+      dispatch({ type: "SET_ERROR", error: formatAppError(cause) });
+      return false;
+    }
+  }, []);
+
+  const patchTabMeta = useCallback((sessionId: string, patch: Partial<TabInfo>) => {
+    dispatch({ type: "PATCH_TAB_META", id: sessionId, patch });
+  }, []);
+
+  const registerOfflineInstance = useCallback((tab: TabInfo, activate = false) => {
+    dispatch({ type: "ADD_TAB", tab, activate });
+  }, []);
+
+  const restoreWorkspaceTabs = useCallback((tabs: TabInfo[], activeTabId: string | null) => {
+    dispatch({ type: "RESTORE_WORKSPACE", tabs, activeTabId });
+  }, []);
+
+  const syncAssetSummaries = useCallback((assets: AssetSummaryPatch[]) => {
+    if (assets.length === 0) return;
+    dispatch({ type: "SYNC_ASSET_SUMMARIES", assets });
+  }, []);
 
   const writeData = useCallback(async (sessionId: string, data: string | Uint8Array, owner: TabInfo) => {
     const identity = owner.runtimeId;
-    if (!identity) throw frontendError("ui_session_runtime_not_connected");
+    if (!identity) throw new Error(i18n.t("session.sendFailed", { error: i18n.t("session.disconnected") }));
     const isText = typeof data === "string";
     const bytes = isText ? new TextEncoder().encode(data) : data;
     // Base64 instead of a JSON number array: the array form is ~5x larger and blocked the
@@ -395,6 +614,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return next;
   }, [writeData]);
 
+  const setActiveTab = useCallback((sessionId: string | null, options: { notifyBackend?: boolean } = {}) => {
+    dispatch({ type: "SET_ACTIVE", id: sessionId });
+    if (!sessionId || options.notifyBackend === false) return;
+    const tab = tabsRef.current.find(item => item.id === sessionId);
+    if (!tab || tab.restored) return;
+    void invoke("switch_active_session", { sessionId }).catch(() => {
+      // A restored/offline Session may not exist in the backend runtime yet.
+    });
+  }, []);
+
   const switchTab = useCallback(async (sessionId: string | null) => {
     if (sessionId === null) {
       dispatch({ type: "SET_ACTIVE", id: null });
@@ -406,39 +635,22 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     if (targetTab?.parentId) {
       lastActiveChildRef.current.set(targetTab.parentId, targetTab.id);
     } else if (targetTab) {
-      const supportsMultiple = pluginRegistry.get(targetTab.pluginId)?.manifest.capabilities.includes("multi_session") ?? false;
-      if (supportsMultiple) {
-        const children = tabs.filter(tab => tab.parentId === targetTab.id);
-        if (children.length > 0) {
-          const rememberedId = lastActiveChildRef.current.get(targetTab.id);
-          const remembered = rememberedId ? children.find(child => child.id === rememberedId) : undefined;
-          resolvedSessionId = remembered?.id ?? children[0].id;
-          lastActiveChildRef.current.set(targetTab.id, resolvedSessionId);
-        }
+      const children = tabs.filter(tab => tab.parentId === targetTab.id);
+      if (children.length > 0) {
+        const rememberedId = lastActiveChildRef.current.get(targetTab.id);
+        const remembered = rememberedId ? children.find(child => child.id === rememberedId) : undefined;
+        resolvedSessionId = remembered?.id ?? children[0].id;
+        lastActiveChildRef.current.set(targetTab.id, resolvedSessionId);
       }
     }
     dispatch({ type: "SET_ACTIVE", id: resolvedSessionId });
-    try {
-      await invoke("switch_active_session", { sessionId: resolvedSessionId });
-    } catch (_e) {
-      // Restored/offline Session may not exist in the backend runtime yet.
-    }
-  }, []);
-
-  const renameTab = useCallback(async (sessionId: string, name: string) => {
-    const previousName = tabsRef.current.find(tab => tab.id === sessionId)?.name;
-    dispatch({ type: "RENAME_TAB", id: sessionId, name });
-    try {
-      await invoke("rename_session", { sessionId, newName: name });
-    } catch (e) {
-      if (previousName !== undefined) dispatch({ type: "RENAME_TAB", id: sessionId, name: previousName });
-      dispatch({
-        type: "SET_ERROR",
-        error: i18n.t("session.renamePersistFailed", {
-          defaultValue: "Failed to rename the saved session: {{error}}. The previous name was restored.",
-          error: formatAppError(e),
-        }),
-      });
+    const resolvedTab = tabs.find(tab => tab.id === resolvedSessionId);
+    if (resolvedTab && !resolvedTab.restored) {
+      try {
+        await invoke("switch_active_session", { sessionId: resolvedSessionId });
+      } catch (_e) {
+        // Restored/offline Session may not exist in the backend runtime yet.
+      }
     }
   }, []);
 
@@ -453,89 +665,74 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     pluginId?: string,
   ) => {
     const tab = tabsRef.current.find(t => t.id === sessionId);
-    const ownSave = tab && pluginRegistry.get(tab.pluginId)?.workspace?.saveConfiguration;
-    if (tab && ownSave) {
-      if (pendingOperations.current.has(sessionId)) return;
-      const isCurrent = scopeFor(sessionId).begin();
-      const nextName = name?.trim() || tab.name;
-      pendingOperations.current.add(sessionId);
-      try {
-        const patch = await ownSave({ sessionId, name: nextName, params });
-        if (isCurrent()) {
-          dispatch({ type: "PATCH_TAB_PARAMS", id: sessionId, params: patch });
-          dispatch({ type: "RENAME_TAB", id: sessionId, name: nextName });
-        }
-      } finally {
-        if (isCurrent()) pendingOperations.current.delete(sessionId);
-      }
-      return;
-    }
-    const wasConnected = tab?.state === "connected";
-    if (wasConnected && !(await disconnect(sessionId))) return;
-    if (pendingOperations.current.has(sessionId)) return;
-    const isCurrent = scopeFor(sessionId).begin();
-
-    const effectivePluginId = pluginId || tab?.pluginId;
-    if (!effectivePluginId) {
+    if (!tab || tab.restored) return;
+    const effectivePluginId = pluginId || tab.pluginId;
+    const plugin = pluginRegistry.get(effectivePluginId);
+    if (!effectivePluginId || !plugin) {
       dispatch({ type: "SET_ERROR", error: i18n.t("session.pluginUnknown") });
       return;
     }
-    const effectiveName = name?.trim() || tab?.name;
-    if (!effectiveName) {
-      dispatch({ type: "SET_ERROR", error: i18n.t("session.nameRequired") });
-      return;
-    }
-    const plugin = pluginRegistry.get(effectivePluginId);
-    const normalizedParams = plugin?.normalizeConnectionParams?.(params) ?? params;
+    const effectiveName = name?.trim() || tab.name;
+    const normalizedParams = plugin.normalizeConnectionParams?.(params) ?? params;
     const sessionOptions = pluginRegistry.resolveSessionOptions(effectivePluginId, {
-      transferEnabled: transferEnabled ?? tab?.transferEnabled,
-      transferProtocol: transferProtocol ?? tab?.transferProtocol,
-      sendBarEnabled: sendBarEnabled ?? tab?.sendBarEnabled,
+      transferEnabled: transferEnabled ?? tab.transferEnabled,
+      transferProtocol: transferProtocol ?? tab.transferProtocol,
+      sendBarEnabled: sendBarEnabled ?? tab.sendBarEnabled,
     });
-    pendingOperations.current.add(sessionId);
-    try {
-      await invoke("save_session_config", {
-        request: {
-          endpoint,
-          params: normalizedParams,
+
+    if (tab.savedSessionId) {
+      try {
+        const detail = await sessionLibraryService.get(tab.savedSessionId);
+        const updated = await sessionLibraryService.updateConfig({
+          savedSessionId: tab.savedSessionId,
+          expectedRevision: detail.revision,
           name: effectiveName,
           pluginId: effectivePluginId,
+          endpoint,
+          params: normalizedParams,
           transferEnabled: sessionOptions.transferEnabled,
           transferProtocol: sessionOptions.transferProtocol ?? null,
           sendBarEnabled: sessionOptions.sendBarEnabled,
-          sessionId,
-        },
-      });
-    } catch (e) {
-      dispatch({
-        type: "SET_ERROR",
-        error: i18n.t("session.saveConfigFailed", { error: formatAppError(e) }),
-      });
+        });
+        if (tabsRef.current.find(t => t.id === sessionId)) {
+          dispatch({
+            type: "UPDATE_TAB_CONFIG",
+            id: sessionId,
+            endpoint: updated.endpoint,
+            params: updated.params,
+            name: updated.name,
+            transferEnabled: updated.transferEnabled,
+            transferProtocol: updated.transferProtocol ?? undefined,
+            sendBarEnabled: updated.sendBarEnabled,
+            pluginId: updated.pluginId,
+            configRevision: updated.revision,
+          });
+        }
+      } catch (e) {
+        dispatch({
+          type: "SET_ERROR",
+          error: i18n.t("session.saveConfigFailed", { error: formatAppError(e) }),
+        });
+      }
       return;
-    } finally {
-      if (isCurrent()) pendingOperations.current.delete(sessionId);
     }
 
-    if (!isCurrent()) return;
-    const persistedParams = plugin?.persistedConnectionParams?.(normalizedParams, sessionId) ?? normalizedParams;
-    dispatch({
-      type: "UPDATE_TAB_CONFIG",
-      id: sessionId,
-      endpoint,
-      params: persistedParams,
-      name: effectiveName,
-      transferEnabled: sessionOptions.transferEnabled,
-      transferProtocol: sessionOptions.transferProtocol,
-      sendBarEnabled: sessionOptions.sendBarEnabled,
-      pluginId: effectivePluginId,
-    });
-
-    if (wasConnected) {
-      await connect({ endpoint, params: persistedParams, name: effectiveName, pluginId: effectivePluginId,
-        transferEnabled: sessionOptions.transferEnabled, transferProtocol: sessionOptions.transferProtocol,
-        sendBarEnabled: sessionOptions.sendBarEnabled, sessionId });
+    // Temporary instance: normalize its captured configuration locally only.
+    if (tabsRef.current.find(t => t.id === sessionId)) {
+      const persistedParams = plugin.persistedConnectionParams?.(normalizedParams, sessionId) ?? normalizedParams;
+      dispatch({
+        type: "UPDATE_TAB_CONFIG",
+        id: sessionId,
+        endpoint,
+        params: persistedParams,
+        name: effectiveName,
+        transferEnabled: sessionOptions.transferEnabled,
+        transferProtocol: sessionOptions.transferProtocol,
+        sendBarEnabled: sessionOptions.sendBarEnabled,
+        pluginId: effectivePluginId,
+      });
     }
-  }, [connect, disconnect]);
+  }, []);
 
   const patchSessionParams = useCallback((id: string, params: Record<string, unknown>) => {
     dispatch({ type: "PATCH_TAB_PARAMS", id, params });
@@ -572,46 +769,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const clearError = useCallback(() => dispatch({ type: "SET_ERROR", error: null }), []);
   const reportError = useCallback((message: string) => dispatch({ type: "SET_ERROR", error: message }), []);
-
-  const loadSavedSessions = useCallback(async () => {
-    try {
-      // StrictMode may replay startup effects. Share the one catalog read across those calls.
-      const saved = await (catalogReadRef.current ??= invoke<SavedSessionConfig[]>("load_sessions"));
-      const tabs: TabInfo[] = saved.map(s => {
-        const pluginId = s.plugin_id;
-        const params = pluginRegistry.get(pluginId)?.normalizeConnectionParams?.(s.params) ?? s.params;
-        const sessionOptions = pluginRegistry.resolveSessionOptions(pluginId, {
-          transferEnabled: s.transfer_enabled,
-          transferProtocol: s.transfer_protocol,
-          sendBarEnabled: s.send_bar_enabled,
-        });
-        return {
-          id: s.id,
-          runtimeId: null,
-          name: s.name,
-          connection_type: s.connection_type,
-          endpoint: s.endpoint,
-          state: "disconnected" as ConnectionStatus,
-          pluginId,
-          params,
-          stats: { txBytes: 0, rxBytes: 0 },
-          connectedAt: null,
-          transferEnabled: sessionOptions.transferEnabled,
-          transferProtocol: sessionOptions.transferProtocol,
-          sendBarEnabled: sessionOptions.sendBarEnabled,
-        };
-      });
-      dispatch({ type: "CATALOG_LOADED", tabs });
-    } catch (e) {
-      dispatch({
-        type: "CATALOG_FAILED",
-        error: i18n.t("session.loadPersistFailed", {
-          defaultValue: "Failed to load saved sessions: {{error}}. The on-disk library was left untouched.",
-          error: formatAppError(e),
-        }),
-      });
-    }
-  }, []);
 
   // The terminal view owns readiness buffering (`PendingSessionData`): it keeps
   // bytes until the tab exists and its xterm write callback is registered, so a
@@ -699,48 +856,60 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (cancelled) { u1(); return; }
       unlisteners.push(u1);
 
-      const u2 = await listen<{
-        session_id: string;
-        runtime_id: string;
-        endpoint: string;
-        connection_type: string;
-        plugin_id: string;
-        name: string;
-        params: Record<string, unknown>;
-        connected_at?: number | null;
-        transfer_enabled?: boolean;
-        transfer_protocol?: string;
-        send_bar_enabled?: boolean;
-        parent_id?: string | null;
-        channel_index?: number;
-        elevated?: boolean;
-        is_container?: boolean;
-      }>("session-connected", event => {
-        const sid = event.payload.session_id;
-        const eventPluginId = event.payload.plugin_id;
+      const u2 = await listen<SessionConnectedPayload>("session-connected", event => {
+        const payload = event.payload;
+        const sid = payload.session_id;
+        const eventPluginId = payload.plugin_id;
+        if (!sid || !eventPluginId) return;
         const plugin = pluginRegistry.get(eventPluginId);
-        const eventParams = plugin?.normalizeConnectionParams?.(event.payload.params) ?? event.payload.params;
-        const parentId = event.payload.parent_id ?? null;
         const existingTab = tabsRef.current.find(tab => tab.id === sid);
+        const parentId = payload.parent_id ?? null;
+        const parentTab = parentId ? tabsRef.current.find(tab => tab.id === parentId) : undefined;
+        const eventParams = plugin?.normalizeConnectionParams?.(payload.params ?? {}) ?? (payload.params ?? {});
+        const workspaceControls = plugin?.workspace?.connectionControls === "workspace";
         const eventOptions = pluginRegistry.resolveSessionOptions(eventPluginId, {
-          transferEnabled: event.payload.transfer_enabled ?? existingTab?.transferEnabled,
-          transferProtocol: event.payload.transfer_protocol ?? existingTab?.transferProtocol,
-          sendBarEnabled: event.payload.send_bar_enabled ?? existingTab?.sendBarEnabled,
+          transferEnabled: payload.transfer_enabled ?? existingTab?.transferEnabled ?? parentTab?.transferEnabled,
+          transferProtocol: payload.transfer_protocol ?? existingTab?.transferProtocol ?? parentTab?.transferProtocol,
+          sendBarEnabled: payload.send_bar_enabled ?? existingTab?.sendBarEnabled ?? parentTab?.sendBarEnabled,
         });
+        const savedSessionId = payload.saved_session_id !== undefined
+          ? payload.saved_session_id
+          : (payload.savedSessionId !== undefined
+            ? payload.savedSessionId
+            : (existingTab?.savedSessionId ?? parentTab?.savedSessionId ?? null));
+        const instanceGroupId = existingTab?.instanceGroupId ?? parentTab?.instanceGroupId ?? null;
+        const eventName = payload.name
+          || existingTab?.name
+          || plugin?.manifest.name
+          || eventPluginId;
         dispatch({
           type: "SESSION_CONNECTED",
           tab: {
-            id: sid, runtimeId: event.payload.runtime_id,
-            name: event.payload.name || existingTab?.name || pluginRegistry.get(eventPluginId)?.manifest.name || eventPluginId,
-            connection_type: event.payload.connection_type,
-            endpoint: event.payload.endpoint, state: "connected", pluginId: eventPluginId,
-            params: plugin?.workspace?.connectionControls === "workspace" ? existingTab?.params ?? eventParams : eventParams,
+            id: sid,
+            runtimeId: payload.runtime_id,
+            name: eventName,
+            connection_type: payload.connection_type ?? eventPluginId,
+            endpoint: payload.endpoint,
+            state: "connected",
+            pluginId: eventPluginId,
+            params: workspaceControls
+              ? (existingTab?.params ?? eventParams)
+              : eventParams,
             stats: { txBytes: 0, rxBytes: 0 },
-            connectedAt: event.payload.connected_at ?? Date.now(),
-            transferEnabled: eventOptions.transferEnabled, transferProtocol: eventOptions.transferProtocol,
-            sendBarEnabled: eventOptions.sendBarEnabled, parentId,
-            channelIndex: event.payload.channel_index, elevated: event.payload.elevated,
-            isContainer: event.payload.is_container,
+            connectedAt: payload.connected_at ?? Date.now(),
+            transferEnabled: eventOptions.transferEnabled,
+            transferProtocol: eventOptions.transferProtocol,
+            sendBarEnabled: eventOptions.sendBarEnabled,
+            parentId,
+            channelIndex: payload.channel_index ?? existingTab?.channelIndex,
+            elevated: payload.elevated ?? existingTab?.elevated,
+            isContainer: payload.is_container ?? existingTab?.isContainer,
+            savedSessionId,
+            instanceGroupId,
+            restored: false,
+            offlineOpened: existingTab?.offlineOpened ?? false,
+            configRevision: existingTab?.configRevision ?? parentTab?.configRevision ?? null,
+            definitionRevision: payload.definition_revision ?? existingTab?.definitionRevision ?? parentTab?.definitionRevision ?? null,
           },
         });
       });
@@ -755,7 +924,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (cancelled) { u2e(); return; }
       unlisteners.push(u2e);
 
-      const u3 = await listen<{ session_id: string; runtime_id: string; reason?: string; disconnect_info?: DisconnectInfo }>("session-disconnected", event => {
+      const u3 = await listen<SessionDisconnectedPayload>("session-disconnected", event => {
         const sid = event.payload.session_id;
         if (tabsRef.current.find(tab => tab.id === sid)?.runtimeId !== event.payload.runtime_id) return;
         dispatch({ type: "SESSION_DISCONNECTED", id: sid, runtimeId: event.payload.runtime_id, info: event.payload.disconnect_info });
@@ -776,14 +945,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (cancelled) { u3(); return; }
       unlisteners.push(u3);
 
-      const u7 = await listen<{ session_id: string }>("session-switched", event => {
-        dispatch({ type: "SET_ACTIVE", id: event.payload.session_id });
-      });
-      if (cancelled) { u7(); return; }
-      unlisteners.push(u7);
+      // `session-switched` is intentionally not consumed: explicit focus (Pane
+      // selection / workspace actions) owns activeTabId, never a backend echo that
+      // could steal directory selection or the current SendBar target.
 
-      const u8 = await listen<{ session_id: string; name: string }>("session-renamed", event => {
-        dispatch({ type: "RENAME_TAB", id: event.payload.session_id, name: event.payload.name });
+      const u8 = await listen<{ session_id?: string; sessionId?: string; runtime_id?: string; runtimeId?: string; name: string }>("session-renamed", event => {
+        const sid = event.payload.session_id ?? event.payload.sessionId;
+        if (!sid) return;
+        const tab = tabsRef.current.find(item => item.id === sid);
+        if (!tab) return;
+        const rid = event.payload.runtime_id ?? event.payload.runtimeId;
+        if (rid && tab.runtimeId && tab.runtimeId !== rid) return;
+        dispatch({ type: "RENAME_TAB", id: sid, name: event.payload.name });
       });
       if (cancelled) { u8(); return; }
       unlisteners.push(u8);
@@ -817,23 +990,30 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [hasActiveLogs]);
 
   useEffect(() => {
-    fetchConnectionTypes();
-    loadSavedSessions();
-  }, [fetchConnectionTypes, loadSavedSessions]);
+    void fetchConnectionTypes();
+  }, [fetchConnectionTypes]);
 
   return (
     <SessionContext.Provider value={{
       state,
       fetchConnectionTypes,
       refreshEndpoints,
-      connect,
+      connectInstance,
       reconnectSession,
-      createOfflineSession,
       disconnect,
-      deleteSession,
+      confirmDisconnectGuard,
+      setDisconnectTaskConfirmHandler,
+      removeInstanceTabs,
+      removeTab,
+      detachSavedAssets,
+      bindInstanceToAsset,
+      patchTabMeta,
+      registerOfflineInstance,
+      restoreWorkspaceTabs,
+      syncAssetSummaries,
+      setActiveTab,
       sendData,
       switchTab,
-      renameTab,
       patchSessionParams,
       reconfigureSession,
       openChannel,

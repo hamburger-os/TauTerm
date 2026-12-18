@@ -41,7 +41,7 @@ Connect Form、默认命名、reconnect preflight 等剩余协议语义继续按
 本轮已落实：
 
 - 持久化文件必须有明确 schema version；
-- Saved Session 与 runtime Session 分离；
+- 保存配置不占用活动根连接预算，运行资源不写回会话库。多实例身份和前端目录的进一步拆分见下文 Session Library；
 - Workspace Layout 的持久化 owner 已从 WebView 本地状态收敛到 Rust ConfigStore，并正式定义完整 TauWorkspace 资产模型；
 - 当前已存在的 Command Set、Script、Auto Reply 有明确 global ownership；Highlight、Decoder、Recording Profile 在各自能力落地时必须直接进入同一资产模型，不再新增临时存储；
 - 安全凭据只保存 reference，永不进入 Workspace export。
@@ -95,16 +95,21 @@ I/O → batching → terminal UI         I/O → recorder/event store
 
 0.6.4 将这一收敛目标固化为长期工程门：移除无需求的 WebView 通用文件系统权限、审计阻塞 command、让前端异常进入 System Log、提供脱敏 Diagnostic Bundle，并建立 I/O fault/lifecycle tests、协议 fixture self-test、真实桌面 runtime smoke、性能合同、可配置 soak 与依赖 advisory 工作流。这些工作属于当前能力的质量底座，不代表提前启动 0.7.0。
 
+### Phase 0 · Windows 安装验证器收尾
+
+代码已落地；目标版本仍按发布计划为 0.6.19，尚未交付。实现与验证分层统一由 [测试指南](../community/TESTING.md#package-level-verification) 维护。
+
+- [Windows 安装验证器](../../scripts/verify-installed-package.ps1) 的启动预检只读，发现已有安装、用户数据、驱动或无法判定状态即停止并保留现场；本次独立诊断目录是唯一预检允许写入的位置。
+- 托管和完整模式共用同一套所有权账本与清理规则：每个待清理资源都必须有“启动前缺失 + 本次动作结果 + 动作后资源身份”的证据；预检失败不进入安装资源清理，清理失败保留原始失败与诊断证据，重复清理幂等。
+- 隔离模拟覆盖预检拒绝、安装中断、部分创建、重复清理、外部资源混入和清理失败，并断言拒绝路径的删除、停进程、卸载和驱动操作调用次数为零。真实安装、升级与卸载生命周期仍需由 Package Verification 在适用 Windows 10/11 环境执行，模拟结果不替代真机证据。
+
 ## 4. Daily Driver Gate
 
 Product Integrity 完成且 0.6.x 收敛达到预期后，下一阶段优先提升日常主力工具成熟度：
 
 ### Session Library
 
-- Saved Session 与 Active Session 规模分离（Integrity baseline 已完成）；
-- Folder / Tag / Favorite / Recent；
-- Quick Open / 搜索；
-- 批量连接、批量编辑与模板。
+本阶段已按[会话库升级设计](SESSION_LIBRARY.md)落地 Phase 1–5，并处于 Phase 6 收尾：大量保存资产、少量独立运行实例和多个工作视图现各自拥有清晰的生命周期。D01–D51 产品决策与验收状态保留在产品文档，当前实现契约由 [会话库模块设计](../modules/SESSION_LIBRARY.md) 拥有，已执行证据与未覆盖边界见[产品验收记录](SESSION_LIBRARY.md#验收记录与未覆盖边界)及[测试指南](../community/TESTING.md)。建议的 0.7.0/0.7.x 版本节奏仍按发布计划与实际验收结果确定，本工作树不代表已发布或已创建版本。
 
 ### Serial Maturity
 

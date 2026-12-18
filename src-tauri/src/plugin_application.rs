@@ -15,9 +15,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::app_error::{AppError, PERMISSION_DENIED};
 use crate::kernel::log_engine::{try_send_session_log, DataDirection, DataLogEntry, LogEntry};
-use crate::kernel::session_store::{
-    SavedSession, SessionCreateOptions, SessionState, SessionStore,
-};
+use crate::kernel::session_library::SessionDetail;
+use crate::kernel::session_store::{SessionCreateOptions, SessionState, SessionStore};
 use crate::security::credential_store::CredentialStore;
 use crate::session::{DisconnectInfo, RuntimeIdentity, SessionDataPlane, SessionError, SessionIo};
 use crate::transport::{DataPlaneRuntime, TransportErrorKind};
@@ -25,10 +24,13 @@ use crate::AppState;
 
 pub(crate) struct SessionConfigServices<'a> {
     pub credential_store: &'a CredentialStore,
-    pub session_store: &'a Mutex<SessionStore>,
 }
 
-type SessionConfigCommit = Box<dyn FnOnce(&CredentialStore) -> Result<(), String> + Send>;
+/// Post-commit credential step. It receives both stores because a replaced credential reference
+/// may still be captured by a disconnected instance that is allowed to retry its original target
+/// (D23/D46); only an unreferenced, plugin-owned reference may be reclaimed.
+pub(crate) type SessionConfigCommit =
+    Box<dyn FnOnce(&CredentialStore, &Mutex<SessionStore>) -> Result<(), String> + Send>;
 
 pub(crate) struct PreparedSessionConfig {
     commit: Option<SessionConfigCommit>,
@@ -41,16 +43,20 @@ impl PreparedSessionConfig {
 
     pub(crate) fn with_commit<F>(commit: F) -> Self
     where
-        F: FnOnce(&CredentialStore) -> Result<(), String> + Send + 'static,
+        F: FnOnce(&CredentialStore, &Mutex<SessionStore>) -> Result<(), String> + Send + 'static,
     {
         Self {
             commit: Some(Box::new(commit)),
         }
     }
 
-    pub(crate) fn commit(self, credential_store: &CredentialStore) -> Result<(), String> {
+    pub(crate) fn commit(
+        self,
+        credential_store: &CredentialStore,
+        session_store: &Mutex<SessionStore>,
+    ) -> Result<(), String> {
         match self.commit {
-            Some(commit) => commit(credential_store),
+            Some(commit) => commit(credential_store, session_store),
             None => Ok(()),
         }
     }
@@ -63,15 +69,19 @@ pub(crate) type PrepareSessionConfig = fn(
     params: &mut Value,
 ) -> Result<PreparedSessionConfig, String>;
 pub(crate) type DefaultSessionName = fn(&Value, &str) -> Result<String, String>;
-pub(crate) type SanitizeSavedSession = fn(&mut SavedSession) -> Result<bool, String>;
-pub(crate) type DeleteSessionConfig = fn(&CredentialStore, &SavedSession) -> Result<(), String>;
+pub(crate) type DeleteSessionConfig = fn(&CredentialStore, &SessionDetail) -> Result<(), String>;
+/// Optional plugin-owned extraction of a durable engineering definition from prepared connection
+/// parameters (for example the TRDP workspace that older drafts carried inside `params`). The
+/// hook may remove the definition-owned fields from `params`; the command layer stores the
+/// returned value as the asset's initial definition on create.
+pub(crate) type ExtractSessionDefinition = fn(&mut Value) -> Result<Option<Value>, String>;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SessionConfigHandler {
     pub validate: Option<ValidateSessionConfig>,
     pub prepare: PrepareSessionConfig,
     pub default_name: Option<DefaultSessionName>,
-    pub sanitize_saved: Option<SanitizeSavedSession>,
+    pub extract_definition: Option<ExtractSessionDefinition>,
     pub delete: Option<DeleteSessionConfig>,
 }
 
@@ -98,6 +108,20 @@ pub(crate) struct ConnectSessionRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub initial_elevated: bool,
+    /// Saved Session Library asset this connect originates from. Filled by the command layer from
+    /// the persisted asset; it is never the runtime SessionId. `None` means a temporary instance
+    /// (or an old caller that does not use the Session Library).
+    pub saved_session_id: Option<String>,
+    /// When reconnecting an existing runtime instance, reuse the config it captured at connect
+    /// instead of applying a newer saved asset configuration. Filled by the command layer.
+    #[serde(default)]
+    pub preserve_captured: bool,
+    /// Captured plugin definition (TRDP workspace / Modbus watch+server model) for this instance.
+    #[serde(default)]
+    pub definition: Option<Value>,
+    /// Revision of `definition` captured at connect; children inherit the root value.
+    #[serde(default)]
+    pub definition_revision: Option<u64>,
 }
 
 pub(crate) type SessionConnectFuture =
@@ -195,6 +219,10 @@ pub(crate) fn publish_session_connected(
             "session runtime is no longer current; refusing to publish a stale connection",
         )
     })?;
+    // Children inherit their root instance's saved-asset binding. The value is published as
+    // `null` for temporary instances so the frontend can distinguish "no asset" from a missing
+    // field after this revision.
+    let saved_session_id = owner.saved_session_id.clone();
     let object = payload.as_object_mut().ok_or_else(|| {
         AppError::internal("session-connected event payload must be a JSON object")
     })?;
@@ -208,6 +236,10 @@ pub(crate) fn publish_session_connected(
     object.insert(
         "runtime_id".into(),
         serde_json::to_value(identity.runtime_id)?,
+    );
+    object.insert(
+        "saved_session_id".into(),
+        serde_json::to_value(saved_session_id)?,
     );
     app.emit("session-connected", payload).map_err(|error| {
         AppError::new(
@@ -655,7 +687,16 @@ pub(crate) fn terminal_sub_channel_connected_payload(
     parent_id: &str,
     channel_id: &str,
 ) -> Result<serde_json::Value, AppError> {
-    let (endpoint, params, send_bar_enabled, channel_name, connected_at, channel_index, elevated) = {
+    let (
+        endpoint,
+        params,
+        send_bar_enabled,
+        channel_name,
+        connected_at,
+        channel_index,
+        elevated,
+        saved_session_id,
+    ) = {
         let store = app_state
             .session_store
             .lock()
@@ -690,6 +731,7 @@ pub(crate) fn terminal_sub_channel_connected_payload(
             child.connected_at,
             child.channel_index,
             child.elevated,
+            parent.saved_session_id.clone(),
         )
     };
 
@@ -703,6 +745,7 @@ pub(crate) fn terminal_sub_channel_connected_payload(
         "parent_id": parent_id,
         "channel_index": channel_index,
         "elevated": elevated,
+        "saved_session_id": saved_session_id,
     }))
 }
 
@@ -754,5 +797,41 @@ mod tests {
         );
         assert_eq!(fallback.code, "session_channel_open_failed");
         assert_eq!(fallback.detail, "backend fault");
+    }
+
+    #[test]
+    fn connect_request_defaults_runtime_source_fields() {
+        let request: ConnectSessionRequest = serde_json::from_value(serde_json::json!({
+            "endpoint": "127.0.0.1:22",
+            "params": {},
+            "pluginId": "ssh"
+        }))
+        .expect("minimal connect request remains valid");
+        assert!(request.session_id.is_none());
+        assert!(request.saved_session_id.is_none());
+        assert!(!request.preserve_captured);
+        assert!(request.definition.is_none());
+        assert!(request.definition_revision.is_none());
+
+        let bound: ConnectSessionRequest = serde_json::from_value(serde_json::json!({
+            "endpoint": "127.0.0.1:22",
+            "params": {},
+            "pluginId": "ssh",
+            "savedSessionId": "saved-asset-a",
+            "preserveCaptured": true,
+            "definition": { "format": "tauterm-trdp-workspace/v2" },
+            "definitionRevision": 9
+        }))
+        .expect("saved-asset connect request");
+        assert_eq!(bound.saved_session_id.as_deref(), Some("saved-asset-a"));
+        assert!(bound.preserve_captured);
+        assert_eq!(
+            bound
+                .definition
+                .as_ref()
+                .and_then(|value| value.get("format")),
+            Some(&serde_json::json!("tauterm-trdp-workspace/v2"))
+        );
+        assert_eq!(bound.definition_revision, Some(9));
     }
 }

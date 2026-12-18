@@ -20,6 +20,7 @@ import Icon from "../common/Icon";
 import FileBrowserRenderer from "../../renderers/FileBrowserRenderer";
 import CustomRenderer from "../../renderers/CustomRenderer";
 import DisconnectedSessionContextMenu from "./DisconnectedSessionContextMenu";
+import { hasPotentialDragPayload, readDragPayload } from "../../core/session-dnd";
 import { getPaneDisplayLabel, getSessionTypeIcon } from "./sessionPresentation";
 import styles from "./SplitView.module.css";
 
@@ -41,6 +42,11 @@ interface SplitViewProps {
   onClearPane: (paneId: PaneId) => void;
   onClosePane: (paneId: PaneId) => void;
   onResizeSplit: (splitId: string, ratio: number) => void;
+  onEditAsset?: (assetId: string) => void;
+  onSaveInstanceAs?: (sessionId: string) => void;
+  onRequestDeleteAssets?: (assetIds: string[]) => void;
+  onDropAssetsOnPane?: (assetIds: string[], paneId: PaneId) => void;
+  onMoveViewToPane?: (viewId: string, paneId: PaneId) => void;
 }
 
 interface PaneMenuState {
@@ -191,6 +197,7 @@ function shouldShowDisconnectedPlaceholder(
   contentType: string,
   workspaceAvailability: "connected" | "always" = "connected",
 ): boolean {
+  if (tab.restored) return true;
   if (contentType === "terminal") return !terminalHasRuntime(tab);
   return workspaceAvailability !== "always" && tab.state === "disconnected";
 }
@@ -222,6 +229,11 @@ export default function SplitView({
   onClearPane,
   onClosePane,
   onResizeSplit,
+  onEditAsset,
+  onSaveInstanceAs,
+  onRequestDeleteAssets,
+  onDropAssetsOnPane,
+  onMoveViewToPane,
 }: SplitViewProps) {
   const { t } = useTranslation();
   const { state: sessionState } = useSession();
@@ -229,6 +241,7 @@ export default function SplitView({
   const viewRef = useRef<HTMLDivElement>(null);
   const [viewSize, setViewSize] = useState({ width: 0, height: 0 });
   const [paneMenu, setPaneMenu] = useState<PaneMenuState | null>(null);
+  const [dragOverPaneId, setDragOverPaneId] = useState<PaneId | null>(null);
   // Hovering a pane corner previews and commits a split toward the nearest of
   // that corner's two edges; the rest of the content surface stays untouched so
   // xterm selection and TUI pointer input always receive their events.
@@ -374,13 +387,14 @@ export default function SplitView({
     setPaneMenu(null);
   }, []);
 
-  const openDisconnectedMenu = useCallback((e: React.MouseEvent, paneId: PaneId, tab: TabInfo) => {
+  const openDisconnectedMenu = useCallback((e: React.MouseEvent, _paneId: PaneId, tab: TabInfo) => {
     e.preventDefault();
     e.stopPropagation();
     setPaneMenu(null);
-    onSelectPane(paneId);
+    // Right-click on a disconnected Pane must not steal the active Session / send target.
+    // The menu actions address `tab` explicitly.
     openDisconnectedSessionMenu({ x: e.clientX, y: e.clientY }, tab);
-  }, [onSelectPane, openDisconnectedSessionMenu]);
+  }, [openDisconnectedSessionMenu]);
 
   const canOfferSplit = useCallback((rect: PaneRect, edge: SplitEdge): boolean => {
     if (paneCount >= MAX_WORKSPACE_PANES) return false;
@@ -537,10 +551,51 @@ export default function SplitView({
     }
   }, [paneMenu, onClearPane, onClosePane, onSplitPane]);
 
+  const paneAtPoint = useCallback((clientX: number, clientY: number): PaneId | null => {
+    const bounds = viewRef.current?.getBoundingClientRect();
+    if (!bounds || bounds.width <= 0 || bounds.height <= 0) return null;
+    const x = (clientX - bounds.left) / bounds.width;
+    const y = (clientY - bounds.top) / bounds.height;
+    for (const [paneId, rect] of Object.entries(paneRects)) {
+      if (x >= rect.left && x <= rect.left + rect.width && y >= rect.top && y <= rect.top + rect.height) return paneId;
+    }
+    return null;
+  }, [paneRects]);
+
   return (
     <div
       ref={viewRef}
       className={`${styles.view} liquid-glass-content`}
+      onDragOver={(event) => {
+        if (!onDropAssetsOnPane && !onMoveViewToPane) return;
+        if (!hasPotentialDragPayload(event.dataTransfer)) return;
+        const paneId = paneAtPoint(event.clientX, event.clientY);
+        if (!paneId) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "copy";
+        if (dragOverPaneId !== paneId) setDragOverPaneId(paneId);
+      }}
+      onDragLeave={(event) => {
+        if (dragOverPaneId && !event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setDragOverPaneId(null);
+        }
+      }}
+      onDrop={(event) => {
+        const payload = readDragPayload(event.dataTransfer);
+        if (!payload) return;
+        const paneId = paneAtPoint(event.clientX, event.clientY);
+        setDragOverPaneId(null);
+        if (!paneId) return;
+        if (payload.kind === "assets" && onDropAssetsOnPane) {
+          event.preventDefault();
+          event.stopPropagation();
+          onDropAssetsOnPane(payload.ids, paneId);
+        } else if (payload.kind === "view" && onMoveViewToPane) {
+          event.preventDefault();
+          event.stopPropagation();
+          onMoveViewToPane(payload.viewId, paneId);
+        }
+      }}
       onMouseMove={(event) => {
         const bounds = viewRef.current?.getBoundingClientRect();
         if (!bounds || bounds.width === 0 || bounds.height === 0) return;
@@ -792,9 +847,18 @@ export default function SplitView({
         <WorkspaceDivider key={divider.splitId} divider={divider} viewRef={viewRef} onResizeSplit={onResizeSplit} />
       ))}
 
+      {dragOverPaneId && paneRects[dragOverPaneId] && (
+        <div className={styles.paneDropOverlay} style={rectStyle(paneRects[dragOverPaneId])} aria-hidden="true">
+          <span>{t("dnd.dropToPane")}</span>
+        </div>
+      )}
+
       <DisconnectedSessionContextMenu
         state={disconnectedSessionMenu}
         onClose={closeDisconnectedSessionMenu}
+        onEditAsset={onEditAsset}
+        onSaveInstanceAs={onSaveInstanceAs}
+        onRequestDeleteAssets={onRequestDeleteAssets}
       />
       <ContextMenu
         state={paneContextMenuState}

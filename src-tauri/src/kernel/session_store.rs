@@ -4,7 +4,6 @@
 //! `SessionDataPlane`; callers interact through `SessionIo` capabilities.
 
 use crate::kernel::file_transfer::FileTransfer;
-use crate::kernel::persistence::atomic_write;
 use crate::kernel::plugin_adapter::{
     ProtocolConnection, SessionAttach, SessionChannelFactory, SessionService,
 };
@@ -13,12 +12,12 @@ use crate::session::{
     AutomationIo, DisconnectInfo, RuntimeId, RuntimeIdentity, SessionDataPlane, SessionIo,
 };
 use crate::transfer::scheduler::TransferScheduler;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 
 pub type TabId = String;
 
@@ -68,7 +67,8 @@ impl SessionCleanup {
     pub fn identity(&self) -> &RuntimeIdentity {
         &self.identity
     }
-    fn join_resources(mut self) {
+    /// Run detached teardown synchronously; used by tests and the scheduled/async cleanup paths.
+    pub(crate) fn join_resources(mut self) {
         for child in self.children.drain(..) {
             child.join();
         }
@@ -126,6 +126,110 @@ pub struct SessionStats {
     pub connected_at: Option<u64>,
 }
 
+// ── Runtime guard summary (D24/D25/D51) ─────────────────────────────
+//
+// Read-only, in-memory view of unfinished runtime activity used by the disconnect and exit
+// preflight surfaces. It is derived on demand from the live SessionStore handles; nothing here is
+// persisted, written to the Session Library, or emits a library event.
+
+/// One kind of unfinished activity owned by a root instance.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeGuardActivity {
+    /// Stable kind token: `"transfer"` or `"script"`. Clients localize the label themselves.
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub count: usize,
+}
+
+/// Root-level activity summary. Children never appear as roots; their running scripts roll up
+/// into the owning root's `runningScripts`/activities and their count is `childCount`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeGuardRoot {
+    pub session_id: String,
+    pub runtime_id: RuntimeId,
+    pub name: String,
+    pub plugin_id: String,
+    /// Saved asset link (`None`/null for temporary instances or detached live instances).
+    pub saved_session_id: Option<String>,
+    /// `"connected"` for a live root (`Connected`/`Connecting`), `"disconnected"` for a closed
+    /// handle that still owns unfinished activity.
+    pub state: String,
+    pub transfer_active: bool,
+    pub pending_transfer_count: usize,
+    pub running_scripts: usize,
+    pub child_count: usize,
+    pub activities: Vec<RuntimeGuardActivity>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeGuardSummary {
+    /// Listed roots whose state is `"connected"` (live root sessions).
+    pub active_root_count: usize,
+    /// Sum of pending transfers and running scripts across the listed roots.
+    pub active_task_count: usize,
+    pub roots: Vec<RuntimeGuardRoot>,
+}
+
+/// A root or cleanup step that failed during the exit shutdown. Cleanup failures are reported in
+/// the command result instead of aborting the remaining teardown.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownFailure {
+    pub session_id: String,
+    pub message: String,
+}
+
+/// Resources detached under the store lock by [`SessionStore::shutdown_all_sessions`].
+///
+/// `cleanups` own every detached data plane/script/transfer/service and MUST be completed
+/// (`finish().await` or `join_resources()`) only after the store lock has been released.
+pub struct ShutdownAllOutcome {
+    pub closed_roots: usize,
+    pub cleanups: Vec<SessionCleanup>,
+    pub failed: Vec<ShutdownFailure>,
+}
+
+/// Number of running scripts for one root: the root's own script plus every child channel script
+/// that has not finished yet.
+fn count_running_scripts(
+    root_running: bool,
+    child_running: impl IntoIterator<Item = bool>,
+) -> usize {
+    usize::from(root_running) + child_running.into_iter().filter(|running| *running).count()
+}
+
+fn script_is_running(script: Option<&ScriptRuntime>) -> bool {
+    script.is_some_and(|script| !script.is_finished())
+}
+
+/// Aggregate pending transfer tasks and running scripts into stable activity entries. Entries are
+/// ordered transfers first, then scripts, and omitted when their count is zero.
+fn build_guard_activities(
+    pending_transfers: usize,
+    running_scripts: usize,
+) -> Vec<RuntimeGuardActivity> {
+    let mut activities = Vec::new();
+    if pending_transfers > 0 {
+        activities.push(RuntimeGuardActivity {
+            kind: "transfer".to_string(),
+            label: None,
+            count: pending_transfers,
+        });
+    }
+    if running_scripts > 0 {
+        activities.push(RuntimeGuardActivity {
+            kind: "script".to_string(),
+            label: None,
+            count: running_scripts,
+        });
+    }
+    activities
+}
+
 /// 通用子连接句柄。
 ///
 /// 每个子连接有独立的 DataPlane、SessionIo 和统计信息。协议可以决定它是否作为
@@ -159,6 +263,17 @@ pub struct ActiveSessionHandle {
     pub automation_io: Option<Arc<dyn AutomationIo>>,
     pub state: SessionState,
     pub plugin_id: String,
+    /// Saved Session Library identity this running instance was created from.
+    ///
+    /// `None` for temporary instances and for instances whose saved asset has been deleted
+    /// (`detach_saved_session` turns live instances into temporary ones without closing them).
+    pub saved_session_id: Option<String>,
+    /// Plugin-owned engineering definition captured for this instance (for example the TRDP
+    /// workspace or the Modbus watch/server initial model). It is a runtime snapshot, not the
+    /// authoritative Session Library row; temporary instances only ever have this in-memory copy.
+    pub definition: serde_json::Value,
+    /// Revision of `definition` captured at connect time; `0` when no definition exists.
+    pub definition_revision: u64,
     pub endpoint: String,
     pub params: serde_json::Value,
     pub connected_at: Option<u64>,
@@ -257,6 +372,13 @@ impl Drop for ActiveSessionHandle {
 pub struct SessionStore {
     next_runtime_id: u64,
     sessions: HashMap<TabId, ActiveSessionHandle>,
+    /// Saved-asset metadata prepared for the next `create_*` call, keyed by runtime SessionId.
+    ///
+    /// Connectors keep their existing option structs. The command/application layer records the
+    /// saved-asset link and captured definition here before invoking a connector; `create_*`
+    /// consumes the entry for the resulting runtime instance. Entries are removed by `create_*`
+    /// or explicitly with `clear_pending_instance_source` when a connect attempt fails.
+    pending_instance_sources: PendingInstanceSource,
     active_id: Option<TabId>,
     tab_order: Vec<TabId>,
     /// 只限制运行中的根 Session；Saved Session Library 不受这个运行时资源预算约束。
@@ -269,32 +391,32 @@ pub struct SessionStore {
     removed_order: VecDeque<TabId>,
 }
 
-/// 持久化会话配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SavedSession {
-    pub id: String,
-    pub name: String,
-    pub plugin_id: String,
-    pub endpoint: String,
-    pub params: serde_json::Value,
-    pub timestamp: u64,
-    pub transfer_enabled: bool,
-    pub transfer_protocol: Option<String>,
-    pub send_bar_enabled: bool,
-}
-
-const SESSION_LIBRARY_VERSION: u32 = 2;
 const DEFAULT_MAX_ACTIVE_ROOT_SESSIONS: usize = 64;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SessionLibraryFile {
-    version: u32,
-    sessions: Vec<SavedSession>,
+/// Saved-asset metadata that a newly created runtime instance should capture.
+///
+/// The SQLite Session Library row owns the durable asset, while an instance owns a snapshot of
+/// the definition and a reference to the asset identity. Temporary instances use
+/// `saved_session_id: None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstanceSource {
+    pub saved_session_id: Option<String>,
+    pub definition: serde_json::Value,
+    pub definition_revision: u64,
 }
 
-/// 全局文件锁 — 保护 sessions.json 的 read-modify-write 操作。
-/// 目前 Tauri 命令串行执行，但该锁为未来的并行调用（如批量删除）提供安全保证。
-static SESSIONS_FILE_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+impl Default for InstanceSource {
+    fn default() -> Self {
+        Self {
+            saved_session_id: None,
+            definition: serde_json::Value::Null,
+            definition_revision: 0,
+        }
+    }
+}
+
+/// Pending instance sources keyed by runtime SessionId.
+pub type PendingInstanceSource = HashMap<String, InstanceSource>;
 
 /// 普通会话创建参数。
 pub struct SessionCreateOptions {
@@ -339,12 +461,235 @@ impl SessionStore {
         Self {
             next_runtime_id: 1,
             sessions: HashMap::new(),
+            pending_instance_sources: HashMap::new(),
             active_id: None,
             tab_order: Vec::new(),
             max_active_root_sessions: DEFAULT_MAX_ACTIVE_ROOT_SESSIONS,
             session_names: HashMap::new(),
             removed_order: VecDeque::new(),
         }
+    }
+
+    /// Record saved-asset metadata for the next runtime created with `session_id`.
+    ///
+    /// The command layer calls this before invoking a plugin connector so connector option structs
+    /// can stay unchanged. If a handle already exists for `session_id`, it must be disconnected
+    /// (a reconnect); a connected instance is never rebound in place. The pending entry is
+    /// consumed by `create_session`/`create_container_session`.
+    pub fn prepare_instance_source(
+        &mut self,
+        session_id: &str,
+        source: InstanceSource,
+    ) -> Result<(), String> {
+        if session_id.trim().is_empty() {
+            return Err("session_id 不能为空".into());
+        }
+        if let Some(handle) = self.sessions.get(session_id) {
+            if handle.state != SessionState::Disconnected {
+                return Err(format!(
+                    "会话 {} 仍处于连接状态，拒绝重新绑定实例来源",
+                    session_id
+                ));
+            }
+        }
+        self.pending_instance_sources
+            .insert(session_id.to_string(), source);
+        Ok(())
+    }
+
+    /// Drop a prepared source that will not be consumed (for example after a failed connect).
+    pub fn clear_pending_instance_source(&mut self, session_id: &str) {
+        self.pending_instance_sources.remove(session_id);
+    }
+
+    /// Inspect a prepared source without consuming it (diagnostics and tests).
+    pub fn pending_instance_source(&self, session_id: &str) -> Option<&InstanceSource> {
+        self.pending_instance_sources.get(session_id)
+    }
+
+    fn instance_source_from_handle(handle: &ActiveSessionHandle) -> InstanceSource {
+        InstanceSource {
+            saved_session_id: handle.saved_session_id.clone(),
+            definition: handle.definition.clone(),
+            definition_revision: handle.definition_revision,
+        }
+    }
+
+    fn take_instance_source(
+        &mut self,
+        session_id: &str,
+        previous: Option<InstanceSource>,
+    ) -> InstanceSource {
+        self.pending_instance_sources
+            .remove(session_id)
+            .or(previous)
+            .unwrap_or_default()
+    }
+
+    /// Resolve the root SessionId for a root or child channel.
+    fn root_instance_session_id(&self, session_id: &str) -> Option<String> {
+        if self.sessions.contains_key(session_id) {
+            Some(session_id.to_string())
+        } else {
+            self.find_parent_of_channel(session_id)
+        }
+    }
+
+    /// Saved Session Library identity bound to a runtime instance (children inherit their root).
+    pub fn instance_saved_session_id(&self, session_id: &str) -> Option<String> {
+        let root_id = self.root_instance_session_id(session_id)?;
+        self.sessions.get(&root_id)?.saved_session_id.clone()
+    }
+
+    /// Plugin id of the runtime instance owning `session_id` (children resolve to their root).
+    pub fn instance_plugin_id(&self, session_id: &str) -> Option<String> {
+        let root_id = self.root_instance_session_id(session_id)?;
+        self.sessions
+            .get(&root_id)
+            .map(|handle| handle.plugin_id.clone())
+    }
+
+    /// Definition snapshot captured at connect time plus its revision (`0` when none).
+    pub fn instance_definition(&self, session_id: &str) -> Option<(serde_json::Value, u64)> {
+        let root_id = self.root_instance_session_id(session_id)?;
+        let handle = self.sessions.get(&root_id)?;
+        Some((handle.definition.clone(), handle.definition_revision))
+    }
+
+    /// Whether any captured runtime configuration still names a credential reference.
+    ///
+    /// A disconnected instance may retry its original target (D23), so its captured reference is
+    /// still in use until that instance is closed or its configuration is replaced. Plugins use
+    /// this before reclaiming a replaced secret reference; a poisoned lock is treated as "in use"
+    /// so cleanup fails safe rather than deleting a possibly needed secret.
+    pub fn credential_reference_in_use(&self, account: &str) -> bool {
+        fn contains_reference(value: &serde_json::Value, account: &str) -> bool {
+            match value {
+                serde_json::Value::String(text) => text == account,
+                serde_json::Value::Array(items) => {
+                    items.iter().any(|item| contains_reference(item, account))
+                }
+                serde_json::Value::Object(object) => object
+                    .values()
+                    .any(|item| contains_reference(item, account)),
+                _ => false,
+            }
+        }
+        self.sessions
+            .values()
+            .any(|handle| contains_reference(&handle.params, account))
+    }
+
+    /// Replace the in-memory definition snapshot owned by the instance (children resolve to root).
+    pub fn set_instance_definition(
+        &mut self,
+        session_id: &str,
+        definition: serde_json::Value,
+        revision: u64,
+    ) -> Result<(), String> {
+        let root_id = self
+            .root_instance_session_id(session_id)
+            .ok_or_else(|| self.session_not_found(session_id))?;
+        let not_found = self.session_not_found(&root_id);
+        let handle = self.sessions.get_mut(&root_id).ok_or(not_found)?;
+        handle.definition = definition;
+        handle.definition_revision = revision;
+        Ok(())
+    }
+
+    /// Replace the captured connection parameters of a live instance without reconnecting.
+    ///
+    /// Workspace-owned configuration editors (for example FTP client profiles) commit to the
+    /// Session Library and immediately adopt the saved configuration in the same instance; the
+    /// instance keeps its SessionId and RuntimeId. Shared-asset edits do not call this method:
+    /// they remain pending until the user explicitly applies the latest configuration (D07).
+    pub fn replace_instance_params(
+        &mut self,
+        session_id: &str,
+        params: serde_json::Value,
+    ) -> Result<(), String> {
+        let root_id = self
+            .root_instance_session_id(session_id)
+            .ok_or_else(|| self.session_not_found(session_id))?;
+        if !params.is_object() {
+            return Err("session params must be a JSON object".to_string());
+        }
+        let not_found = self.session_not_found(&root_id);
+        let handle = self.sessions.get_mut(&root_id).ok_or(not_found)?;
+        handle.params = params;
+        Ok(())
+    }
+
+    /// Attach a temporary runtime instance to a newly created saved asset without
+    /// reconnecting (Save As from a temporary instance). The instance keeps its
+    /// SessionId, RuntimeId and captured connection params; its definition snapshot
+    /// is aligned to the new asset's authoritative definition/revision so future
+    /// optimistic definition writes target the library row instead of a temporary
+    /// in-memory copy. An already-bound instance may only be rebound to the same
+    /// asset; rebinding it to a different asset is rejected.
+    pub fn bind_instance_to_saved_asset(
+        &mut self,
+        session_id: &str,
+        asset_id: &str,
+        definition: serde_json::Value,
+        definition_revision: u64,
+    ) -> Result<(), String> {
+        let root_id = self
+            .root_instance_session_id(session_id)
+            .ok_or_else(|| self.session_not_found(session_id))?;
+        let not_found = self.session_not_found(&root_id);
+        let handle = self.sessions.get_mut(&root_id).ok_or(not_found)?;
+        if let Some(existing) = handle.saved_session_id.as_deref() {
+            if existing != asset_id {
+                return Err(format!(
+                    "session instance {root_id} is already bound to saved session {existing}"
+                ));
+            }
+        }
+        handle.saved_session_id = Some(asset_id.to_string());
+        handle.definition = definition;
+        handle.definition_revision = definition_revision;
+        Ok(())
+    }
+
+    /// Turn every instance bound to `asset_id` into a temporary instance.
+    ///
+    /// Live connections, names, captured definitions and Pane placement are preserved; only the
+    /// durable saved-asset link is cleared. Returns the affected runtime SessionIds in sorted order.
+    pub fn detach_saved_session(&mut self, asset_id: &str) -> Vec<String> {
+        let mut detached = Vec::new();
+        for (session_id, handle) in &mut self.sessions {
+            if handle.saved_session_id.as_deref() == Some(asset_id) {
+                handle.saved_session_id = None;
+                detached.push(session_id.clone());
+            }
+        }
+        // A source prepared for an in-flight connect must not re-bind a deleted asset either.
+        for source in self.pending_instance_sources.values_mut() {
+            if source.saved_session_id.as_deref() == Some(asset_id) {
+                source.saved_session_id = None;
+            }
+        }
+        detached.sort();
+        detached
+    }
+
+    /// Rename instances linked to a saved asset without touching their runtime or definition.
+    /// Returns the affected runtime SessionIds in sorted order.
+    pub fn rename_instances_for_saved(&mut self, asset_id: &str, name: &str) -> Vec<String> {
+        let mut renamed = Vec::new();
+        for (session_id, handle) in &mut self.sessions {
+            if handle.saved_session_id.as_deref() == Some(asset_id) {
+                handle.name = name.to_string();
+                renamed.push(session_id.clone());
+            }
+        }
+        for session_id in &renamed {
+            self.session_names
+                .insert(session_id.clone(), name.to_string());
+        }
+        renamed.sort();
+        renamed
     }
 
     /// 创建新会话（使用协议适配器返回的 `ProtocolConnection`）
@@ -366,6 +711,13 @@ impl SessionStore {
             send_bar_enabled,
             id_override,
         } = options;
+        // Capture the binding of a disconnected handle before it is removed for reuse. If the
+        // command layer did not prepare a new source, reconnecting keeps the previous binding.
+        let previous_source = id_override
+            .as_deref()
+            .and_then(|raw| self.sessions.get(raw))
+            .filter(|handle| handle.state == SessionState::Disconnected)
+            .map(Self::instance_source_from_handle);
         if let Some(raw) = id_override.as_ref() {
             if uuid::Uuid::parse_str(raw).is_err() {
                 return Err(format!("无效的 session_id 格式: {}", raw));
@@ -422,6 +774,7 @@ impl SessionStore {
         if let Some(attach) = conn.on_attached.as_ref() {
             attach.on_attached(&id);
         }
+        let source = self.take_instance_source(&id, previous_source);
         let handle = ActiveSessionHandle {
             published: false,
             runtime_id: identity.runtime_id,
@@ -432,6 +785,9 @@ impl SessionStore {
             automation_io: Some(io as Arc<dyn AutomationIo>),
             state: SessionState::Connected,
             plugin_id,
+            saved_session_id: source.saved_session_id,
+            definition: source.definition,
+            definition_revision: source.definition_revision,
             endpoint,
             params,
             connected_at,
@@ -517,6 +873,11 @@ impl SessionStore {
             .filter(|h| h.state == SessionState::Disconnected)
             .map(|h| h.next_child_index)
             .unwrap_or(0);
+        let previous_source = self
+            .sessions
+            .get(&id)
+            .filter(|h| h.state == SessionState::Disconnected)
+            .map(Self::instance_source_from_handle);
         match self.sessions.get(&id).map(|handle| handle.state.clone()) {
             Some(SessionState::Disconnected) => {
                 self.sessions.remove(&id);
@@ -545,6 +906,7 @@ impl SessionStore {
             name
         };
         let identity = self.allocate_runtime_identity(id.clone())?;
+        let source = self.take_instance_source(&id, previous_source);
         let handle = ActiveSessionHandle {
             published: false,
             runtime_id: identity.runtime_id,
@@ -555,6 +917,9 @@ impl SessionStore {
             automation_io,
             state: SessionState::Connected,
             plugin_id,
+            saved_session_id: source.saved_session_id,
+            definition: source.definition,
+            definition_revision: source.definition_revision,
             endpoint,
             params,
             connected_at,
@@ -913,6 +1278,157 @@ impl SessionStore {
         self.tab_order.clone()
     }
 
+    /// Deterministic root ordering for guard/shutdown views: visible tab order first, then any
+    /// remaining handles in sorted id order. Only root keys of `sessions` are considered; children
+    /// live inside their root's `sub_connections` and are never returned as roots.
+    fn ordered_root_ids(&self) -> Vec<String> {
+        let mut ids = self.tab_order.clone();
+        let mut seen: std::collections::HashSet<String> = ids.iter().cloned().collect();
+        let mut extras: Vec<String> = self
+            .sessions
+            .keys()
+            .filter(|id| !seen.contains(*id))
+            .cloned()
+            .collect();
+        extras.sort();
+        for id in extras {
+            if seen.insert(id.clone()) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// Pending transfer work for one root: the scheduler's reserved active tasks and the
+    /// unfinished spawned transfer tasks, whichever is larger (a single transfer can be present in
+    /// both while its spawned task is starting or finishing).
+    fn pending_transfer_count(handle: &ActiveSessionHandle) -> usize {
+        let scheduled = handle.transfer_scheduler.active_count();
+        let unfinished_tasks = handle
+            .transfer_tasks
+            .iter()
+            .filter(|task| !task.is_finished())
+            .count();
+        scheduled.max(unfinished_tasks)
+    }
+
+    /// Running scripts owned by a root: its own script plus every child channel's script that has
+    /// not finished yet.
+    fn running_script_count(handle: &ActiveSessionHandle) -> usize {
+        count_running_scripts(
+            script_is_running(handle.script.as_ref()),
+            handle
+                .sub_connections
+                .iter()
+                .map(|child| script_is_running(child.script.as_ref())),
+        )
+    }
+
+    /// Read-only snapshot of unfinished runtime activity grouped by root instance (D24/D25/D51).
+    ///
+    /// A root is listed when it is live (`Connected`/`Connecting`) or when a closed handle still
+    /// owns unfinished work (for example a lingering transfer task). Closed handles without any
+    /// unfinished work are omitted. Children are never listed as roots: their count is
+    /// `child_count` and their running scripts roll up into `running_scripts`/`activities`.
+    ///
+    /// This method only reads in-memory runtime state. It never writes the Session Library, never
+    /// emits events, and does not prune finished tasks or handles.
+    pub fn runtime_guard_summary(&self) -> RuntimeGuardSummary {
+        let mut roots: Vec<RuntimeGuardRoot> = Vec::new();
+        for session_id in self.ordered_root_ids() {
+            let Some(handle) = self.sessions.get(&session_id) else {
+                continue;
+            };
+            let pending_transfer_count = Self::pending_transfer_count(handle);
+            let running_scripts = Self::running_script_count(handle);
+            let live = handle.state != SessionState::Disconnected;
+            if !live && pending_transfer_count == 0 && running_scripts == 0 {
+                continue;
+            }
+            let activities = build_guard_activities(pending_transfer_count, running_scripts);
+            roots.push(RuntimeGuardRoot {
+                session_id: handle.id.clone(),
+                runtime_id: handle.runtime_id,
+                name: handle.name.clone(),
+                plugin_id: handle.plugin_id.clone(),
+                saved_session_id: handle.saved_session_id.clone(),
+                state: if live {
+                    "connected".to_string()
+                } else {
+                    "disconnected".to_string()
+                },
+                transfer_active: pending_transfer_count > 0,
+                pending_transfer_count,
+                running_scripts,
+                // All attached child channels owned by this root (including disconnected retained
+                // terminals, which are discarded when the root closes).
+                child_count: handle.sub_connections.len(),
+                activities,
+            });
+        }
+        let active_root_count = roots
+            .iter()
+            .filter(|root| root.state == "connected")
+            .count();
+        let active_task_count = roots
+            .iter()
+            .map(|root| root.pending_transfer_count + root.running_scripts)
+            .sum();
+        RuntimeGuardSummary {
+            active_root_count,
+            active_task_count,
+            roots,
+        }
+    }
+
+    /// Close every live root (and its children) while holding the store lock and detach their
+    /// cleanup resources. The caller must complete each returned cleanup only after releasing the
+    /// lock. Already-closed handles are left untouched, so a repeated call is a no-op.
+    ///
+    /// This is the backend primitive behind `shutdown_all_sessions_for_exit` (D25/D51). It never
+    /// touches the Session Library: assets, folders, tags and definitions stay exactly as they are;
+    /// only runtime instances are disconnected and turned into closed handles (their saved-asset
+    /// link remains recorded for a later reconnect if the process were to keep running).
+    pub fn shutdown_all_sessions(&mut self) -> ShutdownAllOutcome {
+        let mut closed_roots = 0usize;
+        let mut cleanups: Vec<SessionCleanup> = Vec::new();
+        let mut failed: Vec<ShutdownFailure> = Vec::new();
+        for session_id in self.ordered_root_ids() {
+            let should_close = self
+                .sessions
+                .get(&session_id)
+                .is_some_and(|handle| handle.state != SessionState::Disconnected);
+            if !should_close {
+                continue;
+            }
+            let Some(identity) = self.runtime_identity(&session_id) else {
+                failed.push(ShutdownFailure {
+                    session_id,
+                    message: "session runtime identity is unavailable".to_string(),
+                });
+                continue;
+            };
+            match self.close_if_current(&identity) {
+                Ok(cleanup) => {
+                    // Match the interactive disconnect path: the closed root's channel counter is
+                    // reset before its resources are torn down outside the lock.
+                    self.reset_child_counter(&session_id);
+                    closed_roots += 1;
+                    cleanups.push(cleanup);
+                }
+                Err(message) => failed.push(ShutdownFailure {
+                    session_id,
+                    message,
+                }),
+            }
+        }
+        ShutdownAllOutcome {
+            closed_roots,
+            cleanups,
+            failed,
+        }
+    }
+
     /// 获取会话句柄引用
     pub fn get_session(&self, session_id: &str) -> Option<&ActiveSessionHandle> {
         self.sessions.get(session_id)
@@ -1145,275 +1661,6 @@ impl SessionStore {
             }
         });
     }
-
-    /// 获取会话持久化文件路径
-    pub fn sessions_file_path(app_handle: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-        let path = app_handle
-            .path()
-            .app_data_dir()
-            .map_err(|error| format!("无法解析应用数据目录: {}", error))?;
-        std::fs::create_dir_all(&path)
-            .map_err(|error| format!("无法创建应用数据目录 {:?}: {}", path, error))?;
-        Ok(path.join("sessions.json"))
-    }
-
-    fn write_library(path: &std::path::Path, sessions: Vec<SavedSession>) -> Result<(), String> {
-        let snapshot = SessionLibraryFile {
-            version: SESSION_LIBRARY_VERSION,
-            sessions,
-        };
-        let json = serde_json::to_string_pretty(&snapshot)
-            .map_err(|e| format!("序列化会话库失败: {}", e))?;
-        atomic_write(path, json.as_bytes()).map_err(|e| format!("写入会话库失败: {}", e))
-    }
-
-    fn backup_invalid_library(path: &std::path::Path) -> Result<(), String> {
-        let backup = path.with_extension("json.invalid.bak");
-        std::fs::copy(path, &backup)
-            .map(|_| ())
-            .map_err(|e| format!("备份无效会话库失败: {}", e))
-    }
-
-    /// 从磁盘加载当前 Session Library schema。
-    ///
-    /// 研发阶段不迁移旧的裸数组格式：版本不匹配或格式损坏都会备份并从空 Library 开始。
-    pub fn load_from_disk(path: &std::path::Path) -> Result<Vec<SavedSession>, String> {
-        let _guard = SESSIONS_FILE_MUTEX
-            .lock()
-            .map_err(|e| format!("获取文件锁失败: {}", e))?;
-        Self::load_from_disk_unlocked(path)
-    }
-
-    fn load_from_disk_unlocked(path: &std::path::Path) -> Result<Vec<SavedSession>, String> {
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let content =
-            std::fs::read_to_string(path).map_err(|e| format!("读取会话库失败: {}", e))?;
-        if content.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-
-        match serde_json::from_str::<SessionLibraryFile>(&content) {
-            Ok(library) if library.version == SESSION_LIBRARY_VERSION => Ok(library.sessions),
-            Ok(library) => {
-                Self::backup_invalid_library(path)?;
-                log::warn!(
-                    "会话库版本 {} 不受支持（expected {}），已备份并从空 Library 启动",
-                    library.version,
-                    SESSION_LIBRARY_VERSION
-                );
-                Ok(Vec::new())
-            }
-            Err(error) => {
-                Self::backup_invalid_library(path)?;
-                log::warn!("会话库格式无效 ({})，已备份；开发阶段不迁移旧格式", error);
-                Ok(Vec::new())
-            }
-        }
-    }
-
-    /// 以给定安全快照完整覆盖 Session Library。
-    pub fn replace_saved_sessions(
-        path: &std::path::Path,
-        sessions: &[SavedSession],
-    ) -> Result<(), String> {
-        let _guard = SESSIONS_FILE_MUTEX
-            .lock()
-            .map_err(|e| format!("获取文件锁失败: {}", e))?;
-        Self::write_library(path, sessions.to_vec())
-    }
-
-    /// 保存单个 Session 配置到磁盘 Library（合并写入，不依赖运行时状态）。
-    pub fn save_config_to_disk(
-        app_handle: &tauri::AppHandle,
-        session: SavedSession,
-    ) -> Result<(), String> {
-        Self::save_config_to_disk_transactional(app_handle, session, || Ok(()))
-    }
-
-    /// 保存 Session Library 后执行一个外部提交步骤；外部步骤失败时恢复原 Library。
-    pub fn save_config_to_disk_transactional<F>(
-        app_handle: &tauri::AppHandle,
-        session: SavedSession,
-        post_commit: F,
-    ) -> Result<(), String>
-    where
-        F: FnOnce() -> Result<(), String>,
-    {
-        let _guard = SESSIONS_FILE_MUTEX
-            .lock()
-            .map_err(|e| format!("获取文件锁失败: {}", e))?;
-        let path = Self::sessions_file_path(app_handle)?;
-        let existing = Self::load_from_disk_unlocked(&path)?;
-        let mut next = existing.clone();
-        next.retain(|entry| entry.id != session.id);
-        next.push(session);
-        next.sort_by_key(|entry| entry.timestamp);
-        Self::write_library(&path, next)?;
-
-        if let Err(commit_error) = post_commit() {
-            return match Self::write_library(&path, existing) {
-                Ok(()) => Err(commit_error),
-                Err(rollback_error) => Err(format!(
-                    "{}；Session Library 回滚失败: {}",
-                    commit_error, rollback_error
-                )),
-            };
-        }
-        Ok(())
-    }
-
-    /// 重命名一个 Saved Session，并在外部运行态更新失败时恢复原 Library。
-    pub fn rename_config_on_disk_transactional<F>(
-        app_handle: &tauri::AppHandle,
-        session_id: &str,
-        new_name: &str,
-        post_commit: F,
-    ) -> Result<(), String>
-    where
-        F: FnOnce() -> Result<(), String>,
-    {
-        let _guard = SESSIONS_FILE_MUTEX
-            .lock()
-            .map_err(|e| format!("获取文件锁失败: {}", e))?;
-        let path = Self::sessions_file_path(app_handle)?;
-        let existing = Self::load_from_disk_unlocked(&path)?;
-        let mut next = existing.clone();
-        let target = next
-            .iter_mut()
-            .find(|session| session.id == session_id)
-            .ok_or_else(|| format!("Saved Session 不存在: {}", session_id))?;
-        target.name = new_name.to_string();
-        Self::write_library(&path, next)?;
-
-        if let Err(commit_error) = post_commit() {
-            return match Self::write_library(&path, existing) {
-                Ok(()) => Err(commit_error),
-                Err(rollback_error) => Err(format!(
-                    "{}；Session Library 回滚失败: {}",
-                    commit_error, rollback_error
-                )),
-            };
-        }
-        Ok(())
-    }
-
-    /// 更新 Saved Session 的单个非敏感参数，并在运行态发布失败时恢复旧 Library。
-    pub fn set_config_param_on_disk_transactional<F>(
-        app_handle: &tauri::AppHandle,
-        session_id: &str,
-        key: &str,
-        value: serde_json::Value,
-        post_commit: F,
-    ) -> Result<(), String>
-    where
-        F: FnOnce() -> Result<(), String>,
-    {
-        Self::update_saved_config(app_handle, session_id, |target| {
-            let params = target
-                .params
-                .as_object_mut()
-                .ok_or_else(|| format!("Saved Session {} 参数不是 JSON object", session_id))?;
-            params.insert(key.to_string(), value);
-            Ok(((), post_commit))
-        })
-    }
-
-    /// Read a saved Session and any associated state against the same Library snapshot.
-    pub(crate) fn read_saved_config<T>(
-        app_handle: &tauri::AppHandle,
-        session_id: &str,
-        read: impl FnOnce(&SavedSession) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let _guard = SESSIONS_FILE_MUTEX.lock().map_err(|e| e.to_string())?;
-        let path = Self::sessions_file_path(app_handle)?;
-        let existing = Self::load_from_disk_unlocked(&path)?;
-        let target = existing
-            .iter()
-            .find(|session| session.id == session_id)
-            .ok_or_else(|| format!("Saved Session 不存在: {}", session_id))?;
-        read(target)
-    }
-
-    /// Edit the latest saved entry without clobbering concurrent changes to other fields.
-    pub(crate) fn update_saved_config<T, F>(
-        app_handle: &tauri::AppHandle,
-        session_id: &str,
-        update: impl FnOnce(&mut SavedSession) -> Result<(T, F), String>,
-    ) -> Result<T, String>
-    where
-        F: FnOnce() -> Result<(), String>,
-    {
-        let _guard = SESSIONS_FILE_MUTEX
-            .lock()
-            .map_err(|e| format!("获取文件锁失败: {}", e))?;
-        let path = Self::sessions_file_path(app_handle)?;
-        let existing = Self::load_from_disk_unlocked(&path)?;
-        let mut next = existing.clone();
-        let target = next
-            .iter_mut()
-            .find(|session| session.id == session_id)
-            .ok_or_else(|| format!("Saved Session 不存在: {}", session_id))?;
-        let (result, post_commit) = update(target)?;
-        Self::write_library(&path, next)?;
-
-        if let Err(commit_error) = post_commit() {
-            return match Self::write_library(&path, existing) {
-                Ok(()) => Err(commit_error),
-                Err(rollback_error) => Err(format!(
-                    "{}；Session Library 回滚失败: {}",
-                    commit_error, rollback_error
-                )),
-            };
-        }
-        Ok(result)
-    }
-
-    /// 从磁盘 Session Library 删除指定配置。
-    pub fn delete_config_from_disk(
-        app_handle: &tauri::AppHandle,
-        session_id: &str,
-    ) -> Result<(), String> {
-        Self::delete_config_from_disk_transactional(app_handle, session_id, |_| Ok(()))
-    }
-
-    /// 删除 Session Library 条目后执行外部清理；外部步骤失败时恢复原 Library。
-    pub fn delete_config_from_disk_transactional<F>(
-        app_handle: &tauri::AppHandle,
-        session_id: &str,
-        post_commit: F,
-    ) -> Result<(), String>
-    where
-        F: FnOnce(Option<&SavedSession>) -> Result<(), String>,
-    {
-        let _guard = SESSIONS_FILE_MUTEX
-            .lock()
-            .map_err(|e| format!("获取文件锁失败: {}", e))?;
-        let path = Self::sessions_file_path(app_handle)?;
-        let existing = Self::load_from_disk_unlocked(&path)?;
-        let target = existing
-            .iter()
-            .find(|session| session.id == session_id)
-            .cloned();
-        let filtered: Vec<_> = existing
-            .iter()
-            .filter(|session| session.id != session_id)
-            .cloned()
-            .collect();
-        Self::write_library(&path, filtered)?;
-
-        if let Err(commit_error) = post_commit(target.as_ref()) {
-            return match Self::write_library(&path, existing) {
-                Ok(()) => Err(commit_error),
-                Err(rollback_error) => Err(format!(
-                    "{}；Session Library 回滚失败: {}",
-                    commit_error, rollback_error
-                )),
-            };
-        }
-        Ok(())
-    }
 }
 
 impl Drop for SessionStore {
@@ -1582,6 +1829,52 @@ mod persistence_tests {
     }
 
     #[test]
+    fn credential_reference_in_use_tracks_captured_instance_configuration() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let identity = create_test_container(&mut store, &id);
+        store.get_session_mut(&id).unwrap().params = serde_json::json!({
+            "auth": { "credential_account": "ssh-session:asset:old" },
+            "list": ["unrelated"]
+        });
+        assert!(store.credential_reference_in_use("ssh-session:asset:old"));
+        assert!(!store.credential_reference_in_use("ssh-session:asset:new"));
+        assert!(!store.credential_reference_in_use("ssh-session:asset:other"));
+
+        // A disconnected instance keeps its captured configuration for an original-target retry,
+        // so the old reference remains in use until the handle is actually released.
+        store.close_if_current(&identity).unwrap().join_resources();
+        assert!(store.credential_reference_in_use("ssh-session:asset:old"));
+        store.sessions.clear();
+        assert!(!store.credential_reference_in_use("ssh-session:asset:old"));
+    }
+
+    #[test]
+    fn replace_instance_params_adopts_workspace_config_without_changing_runtime_identity() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let identity = create_test_container(&mut store, &id);
+        store
+            .replace_instance_params(
+                &id,
+                serde_json::json!({ "server": {}, "client": { "host": "127.0.0.1" } }),
+            )
+            .unwrap();
+        let handle = store.get_session(&id).unwrap();
+        assert_eq!(handle.runtime_id, identity.runtime_id);
+        assert_eq!(handle.params["client"]["host"], "127.0.0.1");
+        assert_eq!(handle.state, SessionState::Connected);
+        assert!(store
+            .replace_instance_params("missing", serde_json::json!({}))
+            .is_err());
+        assert!(store
+            .replace_instance_params(&id, serde_json::json!("not-object"))
+            .is_err());
+        store.close_if_current(&identity).unwrap().join_resources();
+        store.sessions.clear();
+    }
+
+    #[test]
     fn closing_a_slow_service_releases_the_store_before_shutdown() {
         use std::sync::{mpsc, Mutex};
         struct SlowService {
@@ -1654,68 +1947,673 @@ mod persistence_tests {
         release_tx.send(()).expect("finish service");
         worker.join().expect("cleanup worker");
     }
-
-    fn sample_saved_session(id: &str, timestamp: u64) -> SavedSession {
-        SavedSession {
-            id: id.to_string(),
-            name: format!("session-{id}"),
-            plugin_id: "dummy".into(),
-            endpoint: "loopback".into(),
-            params: serde_json::json!({
-                "encoding": "utf-8",
-                "data_mode": "text",
-                "option": 42
-            }),
-            timestamp,
-            transfer_enabled: false,
-            transfer_protocol: None,
-            send_bar_enabled: true,
+    fn source(saved: Option<&str>, definition: serde_json::Value, revision: u64) -> InstanceSource {
+        InstanceSource {
+            saved_session_id: saved.map(str::to_string),
+            definition,
+            definition_revision: revision,
         }
     }
 
     #[test]
-    fn saved_session_library_round_trips_versioned_snapshot() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        let expected = vec![sample_saved_session("a", 10), sample_saved_session("b", 20)];
+    fn binding_a_temporary_instance_attaches_the_saved_asset_without_rebinding() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let identity = create_test_container(&mut store, &id);
+        assert_eq!(store.instance_saved_session_id(&id), None);
+        let definition = serde_json::json!({ "watch_rows": [1, 2] });
+        store
+            .bind_instance_to_saved_asset(&id, "asset-new", definition.clone(), 4)
+            .unwrap();
+        assert_eq!(
+            store.instance_saved_session_id(&id).as_deref(),
+            Some("asset-new")
+        );
+        assert_eq!(
+            store.instance_definition(&id),
+            Some((definition.clone(), 4))
+        );
+        assert_eq!(store.instance_plugin_id(&id).as_deref(), Some("dummy"));
+        assert_eq!(store.runtime_identity(&id), Some(identity));
 
-        SessionStore::replace_saved_sessions(&path, &expected).unwrap();
-        let loaded = SessionStore::load_from_disk(&path).unwrap();
-
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].id, "a");
-        assert_eq!(loaded[1].id, "b");
-        assert_eq!(loaded[0].params["option"], 42);
-        let raw = std::fs::read_to_string(path).unwrap();
-        assert!(raw.contains("\"version\": 2"));
-        assert!(raw.contains("\"sessions\""));
+        // A bound instance cannot silently jump to a different asset.
+        let error = store
+            .bind_instance_to_saved_asset(&id, "asset-other", serde_json::json!({}), 1)
+            .unwrap_err();
+        assert!(error.contains("asset-new"), "{error}");
+        assert_eq!(
+            store.instance_saved_session_id(&id).as_deref(),
+            Some("asset-new")
+        );
+        assert_eq!(store.instance_definition(&id), Some((definition, 4)));
     }
 
     #[test]
-    fn malformed_library_is_backed_up_before_reset() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        std::fs::write(&path, "{ definitely not json").unwrap();
+    fn pending_source_binds_saved_asset_and_definition_for_multiple_instances() {
+        let mut store = SessionStore::new();
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let asset = "saved-asset-a";
+        let definition =
+            serde_json::json!({ "format": "tauterm-trdp-workspace/v2", "objects": [] });
 
-        let loaded = SessionStore::load_from_disk(&path).unwrap();
+        store
+            .prepare_instance_source(&first, source(Some(asset), definition.clone(), 3))
+            .unwrap();
+        assert!(store.pending_instance_source(&first).is_some());
+        create_test_container(&mut store, &first);
+        assert!(store.pending_instance_source(&first).is_none());
 
-        assert!(loaded.is_empty());
-        assert!(path.with_extension("json.invalid.bak").exists());
+        store
+            .prepare_instance_source(
+                &second,
+                source(Some(asset), serde_json::json!({ "copy": 2 }), 4),
+            )
+            .unwrap();
+        create_test_container(&mut store, &second);
+
+        // The same saved asset can back multiple independent runtime instances.
+        assert_eq!(store.sessions.len(), 2);
         assert_eq!(
-            std::fs::read_to_string(path.with_extension("json.invalid.bak")).unwrap(),
-            "{ definitely not json"
+            store.instance_saved_session_id(&first).as_deref(),
+            Some(asset)
+        );
+        assert_eq!(
+            store.instance_saved_session_id(&second).as_deref(),
+            Some(asset)
+        );
+        assert_eq!(store.instance_definition(&first), Some((definition, 3)));
+        assert_eq!(
+            store.instance_definition(&second),
+            Some((serde_json::json!({ "copy": 2 }), 4))
+        );
+
+        store
+            .set_instance_definition(&first, serde_json::json!({ "edited": true }), 5)
+            .unwrap();
+        assert_eq!(
+            store.instance_definition(&first),
+            Some((serde_json::json!({ "edited": true }), 5))
+        );
+        assert_eq!(
+            store.instance_definition(&second),
+            Some((serde_json::json!({ "copy": 2 }), 4))
+        );
+
+        store
+            .close_if_current(&store.runtime_identity(&first).unwrap())
+            .unwrap()
+            .join_resources();
+        store
+            .close_if_current(&store.runtime_identity(&second).unwrap())
+            .unwrap()
+            .join_resources();
+        store.sessions.clear();
+    }
+
+    #[test]
+    fn instance_source_is_rejected_while_connected_and_replaced_after_disconnect() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let old = create_test_container(&mut store, &id);
+
+        let error = store
+            .prepare_instance_source(&id, source(Some("asset-a"), serde_json::Value::Null, 0))
+            .expect_err("a connected instance cannot be rebound in place");
+        assert!(error.contains(&id));
+        assert!(store.pending_instance_source(&id).is_none());
+
+        store.close_if_current(&old).unwrap().join_resources();
+        store
+            .prepare_instance_source(
+                &id,
+                source(Some("asset-b"), serde_json::json!({ "v": 2 }), 7),
+            )
+            .unwrap();
+        // The pending entry is only recorded until the connector replaces the disconnected handle.
+        assert!(store.instance_saved_session_id(&id).is_none());
+        assert!(store.pending_instance_source(&id).is_some());
+
+        let current = create_test_container(&mut store, &id);
+        assert!(current.runtime_id.0 > old.runtime_id.0);
+        assert_eq!(
+            store.instance_saved_session_id(&id).as_deref(),
+            Some("asset-b")
+        );
+        assert_eq!(
+            store.instance_definition(&id),
+            Some((serde_json::json!({ "v": 2 }), 7))
+        );
+        assert!(store.pending_instance_source(&id).is_none());
+        store.close_if_current(&current).unwrap().join_resources();
+        store.sessions.clear();
+    }
+
+    #[test]
+    fn reconnect_without_a_new_pending_source_preserves_the_previous_binding() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        store
+            .prepare_instance_source(
+                &id,
+                source(Some("asset-a"), serde_json::json!({ "v": 1 }), 2),
+            )
+            .unwrap();
+        let old = create_test_container(&mut store, &id);
+        store.close_if_current(&old).unwrap().join_resources();
+
+        // No prepare_instance_source call: the disconnected handle keeps its saved binding.
+        let current = create_test_container(&mut store, &id);
+        assert!(current.runtime_id.0 > old.runtime_id.0);
+        assert_eq!(
+            store.instance_saved_session_id(&id).as_deref(),
+            Some("asset-a")
+        );
+        assert_eq!(
+            store.instance_definition(&id),
+            Some((serde_json::json!({ "v": 1 }), 2))
+        );
+        store.close_if_current(&current).unwrap().join_resources();
+        store.sessions.clear();
+    }
+
+    #[test]
+    fn clear_pending_source_drops_an_unconsumed_binding() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        store
+            .prepare_instance_source(&id, source(Some("asset-a"), serde_json::Value::Null, 0))
+            .unwrap();
+        store.clear_pending_instance_source(&id);
+        assert!(store.pending_instance_source(&id).is_none());
+        create_test_container(&mut store, &id);
+        assert!(store.instance_saved_session_id(&id).is_none());
+        store.sessions.clear();
+    }
+
+    #[test]
+    fn detach_saved_session_keeps_live_instances_and_clears_only_matching_bindings() {
+        let mut store = SessionStore::new();
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        for (id, asset) in [
+            (&first, Some("asset-a")),
+            (&second, Some("asset-a")),
+            (&other, Some("asset-b")),
+        ] {
+            store
+                .prepare_instance_source(id, source(asset, serde_json::json!({}), 1))
+                .unwrap();
+            create_test_container(&mut store, id);
+        }
+
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort();
+        let detached = store.detach_saved_session("asset-a");
+        assert_eq!(detached, expected);
+        assert_eq!(store.instance_saved_session_id(&first), None);
+        assert_eq!(store.instance_saved_session_id(&second), None);
+        assert_eq!(
+            store.instance_saved_session_id(&other).as_deref(),
+            Some("asset-b")
+        );
+        for id in [&first, &second, &other] {
+            let handle = store.get_session(id).expect("instance survives detachment");
+            assert_eq!(handle.state, SessionState::Connected);
+            assert_eq!(handle.name, "test");
+        }
+        assert!(store.detach_saved_session("asset-a").is_empty());
+        for id in [&first, &second, &other] {
+            if let Some(identity) = store.runtime_identity(id) {
+                let _ = store
+                    .close_if_current(&identity)
+                    .map(|cleanup| cleanup.join_resources());
+            }
+        }
+        store.sessions.clear();
+    }
+
+    #[test]
+    fn rename_instances_for_saved_updates_only_bound_instances_without_reconnecting() {
+        let mut store = SessionStore::new();
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        for (id, asset) in [
+            (&first, "asset-a"),
+            (&second, "asset-a"),
+            (&other, "asset-b"),
+        ] {
+            store
+                .prepare_instance_source(id, source(Some(asset), serde_json::Value::Null, 0))
+                .unwrap();
+            create_test_container(&mut store, id);
+        }
+        let old_runtime = store.runtime_identity(&first).unwrap();
+
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort();
+        assert_eq!(
+            store.rename_instances_for_saved("asset-a", "Renamed A"),
+            expected
+        );
+        assert_eq!(store.get_session(&first).unwrap().name, "Renamed A");
+        assert_eq!(store.get_session(&second).unwrap().name, "Renamed A");
+        assert_eq!(store.get_session(&other).unwrap().name, "test");
+        // Rename is display-only: the runtime identity is unchanged.
+        assert_eq!(store.runtime_identity(&first).unwrap(), old_runtime);
+
+        for id in [&first, &second, &other] {
+            if let Some(identity) = store.runtime_identity(id) {
+                let _ = store
+                    .close_if_current(&identity)
+                    .map(|cleanup| cleanup.join_resources());
+            }
+        }
+        store.sessions.clear();
+    }
+
+    fn open_guard_test_library(
+        dir: &std::path::Path,
+    ) -> crate::kernel::session_library::SessionLibrary {
+        let (library, _init) = crate::kernel::session_library::SessionLibrary::open(
+            dir.join("library").join("sessions.sqlite3"),
+            dir.join("sessions.json"),
+        )
+        .expect("open test library");
+        library
+    }
+
+    fn seed_guard_test_asset(
+        library: &crate::kernel::session_library::SessionLibrary,
+        asset_id: &str,
+    ) {
+        library
+            .create_session_with_id(
+                asset_id,
+                crate::kernel::session_library::SessionInput {
+                    name: "Saved guard asset".into(),
+                    plugin_id: "dummy".into(),
+                    endpoint: "loopback".into(),
+                    params: serde_json::json!({ "encoding": "utf-8" }),
+                    options: crate::kernel::session_library::SessionOptions::default(),
+                },
+            )
+            .expect("seed saved asset");
+    }
+
+    #[test]
+    fn guard_activity_helpers_cover_running_scripts_and_activity_order() {
+        assert_eq!(count_running_scripts(false, Vec::<bool>::new()), 0);
+        assert_eq!(count_running_scripts(true, [false, true, true]), 3);
+        assert_eq!(count_running_scripts(false, [true]), 1);
+        assert_eq!(count_running_scripts(false, [false, false]), 0);
+
+        assert!(build_guard_activities(0, 0).is_empty());
+        assert_eq!(
+            build_guard_activities(2, 3),
+            vec![
+                RuntimeGuardActivity {
+                    kind: "transfer".into(),
+                    label: None,
+                    count: 2,
+                },
+                RuntimeGuardActivity {
+                    kind: "script".into(),
+                    label: None,
+                    count: 3,
+                },
+            ]
+        );
+        assert_eq!(
+            build_guard_activities(0, 2),
+            vec![RuntimeGuardActivity {
+                kind: "script".into(),
+                label: None,
+                count: 2,
+            }]
+        );
+        assert_eq!(
+            serde_json::to_value(build_guard_activities(2, 3)).unwrap(),
+            serde_json::json!([
+                { "kind": "transfer", "count": 2 },
+                { "kind": "script", "count": 3 }
+            ]),
+            "activity entries are camelCase with no null label"
         );
     }
 
     #[test]
-    fn unsupported_library_version_is_backed_up_and_not_migrated() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        std::fs::write(&path, r#"{"version":99,"sessions":[]}"#).unwrap();
+    fn runtime_guard_summary_reports_root_level_activity_and_wire_shape() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = open_guard_test_library(temp.path());
+        let asset_id = uuid::Uuid::new_v4().to_string();
+        seed_guard_test_asset(&library, &asset_id);
 
-        let loaded = SessionStore::load_from_disk(&path).unwrap();
+        // Dedicated runtime for pending transfer task handles; the pending futures stay alive
+        // until the runtime is shut down at the end of the test.
+        let transfer_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("transfer test runtime");
+        let mut store = SessionStore::new();
+        let root_a = uuid::Uuid::new_v4().to_string();
+        let root_b = uuid::Uuid::new_v4().to_string();
+        let root_c = uuid::Uuid::new_v4().to_string();
+        let root_d = uuid::Uuid::new_v4().to_string();
 
-        assert!(loaded.is_empty());
-        assert!(path.with_extension("json.invalid.bak").exists());
+        // A: connected, one child, scheduler-reserved inline transfer, one finished task handle.
+        let a = create_test_container(&mut store, &root_a);
+        let child_identity = a.for_session("guard-child-a".into());
+        let (child, _child_input, _child_delivery) = test_child(&child_identity);
+        store.add_sub_connection(&root_a, child).unwrap();
+        let cancel_flag = store
+            .reserve_inline_transfer(&root_a, "guard-transfer-a")
+            .unwrap();
+        let finished_task = transfer_runtime.spawn(async {});
+        transfer_runtime.block_on(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        });
+        store
+            .get_session_mut(&root_a)
+            .unwrap()
+            .transfer_tasks
+            .push(finished_task);
+
+        // B: connected + bound to a saved asset (temporary definition snapshot from the command
+        // layer is carried on the handle; the guard never writes it back).
+        store
+            .prepare_instance_source(
+                &root_b,
+                InstanceSource {
+                    saved_session_id: Some(asset_id.clone()),
+                    definition: serde_json::json!({ "workspace": { "safe": 1 } }),
+                    definition_revision: 3,
+                },
+            )
+            .unwrap();
+        let b = create_test_container(&mut store, &root_b);
+
+        // D: connected; two unfinished spawned transfer tasks without scheduler reservations.
+        // pendingTransferCount takes max(scheduler active, unfinished tasks) = 2.
+        let d = create_test_container(&mut store, &root_d);
+        let pending_one = transfer_runtime.spawn(async { std::future::pending::<()>().await });
+        let pending_two = transfer_runtime.spawn(async { std::future::pending::<()>().await });
+        store
+            .get_session_mut(&root_d)
+            .unwrap()
+            .transfer_tasks
+            .extend([pending_one, pending_two]);
+
+        // C: created before D (creating a new root purges idle closed handles). Close it only
+        // after all creations; without unfinished work it would be omitted. A transfer task left
+        // attached to this already-closed handle keeps it in the `disconnected` guard projection;
+        // exit shutdown intentionally skips already-disconnected roots.
+        let c = create_test_container(&mut store, &root_c);
+        store.close_if_current(&c).unwrap().join_resources();
+        let lingering_task = transfer_runtime.spawn(async { std::future::pending::<()>().await });
+        store
+            .get_session_mut(&root_c)
+            .unwrap()
+            .transfer_tasks
+            .push(lingering_task);
+
+        let summary = store.runtime_guard_summary();
+        assert_eq!(summary.active_root_count, 3, "A, B and D are live roots");
+        assert_eq!(
+            summary.active_task_count, 4,
+            "A=1 transfer, C=1 lingering transfer, D=2 transfers"
+        );
+        let ids: Vec<&str> = summary
+            .roots
+            .iter()
+            .map(|root| root.session_id.as_str())
+            .collect();
+        // Visible tab order first (A, B, D), then remaining handles sorted by id (C).
+        assert_eq!(
+            ids,
+            vec![
+                root_a.as_str(),
+                root_b.as_str(),
+                root_d.as_str(),
+                root_c.as_str()
+            ]
+        );
+        assert!(
+            !ids.contains(&"guard-child-a"),
+            "children are never registered as roots"
+        );
+
+        let guard_a = &summary.roots[0];
+        assert_eq!(guard_a.runtime_id, a.runtime_id);
+        assert_eq!(guard_a.name, "test");
+        assert_eq!(guard_a.plugin_id, "dummy");
+        assert_eq!(guard_a.saved_session_id, None);
+        assert_eq!(guard_a.state, "connected");
+        assert!(guard_a.transfer_active);
+        assert_eq!(guard_a.pending_transfer_count, 1);
+        assert_eq!(guard_a.running_scripts, 0);
+        assert_eq!(guard_a.child_count, 1);
+        assert_eq!(
+            guard_a.activities,
+            vec![RuntimeGuardActivity {
+                kind: "transfer".into(),
+                label: None,
+                count: 1,
+            }]
+        );
+
+        let guard_b = &summary.roots[1];
+        assert_eq!(guard_b.runtime_id, b.runtime_id);
+        assert_eq!(guard_b.saved_session_id.as_deref(), Some(asset_id.as_str()));
+        assert_eq!(guard_b.state, "connected");
+        assert!(!guard_b.transfer_active);
+        assert_eq!(guard_b.pending_transfer_count, 0);
+        assert_eq!(guard_b.running_scripts, 0);
+        assert_eq!(guard_b.child_count, 0);
+        assert!(guard_b.activities.is_empty());
+
+        let guard_d = &summary.roots[2];
+        assert_eq!(guard_d.runtime_id, d.runtime_id);
+        assert!(guard_d.transfer_active);
+        assert_eq!(guard_d.pending_transfer_count, 2);
+        assert_eq!(
+            guard_d.activities,
+            vec![RuntimeGuardActivity {
+                kind: "transfer".into(),
+                label: None,
+                count: 2,
+            }]
+        );
+
+        let guard_c = &summary.roots[3];
+        assert_eq!(guard_c.runtime_id, c.runtime_id);
+        assert_eq!(guard_c.state, "disconnected");
+        assert!(guard_c.transfer_active);
+        assert_eq!(guard_c.pending_transfer_count, 1);
+        assert_eq!(
+            guard_c.activities,
+            vec![RuntimeGuardActivity {
+                kind: "transfer".into(),
+                label: None,
+                count: 1,
+            }]
+        );
+
+        let wire = serde_json::to_value(&summary).unwrap();
+        assert_eq!(wire["activeRootCount"], 3);
+        assert_eq!(wire["activeTaskCount"], 4);
+        let roots = wire["roots"].as_array().unwrap();
+        assert_eq!(roots.len(), 4);
+        let mut keys: Vec<&str> = roots[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "activities",
+                "childCount",
+                "name",
+                "pendingTransferCount",
+                "pluginId",
+                "runningScripts",
+                "runtimeId",
+                "savedSessionId",
+                "sessionId",
+                "state",
+                "transferActive",
+            ]
+        );
+        assert_eq!(
+            roots[0]["runtimeId"],
+            serde_json::json!(a.runtime_id.0.to_string())
+        );
+        assert!(roots[0]["savedSessionId"].is_null());
+        assert_eq!(roots[1]["savedSessionId"], asset_id);
+        assert_eq!(roots[3]["state"], "disconnected");
+        assert_eq!(
+            roots[0]["activities"],
+            serde_json::json!([{ "kind": "transfer", "count": 1 }])
+        );
+
+        // The guard is read-only: the saved asset is untouched and still present.
+        assert_eq!(
+            library.get_session(&asset_id).unwrap().summary.name,
+            "Saved guard asset"
+        );
+        assert!(!cancel_flag.load(Ordering::SeqCst));
+
+        // Cleanup: drop pending task handles, stop the helper runtime, then close the roots.
+        store
+            .get_session_mut(&root_d)
+            .unwrap()
+            .transfer_tasks
+            .clear();
+        store
+            .get_session_mut(&root_c)
+            .unwrap()
+            .transfer_tasks
+            .clear();
+        transfer_runtime.shutdown_background();
+        for id in [&root_a, &root_b, &root_d] {
+            if let Some(identity) = store.runtime_identity(id) {
+                if store
+                    .get_session(id)
+                    .is_some_and(|handle| handle.state != SessionState::Disconnected)
+                {
+                    let _ = store
+                        .close_if_current(&identity)
+                        .map(|cleanup| cleanup.join_resources());
+                }
+            }
+        }
+        store.sessions.clear();
+    }
+
+    #[test]
+    fn shutdown_all_sessions_closes_connected_roots_children_and_preserves_library_assets() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = open_guard_test_library(temp.path());
+        let asset_id = uuid::Uuid::new_v4().to_string();
+        seed_guard_test_asset(&library, &asset_id);
+
+        let mut store = SessionStore::new();
+        let root_a = uuid::Uuid::new_v4().to_string();
+        let root_b = uuid::Uuid::new_v4().to_string();
+        let root_closed = uuid::Uuid::new_v4().to_string();
+
+        store
+            .prepare_instance_source(
+                &root_a,
+                InstanceSource {
+                    saved_session_id: Some(asset_id.clone()),
+                    definition: serde_json::json!({ "workspace": { "safe": 1 } }),
+                    definition_revision: 4,
+                },
+            )
+            .unwrap();
+        let a = create_test_container(&mut store, &root_a);
+        let b = create_test_container(&mut store, &root_b);
+        let closed = create_test_container(&mut store, &root_closed);
+
+        let child_identity = a.for_session("shutdown-child-a".into());
+        let (child, _child_input, _child_delivery) = test_child(&child_identity);
+        store.add_sub_connection(&root_a, child).unwrap();
+        let cancel_flag = store
+            .reserve_inline_transfer(&root_a, "shutdown-transfer-a")
+            .unwrap();
+
+        // A root that was already disconnected before exit shutdown stays untouched.
+        store.close_if_current(&closed).unwrap().join_resources();
+        assert_eq!(
+            store.session_state(&root_closed),
+            Some(SessionState::Disconnected)
+        );
+
+        let outcome = store.shutdown_all_sessions();
+        assert_eq!(outcome.closed_roots, 2);
+        assert!(outcome.failed.is_empty());
+        assert_eq!(outcome.cleanups.len(), 2);
+        let cleanup_ids: Vec<String> = outcome
+            .cleanups
+            .iter()
+            .map(|cleanup| cleanup.identity().session_id.clone())
+            .collect();
+        assert_eq!(cleanup_ids, vec![root_a.clone(), root_b.clone()]);
+        assert!(
+            cancel_flag.load(Ordering::SeqCst),
+            "pending transfer is cancelled"
+        );
+
+        // Under the lock only: handles are closed/detached, resources are owned by cleanups.
+        assert!(store.tab_ids().is_empty());
+        assert_eq!(store.active_id(), None);
+        assert_eq!(
+            store.session_state(&root_a),
+            Some(SessionState::Disconnected)
+        );
+        assert_eq!(
+            store.session_state(&root_b),
+            Some(SessionState::Disconnected)
+        );
+        assert_eq!(
+            store.session_state(&root_closed),
+            Some(SessionState::Disconnected)
+        );
+        assert!(store
+            .get_session(&root_a)
+            .unwrap()
+            .sub_connections
+            .is_empty());
+        // Closing runtime instances never clears the saved-asset link or modifies the library.
+        assert_eq!(
+            store.instance_saved_session_id(&root_a).as_deref(),
+            Some(asset_id.as_str())
+        );
+        let asset = library
+            .get_session(&asset_id)
+            .expect("asset survives shutdown");
+        assert_eq!(asset.summary.name, "Saved guard asset");
+        assert_eq!(library.snapshot().unwrap().sessions.len(), 1);
+
+        // Teardown runs outside the store lock (the lock is not held by the test at this point).
+        for cleanup in outcome.cleanups {
+            cleanup.join_resources();
+        }
+
+        // Idempotent: a repeated shutdown closes nothing and reports no failures.
+        let again = store.shutdown_all_sessions();
+        assert_eq!(again.closed_roots, 0);
+        assert!(again.cleanups.is_empty());
+        assert!(again.failed.is_empty());
+        assert_eq!(library.snapshot().unwrap().sessions.len(), 1);
+        assert_eq!(b.runtime_id, store.get_session(&root_b).unwrap().runtime_id);
+        store.sessions.clear();
     }
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from "react";
 import { shortcutRegistry } from "../shortcuts/registry";
-import type { ShortcutActionId } from "../shortcuts/actionIds";
+import { ACTION_IDS, type ShortcutActionId } from "../shortcuts/actionIds";
 import { modalDialogSelector, isInputFocused } from "../utils/dom";
 
 type RegisteredAction = {
@@ -20,9 +20,13 @@ function executeRegisteredAction(actionId: ShortcutActionId): boolean {
 
 function handleGlobalKeyDown(event: KeyboardEvent): void {
   const editing = isInputFocused() && !document.activeElement?.matches('input[type="radio"]');
-  if (editing || document.querySelector(modalDialogSelector)) return;
+  if (document.querySelector(modalDialogSelector)) return;
 
   const matched = shortcutRegistry.match(event);
+  // Ctrl+P (Quick Open) is a global navigation shortcut and intentionally also
+  // works while the library search box or a terminal has focus. Other shortcuts
+  // still stay out of text editing so typing is never stolen.
+  if (editing && matched?.id !== ACTION_IDS.QUICK_OPEN) return;
   if (!matched || !executeRegisteredAction(matched.id)) return;
 
   event.preventDefault();

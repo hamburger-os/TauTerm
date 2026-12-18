@@ -80,6 +80,9 @@
 | `npm run check:split-layout` | Workspace/Split View 几何、持久化与 1/2/2×2 Pane 不变量回归 |
 | `npm run check:session-buffer` | 会话启动数据缓冲回归 |
 | `npm run check:session-lifecycle` | 会话代次、子连接归属、传输终态及 RTT/Network 真实 store 的异步竞态与首包行为回归 |
+| `npm run check:session-library` | 会话库目录快照/增量序列、筛选与搜索排序、模板/视图分组合同，以及 10,000 资产下的目录投影压力回归（纯前端模型） |
+| `npm run check:phase5` | Quick Open、MRU Ctrl+Tab、拖放载荷、批量编辑/连接、模板/交换决策与共享侧栏静态合同回归 |
+| `npm run check:runtime-guards` | 运行任务摘要、断开预检与退出保护纯逻辑（无任务不提示、dirty/任务阻止、失败保留、成功清理）及静态接线合同 |
 | `npm run check:icons -- --strict` | 图标资产严格检查 |
 | `npm run prompt:icon -- <key>` | 按图标语义规范生成提示词 |
 | `npm run preview:icons` | 生成图标小尺寸/主题预览 |

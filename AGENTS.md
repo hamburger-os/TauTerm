@@ -64,6 +64,7 @@ Use this map to decide which design document must change.
 | Code / concern | Owner document |
 |---|---|
 | SessionStore, plugin/channel contracts, common connection routing | `docs/modules/CORE.md` |
+| Session Library asset identity, SQLite persistence, credentials coordination, catalog projection, templates and exchange | `docs/modules/SESSION_LIBRARY.md` |
 | application shell, Settings, renderers, i18n, shortcuts and shared frontend structure | `docs/modules/UI_FOUNDATION.md` |
 | Pane/Workspace layout and restoration | `docs/modules/WORKSPACE.md` |
 | Serial and virtual serial integration | `docs/modules/SERIAL.md` |

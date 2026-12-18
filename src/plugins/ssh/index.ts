@@ -31,6 +31,7 @@ export const sshPlugin = definePlugin({
   normalizeConnectionParams: normalizeSshParams,
   isConnectionConfigValid: isSshConnectionConfigValid,
   resolveEndpoint: params => String(params.host ?? "").trim(),
+  reconnectTemporaryRequiresCredentials: true,
   persistedConnectionParams: (params, sessionId) => {
     const persisted = { ...params };
     delete persisted.password;

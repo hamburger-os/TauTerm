@@ -129,23 +129,22 @@ fn validate_session_config(params: &Value) -> Result<(), String> {
     }
 }
 
-fn prepare_session_config(
-    services: &crate::plugin_application::SessionConfigServices<'_>,
-    session_id: &str,
-    params: &mut Value,
-) -> Result<crate::plugin_application::PreparedSessionConfig, String> {
-    if params.get("trdp_workspace").is_none() {
-        let workspace = services.session_store.lock().ok().and_then(|store| {
-            store
-                .get_session(session_id)
-                .and_then(|handle| handle.params.get("trdp_workspace"))
-                .cloned()
-        });
-        if let (Some(workspace), Some(object)) = (workspace, params.as_object_mut()) {
-            object.insert("trdp_workspace".to_string(), workspace);
-        }
+/// Move a legacy `trdp_workspace` draft field out of connection params into the asset's durable
+/// engineering definition. The command layer stores the returned value on create; connection
+/// params no longer duplicate the workspace.
+fn extract_workspace_definition(params: &mut Value) -> Result<Option<Value>, String> {
+    let Some(object) = params.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(workspace) = object.remove("trdp_workspace") else {
+        return Ok(None);
+    };
+    if workspace.is_null() {
+        return Ok(None);
     }
-    Ok(crate::plugin_application::PreparedSessionConfig::unchanged())
+    validate_workspace_value_inner(&workspace)
+        .map_err(|detail| format!("TRDP Workspace 无效: {detail}"))?;
+    Ok(Some(workspace))
 }
 
 fn default_session_name(params: &Value, _endpoint: &str) -> Result<String, String> {
@@ -162,9 +161,9 @@ fn default_session_name(params: &Value, _endpoint: &str) -> Result<String, Strin
 pub(crate) fn session_config_handler() -> crate::plugin_application::SessionConfigHandler {
     crate::plugin_application::SessionConfigHandler {
         validate: Some(validate_session_config),
-        prepare: prepare_session_config,
+        prepare: crate::plugin_application::unchanged_session_config,
         default_name: Some(default_session_name),
-        sanitize_saved: None,
+        extract_definition: Some(extract_workspace_definition),
         delete: None,
     }
 }
@@ -796,8 +795,21 @@ async fn connect_session(
         transfer_protocol,
         send_bar_enabled,
         session_id,
+        definition,
         ..
     } = request;
+    // The engineering definition captured from the Session Library (or from a reconnecting
+    // instance's own handle) is authoritative for the TRDP workspace. Legacy drafts may still
+    // carry `trdp_workspace` inside params until they are saved via the definition hook above.
+    if let Some(workspace) = definition.as_ref().filter(|value| !value.is_null()) {
+        let params_object = params.as_object_mut().ok_or_else(|| {
+            AppError::new(
+                "trdp_invalid_config",
+                "TRDP session params must be a JSON object",
+            )
+        })?;
+        params_object.insert("trdp_workspace".to_string(), workspace.clone());
+    }
     if params.get("trdp_workspace").is_none() {
         if let Some(reconnect_id) = session_id.as_deref() {
             let existing_workspace = {
@@ -1241,6 +1253,13 @@ pub fn trdp_command(
             let handle = store
                 .get_session(&session_id)
                 .ok_or_else(|| trdp_session_unavailable("TRDP session does not exist"))?;
+            let definition = store
+                .instance_definition(&session_id)
+                .map(|(definition, _)| definition)
+                .unwrap_or(Value::Null);
+            if !definition.is_null() {
+                return Ok(definition);
+            }
             return Ok(handle
                 .params
                 .get("trdp_workspace")
@@ -1253,29 +1272,14 @@ pub fn trdp_command(
                 .cloned()
                 .ok_or_else(|| trdp_invalid_command("workspace_store requires workspace"))?;
             validate_workspace_value(&workspace)?;
-            let runtime_workspace = workspace.clone();
-            crate::kernel::session_store::SessionStore::set_config_param_on_disk_transactional(
+            // Persist through the Session Library definition (optimistic revision check against the
+            // database; in-memory only for temporary instances). A deleted asset is never recreated.
+            crate::commands::session_library::persist_instance_definition(
                 &app,
+                &state,
                 &session_id,
-                "trdp_workspace",
                 workspace,
-                || {
-                    let mut store = state
-                        .session_store
-                        .lock()
-                        .map_err(|error| error.to_string())?;
-                    let handle = store
-                        .get_session_mut(&session_id)
-                        .ok_or("TRDP 会话不存在")?;
-                    let params = handle
-                        .params
-                        .as_object_mut()
-                        .ok_or("TRDP 会话参数不是 JSON object")?;
-                    params.insert("trdp_workspace".to_string(), runtime_workspace);
-                    Ok(())
-                },
-            )
-            .map_err(|detail| AppError::new("trdp_workspace_persist_failed", detail))?;
+            )?;
             return Ok(json!({ "stored": true }));
         }
         Some("dataset_decode") => {

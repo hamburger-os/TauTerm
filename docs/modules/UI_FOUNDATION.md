@@ -8,7 +8,9 @@
 
 ## 当前方案
 
-连接状态类型与纯 reducer 由 `core/session-lifecycle.ts`、`core/session-state.ts` 单一拥有；SessionContext 负责 IPC 和同步状态快照的衔接，renderer、profile 与状态栏复用这些合同。连接身份规则见 [CORE.md](CORE.md)，传输活动规则见 [TRANSFER.md](TRANSFER.md)。断开命令失败后的查询只允许校正仍在 Disconnecting 的同一实例，不能覆盖已收到的断开终态。
+连接状态类型与纯 reducer 由 `core/session-lifecycle.ts`、`core/session-state.ts` 单一拥有；SessionContext 只负责运行实例的 IPC、事件和同步状态快照，renderer、profile 与状态栏复用这些合同。目录摘要、目录选择、增量定序与目录操作由 `SessionLibraryContext` 和 `core/session-library*.ts` 单独拥有，工作区视图/恢复由 SplitLayoutContext 拥有；目录选择、搜索、右键与多选不得改写运行实例 active 或发送目标。连接身份规则见 [CORE.md](CORE.md)，资产/目录合同见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md)，传输活动规则见 [TRANSFER.md](TRANSFER.md)。断开命令失败后的查询只允许校正仍在 Disconnecting 的同一实例，不能覆盖已收到的断开终态。
+
+会话库与运行实例统一由左栏上下两区组织：活动区只定位运行实例/通道，库区每份资产一行。目录行使用固定行高虚拟列表和共享选择模型（Ctrl/Shift 范围、Space、Ctrl+A、roving tabindex、菜单键/Shift+F10），上下文菜单在目录焦点范围内操作；只有打开资产或显式聚焦实例才改变 Pane 与发送目标。快速连接、新建、编辑、另存和从模板创建共用一个编辑器，协议字段、规范化、默认名与校验由插件 contribution 提供，提交意图与冲突处理由公共层决定。Quick Open 与命令面板共用浮层/焦点/快捷键机制但分别查询会话摘要和命令；Ctrl+Tab 视图切换只遍历已打开视图并按最近激活顺序按住确认。批量编辑/连接、模板与导入导出均由公共弹窗和同一目录摘要投影驱动，具体规则见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md)。
 
 根会话断开时，删除活动子终端必须把活动上下文回退到根会话；保留现场的子终端各自保存实际退出原因和退出码，父容器的汇总断开信息不能覆盖已结束子终端。展示数据按运行身份过滤，同一实例在 EOF 前入队的尾批仍可写入保留终端，不能被连接状态提前截断。
 
@@ -146,6 +148,7 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 - 左侧会话树以名称、摘要和连接状态识别会话。根会话通过提示提供与新建会话一致的连接类型文字，子项通过缩进表达归属，分屏位置在对应会话行末显示。行选择和展开各用独立按钮，Tab 聚焦，Enter 或空格激活，菜单键或 Shift+F10 打开该行的上下文菜单。
 - 设置窗口与连接、确认对话框共用焦点管理，远程文件预览也使用同一套 Tab 停靠点判定。Tab 留在顶层窗口，关闭后将焦点归还触发控件。快捷键录制期间，Esc 优先取消当前录制。应用级快捷键在模态窗口打开期间暂停分发，工作区单选项获得焦点时仍可分发。
 - 快捷键注册表拥有动作分类、文案和默认键位，本地只保存用户对键位的覆盖。设置、命令面板和操作提示订阅同一份绑定，修改或重置后立即反映当前按键。
+- `Ctrl+Tab` / `Ctrl+Shift+Tab` 的按住 MRU 循环也读取同一注册表的 `SESSION_NEXT` / `SESSION_PREV` 绑定：仅在注册表匹配时以 capture 阶段拦截 Tab 焦点遍历，并遵守与共享分发器一致的模态窗口和文本输入守卫；绑定改键或解绑后循环随之迁移或停用，松开确认与 Esc/失焦取消只由该循环拥有。
 - 插件专属翻译资源由 `PluginRegistration.locales` 与插件代码共同所有；`en-US` / `zh-CN` 必须同时提供同一组 key。全局公共文案继续只属于 `src/i18n/locales/`，不得把协议专属大块文案反向塞回公共资源。
 - 二元确认框的组件所有权属于 `components/common/ConfirmDialog`；调用方只声明 title / message / children / intent，不允许覆盖“取消 / 确认”按钮文案，也不允许回退到浏览器原生 `alert()/confirm()/prompt()`。非阻塞结果反馈统一使用全局 Toast。
 - Terminal 的控制键语义与应用快捷键必须显式分层：普通 `Ctrl+C / Ctrl+V` 不应被通用 WebView 剪贴板逻辑隐式劫持；应用级复制/粘贴必须由 TauTerm 宿主明确路由。设置页不得把 `Ctrl+C`、`Ctrl+V`、`Ctrl+Insert`、`Shift+Insert` 重新绑定给其它动作。所有快捷键绑定必须含 `Ctrl` 或 `Alt`：终端是全键盘输入面，无修饰键的绑定（`:`、`Up`、`F5`）会整段截走终端程序的输入。可绑定判定与事件匹配由 `src/shortcuts/shortcut-keys.ts` 单点实现（`isBindableShortcut` / `findShortcut` / `validateBinding`），设置页只呈现拒绝原因，持久化读取时丢弃非法绑定并回落到默认值，匹配层对保留键与无修饰键一律 fail closed；由 `npm run check:shortcuts` 锁定。
@@ -177,6 +180,11 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 - `src/components/Terminal/terminalFocus.ts`
 - `src/components/Terminal/terminalCommandTarget.ts`
 - `src/hooks/useTerminalActions.ts`
+- `src/context/SessionLibraryContext.tsx`
+- `src/components/SessionLibrary/`
+- `src/components/Layout/SessionSidebar.tsx`
+- `src/components/Layout/ConnectDialog.tsx`
+- `src/core/session-library.ts`、`session-library-state.ts`、`session-library-projection.ts`、`session-library-query.ts`
 - `src/core/terminal-renderer.ts`
 - `src/core/terminal-backlog.ts`
 - `src-tauri/src/app_error.rs` 与 `src/utils/appError.ts` / `src/utils/localError.ts`（AppError 信封与前端渲染）
@@ -194,4 +202,4 @@ StatusBar 是辅助观察面，不是第二个工具栏或缩小版配置页。
 
 ## 何时更新本文
 
-修改应用壳、单实例与窗口恢复行为及其与启动三态的交互、内容适配模型、renderer 类型/实例身份、Terminal/xterm 生命周期与 TerminalSurface 渲染所有权、终端渲染器策略、终端焦点所有权、终端命令目标/命令分发所有权、设置架构、i18n 组织、共享选择控件、插件 locale/status-bar/session-presentation 扩展、底边状态栏信息职责、快捷键/命令注册或公共 UI 所有权时，必须同步更新本文。
+修改应用壳、单实例与窗口恢复行为及其与启动三态的交互、内容适配模型、renderer 类型/实例身份、Terminal/xterm 生命周期与 TerminalSurface 渲染所有权、终端渲染器策略、终端焦点所有权、终端命令目标/命令分发所有权、会话库侧栏/共享编辑器/Quick Open/Ctrl+Tab/批量与交换 UI、设置架构、i18n 组织、共享选择控件、插件 locale/status-bar/session-presentation 扩展、底边状态栏信息职责、快捷键/命令注册或公共 UI 所有权时，必须同步更新本文。

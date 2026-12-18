@@ -155,6 +155,19 @@ export const NON_CODE_LITERALS = new Set([
   "transfer_protocol",
   "trdp_capture",
   "trdp_workspace",
+  // Session Library schema column and committed change-kind identifiers (data, not
+  // AppError codes). User-facing failures use the session_library_* error enum.
+  "target_digest",
+  "session_created",
+  "session_updated",
+  "session_deleted",
+  "sessions_deleted",
+  "session_duplicated",
+  "session_definition_updated",
+  "session_favorite",
+  "session_moved",
+  "session_tags",
+  "session_used",
   // Serial/Telnet/SSH transport operation names (TransportError.operation, event tags).
   "serial_config",
   "serial_configure_timeouts",

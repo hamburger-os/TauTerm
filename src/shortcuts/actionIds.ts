@@ -25,6 +25,7 @@ export const ACTION_IDS = {
 
   // Application
   PALETTE_OPEN: "palette.open",
+  QUICK_OPEN: "palette.quickOpen",
   SIDEBAR_TOGGLE: "sidebar.toggle",
   RIGHT_SIDEBAR_TOGGLE: "rightSidebar.toggle",
   SERIAL_REFRESH: "serial.refresh",

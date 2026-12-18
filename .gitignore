@@ -8,6 +8,9 @@ build/
 # Native helper build output
 .cache/trdp-native-build/
 .cache/e2e/
+# Local real-host package-lifecycle evidence, installers, and pre-run user-data backups.
+.cache/lifecycle/
+.cache/lifecycle-backup-*/
 tools/trdp-test-peer/bin/
 
 # Rust

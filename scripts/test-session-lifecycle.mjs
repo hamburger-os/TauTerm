@@ -16,7 +16,7 @@ assert.equal(sessions.tabs[0].state, "disconnected");
 const disconnected = sessions;
 sessions = sessionReducer(sessions, { type: "SESSION_CONNECTED", tab: tab("1") });
 assert.strictEqual(sessions, disconnected, "a delayed connected event must not resurrect a closed runtime");
-sessions = sessionReducer(sessions, { type: "SESSION_CONNECTED", tab: tab("2") });
+sessions = sessionReducer(sessions, { type: "SESSION_CONNECTED", tab: tab("2", { savedSessionId: "asset-1", instanceGroupId: "group-1" }) });
 const reconnected = sessions;
 assert.strictEqual(sessionReducer(sessions, { type: "SESSION_CONNECTED", tab: tab("2") }), sessions,
   "duplicate connected events must not reset statistics or change selection");
@@ -33,14 +33,56 @@ for (const action of [
   assert.equal(sessions.tabs[0].stats.rxBytes, 0);
 }
 assert.equal(compareRuntimeIds("9007199254740993", "9007199254740992"), 1, "u64 identities retain ordering beyond JS Number precision");
-sessions = sessionReducer(sessions, { type: "SESSION_CONNECTED", tab: tab("2", { id: "child", parentId: "saved" }) });
+sessions = sessionReducer(sessions, { type: "SESSION_CONNECTED", tab: tab("2", { id: "child", parentId: "saved", channelIndex: 0, instanceGroupId: "group-1", savedSessionId: "asset-1", name: "Shell child" }) });
 assert.equal(sessions.tabs.length, 2, "children belong to their root runtime");
+assert.equal(sessions.activeTabId, "child", "a newly opened channel becomes the active view");
 const childClosed = sessionReducer(sessions, { type: "REMOVE_CHILD", id: "child", parentId: "saved" });
 assert.equal(childClosed.tabs[0].state, "connected", "child removal cannot infer the parent connection state");
+assert.equal(childClosed.activeTabId, "saved", "closing the active child falls back to its root context");
 const rootClosed = sessionReducer(sessions, { type: "SESSION_DISCONNECTED", id: "saved", runtimeId: "2" });
-assert.equal(rootClosed.activeTabId, "saved", "removing the active child restores the root context");
-const unrelatedActive = { ...sessions, activeTabId: "other" };
-assert.equal(sessionReducer(unrelatedActive, { type: "SESSION_DISCONNECTED", id: "saved", runtimeId: "2" }).activeTabId,
+assert.equal(rootClosed.tabs.find(item => item.id === "saved").state, "disconnected");
+const rootClosedChild = rootClosed.tabs.find(item => item.id === "child");
+assert.equal(rootClosedChild.restored, true, "non-retained child channels become restored placeholders");
+assert.equal(rootClosedChild.state, "disconnected");
+assert.equal(rootClosedChild.runtimeId, null, "a restored channel placeholder has no runtime identity");
+assert.equal(rootClosedChild.savedSessionId, "asset-1", "the placeholder keeps its saved-session link for group reconnect");
+assert.equal(rootClosedChild.channelIndex, 0);
+assert.equal(rootClosedChild.params, undefined, "restored placeholder does not keep captured connection params");
+assert.equal(rootClosed.activeTabId, "child", "the restored channel view stays the active target in its Pane");
+
+// Root reconnect keeps restored channel placeholders alive; the connecting root never
+// steals an existing active view. The channel event then rebinds the placeholder.
+const rootReconnected = sessionReducer(rootClosed, {
+  type: "SESSION_CONNECTED",
+  tab: tab("4", { savedSessionId: "asset-1", instanceGroupId: "group-1", isContainer: true }),
+});
+assert.equal(rootReconnected.tabs.find(item => item.id === "saved").state, "connected");
+assert.equal(rootReconnected.tabs.some(item => item.id === "child" && item.restored === true), true,
+  "restored placeholders survive until the backend channel identities arrive");
+assert.equal(rootReconnected.activeTabId, "child", "root reconnect does not steal selection from the restored view");
+const rebound = sessionReducer(rootReconnected, {
+  type: "SESSION_CONNECTED",
+  tab: tab("4", {
+    id: "child-new", parentId: "saved", runtimeId: "4", channelIndex: 0,
+    instanceGroupId: "group-1", savedSessionId: "asset-1", state: "connected", name: "Rebound shell",
+  }),
+});
+assert.equal(rebound.tabs.some(item => item.id === "child"), false, "rebind replaces the placeholder view id");
+const reboundChild = rebound.tabs.find(item => item.id === "child-new");
+assert.equal(reboundChild.runtimeId, "4");
+assert.equal(reboundChild.restored, false);
+assert.equal(reboundChild.savedSessionId, "asset-1", "a rebound channel inherits its group's saved-session link");
+assert.equal(reboundChild.name, "Rebound shell", "a rebound channel takes the backend child name, not the placeholder label");
+assert.equal(rebound.tabs.filter(item => item.parentId === "saved").length, 1, "rebind never duplicates channels");
+assert.equal(rebound.activeTabId, "child-new", "the active restored view follows the rebound runtime child id");
+
+// Background root disconnect must not steal selection from another Pane/root.
+let withOtherRoot = sessionReducer(rebound, {
+  type: "SESSION_CONNECTED",
+  tab: tab("9", { id: "other", name: "Other root", savedSessionId: "asset-2" }),
+});
+withOtherRoot = sessionReducer(withOtherRoot, { type: "SET_ACTIVE", id: "other" });
+assert.equal(sessionReducer(withOtherRoot, { type: "SESSION_DISCONNECTED", id: "saved", runtimeId: "4" }).activeTabId,
   "other", "disconnecting a background root does not steal selection");
 const processExit = { kind: "process_exited", reason: "exit 23", exit_code: 23, retain_terminal: true };
 const retained = sessionReducer(sessions, { type: "SET_TAB_DISCONNECTED", id: "child", info: processExit });
@@ -51,6 +93,38 @@ assert.strictEqual(retainedRootClosed.tabs.find(item => item.id === "child").dis
 assert.equal(retainedRootClosed.activeTabId, "child", "retaining the terminal retains its active context");
 sessions = sessionReducer(sessions, { type: "SESSION_CONNECTED", tab: tab("3") });
 assert.equal(sessions.tabs.length, 1, "a new root does not inherit children from an old runtime");
+
+// Saved-asset links survive keep-config delete; detach vs remove-instances are distinct.
+const boundSessions = sessionReducer(
+  sessionReducer(initialSessionState, {
+    type: "SESSION_CONNECTED",
+    tab: tab("5", { id: "root-a", savedSessionId: "asset-a", instanceGroupId: "group-a", isContainer: true, configRevision: 2 }),
+  }),
+  {
+    type: "SESSION_CONNECTED",
+    tab: tab("5", { id: "root-a-child", parentId: "root-a", savedSessionId: "asset-a", instanceGroupId: "group-a", channelIndex: 0, state: "connected" }),
+  },
+);
+const detachedKeep = sessionReducer(boundSessions, { type: "DETACH_SAVED_ASSETS", savedSessionIds: ["asset-a"], removeInstances: false });
+assert.equal(detachedKeep.tabs.length, 2, "keep-config delete keeps running root and child instances");
+assert.equal(detachedKeep.tabs.every(item => item.savedSessionId === null), true, "keep-config detaches live instances from the deleted asset");
+const detachedRemove = sessionReducer(boundSessions, { type: "DETACH_SAVED_ASSETS", savedSessionIds: ["asset-a"], removeInstances: true });
+assert.equal(detachedRemove.tabs.length, 0, "disconnect-and-delete removes every bound instance view");
+assert.equal(detachedRemove.activeTabId, null);
+const boundBack = sessionReducer(detachedKeep, { type: "BIND_INSTANCE_TO_ASSET", sessionId: "root-a", savedSessionId: "asset-b", configRevision: 3, definitionRevision: 4 });
+assert.equal(boundBack.tabs.find(item => item.id === "root-a").savedSessionId, "asset-b");
+assert.equal(boundBack.tabs.find(item => item.id === "root-a-child").savedSessionId, "asset-b", "binding a root binds its channels");
+assert.equal(boundBack.tabs.find(item => item.id === "root-a").configRevision, 3);
+assert.equal(boundBack.tabs.find(item => item.id === "root-a").definitionRevision, 4, "backend bind aligns the captured definition revision");
+
+// A library snapshot rename refreshes restored placeholder and live-root labels.
+const synced = sessionReducer(rootClosed, {
+  type: "SYNC_ASSET_SUMMARIES",
+  assets: [{ id: "asset-1", name: "Renamed asset", endpoint: "new-endpoint.example:22" }],
+});
+assert.equal(synced.tabs.find(item => item.id === "child").name, "Shell child", "restored channel placeholders keep their channel label; the parent asset name is shown by the hierarchy");
+assert.equal(synced.tabs.find(item => item.id === "child").endpoint, "new-endpoint.example:22");
+assert.equal(synced.tabs.find(item => item.id === "saved").name, "Renamed asset", "a detached live root keeps the edited asset display name in sync");
 
 const started = (id, runtime = "2") => ({ session_id: "saved", runtime_id: runtime, transfer_id: id, protocol: "sftp", direction: "send" });
 const progress = (id, runtime = "2") => ({ ...started(id, runtime), kind: "progress", file_name: "file.bin", bytes_done: 4, bytes_total: 8,
@@ -118,10 +192,61 @@ const lifecycle = loadModule("../src/core/session-lifecycle.ts", noImports);
 // SessionContext encodes IPC payloads with the production base64 helpers; load the real module
 // so the session-data frames in this test still decode exactly as they do at runtime.
 const byteCodec = loadModule("../src/utils/byteCodec.ts", noImports);
+// SessionContext routes disconnect through the runtime guard (D25); the pure
+// projection module is safe to execute directly. No disconnect() call is made
+// by this event-ordering harness, so the guard service is an inert stub here.
+const runtimeGuard = loadModule("../src/core/runtime-guard.ts", noImports);
+
+// SessionLibraryContext event ingress ordering: import publishes one authoritative
+// embedded snapshot with resyncRequired:true; it must be applied directly, while
+// malformed/gapped events still route to the authoritative resync path.
+const libraryStateModule = await import("../src/core/session-library-state.ts");
+const libraryEventModule = loadModule("../src/context/sessionLibraryEvent.ts", name => {
+  if (name.includes("session-library-state")) return libraryStateModule;
+  return noImports(name);
+});
+const librarySummary = id => ({
+  id, name: id, pluginId: "ssh", endpoint: `${id}.example.com:22`, targetDigest: `digest-${id}`,
+  folderId: null, favorite: false, tagIds: [], transferEnabled: false, transferProtocol: null,
+  sendBarEnabled: false, createdAt: 100, updatedAt: 100, lastUsedAt: null, useCount: 0,
+  revision: 1, definitionRevision: 1,
+});
+const libraryChange = (sequence, extra = {}) => ({
+  sequence, kind: "test", upsertedSessions: [], removedSessionIds: [],
+  upsertedFolders: [], removedFolderIds: [], upsertedTags: [], removedTagIds: [],
+  resyncRequired: false, ...extra,
+});
+let libraryEventState = libraryStateModule.snapshotLoaded(libraryStateModule.initialSessionLibraryState, {
+  sequence: 1, folders: [], tags: [], sessions: [librarySummary("a")],
+});
+libraryEventState = libraryEventModule.applySessionLibraryEvent(
+  libraryEventState,
+  libraryChange(2, { upsertedSessions: [librarySummary("b")] }),
+);
+assert.equal(libraryEventState.appliedSequence, 2);
+assert.equal(libraryEventState.snapshot.sessions.length, 2, "a gap-free library delta is folded into the snapshot");
+const gappedState = libraryEventModule.applySessionLibraryEvent(libraryEventState, libraryChange(4, { upsertedSessions: [librarySummary("gap")] }));
+assert.equal(gappedState.needsResync, true, "a sequence gap requests an authoritative resync");
+const importedState = libraryEventModule.applySessionLibraryEvent(gappedState, libraryChange(6, {
+  kind: "library_imported",
+  resyncRequired: true,
+  snapshot: { sequence: 6, folders: [], tags: [], sessions: [librarySummary("imported")] },
+}));
+assert.equal(importedState.status, "ready");
+assert.equal(importedState.appliedSequence, 6, "an embedded import snapshot is applied directly");
+assert.equal(importedState.snapshot.sessions[0].id, "imported", "import apply replaces the catalog with the authoritative snapshot");
+assert.equal(importedState.needsResync, false);
+const malformedImportState = libraryEventModule.applySessionLibraryEvent(importedState, libraryChange(7, {
+  resyncRequired: true,
+  snapshot: { sequence: 7, folders: [], tags: [], sessions: [{ name: "missing id" }] },
+}));
+assert.equal(malformedImportState.needsResync, true, "a malformed embedded snapshot falls back to resync");
 
 // Run the production event ingress, with only React scheduling and Tauri boundaries replaced.
 const sessionHandlers = new Map();
 const sessionEffects = [];
+const ipcCalls = [];
+const connectOutcomes = [];
 const sessionContext = loadModule("../src/context/SessionContext.tsx", name => {
   if (name === "react") return {
     createContext: () => ({ Provider: "provider" }), useContext: () => null,
@@ -134,14 +259,50 @@ const sessionContext = loadModule("../src/context/SessionContext.tsx", name => {
   };
   if (name === "react/jsx-runtime") return { jsx: (_type, props) => ({ props }) };
   if (name.includes("session-lifecycle")) return lifecycle;
+  if (name.includes("runtime-guard")) return runtimeGuard;
+  if (name.includes("runtimeGuardService")) return {
+    getRuntimeGuardSummary: async () => ({ activeRootCount: 0, activeTaskCount: 0, roots: [] }),
+    shutdownAllSessionsForExit: async () => ({ closedRoots: 0, failed: [] }),
+  };
   if (name.includes("byteCodec")) return byteCodec;
   if (name.includes("session-state")) return { initialSessionState, sessionReducer };
+  if (name.includes("sessionLibraryService")) return {
+    sessionLibraryService: {
+      get: async id => ({
+        id,
+        name: "Bound asset",
+        pluginId: "dummy",
+        endpoint: "new-host:22",
+        params: { bound: true },
+        transferEnabled: false,
+        transferProtocol: null,
+        sendBarEnabled: false,
+        revision: 7,
+        definitionRevision: 0,
+      }),
+      bindInstance: async (sessionId, savedSessionId) => ({
+        savedSessionId,
+        definition: {},
+        revision: 4,
+        persisted: true,
+      }),
+      updateConfig: async () => { throw new Error("sessionLibraryService.updateConfig is not used by lifecycle event tests"); },
+    },
+  };
   if (name.includes("plugin-registry")) return { pluginRegistry: { get: () => undefined, resolveSessionOptions: () => ({}) } };
   if (name.includes("usePluginSessionStore")) return { releaseSessionStore: () => {} };
   if (name.includes("i18n")) return { default: { t: key => key } };
   if (name.includes("utils/appError")) return { formatAppError: () => "formatted error" };
   if (name.includes("utils/localError")) return { frontendError: code => ({ code }) };
-  if (name === "@tauri-apps/api/core") return { invoke: () => new Promise(() => {}) };
+  if (name === "@tauri-apps/api/core") return { invoke: (command, args) => {
+    ipcCalls.push({ command, args });
+    if (command === "connect_session") {
+      const outcome = connectOutcomes.shift();
+      if (outcome?.mode === "reject") return Promise.reject(outcome.error ?? new Error("connect failed"));
+      return Promise.resolve(outcome?.runtimeId ?? "runtime-new");
+    }
+    return new Promise(() => {});
+  } };
   if (name === "@tauri-apps/api/event") return { listen: async (event, handler) => {
     sessionHandlers.set(event, handler); return () => sessionHandlers.delete(event);
   } };
@@ -170,7 +331,82 @@ sessionEvent("session-connected", connectedPayload("root", "2"));
 sessionEvent("session-data", { session_id: "terminal", runtime_id: "1", data_b64: btoa("retired child") });
 sessionEvent("session-data", { session_id: "root", runtime_id: "1", data_b64: btoa("retired root") });
 assert.equal(delivered.length, 1, "reconnect still rejects all retired-runtime batches");
-for (const cleanup of sessionCleanups) cleanup?.();
+
+// ── D23/D48: connect_session request semantics (saved latest / preserved original / temporary / Save-As bind) ──
+const eventConnected = (sessionId, runtimeId, extra = {}) => sessionEvent("session-connected", {
+  session_id: sessionId,
+  runtime_id: runtimeId,
+  plugin_id: "dummy",
+  connection_type: "dummy",
+  endpoint: "local",
+  params: {},
+  saved_session_id: null,
+  ...extra,
+});
+const lastConnectCall = () => {
+  for (let index = ipcCalls.length - 1; index >= 0; index -= 1) {
+    if (ipcCalls[index].command === "connect_session") return ipcCalls[index].args.request;
+  }
+  throw new Error("connect_session was not invoked");
+};
+// Saved asset, new independent instance: preserveCaptured=false + savedSessionId + fresh SessionId UUID.
+connectOutcomes.push({ runtimeId: "runtime-10" });
+const newSavedResult = await contextValue.connectInstance({
+  sessionId: "uuid-a", savedSessionId: "asset-1", preserveCaptured: false,
+  endpoint: "host:22", params: {}, name: "Asset A", pluginId: "dummy", configRevision: 4, definitionRevision: 2,
+});
+assert.equal(newSavedResult, "runtime-10");
+assert.deepEqual(
+  { sessionId: lastConnectCall().sessionId, savedSessionId: lastConnectCall().savedSessionId, preserveCaptured: lastConnectCall().preserveCaptured },
+  { sessionId: "uuid-a", savedSessionId: "asset-1", preserveCaptured: false },
+  "new saved instance connects with its fresh SessionId and explicit latest-config semantics",
+);
+eventConnected("uuid-a", "10", { saved_session_id: "asset-1", name: "Asset A" });
+sessionEvent("session-disconnected", { session_id: "uuid-a", runtime_id: "10", reason: "network lost", disconnect_info: null });
+
+// Original reconnect for a previously connected handle: preserveCaptured=true + matching savedSessionId.
+connectOutcomes.push({ runtimeId: "runtime-11" });
+const originalResult = await contextValue.reconnectSession("uuid-a");
+assert.equal(originalResult, "runtime-11");
+assert.equal(lastConnectCall().preserveCaptured, true, "original reconnect must preserve the captured target");
+assert.equal(lastConnectCall().savedSessionId, "asset-1", "preserved reconnect passes the matching saved link");
+assert.equal(lastConnectCall().sessionId, "uuid-a", "preserved reconnect reuses the same runtime SessionId");
+eventConnected("uuid-a", "11", { saved_session_id: "asset-1" });
+
+// Temporary instance: connect with savedSessionId null, then Save-As binds the existing runtime handle in the backend.
+connectOutcomes.push({ runtimeId: "runtime-20" });
+await contextValue.connectInstance({
+  sessionId: "uuid-b", savedSessionId: null, preserveCaptured: false,
+  endpoint: "temp-host:22", params: { draft: 1 }, name: "Temporary", pluginId: "dummy",
+});
+assert.equal(lastConnectCall().savedSessionId, null, "temporary instances never pass a savedSessionId");
+eventConnected("uuid-b", "20", { saved_session_id: null });
+assert.equal(await contextValue.bindInstanceToAsset("uuid-b", "asset-new", 7, 4), true);
+sessionEvent("session-disconnected", { session_id: "uuid-b", runtime_id: "20", reason: "closed", disconnect_info: null });
+connectOutcomes.push({ runtimeId: "runtime-21" });
+const boundResult = await contextValue.reconnectSession("uuid-b");
+assert.equal(boundResult, "runtime-21");
+assert.equal(lastConnectCall().preserveCaptured, true, "after backend bind, original reconnect preserves the captured temporary target");
+assert.equal(lastConnectCall().savedSessionId, "asset-new", "the preserved reconnect carries the newly bound saved asset");
+assert.equal(lastConnectCall().endpoint, "local", "preserved reconnect keeps the captured event target instead of loading latest config");
+eventConnected("uuid-b", "21", { saved_session_id: "asset-new", name: "Bound asset" });
+
+// A failed first attempt leaves a disconnected tab with no backend handle; its retry uses latest config, not preserveCaptured.
+connectOutcomes.push({ mode: "reject", error: new Error("dial failed") });
+const failedFirst = await contextValue.connectInstance({
+  sessionId: "uuid-c", savedSessionId: "asset-new", preserveCaptured: false,
+  endpoint: "bad-host:22", params: { draft: 2 }, name: "Failed first", pluginId: "dummy",
+});
+assert.equal(failedFirst, null);
+connectOutcomes.push({ runtimeId: "runtime-22" });
+const recoveredResult = await contextValue.reconnectSession("uuid-c");
+assert.equal(recoveredResult, "runtime-22");
+assert.equal(lastConnectCall().preserveCaptured, false, "a never-connected instance has no captured handle to preserve");
+assert.equal(lastConnectCall().savedSessionId, "asset-new");
+assert.equal(lastConnectCall().endpoint, "new-host:22");
+eventConnected("uuid-c", "22", { saved_session_id: "asset-new" });
+
+  for (const cleanup of sessionCleanups) cleanup?.();
 
 const model = loadModule("../src/plugins/rtt/model.ts", noImports);
 const handlers = new Map();

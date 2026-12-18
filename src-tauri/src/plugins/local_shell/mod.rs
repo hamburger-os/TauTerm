@@ -13,7 +13,7 @@ pub(crate) fn session_config_handler() -> crate::plugin_application::SessionConf
         validate: Some(LocalShellAdapter::validate_params),
         prepare: crate::plugin_application::unchanged_session_config,
         default_name: Some(|params, _endpoint| LocalShellAdapter::default_session_name(params)),
-        sanitize_saved: None,
+        extract_definition: None,
         delete: None,
     }
 }

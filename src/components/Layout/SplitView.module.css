@@ -294,3 +294,20 @@
   height: 1px;
   width: 100%;
 }
+
+/* D37 Pane drop feedback: transient overlay only; no new surface material. */
+.paneDropOverlay {
+  position: absolute;
+  z-index: 6;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--accent-primary);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--accent-primary) 12%, transparent);
+  color: var(--accent-primary);
+  font-size: var(--text-sm);
+  font-weight: 650;
+  pointer-events: none;
+}

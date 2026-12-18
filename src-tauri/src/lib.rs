@@ -53,6 +53,7 @@ use embedded_debug::runtime::EmbeddedDebugManager;
 use kernel::config_store::ConfigStore;
 use kernel::log_engine::{LogBridge, LogConfig, LogEngine};
 use kernel::plugin_runtime::PluginRuntime;
+use kernel::session_library::SessionLibrary;
 use kernel::session_store::SessionStore;
 use kernel::theme_engine::ThemeEngine;
 use security::CredentialStore;
@@ -69,6 +70,11 @@ use virtual_port::pty::PtyBackend;
 /// 全局应用状态
 pub struct AppState {
     pub session_store: Mutex<SessionStore>,
+    /// SQLite Session Library (saved sessions, folders, tags, templates and engineering
+    /// definitions). Configured in setup against `<app data>/library/sessions.sqlite3`; stays
+    /// unconfigured (every command returns `session_library_unavailable`) if initialization fails
+    /// so a corrupt or occupied database is reported and never overwritten.
+    pub session_library: SessionLibrary,
     pub plugins: PluginRuntime,
     pub config_store: ConfigStore,
     pub theme_engine: ThemeEngine,
@@ -153,6 +159,49 @@ pub fn run() {
                 startup_health.record("identity", runtime_health::HealthLevel::Fatal, detail);
                 runtime_health::abort_if_fatal(app.handle(), &startup_health);
                 return Ok(());
+            }
+            // Session Library initialization happens after identity validation and before any
+            // config/plugin persistence: D14 resets only the application's own legacy JSON file at
+            // `<app data>/sessions.json`, never anything derived from an untrusted identifier. A
+            // failure is reported as a Degraded startup item and leaves the database untouched;
+            // the UI can still open and every library command returns a concrete error code.
+            if let Some(state) = app.try_state::<AppState>() {
+                match app.path().app_data_dir() {
+                    Ok(data_dir) => {
+                        let (db_path, legacy_path) =
+                            commands::session_library::library_paths(&data_dir);
+                        match state.session_library.configure(&db_path, &legacy_path) {
+                            Ok(init) => {
+                                log::info!(
+                                    "会话库已就绪: {} (status={:?}, legacy_removed={})",
+                                    init.db_path.display(),
+                                    init.status,
+                                    init.legacy_removed
+                                );
+                                startup_health.record(
+                                    "library_storage",
+                                    runtime_health::HealthLevel::Ok,
+                                    format!("session library: {}", init.db_path.display()),
+                                );
+                            }
+                            Err(error) => {
+                                log::error!("会话库初始化失败: {}", error);
+                                startup_health.record(
+                                    "library_storage",
+                                    runtime_health::HealthLevel::Degraded,
+                                    format!("session library could not be initialized: {error}"),
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        startup_health.record(
+                            "library_storage",
+                            runtime_health::HealthLevel::Degraded,
+                            format!("application data directory is unavailable: {error}"),
+                        );
+                    }
+                }
             }
             #[cfg(debug_assertions)]
             let injected_faults = match fault_injection::Faults::from_env() {
@@ -643,6 +692,7 @@ pub fn run() {
         })
         .manage(AppState {
             session_store: Mutex::new(SessionStore::new()),
+            session_library: SessionLibrary::new(),
             plugins: plugin_runtime,
             config_store: ConfigStore::new(),
             theme_engine: ThemeEngine::new(),
@@ -665,14 +715,43 @@ pub fn run() {
             commands::disconnect_session,
             ipc_transport::write_data,
             commands::switch_active_session,
-            commands::rename_session,
             commands::reorder_tabs,
             commands::get_tabs,
+            commands::get_runtime_guard_summary,
+            commands::shutdown_all_sessions_for_exit,
             commands::open_channel,
             ipc_transport::close_channel,
-            commands::load_sessions,
-            commands::save_session_config,
-            commands::delete_session_config,
+            commands::session_library::session_library_snapshot,
+            commands::session_library::session_library_get,
+            commands::session_library::session_library_create,
+            commands::session_library::session_library_update_config,
+            commands::session_library::session_library_rename,
+            commands::session_library::session_library_delete,
+            commands::session_library::session_library_set_favorite,
+            commands::session_library::session_library_move,
+            commands::session_library::session_library_set_tags,
+            commands::session_library::session_library_duplicate,
+            commands::session_library::session_library_batch_update,
+            commands::session_library::session_library_batch_delete,
+            commands::session_library::session_library_create_folder,
+            commands::session_library::session_library_rename_folder,
+            commands::session_library::session_library_move_folder,
+            commands::session_library::session_library_delete_folder,
+            commands::session_library::session_library_create_tag,
+            commands::session_library::session_library_rename_tag,
+            commands::session_library::session_library_delete_tag,
+            commands::session_library::session_library_mark_used,
+            commands::session_library::session_library_batch_connect_plan,
+            commands::session_library::session_library_templates_list,
+            commands::session_library::session_library_template_get,
+            commands::session_library::session_library_template_save_from_session,
+            commands::session_library::session_library_template_delete,
+            commands::session_library::session_library_export,
+            commands::session_library::session_library_import_preview,
+            commands::session_library::session_library_import_apply,
+    commands::session_library::session_definition_get,
+    commands::session_library::session_library_bind_instance,
+    commands::session_library::session_definition_update,
             commands::file_transfer_send,
             commands::file_transfer_receive,
             commands::file_transfer_cancel,

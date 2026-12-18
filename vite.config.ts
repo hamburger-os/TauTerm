@@ -90,6 +90,42 @@ export default defineConfig(async () => ({
           if (/\/src\/components\/Settings\//.test(normalized)) {
             return "ui-settings";
           }
+          // Session Library directory UI (dual-zone sidebar, shared editor, projection and
+          // dialogs) is a cohesive feature family consumed by the app shell. Isolate it
+          // from daily-driver ui-core so neither chunk breaches the warning budget, while
+          // keeping shared contexts in ui-core (the dependency edge is one-way).
+          if (
+            /\/src\/components\/SessionLibrary\//.test(normalized)
+            || /\/src\/components\/Layout\/(SessionSidebar|SessionSidebarRow|ConnectDialog)\.(tsx|module\.css)$/.test(normalized)
+            || /\/src\/core\/session-library-(query|projection)\.ts$/.test(normalized)
+          ) {
+            return "ui-session-library";
+          }
+          // Pure library state + IPC service are shared by the app shell contexts and the
+          // feature UI. Keeping them in a dependency-free leaf chunk avoids a cycle while
+          // taking their weight out of the daily-driver ui-core chunk.
+          if (
+            /\/src\/context\/SessionLibraryContext\.tsx$/.test(normalized)
+            || /\/src\/core\/session-library(-state)?\.ts$/.test(normalized)
+            || /\/src\/services\/sessionLibraryService\.ts$/.test(normalized)
+          ) {
+            return "ui-session-library-state";
+          }
+          // Locale catalogs are shared by every surface; keep them with the i18n runtime
+          // chunk so growing bilingual feature copy does not inflate ui-core.
+          if (/\/src\/i18n\/locales\//.test(normalized)) {
+            return "i18n";
+          }
+          // Ctrl+Tab view switcher (pure MRU rules + capture listener + transient overlay)
+          // is a leaf feature consumed by the app shell; isolate it so its DOM/keyboard
+          // code does not push ui-core over the warning budget. Dependency edge is one-way.
+          if (
+            /\/src\/hooks\/useViewSwitcher\.ts$/.test(normalized)
+            || /\/src\/components\/Layout\/ViewSwitcherOverlay\.(tsx|module\.css)$/.test(normalized)
+            || /\/src\/core\/view-switcher\.ts$/.test(normalized)
+          ) {
+            return "ui-view-switcher";
+          }
           // Protocol/data engineering tools are lazy-loaded from SessionRightSidebar and are
           // intentionally isolated from the daily-driver UI chunk. Keep their pure parsers and
           // tool-specific hook with the same chunk so opening the sidebar pays one coherent load.

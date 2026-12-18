@@ -15,10 +15,18 @@ import {
   splitPaneInLayout,
 } from "../src/core/split-layout.ts";
 import {
-  parsePersistedWorkspaceLayout,
-  serializeWorkspaceLayout,
+  WORKSPACE_LAYOUT_VERSION,
   canPersistWorkspaceLayout,
+  classifyPersistedWorkspaceLayout,
+  parsePersistedWorkspaceLayout,
+  planWorkspaceRestore,
+  serializeWorkspaceLayout,
 } from "../src/core/workspace-layout.ts";
+import {
+  createChannelViewInstance,
+  createRootViewInstance,
+  createViewRefResolver,
+} from "../src/core/session-views.ts";
 
 // Failed or incomplete startup I/O must preserve yesterday's on-disk layout. Both read orders
 // are exercised; an empty-but-successful library is ready, while a failed read is never empty.
@@ -29,12 +37,27 @@ for (const statuses of [
 ]) {
   let disk = previousDiskLayout;
   if (canPersistWorkspaceLayout(statuses[0], statuses[1], false)) {
-    disk = serializeWorkspaceLayout(createInitialSplitLayout(), new Map());
+    disk = serializeWorkspaceLayout(createInitialSplitLayout(), () => null);
   }
   assert.equal(disk, previousDiskLayout, `startup ${statuses.join("/")} must not overwrite disk`);
 }
 assert.equal(canPersistWorkspaceLayout("ready", "ready", true), false, "restoration owns selection until finished");
 assert.equal(canPersistWorkspaceLayout("ready", "ready", false), true, "successful empty library permits normal persistence");
+assert.equal(canPersistWorkspaceLayout("ready", "loading", false), false, "library still loading blocks persistence");
+assert.equal(canPersistWorkspaceLayout("ready", "error", false), false, "library load error blocks persistence even with a retained snapshot");
+
+// Only an absent layout is a fresh start. A present layout rejected by v2 (legacy v1, corrupt or
+// unknown) must be classified invalid so the startup path blocks autosave instead of overwriting it.
+assert.equal(classifyPersistedWorkspaceLayout(null), "absent");
+assert.equal(classifyPersistedWorkspaceLayout(""), "absent");
+assert.equal(classifyPersistedWorkspaceLayout("{broken"), "invalid");
+assert.equal(classifyPersistedWorkspaceLayout('{"version":1,"root":{}}'), "invalid");
+const freshV2 = serializeWorkspaceLayout(createInitialSplitLayout("p1"), () => null);
+assert.equal(classifyPersistedWorkspaceLayout(freshV2), "valid");
+
+const splitLayoutContext = await (await import("node:fs/promises")).readFile("src/context/SplitLayoutContext.tsx", "utf8");
+assert.match(splitLayoutContext, /classifyPersistedWorkspaceLayout\(rawLayout\) === "invalid"/, "startup distinguishes unsupported/corrupt layout from a missing one");
+assert.match(splitLayoutContext, /setLayoutLoadStatus\("error"\);[\s\S]*?workspaceLayoutInvalid/, "rejected layout blocks restore/autosave and reports why");
 
 let state = createInitialSplitLayout("p1");
 assert.equal(countPanes(state.root), 1);
@@ -142,80 +165,471 @@ const capped = splitPaneInLayout(state, "p5", "bottom", "p6", "s5", MAX_WORKSPAC
 assert.strictEqual(capped, state);
 assert.equal(countPanes(capped.root), MAX_WORKSPACE_PANES);
 
-// Workspace persistence preserves geometry/selection while converting runtime child channels
-// to stable saved Session IDs. Duplicate child channels of the same parent restore only once.
-let workspace = createInitialSplitLayout("wp1");
-workspace = activateSessionInLayout(workspace, "ssh-child-0");
-workspace = splitPaneInLayout(workspace, "wp1", "right", "wp2", "ws1");
-workspace = activateSessionInLayout(workspace, "ssh-child-1");
-workspace = splitPaneInLayout(workspace, "wp2", "bottom", "wp3", "ws2");
-workspace = activateSessionInLayout(workspace, "serial-root");
-workspace = setSplitRatioInLayout(workspace, "ws1", 0.63);
+/* -------------------------------------------------------------------------- */
+/* Workspace Layout v2: persisted connection refs + pure restore plan          */
+/* -------------------------------------------------------------------------- */
+assert.equal(WORKSPACE_LAYOUT_VERSION, 2);
 
-const stableSessionIds = new Map([
-  ["ssh-child-0", "ssh-root"],
-  ["ssh-child-1", "ssh-root"],
-  ["serial-root", "serial-root"],
+const makeRef = (savedSessionId, groupId, channelIndex = null) => ({ savedSessionId, groupId, channelIndex });
+const libraryOf = (...ids) => ({ sessions: ids.map(id => ({ id })) });
+const makeIdGen = (prefix = "pv") => {
+  let next = 0;
+  return () => `${prefix}${++next}`;
+};
+const makeResolver = (entries) => createViewRefResolver(new Map(
+  entries.map(([viewId, ref]) => [viewId, { viewId, ref, sessionId: null }]),
+));
+const twoPaneRoot = () => {
+  let layout = createInitialSplitLayout("p1");
+  layout = splitPaneInLayout(layout, "p1", "right", "p2", "s1");
+  return layout;
+};
+const threePaneRoot = () => {
+  let layout = twoPaneRoot(); // p1 | (p2 / p3)
+  layout = splitPaneInLayout(layout, "p2", "bottom", "p3", "s2");
+  return layout;
+};
+const withAssignments = (layout, assignments, selectedPaneId = layout.selectedPaneId) => ({
+  ...layout,
+  assignments,
+  selectedPaneId,
+});
+const v2Payload = (layout, assignments, selectedPaneId = layout.selectedPaneId) => JSON.stringify({
+  version: 2,
+  root: layout.root,
+  assignments,
+  selectedPaneId,
+});
+
+// --- A. Same saved configuration opened twice = two independent instances ---
+{
+  const layout = withAssignments(twoPaneRoot(), { p1: "v-inst-a", p2: "v-inst-b" }, "p2");
+  const resolver = makeResolver([
+    ["v-inst-a", makeRef("ssh-a", "group-a")],
+    ["v-inst-b", makeRef("ssh-a", "group-b")],
+  ]);
+  const raw = JSON.parse(serializeWorkspaceLayout(layout, resolver));
+  assert.equal(raw.version, 2);
+  assert.deepEqual(raw.assignments, { p1: makeRef("ssh-a", "group-a"), p2: makeRef("ssh-a", "group-b") });
+  assert.equal(raw.selectedPaneId, "p2");
+  assert.deepEqual(raw.root, layout.root);
+
+  // Legacy ViewRefResolver integration: save from runtime view instances.
+  const genGroup = makeIdGen("grp-");
+  const genView = makeIdGen("view-");
+  const instA = createRootViewInstance({ savedSessionId: "ssh-a", generateGroupId: genGroup, generateViewId: genView });
+  const instB = createRootViewInstance({ savedSessionId: "ssh-a", generateGroupId: genGroup, generateViewId: genView });
+  assert.notEqual(instA.ref.groupId, instB.ref.groupId);
+  const runtimeRefs = createViewRefResolver(new Map([
+    [instA.viewId, instA],
+    [instB.viewId, instB],
+  ]));
+  const fromRuntime = JSON.parse(serializeWorkspaceLayout(
+    withAssignments(twoPaneRoot(), { p1: instA.viewId, p2: instB.viewId }, "p2"),
+    runtimeRefs,
+  ));
+  assert.deepEqual(fromRuntime.assignments, { p1: instA.ref, p2: instB.ref });
+  assert.notEqual(fromRuntime.assignments.p1.groupId, fromRuntime.assignments.p2.groupId);
+
+  const parsed = parsePersistedWorkspaceLayout(serializeWorkspaceLayout(layout, resolver));
+  assert.ok(parsed);
+  assert.deepEqual(parsed.state.assignments, { p1: null, p2: null }, "parse does not materialize view ids");
+  assert.deepEqual(parsed.refs, raw.assignments);
+  assert.equal(parsed.state.selectedPaneId, "p2");
+  assert.deepEqual(parsed.state.root, layout.root);
+  // Transitional mirrors for the old SplitLayoutContext.
+  assert.equal(parsed.root, parsed.state.root);
+  assert.equal(parsed.assignments, parsed.state.assignments);
+  assert.equal(parsed.selectedPaneId, "p2");
+
+  const plan = planWorkspaceRestore(parsed, libraryOf("ssh-a"), makeIdGen("ind"));
+  assert.deepEqual(plan.tabs.map(tab => ({
+    viewId: tab.viewId,
+    kind: tab.kind,
+    savedSessionId: tab.savedSessionId,
+    groupId: tab.groupId,
+    channelIndex: tab.channelIndex,
+    placeholderParentId: tab.placeholderParentId,
+    placeholderChannelIndex: tab.placeholderChannelIndex,
+  })), [
+    { viewId: "ind1", kind: "root", savedSessionId: "ssh-a", groupId: "group-a", channelIndex: null, placeholderParentId: null, placeholderChannelIndex: null },
+    { viewId: "ind2", kind: "root", savedSessionId: "ssh-a", groupId: "group-b", channelIndex: null, placeholderParentId: null, placeholderChannelIndex: null },
+  ]);
+  assert.notEqual(plan.tabs[0].groupId, plan.tabs[1].groupId, "independent instances keep distinct groups");
+  assert.deepEqual(plan.assignments, { p1: "ind1", p2: "ind2" });
+  assert.equal(plan.selectedPaneId, "p2");
+  assert.equal(plan.selectedViewId, "ind2");
+  assert.deepEqual(plan.warnings, []);
+  assert.equal(plan.tabs[0].ref.channelIndex, null);
+  assert.equal(plan.tabs[1].ref.channelIndex, null);
+
+  // Restore library may be a snapshot-like object or a ReadonlySet of ids.
+  const planFromSet = planWorkspaceRestore(parsed, new Set(["ssh-a"]), makeIdGen("ind"));
+  assert.deepEqual(planFromSet, plan);
+}
+
+// --- B. Same SSH connection instance: root + several child channels share one group ---
+const threePane = threePaneRoot(); // p1 | (p2 / p3)
+const channelState = withAssignments(threePane, { p1: "v-root", p2: "v-ch0", p3: "v-ch2" }, "p3");
+const channelResolver = makeResolver([
+  ["v-root", makeRef("ssh-a", "g-one", null)],
+  ["v-ch0", makeRef("ssh-a", "g-one", 0)],
+  ["v-ch2", makeRef("ssh-a", "g-one", 2)],
 ]);
-const serializedWorkspace = serializeWorkspaceLayout(workspace, stableSessionIds);
-const restoredWorkspace = parsePersistedWorkspaceLayout(serializedWorkspace);
-assert.ok(restoredWorkspace);
-assert.equal(countPanes(restoredWorkspace.root), 3);
-assert.equal(restoredWorkspace.selectedPaneId, "wp3");
-assert.equal(restoredWorkspace.assignments.wp1, "ssh-root");
-assert.equal(restoredWorkspace.assignments.wp2, null);
-assert.equal(restoredWorkspace.assignments.wp3, "serial-root");
-assert.equal(restoredWorkspace.root.type, "split");
-assert.equal(restoredWorkspace.root.ratio, 0.63);
-
-// If the selected Pane belongs to a duplicate child group, it owns the durable parent reference.
-const selectedDuplicateWorkspace = activateSessionInLayout(workspace, "ssh-child-1");
-const restoredSelectedDuplicate = parsePersistedWorkspaceLayout(
-  serializeWorkspaceLayout(selectedDuplicateWorkspace, stableSessionIds),
+const parsedChannels = parsePersistedWorkspaceLayout(serializeWorkspaceLayout(channelState, channelResolver));
+assert.ok(parsedChannels);
+assert.deepEqual(parsedChannels.refs, {
+  p1: makeRef("ssh-a", "g-one", null),
+  p2: makeRef("ssh-a", "g-one", 0),
+  p3: makeRef("ssh-a", "g-one", 2),
+});
+const planChannels = planWorkspaceRestore(parsedChannels, libraryOf("ssh-a"), makeIdGen("c"));
+assert.deepEqual(planChannels.tabs.map(tab => [
+  tab.viewId, tab.kind, tab.channelIndex, tab.placeholderParentId, tab.placeholderChannelIndex, tab.groupId, tab.savedSessionId,
+]), [
+  ["c1", "root", null, null, null, "g-one", "ssh-a"],
+  ["c2", "channel", 0, "c1", 0, "g-one", "ssh-a"],
+  ["c3", "channel", 2, "c1", 2, "g-one", "ssh-a"],
+]);
+assert.deepEqual(planChannels.tabs[0].ref, makeRef("ssh-a", "g-one", null));
+assert.deepEqual(planChannels.tabs[1].ref, makeRef("ssh-a", "g-one", 0));
+assert.deepEqual(planChannels.tabs[2].ref, makeRef("ssh-a", "g-one", 2));
+assert.deepEqual(planChannels.assignments, { p1: "c1", p2: "c2", p3: "c3" });
+assert.equal(planChannels.selectedPaneId, "p3");
+assert.equal(planChannels.selectedViewId, "c3");
+assert.deepEqual(planChannels.warnings, []);
+// All channel placeholders share the one root placeholder of their group.
+assert.equal(planChannels.tabs[1].placeholderParentId, planChannels.tabs[0].viewId);
+assert.equal(planChannels.tabs[2].placeholderParentId, planChannels.tabs[0].viewId);
+// Plain { state, refs } snapshot input is sufficient.
+assert.deepEqual(
+  planWorkspaceRestore({ state: parsedChannels.state, refs: parsedChannels.refs }, libraryOf("ssh-a"), makeIdGen("c")),
+  planChannels,
 );
-assert.ok(restoredSelectedDuplicate);
-assert.equal(restoredSelectedDuplicate.selectedPaneId, "wp2");
-assert.equal(restoredSelectedDuplicate.assignments.wp1, null);
-assert.equal(restoredSelectedDuplicate.assignments.wp2, "ssh-root");
-assert.equal(restoredSelectedDuplicate.assignments.wp3, "serial-root");
 
-// A deliberately empty Workspace is still meaningful: geometry and selected Pane survive.
-let emptyWorkspace = createInitialSplitLayout("ep1");
-emptyWorkspace = splitPaneInLayout(emptyWorkspace, "ep1", "right", "ep2", "es1");
-emptyWorkspace = setSplitRatioInLayout(emptyWorkspace, "es1", 0.41);
-const restoredEmptyWorkspace = parsePersistedWorkspaceLayout(
-  serializeWorkspaceLayout(emptyWorkspace, new Map()),
-);
-assert.ok(restoredEmptyWorkspace);
-assert.equal(restoredEmptyWorkspace.selectedPaneId, "ep2");
-assert.deepEqual(restoredEmptyWorkspace.assignments, { ep1: null, ep2: null });
-assert.equal(restoredEmptyWorkspace.root.type, "split");
-assert.equal(restoredEmptyWorkspace.root.ratio, 0.41);
+// --- C. Channel-only persisted refs still generate an unassigned root placeholder ---
+{
+  const layout = withAssignments(twoPaneRoot(), { p1: "v-ch-one", p2: "v-ch-zero" }, "p2");
+  const resolver = makeResolver([
+    ["v-ch-one", makeRef("ssh-a", "g-only", 1)],
+    ["v-ch-zero", makeRef("ssh-a", "g-only", 0)],
+  ]);
+  const parsed = parsePersistedWorkspaceLayout(serializeWorkspaceLayout(layout, resolver));
+  assert.ok(parsed);
+  assert.deepEqual(parsed.refs, {
+    p1: makeRef("ssh-a", "g-only", 1),
+    p2: makeRef("ssh-a", "g-only", 0),
+  });
+  const plan = planWorkspaceRestore(parsed, libraryOf("ssh-a"), makeIdGen("co"));
+  assert.deepEqual(plan.tabs.map(tab => ({
+    viewId: tab.viewId,
+    kind: tab.kind,
+    channelIndex: tab.channelIndex,
+    placeholderParentId: tab.placeholderParentId,
+    placeholderChannelIndex: tab.placeholderChannelIndex,
+    groupId: tab.groupId,
+  })), [
+    { viewId: "co1", kind: "root", channelIndex: null, placeholderParentId: null, placeholderChannelIndex: null, groupId: "g-only" },
+    { viewId: "co2", kind: "channel", channelIndex: 0, placeholderParentId: "co1", placeholderChannelIndex: 0, groupId: "g-only" },
+    { viewId: "co3", kind: "channel", channelIndex: 1, placeholderParentId: "co1", placeholderChannelIndex: 1, groupId: "g-only" },
+  ]);
+  assert.deepEqual(plan.tabs[0].ref, makeRef("ssh-a", "g-only", null), "canonical root ref exists even when only channels were persisted");
+  assert.deepEqual(plan.assignments, { p1: "co3", p2: "co2" });
+  assert.equal(Object.values(plan.assignments).includes("co1"), false, "unreferenced root placeholder gets no Pane");
+  assert.equal(plan.selectedPaneId, "p2");
+  assert.equal(plan.selectedViewId, "co2");
+  assert.deepEqual(plan.warnings, []);
+  // 3 placeholders => generator called exactly 3 times (root + 2 referenced channels).
+  let calls = 0;
+  planWorkspaceRestore(parsed, libraryOf("ssh-a"), () => `co${++calls}`);
+  assert.equal(calls, 3);
+}
 
-// Corrupt/future payloads fail closed and fall back to normal single-pane startup.
-assert.equal(parsePersistedWorkspaceLayout("not json"), null);
-assert.equal(parsePersistedWorkspaceLayout(JSON.stringify({ version: 2 })), null);
-assert.equal(parsePersistedWorkspaceLayout(JSON.stringify({
-  version: 1,
-  root: { type: "pane", id: "p1" },
-  assignments: { p1: null },
-  selectedPaneId: "missing",
-})), null);
+// --- D. Missing/deleted assets: only that Pane clears, other Panes restore ---
+{
+  const layout = withAssignments(threePane, { p1: "v-keep-root", p2: "v-deleted", p3: "v-keep-ch" }, "p2");
+  const resolver = makeResolver([
+    ["v-keep-root", makeRef("keep-root", "g-keep", null)],
+    ["v-deleted", makeRef("deleted-asset", "g-del", null)],
+    ["v-keep-ch", makeRef("keep-root", "g-keep", 0)],
+  ]);
+  const parsed = parsePersistedWorkspaceLayout(serializeWorkspaceLayout(layout, resolver));
+  assert.ok(parsed);
+  const plan = planWorkspaceRestore(parsed, libraryOf("keep-root"), makeIdGen("m"));
+  assert.deepEqual(plan.tabs.map(tab => [
+    tab.viewId, tab.kind, tab.channelIndex, tab.placeholderParentId, tab.placeholderChannelIndex, tab.savedSessionId, tab.groupId,
+  ]), [
+    ["m1", "root", null, null, null, "keep-root", "g-keep"],
+    ["m2", "channel", 0, "m1", 0, "keep-root", "g-keep"],
+  ]);
+  assert.deepEqual(plan.assignments, { p1: "m1", p2: null, p3: "m2" }, "missing asset clears only its Pane");
+  assert.equal(plan.selectedPaneId, "p2");
+  assert.equal(plan.selectedViewId, null, "selected Pane is empty after its asset disappeared");
+  assert.deepEqual(plan.warnings, [{
+    code: "missing_saved_session",
+    savedSessionId: "deleted-asset",
+    paneIds: ["p2"],
+  }]);
+  assert.deepEqual(parsed.state.root, layout.root, "geometry survives a missing asset");
+  assert.equal(countPanes(parsed.state.root), 3);
 
-// A hand-edited/corrupt payload may not place one Session in two Panes.
-assert.equal(parsePersistedWorkspaceLayout(JSON.stringify({
-  version: 1,
-  root: {
-    type: "split",
-    id: "dup-split",
-    direction: "horizontal",
-    ratio: 0.5,
-    first: { type: "pane", id: "dup-p1" },
-    second: { type: "pane", id: "dup-p2" },
-  },
-  assignments: { "dup-p1": "same-session", "dup-p2": "same-session" },
-  selectedPaneId: "dup-p1",
-})), null);
+  // Several missing Panes referencing the same asset are grouped in tree order; other groups vanish.
+  const multiMissing = withAssignments(threePane, { p1: "v-d1", p2: "v-d2", p3: "v-keep" }, "p3");
+  const multiResolver = makeResolver([
+    ["v-d1", makeRef("deleted-asset", "g-d1", null)],
+    ["v-d2", makeRef("deleted-asset", "g-d2", null)],
+    ["v-keep", makeRef("keep-root", "g-keep", null)],
+  ]);
+  const parsedMulti = parsePersistedWorkspaceLayout(serializeWorkspaceLayout(multiMissing, multiResolver));
+  assert.ok(parsedMulti);
+  const planMulti = planWorkspaceRestore(parsedMulti, libraryOf("keep-root"), makeIdGen("mm"));
+  assert.equal(planMulti.tabs.length, 1);
+  assert.deepEqual(planMulti.assignments, { p1: null, p2: null, p3: "mm1" });
+  assert.equal(planMulti.selectedViewId, "mm1");
+  assert.deepEqual(planMulti.warnings, [{
+    code: "missing_saved_session",
+    savedSessionId: "deleted-asset",
+    paneIds: ["p1", "p2"],
+  }]);
+
+  // Empty library: nothing restores, all Panes empty, no warnings when nothing was referenced.
+  const parsedEmptyLibrary = parsePersistedWorkspaceLayout(serializeWorkspaceLayout(layout, resolver));
+  const planEmptyLibrary = planWorkspaceRestore(parsedEmptyLibrary, libraryOf(), makeIdGen("el"));
+  assert.deepEqual(planEmptyLibrary.tabs, []);
+  assert.deepEqual(planEmptyLibrary.assignments, { p1: null, p2: null, p3: null });
+  assert.equal(planEmptyLibrary.selectedPaneId, "p2");
+  assert.equal(planEmptyLibrary.selectedViewId, null);
+  assert.deepEqual(planEmptyLibrary.warnings.map(warning => warning.savedSessionId).sort(), ["deleted-asset", "keep-root"]);
+}
+
+// --- E. Deliberately empty Workspace: geometry + selection round-trip, refs stay null ---
+{
+  let emptyWorkspace = createInitialSplitLayout("ep1");
+  emptyWorkspace = splitPaneInLayout(emptyWorkspace, "ep1", "right", "ep2", "es1");
+  emptyWorkspace = setSplitRatioInLayout(emptyWorkspace, "es1", 0.41);
+  emptyWorkspace = withAssignments(emptyWorkspace, { ep1: "v-temp-1", ep2: "v-temp-2" }, "ep2");
+  const serialized = serializeWorkspaceLayout(emptyWorkspace, () => null);
+  const parsed = parsePersistedWorkspaceLayout(serialized);
+  assert.ok(parsed);
+  assert.deepEqual(parsed.refs, { ep1: null, ep2: null });
+  assert.equal(parsed.state.selectedPaneId, "ep2");
+  assert.equal(parsed.state.root.type, "split");
+  assert.equal(parsed.state.root.ratio, 0.41);
+  const plan = planWorkspaceRestore(parsed, libraryOf(), makeIdGen("e"));
+  assert.deepEqual(plan.tabs, []);
+  assert.deepEqual(plan.assignments, { ep1: null, ep2: null });
+  assert.equal(plan.selectedPaneId, "ep2");
+  assert.equal(plan.selectedViewId, null);
+  assert.deepEqual(plan.warnings, []);
+}
+
+// --- F. Serializer clears temp/unknown/invalid refs and resolves viewId -> ref ---
+{
+  let calls = 0;
+  const layout = withAssignments(threePane, { p1: "v-null", p2: "v-invalid", p3: "v-throws" }, "p1");
+  const resolver = (viewId) => {
+    calls += 1;
+    if (viewId === "v-null") return null;
+    if (viewId === "v-invalid") return { savedSessionId: "ssh-a", groupId: "g", channelIndex: -1 };
+    if (viewId === "v-throws") throw new Error("resolver failure");
+    return null;
+  };
+  const serialized = serializeWorkspaceLayout(layout, resolver);
+  assert.equal(calls, 3, "resolver called once per assigned Pane");
+  const parsed = parsePersistedWorkspaceLayout(serialized);
+  assert.ok(parsed);
+  assert.deepEqual(parsed.refs, { p1: null, p2: null, p3: null });
+  assert.equal(countPanes(parsed.state.root), 3, "clearing refs keeps Pane slots");
+  assert.deepEqual(parsed.state.root, layout.root);
+  // Unknown viewIds and missing assignments resolve to null as well.
+  const sparse = withAssignments(threePane, { p1: "v-unknown", p2: null }, "p2");
+  assert.deepEqual(JSON.parse(serializeWorkspaceLayout(sparse, () => null)).assignments, { p1: null, p2: null, p3: null });
+}
+
+// --- G. Serializer enforces unique complete triple (selected Pane wins, else first in tree order) ---
+{
+  const sharedRef = makeRef("ssh-a", "g-shared", null);
+  const otherRef = makeRef("serial-b", "g-other", null);
+
+  // Same viewId assigned to two Panes: selected Pane keeps the ref.
+  const sameView = withAssignments(threePane, { p1: "v-shared", p2: "v-shared", p3: "v-other" }, "p2");
+  const sameViewResolver = makeResolver([["v-shared", sharedRef], ["v-other", otherRef]]);
+  const parsedSameView = parsePersistedWorkspaceLayout(serializeWorkspaceLayout(sameView, sameViewResolver));
+  assert.ok(parsedSameView);
+  assert.deepEqual(parsedSameView.refs, { p1: null, p2: sharedRef, p3: otherRef });
+
+  // Two different views resolving to the same complete triple: selected Pane among duplicates wins.
+  const dupTripleResolver = makeResolver([
+    ["v-d1", makeRef("ssh-a", "g-dup", 0)],
+    ["v-d2", makeRef("ssh-a", "g-dup", 0)],
+    ["v-keep", otherRef],
+  ]);
+  const selectedDuplicate = withAssignments(threePane, { p1: "v-d1", p2: "v-d2", p3: "v-keep" }, "p2");
+  const parsedSelected = parsePersistedWorkspaceLayout(serializeWorkspaceLayout(selectedDuplicate, dupTripleResolver));
+  assert.ok(parsedSelected);
+  assert.deepEqual(parsedSelected.refs, { p1: null, p2: makeRef("ssh-a", "g-dup", 0), p3: otherRef });
+
+  // Selected Pane is not part of the duplicate group: first Pane in tree order keeps the triple.
+  const selectedElsewhere = withAssignments(threePane, { p1: null, p2: "v-d1", p3: "v-d2" }, "p1");
+  const parsedElsewhere = parsePersistedWorkspaceLayout(serializeWorkspaceLayout(selectedElsewhere, dupTripleResolver));
+  assert.ok(parsedElsewhere);
+  assert.deepEqual(parsedElsewhere.refs, { p1: null, p2: makeRef("ssh-a", "g-dup", 0), p3: null });
+
+  // Different groupId or channelIndex is not a duplicate: same saved asset can fill several Panes.
+  const distinctTriples = withAssignments(twoPaneRoot(), { p1: "v-a", p2: "v-b" }, "p1");
+  const distinctResolver = makeResolver([
+    ["v-a", makeRef("ssh-a", "g1", 0)],
+    ["v-b", makeRef("ssh-a", "g2", 0)],
+  ]);
+  const parsedDistinct = parsePersistedWorkspaceLayout(serializeWorkspaceLayout(distinctTriples, distinctResolver));
+  assert.ok(parsedDistinct);
+  assert.deepEqual(parsedDistinct.refs, {
+    p1: makeRef("ssh-a", "g1", 0),
+    p2: makeRef("ssh-a", "g2", 0),
+  });
+}
+
+// --- H. Pure restore plan: deterministic, no runtime IDs, no connection side effects ---
+{
+  const parsedBefore = JSON.stringify(parsedChannels);
+  const library = libraryOf("ssh-a");
+  const libraryBefore = JSON.stringify(library);
+  const runA = planWorkspaceRestore(parsedChannels, library, makeIdGen("pure"));
+  const runB = planWorkspaceRestore(parsedChannels, library, makeIdGen("pure"));
+  assert.deepEqual(runA, runB, "same inputs + generator give the same plan");
+  assert.equal(JSON.stringify(parsedChannels), parsedBefore, "planning never mutates parsed layout");
+  assert.equal(JSON.stringify(library), libraryBefore, "planning never mutates library");
+  for (const tab of runA.tabs) {
+    assert.equal("sessionId" in tab, false, "placeholders carry no runtime session id");
+    assert.equal("runtimeId" in tab, false, "placeholders carry no runtime generation");
+    assert.equal(Object.values(tab).every(value => typeof value !== "function"), true);
+    assert.ok(tab.kind === "root" || tab.kind === "channel");
+  }
+  assert.deepEqual(Object.keys(runA).sort(), ["assignments", "selectedPaneId", "selectedViewId", "tabs", "warnings"]);
+  // A plan built from a parsed layout without any library entry opens nothing.
+  const noLibraryPlan = planWorkspaceRestore(parsedChannels, libraryOf(), makeIdGen("pure"));
+  assert.deepEqual(noLibraryPlan.tabs, []);
+  assert.deepEqual(noLibraryPlan.assignments, { p1: null, p2: null, p3: null });
+  // Restoring the same refs twice is stable except for generated ids (no hidden global state).
+  const secondPlan = planWorkspaceRestore(parsedChannels, library, makeIdGen("pure"));
+  assert.deepEqual(secondPlan.tabs.map(tab => tab.groupId), runA.tabs.map(tab => tab.groupId));
+}
+
+// --- I. Parse rejects v1, unknown versions, corrupt trees and invalid/duplicate refs ---
+{
+  const goodTwo = JSON.parse(v2Payload(twoPaneRoot(), { p1: null, p2: null }));
+  const goodThree = JSON.parse(v2Payload(threePaneRoot(), { p1: null, p2: null, p3: null }));
+  const reject = (raw, label) => {
+    const text = typeof raw === "string" ? raw : JSON.stringify(raw);
+    assert.equal(parsePersistedWorkspaceLayout(text), null, `must reject: ${label}`);
+  };
+  const mutate = (base, change, label) => {
+    const clone = JSON.parse(JSON.stringify(base));
+    change(clone);
+    reject(clone, label);
+  };
+
+  reject("not json", "invalid JSON");
+  reject(null, "null raw");
+  reject("", "empty raw");
+  reject(JSON.stringify({ version: 1, root: { type: "pane", id: "p1" }, assignments: { p1: "ssh-a" }, selectedPaneId: "p1" }), "v1 layout");
+  reject(JSON.stringify({
+    version: 1,
+    root: goodTwo.root,
+    assignments: { p1: makeRef("ssh-a", "g1"), p2: makeRef("ssh-a", "g1") },
+    selectedPaneId: "p1",
+  }), "v1 layout with v2-like refs");
+  mutate(goodTwo, draft => { draft.version = 3; }, "future version");
+  mutate(goodTwo, draft => { delete draft.version; }, "missing version");
+  mutate(goodTwo, draft => { draft.root = null; }, "null root");
+  mutate(goodTwo, draft => { draft.root.ratio = 0.01; }, "ratio below 0.05");
+  mutate(goodTwo, draft => { draft.root.ratio = 0.96; }, "ratio above 0.95");
+  mutate(goodTwo, draft => { draft.root.direction = "diagonal"; }, "invalid split direction");
+  mutate(goodTwo, draft => { draft.root.second = { type: "pane", id: "p1" }; }, "duplicate pane id");
+  mutate(goodTwo, draft => { draft.root.first = { type: "pane", id: "p1" }; draft.root.second = { type: "split", id: "s1", direction: "vertical", ratio: 0.5, first: { type: "pane", id: "p2" }, second: { type: "pane", id: "p3" } }; }, "duplicate split id");
+  mutate(goodTwo, draft => { draft.selectedPaneId = "missing"; }, "selectedPaneId not in tree");
+  mutate(goodTwo, draft => { draft.assignments = []; }, "assignments array");
+  mutate(goodTwo, draft => { delete draft.assignments; }, "assignments missing");
+  mutate(goodTwo, draft => { draft.assignments = { p1: makeRef("ssh-a", "g1"), p2: makeRef("ssh-a", "g1") }; }, "duplicate complete triple across Panes");
+  mutate(goodTwo, draft => { draft.assignments = { p1: makeRef("ssh-a", "g1"), p2: makeRef("ssh-b", "g1") }; }, "same groupId bound to different saved assets");
+  mutate(goodTwo, draft => { draft.assignments = { p1: "ssh-a", p2: null }; }, "ref as string");
+  mutate(goodTwo, draft => { draft.assignments = { p1: 42, p2: null }; }, "ref as number");
+  mutate(goodTwo, draft => { draft.assignments = { p1: [], p2: null }; }, "ref as array");
+  for (const [label, badRef] of [
+    ["empty savedSessionId", { savedSessionId: "", groupId: "g", channelIndex: null }],
+    ["empty groupId", { savedSessionId: "s", groupId: "", channelIndex: null }],
+    ["negative channelIndex", { savedSessionId: "s", groupId: "g", channelIndex: -1 }],
+    ["fractional channelIndex", { savedSessionId: "s", groupId: "g", channelIndex: 0.5 }],
+    ["string channelIndex", { savedSessionId: "s", groupId: "g", channelIndex: "0" }],
+    ["missing channelIndex", { savedSessionId: "s", groupId: "g" }],
+    ["missing savedSessionId", { groupId: "g", channelIndex: null }],
+  ]) {
+    mutate(goodTwo, draft => { draft.assignments = { p1: badRef, p2: null }; }, `invalid ref: ${label}`);
+  }
+
+  // More than MAX_WORKSPACE_PANES Panes always rejected; four Panes still valid.
+  const chainRoot = (count) => {
+    let node = { type: "pane", id: `p${count}` };
+    for (let index = count - 1; index >= 1; index -= 1) {
+      node = {
+        type: "split",
+        id: `chain-${index}`,
+        direction: "horizontal",
+        ratio: 0.5,
+        first: { type: "pane", id: `p${index}` },
+        second: node,
+      };
+    }
+    return node;
+  };
+  reject({ version: 2, root: chainRoot(5), assignments: {}, selectedPaneId: "p1" }, "five Panes exceeds cap");
+  reject({ version: 2, root: chainRoot(40), assignments: {}, selectedPaneId: "p1" }, "deeply nested tree exceeds cap");
+  const fourChain = parsePersistedWorkspaceLayout(JSON.stringify({
+    version: 2,
+    root: chainRoot(4),
+    assignments: {},
+    selectedPaneId: "p4",
+  }));
+  assert.ok(fourChain, "four-Pane chain with empty assignments accepted");
+  assert.equal(countPanes(fourChain.state.root), 4);
+  assert.deepEqual(fourChain.refs, { p1: null, p2: null, p3: null, p4: null });
+  assert.equal(fourChain.state.selectedPaneId, "p4");
+
+  // Tolerant corners: omitted assignments are null; unknown extra Pane keys are ignored.
+  const partial = parsePersistedWorkspaceLayout(v2Payload(twoPaneRoot(), {
+    p1: makeRef("ssh-a", "g1", 0),
+    ghost: makeRef("ssh-z", "gz"),
+  }));
+  assert.ok(partial);
+  assert.deepEqual(partial.refs, { p1: makeRef("ssh-a", "g1", 0), p2: null });
+  // Same saved asset with different groups/channels is accepted; duplicate triple with different group is not a duplicate.
+  const crossGroup = parsePersistedWorkspaceLayout(v2Payload(twoPaneRoot(), {
+    p1: makeRef("ssh-a", "g1", 0),
+    p2: makeRef("ssh-a", "g2", 0),
+  }));
+  assert.ok(crossGroup);
+  assert.deepEqual(crossGroup.refs, { p1: makeRef("ssh-a", "g1", 0), p2: makeRef("ssh-a", "g2", 0) });
+}
+
+// --- J. Transitional legacy overload: v2 wire shape with null refs (never v1 format) ---
+{
+  // The old SplitLayoutContext still calls serializeWorkspaceLayout(state, stableSessionIds).
+  // That call compiles and preserves geometry while writing v2 with every ref cleared.
+  const legacyState = withAssignments(twoPaneRoot(), { p1: "runtime-1", p2: "runtime-2" }, "p2");
+  const legacyMap = new Map([["runtime-1", "ssh-a"], ["runtime-2", "serial-b"]]);
+  const serialized = serializeWorkspaceLayout(legacyState, legacyMap);
+  const raw = JSON.parse(serialized);
+  assert.equal(raw.version, 2, "legacy caller never emits the removed v1 format");
+  assert.deepEqual(raw.assignments, { p1: null, p2: null });
+  assert.deepEqual(raw.root, legacyState.root);
+  assert.equal(raw.selectedPaneId, "p2");
+  const parsed = parsePersistedWorkspaceLayout(serialized);
+  assert.ok(parsed);
+  assert.deepEqual(parsed.refs, { p1: null, p2: null });
+  const plan = planWorkspaceRestore(parsed, libraryOf("ssh-a", "serial-b"), makeIdGen("lg"));
+  assert.deepEqual(plan.tabs, []);
+  assert.deepEqual(plan.assignments, { p1: null, p2: null });
+}
 
 // Runtime child disappears because its parent container disconnected:
 // preserve the selected Pane by remapping child -> stable disconnected root.
@@ -261,4 +675,4 @@ connectedParentWorkspace = remapRemovedChildrenToDisconnectedRoots(
 connectedParentWorkspace = pruneAssignments(connectedParentWorkspace, new Set(["ssh-root"]));
 assert.equal(connectedParentWorkspace.assignments.cp1, null);
 
-console.log("split-layout: runtime and persisted workspace invariants preserved");
+console.log("split-layout: geometry and workspace layout v2 invariants passed");

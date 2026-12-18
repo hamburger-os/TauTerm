@@ -26,7 +26,7 @@ Monitor 的实时抓包通过 native sidecar 调用系统 pcap 兼容抓包能�
 
 离线 pcap/pcapng、XML 和 Dataset 分析可以在 Session 未连接时使用，因为它们不需要主动网络运行时。实时抓包仍要求 Monitor Session 已连接，并在首次抓包时按需启动 monitor sidecar。
 
-TRDP custom view 在插件边界先按 Session 模式路由到 Node 或 Monitor 工作区，避免把两种责任混在同一交互页面；通用 Custom renderer 仍以 `pluginId + sessionId` 作为视图实例身份，保证不同 Session 的页面、筛选、选中项和临时分析状态彼此隔离。Workspace 在本次应用运行期间按 Session ID 保留已经打开且仍有运行意义的非终端视图，因此从 TRDP 切换到其它会话、清空其 Pane 或把它移动到另一个 Pane 时，不会因为视图卸载而停止 Monitor 抓包或 Node 运行对象；切回同一 Session 时仍停留在原来的总览/PD/MD/分析页面和本次运行期 UI 状态。应用重启后不恢复这些临时 UI 状态，也不会自动恢复抓包或连接。
+TRDP custom view 在插件边界先按 Session 模式路由到 Node 或 Monitor 工作区，避免把两种责任混在同一交互页面；通用 Custom renderer 仍以 `pluginId + sessionId` 作为视图实例身份，保证不同 Session 的页面、筛选、选中项和临时分析状态彼此隔离。Workspace 在本次应用运行期间按运行实例的 Session ID 保留已经打开且仍有运行意义的非终端视图，因此从 TRDP 切换到其它会话、清空其 Pane 或把它移动到另一个 Pane 时，不会因为视图卸载而停止 Monitor 抓包或 Node 运行对象；切回同一 Session 时仍停留在原来的总览/PD/MD/分析页面和本次运行期 UI 状态。同一保存配置可打开多个独立实例，各自拥有独立的 sidecar/runtime/视图状态。应用重启后不恢复这些临时 UI 状态，也不会自动恢复抓包或连接。
 
 这种视图保活只是展示连续性，不改变 TRDP 的运行时所有权：实时抓包、Node 对象和 native sidecar 的权威生命周期仍由 TRDP Session runtime 控制；完整抓包数据仍以 Rust CaptureStore 为准。runtime 同时保存当前 live capture 的标识与运行状态，视图重新挂载时只做状态 hydration；清理 live capture 也通过 runtime 释放其拥有的 CaptureStore 条目，不把 unsupported 的 UI 命令直接透传给 sidecar。runtime 关闭或 sidecar 异常退出时必须释放自己拥有的 live capture，避免后台任务结束后遗留全局抓包数据。
 
@@ -34,7 +34,7 @@ TRDP custom view 同时按 Pane 宽度和高度适配：2×2 分屏中的短 Pan
 
 ### 配置与安全语义
 
-Workspace 使用严格版本化 schema，只属于 Node 主动对象工作流。Link A/B 表示网络路径，冗余组是独立业务概念，不把 A/B 隐式等同于主/备；Monitor 的 Capture A/B 同样只表示两条观察链路。
+Node 工程定义使用严格的 `tauterm-trdp-workspace/v2` schema，只属于 Node 主动对象工作流。Link A/B 表示网络路径，冗余组是独立业务概念，不把 A/B 隐式等同于主/备；Monitor 的 Capture A/B 同样只表示两条观察链路。Workspace 作为资产的工程定义保存于 Session Library，连接时随实例捕获；`workspace_store` 按捕获的定义修订提交，冲突保留失败与实例草稿，临时实例只改内存。资产配置（mode、抓包接口/filter、端口等）与定义分开保存；定义持久化/修订/导入交换规则由 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#持久化) 拥有。
 
 SDT 相关信息可以被识别和保留，但 TauTerm 不声明 SDTv2/SDTv4 安全验证或安全认证能力。
 

@@ -231,6 +231,12 @@ export interface PluginRegistration {
   reconnectGuard?: (
     context: SessionReconnectContext,
   ) => SessionReconnectGuardResult | Promise<SessionReconnectGuardResult>;
+  /**
+   * True when a temporary (unsaved) instance cannot reconnect its captured
+   * target without the user re-entering credentials (for example ephemeral SSH
+   * secrets). Shared menus then offer Save As instead of a dead Connect action.
+   */
+  reconnectTemporaryRequiresCredentials?: boolean;
   formatSessionError?: (error: unknown, operation: "connect" | "open_channel") => string;
   canCreateElevatedSession?: (params: Record<string, unknown>) => boolean;
   sessionPresentation?: SessionPresentation;

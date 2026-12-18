@@ -106,7 +106,13 @@ fn plugin_session_runtime_indices_are_plugin_owned() {
 
 #[test]
 fn common_session_config_commands_are_plugin_driven() {
-    let source = read_source("commands.rs");
+    // The common save/update commands live in the Session Library command module; `commands.rs`
+    // keeps the connection router and shared helpers. Both are protocol-agnostic.
+    let source = format!(
+        "{}\n{}",
+        read_source("commands.rs"),
+        read_source("commands/session_library.rs")
+    );
     assert!(source.contains("SessionConfigHandler"));
     for forbidden in [
         r#"pid == "ssh""#,
@@ -197,8 +203,10 @@ fn frontend_session_presentation_is_plugin_driven() {
 fn frontend_session_policy_is_plugin_driven() {
     let source = read_workspace_source("src/context/SessionContext.tsx");
     assert!(
-        source.contains("persistedConnectionParams") && source.contains("reconnectGuard"),
-        "common SessionContext must consume plugin-owned persistence/reconnect contributions"
+        source.contains("pluginRegistry.resolveSessionOptions")
+            && source.contains("pluginRegistry.getSessionDefaultName")
+            && source.contains("preserveCaptured"),
+        "common SessionContext must consume plugin-owned session option/default-name policy and pass saved-asset connection semantics to the command layer"
     );
     assert!(
         !source.contains(r#"pluginId === "tftp""#)
@@ -209,7 +217,7 @@ fn frontend_session_policy_is_plugin_driven() {
         !source.contains(r#"pluginId !== "ssh""#)
             && !source.contains("delete sanitized.password")
             && !source.contains("delete sanitized.private_key"),
-        "SSH persistence policy must stay inside the SSH plugin"
+        "SSH credential persistence policy must stay inside the backend SSH application layer"
     );
 }
 

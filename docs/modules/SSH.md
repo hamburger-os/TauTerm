@@ -33,7 +33,7 @@ RSA 私钥签名算法属于 SSH 协商结果而不是固定配置。服务端�
 
 连接目标始终以独立的 host + port 传给 socket resolver，不通过字符串拼接构造网络地址；错误消息和界面展示再单独格式化 endpoint。IPv6 因此使用 `[host]:port` 展示，但 resolver 接收不带方括号的原始 IPv6 host。
 
-连接建立 future 直接受调用方生命周期管理，不再额外 spawn 一个可能脱离 Tauri 命令生命周期的后台 connect task；命令取消、超时或 Host Key 拒绝都会通过 drop 取消尚未完成的连接过程，不留下孤儿连接任务。父 Session 一旦创建，首个 PTY 注册、运行态快照、DataPlane 激活和瞬时凭据提交被视为同一个连接事务；commit 前任一阶段失败都会统一关闭父 Session，而不是在多个错误分支分别补偿。
+连接建立 future 直接受调用方生命周期管理，不再额外 spawn 一个可能脱离 Tauri 命令生命周期的后台 connect task；命令取消、超时或 Host Key 拒绝都会通过 drop 取消尚未完成的连接过程，不留下孤儿连接任务。父 Session 一旦创建，首个 PTY 注册、运行态快照和 DataPlane 激活被视为同一个连接事务；任一阶段失败都会统一关闭父 Session，而不是在多个错误分支分别补偿。连接过程只消费已准备或内存中的凭据，不再提交持久凭据。
 
 认证秘密只存在于瞬时连接配置和平台安全凭据存储中。运行时 SSH 配置的 Debug 输出会主动隐藏密码、私钥和 passphrase，并在对象销毁时清零这些字符串缓冲区；Session/Workspace 仍然只保存凭据引用。
 
@@ -41,7 +41,7 @@ RSA 私钥签名算法属于 SSH 协商结果而不是固定配置。服务端�
 
 新建 SSH 父会话在未填写自定义名称时，把登录身份固化为默认会话名 `SSH @ <username>`；侧栏第一行始终显示持久化会话名，第二行显示网络目标 `<host>:<port>`。默认会话名只在创建时生成，之后修改主机、端口或用户名不会隐式重写会话名；用户自定义名称同样保持不变。IPv6 目标采用 `[host]:port` 形式，避免地址与端口边界含糊。
 
-一个保存的 SSH 配置先建立认证连接，再由父 Session 暴露可创建多个远端 PTY 的通道工厂。公共 Session 核心管理 child terminal 的生命周期和编号，SSH 插件只负责在同一认证上下文中创建远端通道。SSH `EOF` 是方向性的半关闭，不等同于整个 channel `Close`；收到远端 EOF 后仍允许本端完成必要的写入和关闭握手，本端 shutdown 显式发送 EOF/Close。只有真正 Close 后才拒绝继续 write/resize，不依赖 Rust 对象析构隐式结束协议通道。
+一份保存的 SSH 配置每次打开都创建独立运行实例并建立自己的认证连接；同一实例内可由父 Session 暴露可创建多个远端 PTY 的通道工厂，多个通道共享该实例的认证连接，不同实例之间不共享认证（D05/D21）。公共 Session 核心管理 child terminal 的生命周期和编号，SSH 插件只负责在同一认证上下文中创建远端通道。SSH `EOF` 是方向性的半关闭，不等同于整个 channel `Close`；收到远端 EOF 后仍允许本端完成必要的写入和关闭握手，本端 shutdown 显式发送 EOF/Close。只有真正 Close 后才拒绝继续 write/resize，不依赖 Rust 对象析构隐式结束协议通道。
 
 `SshRuntime` 的强引用只由 SessionStore 持有的 service / file-transfer / channel-factory capability graph 管理。注册到 `PluginRuntime` 的 `SshAdapter` 自己持有 `SessionRuntimeRegistry<SshRuntime>` 弱索引；该索引不拥有连接、不能延长连接生命周期，失效 weak entry 会被视为运行时不可用并清理。SSH 不使用模块级静态 runtime registry，因此插件实例与其私有运行态索引具有明确 ownership，SessionStore 仍是运行时资源生命周期的单一强 ownership source。
 
@@ -87,7 +87,7 @@ SSH 的三类通道分工固定：终端是 shell channel，文件工作是 `sub
 - 错误分类与事件：命令以 `AppError` 拒绝，`journald:error` / `journald:export-error` 的 `error` 字段也是同一信封（`{code, params?, detail}`）。`journald_not_installed` 由 `journalctl` 退出码 127 得出，`journald_permission_denied` 由退出码 126 或本地导出 `EACCES` 得出，其余非零退出、超限、解析失败归为 `journald_failed` 且 stderr 只进入 `detail`；另有 `journald_already_running | journald_timeout | journald_cancelled | journald_connection_error | journald_export_failed`（导出/权限类带 `path` param）。后端不再从 journalctl 文案推断分类，前端只按 code 分支，不再从错误文案猜测“未安装/无权限”。`journalctl` 自身以退出码 1 报权限错误时在协议上与其它 exit 1 失败不可区分，因此不会谎称 `journald_permission_denied`。
 - 紧凑列表采用窗口化渲染，完整视图保留按需布局优化；UI 缓冲区有固定上限，日志展示不会无限增长 DOM。
 
-持久化 SSH 配置与认证秘密分离：Session/Workspace 只保留 `credential_account`，密码、私钥和 passphrase 由平台安全模块持有。建立连接时后端解析引用并把秘密注入一次连接配置，前端不读取安全存储中的秘密，也没有读取凭据明文的通用 IPC；秘密不会重新写回 Session 状态。保存 SSH 配置时，明文输入先只形成待提交凭据；Session Library 原子提交成功后才写安全存储，凭据提交失败会在同一 Session Library 文件锁内恢复旧快照。删除 SSH Session 同样在安全凭据清理失败时恢复 Session Library，避免“配置已删但凭据仍孤立”。直接 SSH 连接则只在认证连接建立、父 Session 与首个终端通道均注册成功后提交瞬时凭据；提交失败会关闭尚未公告的运行时 Session，失败连接不会留下新的持久凭据或前端假连接。加载时发现的旧明文字段直接从持久化文件擦除，旧会话需要重新输入凭据，不执行迁移。
+持久化 SSH 配置与认证秘密分离：Session Library 的 SSH 资产只保留后端生成的 `credential_account`，密码、私钥和 passphrase 由平台安全模块持有。保存配置时，插件为明文输入生成带唯一后缀的新引用并准备新凭据，写库成功后才提交；替换旧引用时只在配置提交成功后回收，且仍被任何已捕获实例配置引用时保留（供 D23 原目标重试），失败则恢复原配置或保留原引用。无新秘密的编辑只保留属于当前资产 `ssh-session:<assetId>:` 前缀（旧式精确 `<assetId>` 键同资产可读）、在凭据存储中存在且与 `auth_method` 匹配的引用；缺失或不匹配时拒绝保存并要求重新输入，编辑态另存为新资产不得复用源资产引用。资产删除时按插件拥有的 `ssh-session:<assetId>:` 前缀清理当前及被保留的旧引用。连接时后端解析捕获配置中的引用并把秘密注入一次连接配置，前端不读取安全存储中的秘密，也没有读取凭据明文的通用 IPC；秘密不会重新写回 Session 状态。临时 SSH 连接只把一次性明文放进内存凭据对象，绝不写安全存储；断开后没有可重连的捕获凭据，共享菜单不提供必然失败的 Connect，只保留另存以重新输入秘密并保存。删除资产后实例转为临时，旧引用被清理，不能隐式重连旧私有凭据。D14 重置旧 JSON 会话库不擦除整个凭据库，旧会话需要重新输入凭据。
 
 ## 关键数据流
 
@@ -132,7 +132,7 @@ flowchart TB
 - SSH 通道对终端字节是透明的：后端不解码、不换行转换、不剥离序列。宿主侧“UTF-8 会话把字节直接交给 xterm”的呈现契约由 [UI_FOUNDATION.md](UI_FOUNDATION.md) 拥有。
 - 父配置可以持久化；临时 child terminal 的运行状态不能作为 Workspace 可恢复资源。
 - 凭据存储策略由平台安全模块统一负责，SSH 只消费安全凭据接口；运行时配置不能通过 Debug 输出秘密，生命周期结束应主动清理秘密缓冲区。
-- Session Library 与安全凭据虽然属于两个物理存储，但保存/删除流程必须通过显式提交与回滚边界保持可恢复一致性；不能先静默覆盖凭据再尝试保存 Session。
+- Session Library 与安全凭据虽然属于两个物理存储，但保存/删除流程必须通过显式准备、提交与回滚边界保持可恢复一致性；不能先静默覆盖旧目标仍在使用的凭据再尝试保存配置。
 
 ## 代码锚点
 
