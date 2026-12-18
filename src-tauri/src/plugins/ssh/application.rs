@@ -364,6 +364,19 @@ pub(crate) fn hydrate_config_with_pending(
 mod tests {
     use super::*;
 
+    /// Tests that only inspect params may use the store without reading; tests that
+    /// store a credential must unlock the non-native fallback vault first (Ubuntu CI
+    /// has no desktop Secret Service), independent of test ordering.
+    fn test_credential_store(dir: &tempfile::TempDir) -> CredentialStore {
+        let store = CredentialStore::with_data_dir(dir.path().to_path_buf());
+        if !store.status().native_available {
+            store
+                .unlock_fallback("tauterm ssh application tests")
+                .expect("fallback credential vault should unlock for tests");
+        }
+        store
+    }
+
     #[test]
     fn ephemeral_params_keep_plaintext_out_of_params_and_build_an_in_memory_credential() {
         let mut params = serde_json::json!({
@@ -390,7 +403,7 @@ mod tests {
         // `hydrate_config_with_pending` does not read the credential store for a pending secret;
         // a directory-only store is enough for this pure assertion.
         let dir = tempfile::tempdir().unwrap();
-        let store = CredentialStore::with_data_dir(dir.path().to_path_buf());
+        let store = test_credential_store(&dir);
         let config = hydrate_config_with_pending(&store, &params, Some(&pending)).unwrap();
         assert_eq!(config.username, "engineer");
         assert_eq!(config.host, "127.0.0.1");
@@ -428,7 +441,7 @@ mod tests {
         assert!(key_params.get("passphrase").is_none());
 
         let dir = tempfile::tempdir().unwrap();
-        let store = CredentialStore::with_data_dir(dir.path().to_path_buf());
+        let store = test_credential_store(&dir);
         let config = hydrate_config_with_pending(&store, &key_params, Some(&pending)).unwrap();
         assert_eq!(config.auth_method(), super::super::SshAuthMethod::Key);
     }
@@ -444,7 +457,7 @@ mod tests {
             "credential_account": account
         });
         let dir = tempfile::tempdir().unwrap();
-        let store = CredentialStore::with_data_dir(dir.path().to_path_buf());
+        let store = test_credential_store(&dir);
         store
             .store_credential(
                 account,
@@ -469,7 +482,7 @@ mod tests {
             "credential_account": original
         });
         let dir = tempfile::tempdir().unwrap();
-        let store = CredentialStore::with_data_dir(dir.path().to_path_buf());
+        let store = test_credential_store(&dir);
         store
             .store_credential(
                 original,
@@ -496,7 +509,7 @@ mod tests {
             "credential_account": account
         });
         let dir = tempfile::tempdir().unwrap();
-        let store = CredentialStore::with_data_dir(dir.path().to_path_buf());
+        let store = test_credential_store(&dir);
         store
             .store_credential(
                 account,
@@ -519,7 +532,7 @@ mod tests {
             "credential_account": "ssh-session:asset-a:missing-ref"
         });
         let dir = tempfile::tempdir().unwrap();
-        let store = CredentialStore::with_data_dir(dir.path().to_path_buf());
+        let store = test_credential_store(&dir);
         let error = prepare_session_params(&store, "asset-a", &mut params).unwrap_err();
         assert!(error.contains("重新输入"), "{error}");
     }
@@ -533,7 +546,7 @@ mod tests {
             "auth_method": "password"
         });
         let dir = tempfile::tempdir().unwrap();
-        let store = CredentialStore::with_data_dir(dir.path().to_path_buf());
+        let store = test_credential_store(&dir);
         let error = prepare_session_params(&store, "asset-a", &mut params).unwrap_err();
         assert!(error.contains("重新输入"));
         assert!(params.get("credential_account").is_none());
@@ -542,7 +555,7 @@ mod tests {
     #[test]
     fn a_new_plaintext_secret_mints_a_unique_reference_and_strips_secret_fields() {
         let dir = tempfile::tempdir().unwrap();
-        let store = CredentialStore::with_data_dir(dir.path().to_path_buf());
+        let store = test_credential_store(&dir);
         let mut first = serde_json::json!({
             "host": "127.0.0.1",
             "port": 22,
