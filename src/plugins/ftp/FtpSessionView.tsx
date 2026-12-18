@@ -47,7 +47,7 @@ function ServerActivity({ status }: { status: FtpServerStatus | null }) {
 
 export default function FtpSessionView({ sessionId }: { sessionId: string }) {
   const { t } = useTranslation();
-  const { state, reconnectSession, getSessionRuntimeId, patchSessionParams } = useSession();
+  const { state, reconnectSession, getSessionRuntimeId, patchSessionParams, patchTabMeta } = useSession();
   const tab = state.tabs.find(tab => tab.id === sessionId);
   const runtimeId = tab?.state === "connected" ? tab.runtimeId : null;
   const snapshot = usePluginRuntime<FtpStatus>("ftp", sessionId);
@@ -104,8 +104,13 @@ export default function FtpSessionView({ sessionId }: { sessionId: string }) {
     setFtpRoleRunning({ sessionId, reconnectSession, getSessionRuntimeId }, side, running));
 
   const saveClient = (config: FtpProfile, password: string) => run("client", async () => {
-    const { client } = await invoke<FtpProfiles>("ftp_save_client", { sessionId, config, password: password || null });
+    const { client, revision } = await invoke<FtpProfiles & { revision: number }>("ftp_save_client", {
+      sessionId, savedSessionId: tab?.savedSessionId ?? null, config, password: password || null,
+    });
     patchSessionParams(sessionId, { client });
+    // The workspace save was adopted by this instance in place: it is no longer a "pending saved
+    // update" relative to the asset revision.
+    patchTabMeta(sessionId, { configRevision: revision });
     setEditingClient(false);
   });
 

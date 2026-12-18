@@ -25,7 +25,12 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 serialport = "4"
+# Session Library is the only formal saved-session store. `default-features = false`
+# keeps rusqlite off the wasm FFI backend; `bundled` compiles one in-tree SQLite for every target;
+# `fallible_uint` adds checked u64 SQL conversions for the ms timestamps / sequence counters.
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "fallible_uint"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "io-util", "fs", "net"] }
 thiserror = "1"
 tauri-plugin-dialog = "2"

@@ -12,6 +12,18 @@ const sidebar = await readFile(
   path.join(ROOT, "src", "components", "Layout", "SessionSidebar.tsx"),
   "utf8",
 );
+const sessionActivityPanel = await readFile(
+  path.join(ROOT, "src", "components", "SessionLibrary", "SessionActivityPanel.tsx"),
+  "utf8",
+);
+const sessionLibraryPanel = await readFile(
+  path.join(ROOT, "src", "components", "SessionLibrary", "SessionLibraryPanel.tsx"),
+  "utf8",
+);
+const app = await readFile(
+  path.join(ROOT, "src", "App.tsx"),
+  "utf8",
+);
 const sidebarRow = await readFile(
   path.join(ROOT, "src", "components", "Layout", "SessionSidebarRow.tsx"),
   "utf8",
@@ -123,10 +135,42 @@ assert.doesNotMatch(
   "Pane surfaces must not directly own non-terminal Session component lifetime",
 );
 assert.match(
-  sidebar,
+  sessionActivityPanel,
   /getSessionSubtitle/,
-  "Session cards must use the shared Session presentation contract",
+  "Activity instance rows must use the shared Session presentation contract",
 );
+assert.match(sidebar, /<SessionActivityPanel/, "Sidebar shell must render the activity zone through the shared activity panel");
+assert.match(sidebar, /<SessionLibraryPanel/, "Sidebar shell must render the saved-session library zone");
+assert.doesNotMatch(
+  sidebar,
+  /\b(?:switchTab|setActiveTab)\b/,
+  "The sidebar shell must not change the active view or send target directly",
+);
+assert.match(sessionActivityPanel, /disclosure=\{[^}]*onToggle:/s, "Activity expand toggles must be explicit disclosure controls");
+assert.doesNotMatch(
+  sessionLibraryPanel,
+  /\b(?:switchTab|setActiveTab|focusInstance|reconnectInstance)\b/,
+  "Library selection, multi-select and right-click must never change the active view, Pane focus, workspace directory or send target",
+);
+assert.doesNotMatch(
+  sessionLibraryPanel,
+  /\b(?:isSerial|isSsh|isTftp|isTelnet|isIperf|isNetwork|isTrdp|isLocalShell)\b/,
+  "The Session Library directory must stay protocol-neutral",
+);
+assert.match(
+  splitView,
+  /if \(tab\.restored\) return true;/,
+  "Restored workspace placeholders must render as disconnected surfaces until explicitly opened",
+);
+const openDisconnectedMenuSource = sliceBetween(splitView, "const openDisconnectedMenu = useCallback", "const canOfferSplit");
+assert.doesNotMatch(
+  openDisconnectedMenuSource,
+  /onSelectPane\(/,
+  "Right-clicking a disconnected Pane must not steal the active Session or send target",
+);
+assert.match(app, /<DeleteAssetsDialog/, "Asset deletion must use the business-choice dialog");
+assert.match(app, /disconnect-and-delete/, "Deleting a saved asset with live instances must support disconnect-and-delete");
+assert.match(app, /detachSavedAssets\(assetIds, \{ removeInstances: mode === "disconnect-and-delete" \}\)/, "Keep-config deletion must detach live instances while disconnect-and-delete removes them");
 assert.doesNotMatch(
   sidebar,
   /id:\s*["']connect["'][^}\n]*icon:\s*["']connection["']/,
@@ -173,7 +217,12 @@ for (const contribution of ["defaultConnectionParams", "prepareConnectionParams"
 }
 assert.match(
   connectDialog,
-  /getConnectionTypeLabel\(manifest\.id, t\)[\s\S]*getConnectionTypeLabel\(selectedPlugin\.manifest\.id, t\)/,
+  /getConnectionTypeLabel\(manifest\.id, t\)/,
+  "New Session entries and configuration headers must resolve the same localized type name by plugin ID",
+);
+assert.match(
+  connectDialog,
+  /getConnectionTypeLabel\(selectedPlugin\.manifest\.id, t\)/,
   "New Session entries and configuration headers must resolve the same localized type name by plugin ID",
 );
 assert.match(
@@ -207,9 +256,34 @@ assert.doesNotMatch(
   "PluginManifest.name is the Session type label, not the generated Session-name preview",
 );
 assert.match(
-  sessionContext,
+  connectDialog,
   /pluginRegistry\.resolveSessionDefaultName/,
   "Saved Session creation and the New Session preview must share one generated-name resolver",
+);
+assert.match(connectDialog, /expectedRevision/, "Saved-session edits must be pinned to the loaded asset revision");
+assert.match(connectDialog, /service\.updateConfig\(/, "Saved-session edits must use the library updateConfig command");
+assert.match(connectDialog, /openTemporarySession\(/, "Quick Connect must create a temporary in-memory instance");
+assert.match(connectDialog, /await bindInstanceToAsset\([\s\S]*?sourceSessionId,[\s\S]*?created\.id,[\s\S]*?created\.revision/, "Save-as from a temporary instance must bind that instance to the new saved asset (backend-bound before closing)");
+assert.doesNotMatch(
+  connectDialog,
+  /\b(?:reconfigureSession|createOfflineSession|deleteSession)\b/,
+  "ConnectDialog must not keep the old saved-session mutation APIs",
+);
+assert.match(
+  sessionContext,
+  /connectInstance: \(request: ConnectInstanceRequest\) => Promise<string \| null>/,
+  "SessionContext must expose the explicit instance connection primitive",
+);
+assert.match(
+  sessionContext,
+  /preserveCaptured: request\.preserveCaptured === true/,
+  "Original reconnect must pass the explicit preserveCaptured semantic to backend connect_session",
+);
+assert.match(sessionContext, /savedSessionId,\n\s*preserveCaptured/, "connect_session must carry the saved-session link and preserveCaptured flag");
+assert.doesNotMatch(
+  sessionContext,
+  /["'](?:load_sessions|save_session_config|delete_session_config|rename_session_config|switch_session)["']/,
+  "SessionContext must not restore the legacy saved-session migration commands",
 );
 assert.doesNotMatch(
   connectDialog,
@@ -226,7 +300,8 @@ assert.equal(
   "TRDP 调试助手",
   "TRDP diagnostic manifest name must remain stable",
 );
-assert.match(sidebar, /canCreateElevatedSession/, "SessionSidebar must delegate elevated-session policy to the plugin contribution");
+assert.match(sessionActivityPanel, /canCreateElevatedSession/, "Activity instance menus must delegate elevated-session policy to the plugin contribution");
+assert.match(sidebar, /onQuickConnect/, "Sidebar shell must offer the Quick Connect entry point");
 assert.match(disconnectedSessionMenu, /canCreateElevatedSession/, "Disconnected Pane menu must delegate elevated-session policy to the plugin contribution");
 assert.doesNotMatch(
   sessionContext,

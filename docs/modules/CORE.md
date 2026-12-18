@@ -12,17 +12,17 @@ TauTerm 的插件模型是 **显式编译期内建插件架构**，不是运行�
 
 Transport、Protocol、Session Runtime 三层职责固定：Transport 只拥有串口/TCP/UDP/PTY 等物理或系统资源；Protocol 解释 Telnet、Modbus、SSH 等协议语义；Session Runtime 负责生命周期、事件、日志、脚本、统计、子连接和取消。协议不得复制公共 Session 生命周期，Session Runtime 也不得解析协议字段。
 
-公共连接事件由当前运行时所属的 Session 统一提供会话、运行时和插件标识。子通道沿用父会话的插件标识，前端据此选择内容渲染器。
+公共连接事件由当前运行时所属的 Session 统一提供会话、运行时和插件标识，并携带 root 的 `saved_session_id`（临时实例为 `null`）；子通道继承根实例的保存资产引用与定义代次。子通道沿用父会话的插件标识，前端据此选择内容渲染器。
 
 一个配置可以对应单个 Session，也可以由协议提供“一个父配置、多子终端/peer”的工厂能力。公共核心负责子连接编号、活动根 Session 资源预算、状态与清理，协议只负责创建自身资源。Network peer 和 SSH/local-shell 子终端都使用同一 `SubConnection` 生命周期；是否显示为独立 tab 属于表现能力，而不是第二套后端模型。
 
-Saved Session Library 是独立的版本化磁盘配置集合，不受活动运行时数量预算约束。Runtime Session 只消费稳定配置，不把 socket、PTY、DataPlane、任务、计数器等运行态写回 Library；Library 只允许通过显式保存、删除、重命名与参数事务入口修改。Session Library、ConfigStore 与 SSH known-host 等 TauTerm 自有 JSON 状态通过共享原子写入边界提交，新快照完整写入后才替换旧文件。
+Session Library 是保存资产的唯一权威 owner（SQLite），不受活动运行时数量预算约束；资产身份、目录、修订、定义、模板、交换与凭据协调见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md)。SessionStore 只消费稳定配置并在内存中保存运行实例及其 `saved_session_id`、定义快照与任务，不把 socket、PTY、DataPlane、任务、计数器等运行态写回会话库。ConfigStore 与 SSH known-host 等其它自有状态继续由各自 owner 管理，数据库回滚不代替跨存储协调。
 
 Tauri command 按阻塞风险分类：纯内存/短锁读取可以同步；文件系统、进程、凭据后端、驱动/平台探测、thread join 等潜在阻塞工作必须使用 async command，并在需要时进入 blocking worker。端点发现同样是配置辅助能力，不属于 Session 生命周期；前端进入配置页时按需请求，后端不得让硬件枚举阻塞 UI。公共 `commands.rs` 只承载协议无关 IPC；协议连接编排、协议专属 DTO/Tauri command 与断开后的协议副作用由各插件 application/commands 模块持有，通过 `PluginRuntime` contribution 接入。插件专属 Tauri command 的实现、DTO 与策略保持在插件目录，唯一注册清单由 `plugins/catalog.rs` 持有；`lib.rs` 的 root invoke handler 只列协议无关命令。共享 Session 编排辅助函数位于 application contribution 层，不反向解释 SSH、TFTP、Network 等字段。
 
 前端每个插件模块只导出惰性的 `PluginDefinition`，导入插件模块不得修改全局状态。`src/plugins/catalog.ts` 是唯一了解完整内建前端插件集合的 composition 模块；`main.tsx` 只调用 `installBuiltinPlugins()`。`PluginRegistry.install()` 在写入 registry 前整批校验插件 ID、能力与 contribution 基本不变量，并拒绝重复注册。应用运行期间不支持动态卸载内建插件，因此不存在与后端生命周期不对称的 `unregisterPlugin()` 假接口。
 
-`plugin-contracts.ts` 只提供不依赖 React、i18n 或 SessionContext 的稳定类型合同，不建立第二套 registry。Session 类型的稳定身份来自 manifest ID，供前端索引类型的双语名称。连接表单可以通过 `PluginRegistration.isConnectionConfigValid(params)` 声明“允许创建/保存 Session”的最低条件；默认参数、提交前参数投影和 endpoint 解析分别由 `defaultConnectionParams`、`prepareConnectionParams` 与 `resolveEndpoint` 贡献。Session 选项默认值只通过 `PluginRegistry.getDefaultSessionOptions/resolveSessionOptions` 解析，公共页面不得再维护第二套 transfer/send-bar 默认策略。插件还可以通过 `persistedConnectionParams`、`reconnectGuard`、`formatSessionError`、`sessionPresentation`、`workspace.availability` 与运行态 UI presentation contribution 分别拥有持久化参数投影、重连前置策略、协议错误展示、会话展示格式、断连工作台可见性和已声明共享 surface 的上下文可见性。统一 Session/UI 层只消费这些通用 contribution，不按 SSH、TFTP、TRDP、RTT 等具体插件 ID 复制同一业务规则。
+`plugin-contracts.ts` 只提供不依赖 React、i18n 或 SessionContext 的稳定类型合同，不建立第二套 registry。Session 类型的稳定身份来自 manifest ID，供前端索引类型的双语名称。连接表单可以通过 `PluginRegistration.isConnectionConfigValid(params)` 声明“允许创建/保存 Session”的最低条件；默认参数、提交前参数投影和 endpoint 解析分别由 `defaultConnectionParams`、`prepareConnectionParams` 与 `resolveEndpoint` 贡献。Session 选项默认值只通过 `PluginRegistry.getDefaultSessionOptions/resolveSessionOptions` 解析，公共页面不得再维护第二套 transfer/send-bar 默认策略。插件还可以通过 `persistedConnectionParams`、`reconnectGuard`、`reconnectTemporaryRequiresCredentials`（临时实例断开后需要重新输入凭据时隐藏无效的 Connect，仅提供另存）、`formatSessionError`、`sessionPresentation`、`workspace.availability` 与运行态 UI presentation contribution 分别拥有持久化参数投影、重连前置策略、协议错误展示、会话展示格式、断连工作台可见性和已声明共享 surface 的上下文可见性。统一 Session/UI 层只消费这些通用 contribution，不按 SSH、TFTP、TRDP、RTT 等具体插件 ID 复制同一业务规则。
 
 前端全局动作使用 `ShortcutActionId` 作为 canonical identity。`useKeyboard` 维护唯一的运行时 action registry 与共享 document 键盘监听器；键盘快捷键、命令面板和 Toolbar 只负责选择 Action ID，并通过同一 dispatcher 执行。具体行为只在 action owner 注册一次，不允许各入口再维护平行 `switch`、魔术字符串或“显示了命令但没有执行实现”的占位分支。
 
@@ -30,20 +30,24 @@ Tauri command 按阻塞风险分类：纯内存/短锁读取可以同步；文�
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Saved
-  Saved --> Connecting
+  [*] --> Disconnected: placeholder / temporary / offline workbench
+  [*] --> Connecting: open saved asset or Quick Connect
   Connecting --> Connected
   Connecting --> Disconnected
   Connected --> Disconnecting
   Disconnecting --> Disconnected
   Connected --> Disconnected
-  Disconnected --> Connecting
-  Disconnected --> [*]
+  Disconnected --> Connecting: explicit reconnect
+  Disconnected --> [*]: remove instance / exit
 ```
 
-连接健康与传输活动分别建模。前端的 Connecting/Disconnecting 表达待完成操作；后端连接事实由 SessionStore 提供，传输任务不能改写连接状态，移除最后一个 child 也不能由前端推断父 Session 断开。传输自身的状态机由 [TRANSFER.md](TRANSFER.md) 定义。
+上图描述运行实例（不属于保存资产本身）：保存资产没有连接状态，只作为配置模板长期存在；恢复占位属于 Disconnected，但不连接。连接健康与传输活动分别建模。前端的 Connecting/Disconnecting 表达待完成操作；后端连接事实由 SessionStore 提供，传输任务不能改写连接状态，移除最后一个 child 也不能由前端推断父 Session 断开。传输自身的状态机由 [TRANSFER.md](TRANSFER.md) 定义。保存资产、运行实例与工作视图的身份划分见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md)。
 
-SessionStore 为每次根连接签发进程内单调递增的 `runtime_id`，child 继承根连接代次；它与稳定的 `session_id` 共同标识一次运行实例。跨 IPC 使用十进制字符串保存完整整数精度，不写入 Library。回调、统计、数据批次、传输结果与关闭命令携带捕获的身份；提交前验证实例仍匹配。跨异步边界的插件工作同时捕获匹配的类型化 runtime，不能在恢复执行后只按裸 Session ID 取回重连实例。
+SessionStore 为每个运行实例分配独立于 `SavedSessionId` 的 `SessionId`，并在每次根连接时签发进程内单调递增的 `runtime_id`；child 继承根连接代次。三者共同区分“哪份保存配置、哪个打开实例、哪次连接”，跨 IPC 使用十进制字符串保存完整 `runtime_id` 精度，不写入 Library。重连保留 `SessionId` 并换发 `RuntimeId`；同一保存资产的新实例获得新 `SessionId`。回调、统计、数据批次、传输结果与关闭命令携带捕获的身份；提交前验证实例仍匹配。跨异步边界的插件工作同时捕获匹配的类型化 runtime，不能在恢复执行后只按裸 Session ID 取回重连实例。
+
+公共 `connect_session` 由唯一的连接解析入口决定使用哪份配置：新实例读取保存资产的最新配置与定义；重连原目标使用实例捕获的配置/定义与旧凭据引用；显式“应用最新配置并重连”才读取最新保存配置。临时实例没有资产引用，只使用请求配置；删除资产会把关联实例转为临时而不关闭连接。解析、修订与凭据规则只由 [SESSION_LIBRARY.md](SESSION_LIBRARY.md) 维护。
+
+插件拥有的连接前预检（`reconnectGuard` contribution）在新建运行句柄之前对首次连接和重连统一执行，失败时不创建运行时或修改实例；它同时承担协议侧订阅准备，例如 Network 在连接前建立会话与运行时事件游标，使 `connected`、peer 加入和早到数据按代次接收，TFTP 用它执行暴露风险确认。预检不替代公共连接解析、凭据校验或状态所有者。
 
 `SessionDataPlane` 使用 paused attach 建立订阅并暂缓回调。公共发布入口验证身份、补充 canonical Session 字段、发布 connected，再释放数据面；child 数据回调需要根与 child 都完成发布，因此初期数据和断开不能越过注册屏障。插件只贡献自身元数据，不复制公共发布逻辑。前端对同实例重复 connected 和已关闭实例的迟到 connected 保持幂等，对新实例丢弃旧 child。
 
@@ -51,7 +55,7 @@ SessionStore 为每次根连接签发进程内单调递增的 `runtime_id`，chi
 
 插件发送 contribution 接收原运行身份与通用默认发送能力；默认发送返回驱动确认后的真实线上字节，插件据此维护自身 TX 展示，不复制转码规则或猜测“原始输入就是已写入字节”。
 
-显式根会话关闭使用两阶段资源清理：SessionStore 锁内提交断开状态、取消任务并移出根/子 DataPlane、脚本、传输任务及插件 service/attachment；返回的 `SessionCleanup` 是这些资源的唯一清理 owner。请求 transport 关闭、线程 join、teardown delay 和插件 shutdown/detach 在锁外 blocking worker 执行，用户断开命令等待清理后再返回。同步生命周期回调把 cleanup owner 交给后台清理任务；插件仍只提供自身能力，公共层不解释协议字段。插件 runtime 弱索引的 detach 校验实际实例身份，旧实例的迟到清理不能移除重连后的新索引。Lua 执行控制与取消的具体合同见 [AUTOMATION.md](AUTOMATION.md)。
+显式根会话关闭使用两阶段资源清理：SessionStore 锁内提交断开状态、取消任务并移出根/子 DataPlane、脚本、传输任务及插件 service/attachment；返回的 `SessionCleanup` 是这些资源的唯一清理 owner。请求 transport 关闭、线程 join、teardown delay 和插件 shutdown/detach 在锁外 blocking worker 执行，用户断开命令等待清理后再返回。同步生命周期回调把 cleanup owner 交给后台清理任务；插件仍只提供自身能力，公共层不解释协议字段。插件 runtime 弱索引的 detach 校验实际实例身份，旧实例的迟到清理不能移除重连后的新索引。主动断开与退出前的公共任务摘要、有序停止和退出保护规则见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#操作效率)；Lua 执行控制与取消的具体合同见 [AUTOMATION.md](AUTOMATION.md)。
 
 ## 设计边界
 
@@ -74,6 +78,8 @@ SessionStore 为每次根连接签发进程内单调递增的 `runtime_id`，chi
 ## 代码锚点
 
 - `src-tauri/src/kernel/session_store.rs`
+- `src-tauri/src/kernel/session_library.rs`
+- `src-tauri/src/commands/session_library.rs`
 - `src-tauri/src/kernel/plugin_adapter.rs`
 - `src-tauri/src/kernel/plugin_runtime.rs`
 - `src-tauri/src/plugins/catalog.rs`
@@ -97,12 +103,12 @@ SessionStore 为每次根连接签发进程内单调递增的 `runtime_id`，chi
 
 全局动作的 identity 只来自 `src/shortcuts/actionIds.ts`，运行时行为只来自共享 action registry；快捷键配置、命令面板和 Toolbar 都消费这些 Action ID，不建立第二份行为映射。
 
-分屏/Workspace Layout 的真实 owner 是前端 SplitLayoutContext + `core/split-layout.ts`；不保留未接入运行时的平行 WindowManager/TabHost/IPC 骨架。通用 Tauri invoke/event 是当前 IPC 边界。
+分屏/Workspace Layout 的真实 owner 是前端 SplitLayoutContext + `core/split-layout.ts`；不保留未接入运行时的平行 WindowManager/TabHost/IPC 骨架。通用 Tauri invoke/event 是当前 IPC 边界。运行实例的保存资产归属、定义快照与任务摘要由 SessionStore 持有，保存资产本身与目录投影由 [SESSION_LIBRARY.md](SESSION_LIBRARY.md) 拥有。
 
 架构回归测试不仅检查 Rust import 方向，也检查前端公共 plugin/status/presentation contract、catalog 装配方式、插件私有 UI 归属和默认策略不重新引入具体协议字段或 built-in plugin 分支。插件扩展性属于可执行架构约束，而不是仅靠文档约定。
 
 ## 何时更新本文
 
-修改 Session 状态机、插件注册契约、前后端 catalog、公共连接路由、DataPlane/SessionIo 能力、父子会话模型或配置公共职责时，必须同步更新本文。
+修改 Session 状态机、插件注册契约、前后端 catalog、公共连接路由、DataPlane/SessionIo 能力、父子会话模型、运行实例身份、任务预检、退出保护或配置公共职责时，必须同步更新本文。
 
 Transport/DataPlane 细节见 [TRANSPORT_RUNTIME.md](TRANSPORT_RUNTIME.md)；共享文件传输见 [TRANSFER.md](TRANSFER.md)；数据批处理/日志见 [OBSERVABILITY_TOOLS.md](OBSERVABILITY_TOOLS.md)。

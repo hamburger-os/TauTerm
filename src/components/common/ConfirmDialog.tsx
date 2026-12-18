@@ -18,6 +18,11 @@ interface ConfirmDialogProps {
   intent?: ConfirmDialogIntent;
   size?: ConfirmDialogSize;
   busy?: boolean;
+  /** Optional stable selectors for domain dialogs built on this shared shell. */
+  testId?: string;
+  cancelTestId?: string;
+  confirmTestId?: string;
+  dialogAttributes?: Record<string, string>;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -37,6 +42,10 @@ export default function ConfirmDialog({
   intent = "primary",
   size = "default",
   busy = false,
+  testId,
+  cancelTestId,
+  confirmTestId,
+  dialogAttributes,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
@@ -87,6 +96,8 @@ export default function ConfirmDialog({
             aria-busy={busy || undefined}
             aria-labelledby={titleId}
             aria-describedby={message ? messageId : undefined}
+            data-testid={testId}
+            {...dialogAttributes}
             tabIndex={-1}
             initial={reducedMotion ? false : { opacity: 0, scale: 0.97, y: 6 }}
             animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0 }}
@@ -113,6 +124,7 @@ export default function ConfirmDialog({
                 className={styles.actionButton}
                 data-action="cancel"
                 data-modal-focus
+                data-testid={cancelTestId}
                 disabled={busy}
                 onClick={onCancel}
               >
@@ -124,6 +136,7 @@ export default function ConfirmDialog({
                 size="md"
                 className={styles.actionButton}
                 data-action="confirm"
+                data-testid={confirmTestId}
                 loading={busy}
                 onClick={onConfirm}
               >

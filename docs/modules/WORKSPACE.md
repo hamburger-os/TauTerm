@@ -8,17 +8,17 @@ Workspace 是 TauTerm 的工程上下文容器。长期它不仅回答“在哪�
 
 ## 当前方案
 
-当前 Workspace Layout 使用 1–4 个 Pane 组成的分割树。每个 Pane 保存稳定 Session 配置的放置关系，选中的 Pane 决定右侧上下文、发送区等辅助 UI 的当前对象。Pane 数量上限由 `src/core/split-layout.ts` 的 `MAX_WORKSPACE_PANES` 统一定义，UI、布局运算和持久化校验不得各自维护副本。
+当前 Workspace Layout 使用 1–4 个 Pane 组成的分割树。每个 Pane 在进程内引用一个工作视图（运行实例或其恢复占位）；持久化时只保存该视图对应的连接引用 `ConnectionRef = { savedSessionId, groupId, channelIndex }`，不保存 `RuntimeId`、凭据、配置副本或进程内身份。同一实例的子通道共享 `groupId`，同一保存资产的两个独立实例使用不同 `groupId`。选中的 Pane 决定右侧上下文、发送区等辅助 UI 的当前对象。Pane 数量上限由 `src/core/split-layout.ts` 的 `MAX_WORKSPACE_PANES` 统一定义，UI、布局运算和持久化校验不得各自维护副本。
 
 Workspace 根节点拥有工作区材质，Pane 内容共享这层基底，标题栏表达选中态。分屏拖拽负责逐帧提交布局比例，并由 [UI Foundation](UI_FOUNDATION.md) 的共享拖拽状态协调视觉效果。
 
-布局数据和运行时连接严格分离：应用重启后可恢复 Pane 树、分割比例和配置引用，但 Session 仍保持断开，等待用户显式连接。
+布局数据和运行时连接严格分离：应用重启后可恢复 Pane 树、分割比例和连接分组引用，但只为仍存在的保存资产生成不连接的占位视图，等待用户显式打开/连接。恢复本身不发起连接、不启动进程、脚本或传输，也不恢复运行期任务。
 
-启动恢复依赖两个明确的读取结果：SessionContext 单独拥有 Session Library 加载，并一次提交目录与 loading/ready/error 状态；SplitLayoutContext 只读取布局，不再维护第二份目录快照或等待预期 ID 的平行 barrier。空目录的成功读取同样进入 ready。只有布局读取成功、目录 ready 且恢复结束后才允许自动保存；任一读取失败都保留磁盘原内容，本次进程不以默认单 Pane 覆盖未成功读取的布局。应用重启后会重新尝试读取。
+启动恢复依赖两个明确的读取结果：SessionLibraryContext 单独拥有目录快照、加载状态与增量定序；SplitLayoutContext 只读取 v2 布局，并等待布局与目录都 ready 后调用 `planWorkspaceRestore` 生成占位。旧 v1 布局不作为兼容格式读取；损坏/未知布局与目录加载失败都不覆盖磁盘原内容。只有布局读取成功、目录 ready 且恢复结束后才允许自动保存；任一读取失败都保留现场，本次进程不以默认单 Pane 覆盖。应用重启后会重新尝试读取。
 
 进程内的 Session 视图连续性也与持久化严格分离。非终端 Session 一旦在本次应用运行期间真正打开，Workspace 以稳定 Session ID 保留该视图实例；切换左侧会话、把 Session 从一个 Pane 移到另一个 Pane、清空 Pane 或关闭 Pane，只改变视图的投放位置/可见性，不把“暂时不可见”解释成 Session 结束。这样页面导航、筛选、选中项、临时输入等 React 运行态可以自然保留，运行中的插件任务也不会因为 Pane assignment 改变而收到组件卸载清理。该实例池不是持久化机制：应用重启后不会恢复这些临时 UI 状态，也不会因此自动恢复连接或任务。
 
-为避免把全部 Saved Sessions 在启动时都挂载，非终端实例池采用按需保留：只有实际打开过的 Session 才进入实例池。默认 `workspace.availability = "connected"` 的工作区在 Session 真正断开后释放视图实例；声明 `always` 的离线工作台在断连后仍保留，因为其客户端/离线功能本身就是有效工作区。Session 被永久删除后自然从实例池消失。
+为避免把全部保存资产在启动时都挂载，非终端实例池采用按需保留：只有实际打开过的运行实例才进入实例池。默认 `workspace.availability = "connected"` 的工作区在 Session 真正断开后释放运行态视图实例；声明 `always` 的离线工作台在断连后仍保留，因为其客户端/离线功能本身就是有效工作区。删除保存资产时，当前发生活实例与 Pane 位置保持不变并转为临时；只有尚未连接的恢复占位与持久引用被清除，重启后该位置为空。恢复的子通道在真实 child 事件到达时按父占位和 channel 索引重绑，不复制发送目标。
 
 非终端插件的“断连后是否仍展示工作台”属于插件能力，而不是 Workspace 对具体协议的硬编码。`PluginRegistration.workspace.availability` 默认语义为 `connected`；像 TFTP、iPerf 这类客户端任务可独立于常驻服务端运行的工具显式声明 `always`。这类 Session 在未连接时仍渲染完整 custom view，“连接/断开”只管理插件常驻运行时或服务端，不决定工作台本身是否存在。
 
@@ -41,7 +41,7 @@ TauWorkspace
 └─ metadata
 ```
 
-安全凭据永远不进入 Workspace；这里只能保存 credential reference。
+安全凭据永远不进入 Workspace；这里只保存 `ConnectionRef`，不保存 credential reference、认证上下文或连接配置副本。
 
 Pane Header 是 Pane 级操作的正式边界；会话内容区的右键行为属于 Session。需要连接运行时才能展示内容的未连接 Session 继续使用统一占位页，并提供一致的连接/配置/删除直觉；声明 `workspace.availability = "always"` 的离线工作台则保持真实内容可交互，Workspace 不再用“未连接”状态覆盖它的内容区域。公共会话操作始终可从左侧 Session 卡片和 Pane Header 到达，不能因为是 custom view 就失去公共操作。占位页的未连接会话菜单复用公共 `ContextMenu` 的外部点击关闭机制；由于菜单通过 React Portal 渲染，Workspace 祖先节点不得再用冒泡 `mousedown` 提前关闭该菜单，否则会在菜单项 `click` 执行前打断操作。
 
@@ -58,9 +58,9 @@ Pane Header 是 Pane 级操作的正式边界；会话内容区的右键行为�
 
 ```mermaid
 flowchart LR
-  Sidebar["会话列表"] --> Placement["稳定配置放置"]
+  Sidebar["活动实例 / 会话库"] --> Placement["打开视图 / 连接分组"]
   Placement --> Pane["Pane"]
-  Placement --> Pool["进程内 Session 视图实例池"]
+  Placement --> Pool["进程内运行实例与恢复占位"]
   Pool --> Pane
   Pane --> Selection["当前选中上下文"]
   Selection --> Aux["发送区 / 右栏 / 状态"]
@@ -105,8 +105,8 @@ CI 的 `check:split-layout` 与 `check:product-integrity` 共同守住结构级�
 - Session 是工程状态，不因 Pane 清空、关闭或切换到其它会话就自动断开、停止后台任务、删除配置或丢失本次运行期现场。
 - 进程内视图保活只保证 UI 连续性，不是持久化；应用重启不恢复临时页面、筛选、选中项或正在运行的任务。
 - 后台任务的权威生命周期属于 Session runtime / 插件会话 store；不得依赖 Pane 是否可见，也不得把通用 Workspace 保活当成协议资源所有权。
-- `PaneId -> SessionId | null` 是 Layout 的正式状态模型；空 Pane 不使用空字符串或其它伪 Session ID 表示。
-- 布局恢复只能引用稳定配置；临时 child session 必须归一到可恢复的父配置或被丢弃。
+- 进程内 `PaneId -> ViewId | null` 是 Layout 的正式状态模型（`ViewId` 可为运行 `SessionId` 或恢复占位 UUID）；空 Pane 不使用空字符串或其它伪 ID 表示。持久层 `PaneId -> ConnectionRef | null` 与进程视图严格分离，同一完整连接引用最多占一个 Pane。
+- 只有保存资产引用可以持久化；临时实例、已删除资产或无资产归属的视图在序列化时写 `null` 保留 Pane 槽位；缺失资产的引用在恢复时被丢弃，不把目录加载失败当作删除。
 - 断连内容可见性由 `PluginRegistration.workspace` 声明；`SplitView` 只消费通用策略，不允许增加 TFTP、iPerf 或其它 built-in plugin ID 分支。
 - 分屏尺寸不足时，内容必须按 Pane 的真实宽度与高度响应式重排或进入明确的内部滚动，不能让控制项变得不可达；custom Session 自己拥有滚动边界，Pane surface 不再叠加第二层同轴滚动。
 - Pane 级菜单只作用于 Pane chrome；内容区交互不得误触清空或关闭 Pane。
@@ -116,10 +116,13 @@ CI 的 `check:split-layout` 与 `check:product-integrity` 共同守住结构级�
 
 - `src/core/split-layout.ts`
 - `src/core/workspace-layout.ts`
+- `src/core/session-views.ts`
+- `src/core/session-state.ts`
 - `src/context/SplitLayoutContext.tsx`
+- `src/context/workspaceRestore.ts`
 - `src/components/Layout/`
 - `src/App.tsx`
 
 ## 何时更新本文
 
-修改 Pane 数量/树模型、选择上下文、清空/关闭 Pane、Session 视图实例保活、拖拽分割、Workspace 持久化格式、恢复策略、Pane/Session 操作边界或插件断连工作台可见性时，必须同步更新本文。
+修改 Pane 数量/树模型、选择上下文、清空/关闭 Pane、Session 视图实例保活、拖拽分割、Workspace v2 持久引用/恢复计划、连接分组、临时/删除后的 Pane 语义、Pane/Session 操作边界或插件断连工作台可见性时，必须同步更新本文。连接身份与凭据规则见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md)。

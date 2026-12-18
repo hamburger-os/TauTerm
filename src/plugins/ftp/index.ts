@@ -4,8 +4,8 @@ import { definePlugin, type PluginManifest } from "../../core/plugin-registry";
 import { directorySessionName } from "../../core/plugin-contracts";
 import manifest from "../../plugin-manifests/ftp.json";
 import FtpSessionView, { FtpStatusBar } from "./FtpSessionView";
-import { ftpServerConfigValid, ftpServerProfile, FtpServerConnectForm, normalizeServerParams, prepareServerParams } from "./FtpProfileForm";
-import { ftpRolePending, ftpRuntimeStore, setFtpRoleRunning, type FtpProfiles, type FtpStatus } from "./runtime";
+import { ftpClientProfile, ftpServerConfigValid, ftpServerProfile, FtpServerConnectForm, normalizeServerParams, prepareServerParams } from "./FtpProfileForm";
+import { ftpProfileEndpoint, ftpRolePending, ftpRuntimeStore, setFtpRoleRunning, type FtpProfiles, type FtpStatus } from "./runtime";
 
 export const ftpPlugin = definePlugin({
   manifest: manifest as PluginManifest,
@@ -13,7 +13,16 @@ export const ftpPlugin = definePlugin({
   defaultConnectionParams: () => normalizeServerParams({}),
   prepareConnectionParams: prepareServerParams,
   isConnectionConfigValid: ftpServerConfigValid,
-  persistedConnectionParams: params => ({ server: ftpServerProfile(params), client: null }),
+  // A workspace-owned plugin has no separate endpoint field. Derive the canonical target from the
+  // saved server/client profiles so the Session Library row, target digest and edit revision carry
+  // the real address (instead of registering an empty-endpoint asset).
+  resolveEndpoint: params => {
+    const profiles = params as FtpProfiles;
+    return ftpProfileEndpoint("server", profiles?.server ?? null)
+      ?? ftpProfileEndpoint("client", profiles?.client ?? null)
+      ?? "";
+  },
+  persistedConnectionParams: params => ({ server: ftpServerProfile(params), client: ftpClientProfile(params) }),
   defaultSessionOptions: () => ({ transferEnabled: false, sendBarEnabled: false }),
   workspace: {
     availability: "always",

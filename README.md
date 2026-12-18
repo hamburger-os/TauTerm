@@ -57,11 +57,14 @@ Core engineering workflows are **local-first**: they are intended to remain usef
 | RTT Debug Assistant via debug probes or an existing local J-Link debug session | ✅ |
 | Command sets, auto-reply, and Lua scripting with built-in examples | ✅ |
 | Persistent 1–4-pane Workspace | ✅ |
+| Session Library with folders, tags, favorites, search, templates and import/export | ✅ |
 | Protocol Inspector + data/CRC/bit engineering tools | ✅ |
 
 For TFTP and iPerf, the Session workbench remains usable while **disconnected**: client GET/PUT and benchmark runs are transient operations. “Connect” starts the Session's TFTP/iPerf server; “Disconnect” stops that server without hiding the client workbench. TFTP configurations that combine remote write and overwrite on a non-loopback interface require an explicit in-form risk acknowledgement before the server can start.
 
 TRDP includes active PD/MD Node workflows and passive Monitor/capture analysis. It does **not** claim SDTv2/SDTv4 safety validation or certification.
+
+Saved sessions live in a local SQLite **Session Library** with folders, tags, favorites, full-text-style multi-keyword search, templates, and versioned import/export. One saved configuration can produce multiple independent running instances; saving an edit does not retarget an active connection until you explicitly apply it and reconnect. Quick Open (`Ctrl+P`), most-recently-used view switching (`Ctrl+Tab`), drag-and-drop organization, and previewed batch edit/connect are available from the session sidebar. Workspace restore rebuilds panes and placeholders without connecting, starting scripts, or transferring data.
 
 ## Install
 

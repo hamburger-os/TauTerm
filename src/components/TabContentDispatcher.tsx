@@ -8,8 +8,18 @@
  */
 import SplitView from "./Layout/SplitView";
 import { useSplitLayout } from "../context/SplitLayoutContext";
+import { useToast } from "../context/ToastContext";
+import { useTranslation } from "react-i18next";
 
-export default function TabContentDispatcher() {
+interface TabContentDispatcherProps {
+  onEditAsset?: (assetId: string) => void;
+  onSaveInstanceAs?: (sessionId: string) => void;
+  onRequestDeleteAssets?: (assetIds: string[]) => void;
+}
+
+export default function TabContentDispatcher({ onEditAsset, onSaveInstanceAs, onRequestDeleteAssets }: TabContentDispatcherProps) {
+  const { t } = useTranslation();
+  const { showToast } = useToast();
   const {
     state,
     paneRects,
@@ -20,6 +30,8 @@ export default function TabContentDispatcher() {
     clearPane,
     closePane,
     resizeSplit,
+    openAsset,
+    moveViewToPane,
   } = useSplitLayout();
 
   return (
@@ -33,6 +45,18 @@ export default function TabContentDispatcher() {
       onClearPane={clearPane}
       onClosePane={closePane}
       onResizeSplit={resizeSplit}
+      onEditAsset={onEditAsset}
+      onSaveInstanceAs={onSaveInstanceAs}
+      onRequestDeleteAssets={onRequestDeleteAssets}
+      onDropAssetsOnPane={(assetIds, paneId) => {
+        const [first, ...rest] = assetIds;
+        if (!first) return;
+        void openAsset(first, { paneId });
+        if (rest.length > 0) showToast("info", t("dnd.onlyFirstOpened", { count: rest.length }));
+      }}
+      onMoveViewToPane={(viewId, paneId) => {
+        if (!moveViewToPane(viewId, paneId)) showToast("warning", t("dnd.moveFailed"));
+      }}
     />
   );
 }

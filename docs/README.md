@@ -22,7 +22,8 @@ TauTerm 是本地优先的桌面工程工作台。当前后端核心采用明确
 ```mermaid
 flowchart TB
   UI["应用壳与交互层\nReact / TypeScript"] --> WS["Workspace / Session 上下文"]
-  WS --> SESSION["Session Runtime\nlifecycle / events / stats / scripts"]
+  WS --> LIBRARY["Session Library\nSQLite 资产 / 目录 / 定义 / 模板 / 交换"]
+  WS --> SESSION["Session Runtime\n实例 / lifecycle / events / stats / scripts"]
   SESSION --> PROTO["Protocol Layer\nSerial / SSH / Telnet / Network / Modbus / ..."]
   PROTO --> TRANSPORT["Transport Runtime\nSerial / TCP / UDP / PTY"]
   SESSION --> SHARED["传输 / 自动化 / 日志与工具"]
@@ -39,7 +40,7 @@ Transport 只拥有底层资源和 I/O；Protocol 解释协议语义；Session R
 2. **Session 是工程上下文**：协议状态、日志、传输和自动化围绕 Session 组织。
 3. **Transport 不懂协议/UI**：串口/TCP/UDP/PTY 资源所有权与协议解释分离。
 4. **协议语义留在模块**：公共核心只保存可复用机制。
-5. **持久化与运行时分离**：Workspace/Saved Session 可恢复布局和稳定配置，但不保存 socket、PTY、DataPlane、凭据或 native handle。
+5. **持久化与运行时分离**：Session Library 拥有保存资产、目录、工程定义与模板；SessionStore 拥有运行实例、socket、PTY、DataPlane 与任务。Workspace 只持久化 Pane 和连接分组引用，不保存运行身份、配置副本或凭据。
 6. **最小权限**：主 GUI 不因为某个功能整体提权。
 7. **外部标准先确认再实现**：协议/平台语义有疑问时先查 `docs/knowledge/` 的权威来源。
 8. **代码与设计同提交**：架构变化没有对应模块文档更新，就视为未完成。
@@ -49,6 +50,7 @@ Transport 只拥有底层资源和 I/O；Protocol 解释协议语义；Session R
 | 模块 | 当前职责 |
 |---|---|
 | [CORE.md](modules/CORE.md) | Session、插件能力、公共连接与生命周期 |
+| [SESSION_LIBRARY.md](modules/SESSION_LIBRARY.md) | 会话库 SQLite、资产身份、修订、凭据协调、目录投影、模板与交换、运行实例引用 |
 | [TRANSPORT_RUNTIME.md](modules/TRANSPORT_RUNTIME.md) | DataPlane、Serial/TCP/UDP/PTY transport、错误与独占 lease |
 | [UI_FOUNDATION.md](modules/UI_FOUNDATION.md) | 应用壳、renderer、Settings、i18n、快捷键与共享前端结构 |
 | [WORKSPACE.md](modules/WORKSPACE.md) | Pane/Workspace、选择上下文、布局持久化与恢复 |
@@ -90,6 +92,7 @@ Transport 只拥有底层资源和 I/O；Protocol 解释协议语义；Session R
 
 - [产品战略](product/PRODUCT_STRATEGY.md)
 - [产品成熟度与执行门槛](product/PRODUCT_MATURITY_PLAN.md)
+- [会话库升级产品决策与验收记录](product/SESSION_LIBRARY.md)（已落地；当前实现见 [SESSION_LIBRARY.md](modules/SESSION_LIBRARY.md)）
 - [硬件生态方向](product/HARDWARE_ECOSYSTEM.md)
 - [商业化战略](product/COMMERCIALIZATION.md)
 

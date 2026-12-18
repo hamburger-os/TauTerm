@@ -62,6 +62,7 @@ export const config = {
   mochaOpts: {
     ui: "bdd",
     timeout: 90_000,
+    grep: process.env.TAUTERM_E2E_GREP || undefined,
   },
   beforeSession: async () => {
     await Promise.all([access(application), access(tauriDriver)]);

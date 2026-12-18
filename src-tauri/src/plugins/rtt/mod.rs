@@ -75,7 +75,7 @@ pub(crate) fn session_config_handler() -> SessionConfigHandler {
         validate: Some(validate_session_config),
         prepare: unchanged_session_config,
         default_name: Some(default_session_name),
-        sanitize_saved: None,
+        extract_definition: None,
         delete: None,
     }
 }

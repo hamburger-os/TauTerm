@@ -25,6 +25,32 @@ installed lifecycle and records evidence under -EvidenceDir:
     directory, service, owned driver (no pairs), ledger files, %ProgramData%\TauTerm,
     %LOCALAPPDATA%\TauTerm (vault/crash), desktop shortcut and uninstall registration are gone.
 
+RESOURCE OWNERSHIP CONTRACT
+The verifier mutates real machine state, so it follows a strict ownership lifecycle implemented by
+scripts/lib/windows-verify-ownership.ps1:
+
+  1. Startup preflight is READ-ONLY. An inventory of the uninstall registration, install directory,
+     install-location key, desktop shortcut, TauTermService, com0com service/key/ownership marker,
+     port pairs, helper processes and user-data paths is turned into a snapshot. Pre-existing state
+     or any probe that cannot be answered (indeterminate) refuses the run with a failure. Nothing is
+     cleaned before or after a refusal; only the run's own -EvidenceDir is written. The work
+     directory is not created until preflight has passed.
+  2. Every resource the run later removes must be recorded in the ownership journal with evidence:
+     a read-only startup probe that was "absent", the actual action result this run performed
+     (installer exit code/timeout, setupc exit code, launched PID + start time), and the observed
+     resource identity. Resources observed before the action (or not observed after it) are never
+     claimed. Hosted and full modes share this exact engine; they differ only in which scenarios
+     run.
+  3. Teardown never stops processes by name, never deletes fixed directories and never uninstalls
+     or driver-removes from mere existence. Cleanup walks active journal entries only: identity
+     checks (PID + start time, service binPath, recorded com0com pair lines, recorded paths/keys)
+     run before every destructive adapter call. Foreign collisions are preserved; a shared
+     com0com driver is retained while any (unowned) port pair remains.
+  4. Cleanup is idempotent and failure-isolated: every entry error is recorded with attempts and
+     timestamps while other entries are still attempted; cleaned entries are not re-probed or
+     touched; the original failure is stored separately in the summary and is never replaced by a
+     cleanup exception.
+
 Every assertion fails closed. The script refuses to run unless TAUTERM_PACKAGE_VERIFY=1 AND
 GITHUB_ACTIONS=true are set by the hosted workflow: it installs and uninstalls TauTerm and may
 install/uninstall the com0com driver. NEVER run it on a developer machine.
@@ -34,8 +60,8 @@ Requires: administrator (GitHub-hosted runners run elevated), Node.js on PATH, 7
 The process is intentionally self-contained: log/marker parsing is delegated to
 `node scripts/verify-installed-package.mjs verify-logs` so the same rules are unit-tested locally.
 
-`-SelfTest` runs the pure PowerShell helpers (version matching, path normalisation, com0com pair
-parsing) without installing anything and exits. It is safe to run on any machine; the lifecycle
+`-SelfTest` runs pure PowerShell helper checks plus an isolated ownership simulation (in-memory
+fake host and temp directories only) and exits. It is safe to run on any machine; the lifecycle
 mode below is not.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Verify')]
@@ -50,6 +76,7 @@ param(
     # forever in the untimed `ExecWait setupc install`, and Server's setupc does not exit after
     # creating the driver/pair. Hosted runs therefore exercise the current package install ->
     # launch -> uninstall only; the full three-scenario suite needs a real Windows 10/11 host.
+    # Both modes use the same preflight, ownership journal and cleanup rules below.
     [Parameter(ParameterSetName = 'Verify')][switch]$HostedLifecycleOnly,
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot)
 )
@@ -68,18 +95,34 @@ $script:Checks = [System.Collections.Generic.List[object]]::new()
 $script:Failures = [System.Collections.Generic.List[string]]::new()
 $script:Details = [ordered]@{}
 $script:GateStopped = $false
-$script:RunningApp = $null
-$script:RunningAppLabel = ''
+$script:PrimaryFailure = $null
+$script:PreflightPassed = $false
+$script:StartupSnapshot = $null
+$script:Journal = $null
+$script:OwnershipAdapter = $null
+$script:CurrentScenario = 'startup'
+$script:LastInstallActionId = ''
+$script:LastInstallBeforeInventory = $null
+$script:CleanupResults = [System.Collections.Generic.List[object]]::new()
 $script:RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 $script:EvidenceDir = if ($EvidenceDir) { [System.IO.Path]::GetFullPath($EvidenceDir) } else { '' }
 $script:TranscriptPath = if ($script:EvidenceDir) { Join-Path $script:EvidenceDir 'verify.log' } else { '' }
 $script:WorkDir = ''
+$script:HarnessToolDir = ''
 $script:NodeExe = ''
 $script:NodeScript = Join-Path $script:RepoRoot 'scripts/verify-installed-package.mjs'
 $script:RepoCom0comDir = Join-Path $script:RepoRoot 'resources/com0com/x64'
 $script:InstallDirDefault = Join-Path $env:ProgramFiles 'TauTerm'
+$script:InstallLocationKey = 'HKLM:\Software\TauTerm'
+$script:UninstallKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TauTerm'
+$script:Com0comDriverKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\com0com'
+$script:DesktopShortcut = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'TauTerm.lnk'
+$script:OwnershipLibPath = Join-Path $PSScriptRoot 'lib/windows-verify-ownership.ps1'
 
-$script:Scenarios = @()
+if (-not (Test-Path -LiteralPath $script:OwnershipLibPath)) {
+    throw "Ownership library not found: $($script:OwnershipLibPath)"
+}
+. $script:OwnershipLibPath
 
 function Write-Log {
     param([string]$Message)
@@ -124,6 +167,10 @@ function Stop-Gate {
     Add-Check 'fail' $Name $Detail
     $script:GateStopped = $true
     throw "GATE STOP: $Name"
+}
+
+function Get-UtcNowText {
+    return [DateTime]::UtcNow.ToString('o')
 }
 
 function Normalize-PathText {
@@ -208,44 +255,76 @@ function Get-RegValue {
     return (Get-Prop $item $Name)
 }
 
-function Get-InstalledState {
-    $key = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TauTerm'
-    if (-not (Test-Path -LiteralPath $key)) { return $null }
-    $props = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
-    if ($null -eq $props) { return $null }
-    $location = Get-Prop $props 'InstallLocation'
-    if ($null -eq $location) { return $null }
-    return [pscustomobject]@{
-        Key = $key
-        InstallDir = ([string]$location).Trim().Trim('"')
-        DisplayVersion = [string](Get-Prop $props 'DisplayVersion')
-        UninstallString = [string](Get-Prop $props 'UninstallString')
-        DisplayName = [string](Get-Prop $props 'DisplayName')
+# ── Read-only inventory (the only host reads used by preflight and ownership registration) ────
+
+function Get-VerifyUserDataDefinitions {
+    return @(
+        @{ Id = 'programdata-tauterm'; Path = (Join-Path $env:ProgramData 'TauTerm') }
+        @{ Id = 'localappdata-tauterm'; Path = (Join-Path $env:LOCALAPPDATA 'TauTerm') }
+        @{ Id = 'appdata-bundle-id'; Path = (Join-Path $env:APPDATA 'com.tauterm.desktop') }
+        @{ Id = 'localappdata-bundle-id'; Path = (Join-Path $env:LOCALAPPDATA 'com.tauterm.desktop') }
+        @{ Id = 'appdata-tauterm'; Path = (Join-Path $env:APPDATA 'TauTerm') }
+        @{ Id = 'localappdata-com-tauterm'; Path = (Join-Path $env:LOCALAPPDATA 'com.TauTerm.TauTerm') }
+        @{ Id = 'temp-tauterm'; Path = (Join-Path $env:TEMP 'TauTerm') }
+    )
+}
+
+function Get-VerifyOwnershipContext {
+    $dataPaths = @(Get-VerifyUserDataDefinitions | ForEach-Object { @{ Id = [string]$_.Id; Path = [string]$_.Path } })
+    return @{
+        InstallDir = $script:InstallDirDefault
+        InstallLocationKey = $script:InstallLocationKey
+        UninstallKey = $script:UninstallKey
+        DesktopShortcut = $script:DesktopShortcut
+        DataPaths = $dataPaths
+        ToolDir = $script:HarnessToolDir
     }
 }
 
-function Get-ServiceSnapshot {
-    param([string]$Name)
+function Get-VerifyServiceProbe {
+    <# Strict read-only service probe: only SCM's "service does not exist" (1060) means absent.
+       Any other query failure is reported as an indeterminate query error. #>
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $empty = @{ QueryOk = $false; QueryError = ''; Exists = $false; Status = 'unknown'; BinaryPath = ''; StartType = ''; ProcessId = 0 }
     $query = Invoke-Captured -FilePath 'sc.exe' -Arguments @('query', $Name) -TimeoutSeconds 30
+    if ($query.TimedOut) {
+        $empty.QueryError = "sc.exe query $Name timed out"
+        return $empty
+    }
     if ($query.ExitCode -ne 0) {
-        return [pscustomobject]@{ Name = $Name; Exists = $false; Status = 'missing'; BinaryPath = ''; StartType = ''; ProcessId = 0 }
+        $text = ($query.StdOut + ' ' + $query.StdErr).Trim()
+        if ($query.ExitCode -eq 1060 -or $text -match 'does not exist as an installed service') {
+            return @{ QueryOk = $true; QueryError = ''; Exists = $false; Status = 'missing'; BinaryPath = ''; StartType = ''; ProcessId = 0 }
+        }
+        $empty.QueryError = ("sc.exe query {0} failed with exit {1}: {2}" -f $Name, $query.ExitCode, $text)
+        return $empty
     }
     $status = 'unknown'
     if ($query.StdOut -match 'STATE\s*:\s*\d+\s+(\w+)') { $status = $Matches[1] }
     $processId = 0
     if ($query.StdOut -match 'PID\s*:\s*(\d+)') { $processId = [int]$Matches[1] }
     $qc = Invoke-Captured -FilePath 'sc.exe' -Arguments @('qc', $Name) -TimeoutSeconds 30
+    if ($qc.TimedOut -or $qc.ExitCode -ne 0) {
+        return @{ QueryOk = $false; QueryError = ("sc.exe qc {0} failed with exit {1}: {2}" -f $Name, $qc.ExitCode, ($qc.StdOut + ' ' + $qc.StdErr).Trim()); Exists = $true; Status = $status; BinaryPath = ''; StartType = ''; ProcessId = $processId }
+    }
     $binaryPath = ''
     if ($qc.StdOut -match 'BINARY_PATH_NAME\s*:\s*(.+)') { $binaryPath = $Matches[1].Trim() }
     $startType = ''
     if ($qc.StdOut -match 'START_TYPE\s*:\s*(.+)') { $startType = $Matches[1].Trim() }
+    return @{ QueryOk = $true; QueryError = ''; Exists = $true; Status = $status; BinaryPath = $binaryPath; StartType = $startType; ProcessId = $processId }
+}
+
+function Get-ServiceSnapshot {
+    param([string]$Name)
+    $probe = Get-VerifyServiceProbe -Name $Name
     return [pscustomobject]@{
         Name = $Name
-        Exists = $true
-        Status = $status
-        BinaryPath = $binaryPath
-        StartType = $startType
-        ProcessId = $processId
+        Exists = [bool]$probe.Exists
+        Status = [string]$probe.Status
+        BinaryPath = [string]$probe.BinaryPath
+        StartType = [string]$probe.StartType
+        ProcessId = [int]$probe.ProcessId
+        QueryOk = [bool]$probe.QueryOk
     }
 }
 
@@ -290,16 +369,18 @@ function Get-Com0comState {
     $service = Get-ServiceSnapshot 'com0com'
     $ownerValue = $null
     if ($service.Exists) {
-        $ownerValue = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\com0com' 'TauTermInstalled'
+        $ownerValue = Get-RegValue $script:Com0comDriverKey 'TauTermInstalled'
     }
     $pairs = @()
     $listExit = $null
+    $listTimedOut = $false
     $listError = ''
     $setupcUsed = ''
     if ($service.Exists) {
         $listing = Get-SetupcState -PreferredDir $InstalledDir
         $pairs = $listing.Pairs
         $listExit = $listing.ExitCode
+        $listTimedOut = [bool]$listing.TimedOut
         $listError = $listing.StdErr
         $setupcUsed = $listing.Setupc
     }
@@ -310,6 +391,7 @@ function Get-Com0comState {
         Pairs = $pairs
         PairEndpoints = @($pairs | ForEach-Object { ($_ -split '\s+')[0] })
         ListExitCode = $listExit
+        ListTimedOut = $listTimedOut
         ListError = $listError
         SetupcUsed = $setupcUsed
         Service = $service
@@ -335,60 +417,552 @@ function Invoke-Setupc {
     return $result
 }
 
-function Get-TauTermUserDataPaths {
-    $paths = @(
-        (Join-Path $env:LOCALAPPDATA 'TauTerm'),
-        (Join-Path $env:APPDATA 'com.tauterm.desktop'),
-        (Join-Path $env:LOCALAPPDATA 'com.tauterm.desktop'),
-        (Join-Path $env:APPDATA 'TauTerm'),
-        (Join-Path $env:LOCALAPPDATA 'com.TauTerm.TauTerm'),
-        (Join-Path $env:TEMP 'TauTerm')
-    )
-    $paths += @(Get-ChildItem -Path $env:TEMP -Directory -Filter 'TauTerm-crash-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
-    return $paths
-}
-
-function Remove-TestPath {
-    param([string]$Path)
-    if (Test-Path -LiteralPath $Path) {
-        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+function Get-VerifyProcessInventory {
+    <# Read-only list of relevant helper/app processes with PID, start time and image path. #>
+    $names = @('tauterm', 'tauterm-service', 'setupc', 'tauterm-setupc')
+    $result = @()
+    foreach ($process in @(Get-Process -ErrorAction Stop)) {
+        if ($names -notcontains [string]$process.ProcessName) { continue }
+        $startTicks = [long]0
+        try { $startTicks = [long]$process.StartTime.ToUniversalTime().Ticks } catch { }
+        $path = ''
+        try { $path = [string]$process.Path } catch { }
+        $result += @{ Id = [int]$process.Id; Name = [string]$process.ProcessName; StartTimeUtcTicks = $startTicks; Path = $path }
     }
+    return $result
 }
 
-function Reset-TestState {
-    <# Remove only TauTerm-owned leftovers created by earlier verification scenarios. #>
-    param([string]$Stage)
-    foreach ($path in Get-TauTermUserDataPaths) {
-        if (Test-Path -LiteralPath $path) {
-            Write-Log "Cleaning test-owned user data: $path"
-            Remove-TestPath $path
+function Get-VerifyInventory {
+    <#
+    Read-only host inventory. `Preflight` does not execute setupc (a pre-existing driver refuses the
+    run anyway); `Observe` may run `setupc list` to observe com0com pairs after an action. Probe
+    failures are recorded per probe so ConvertTo-OwnershipSnapshot marks them indeterminate.
+    #>
+    [CmdletBinding()]
+    param([ValidateSet('Preflight', 'Observe')][string]$Purpose = 'Preflight')
+    $errors = @{}
+    $inventory = @{
+        CapturedAtUtc = Get-UtcNowText
+        ProbeErrors = $errors
+        UninstallRegistration = $null
+        InstallDirectoryExists = $false
+        InstallLocationKeyExists = $false
+        DesktopShortcutExists = $false
+        TauTermService = @{ Exists = $false; Name = 'TauTermService'; Status = 'missing'; BinaryPath = ''; StartType = ''; ProcessId = 0 }
+        Com0com = @{ ServiceExists = $false; ServiceStatus = 'missing'; BinaryPath = ''; DriverKeyExists = $false; OwnerValue = $null; Pairs = @(); PairsQueryOk = $true; PairsError = '' }
+        Processes = @()
+        DataPaths = @()
+        TempCrashDirs = @()
+    }
+    try {
+        if (Test-Path -LiteralPath $script:UninstallKey) {
+            $props = Get-ItemProperty -LiteralPath $script:UninstallKey -ErrorAction Stop
+            $location = ([string](Get-Prop $props 'InstallLocation')).Trim().Trim('"')
+            $uninstallerPath = if ($location) { Join-Path $location 'uninstall.exe' } else { '' }
+            $uninstallerExists = $false
+            if ($uninstallerPath) { $uninstallerExists = [bool](Test-Path -LiteralPath $uninstallerPath) }
+            $inventory.UninstallRegistration = @{
+                Key = $script:UninstallKey
+                InstallDir = $location
+                DisplayVersion = [string](Get-Prop $props 'DisplayVersion')
+                UninstallString = [string](Get-Prop $props 'UninstallString')
+                UninstallerPath = $uninstallerPath
+                UninstallerExists = $uninstallerExists
+            }
         }
     }
-    if (Test-Path -LiteralPath 'HKLM:\Software\TauTerm') {
-        Write-Log 'Cleaning test-owned HKLM:\Software\TauTerm key'
-        Remove-Item -LiteralPath 'HKLM:\Software\TauTerm' -Recurse -Force -ErrorAction SilentlyContinue
+    catch { $errors['install-registration'] = $_.Exception.Message }
+    try { $inventory.InstallDirectoryExists = [bool](Test-Path -LiteralPath $script:InstallDirDefault) } catch { $errors['install-directory'] = $_.Exception.Message }
+    try { $inventory.InstallLocationKeyExists = [bool](Test-Path -LiteralPath $script:InstallLocationKey) } catch { $errors['install-location-key'] = $_.Exception.Message }
+    try { $inventory.DesktopShortcutExists = [bool](Test-Path -LiteralPath $script:DesktopShortcut) } catch { $errors['desktop-shortcut'] = $_.Exception.Message }
+    try {
+        $service = Get-VerifyServiceProbe -Name 'TauTermService'
+        $inventory.TauTermService = @{ Exists = [bool]$service.Exists; Name = 'TauTermService'; Status = [string]$service.Status; BinaryPath = [string]$service.BinaryPath; StartType = [string]$service.StartType; ProcessId = [int]$service.ProcessId }
+        if (-not $service.QueryOk) { $errors['service:tautterm-service'] = [string]$service.QueryError }
     }
-    $desktopShortcut = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'TauTerm.lnk'
-    if (Test-Path -LiteralPath $desktopShortcut) { Remove-TestPath $desktopShortcut }
-    if (Test-Path -LiteralPath (Join-Path $env:ProgramData 'TauTerm')) {
-        Write-Log "Cleaning test-owned $(Join-Path $env:ProgramData 'TauTerm')"
-        Remove-TestPath (Join-Path $env:ProgramData 'TauTerm')
+    catch { $errors['service:tautterm-service'] = $_.Exception.Message }
+    $comServiceExists = $false
+    $driverKeyExists = $false
+    $ownerValue = $null
+    $comStatus = 'missing'
+    $comBinary = ''
+    try {
+        $comService = Get-VerifyServiceProbe -Name 'com0com'
+        $comServiceExists = [bool]$comService.Exists
+        $comStatus = [string]$comService.Status
+        $comBinary = [string]$comService.BinaryPath
+        if (-not $comService.QueryOk) { $errors['service:com0com'] = [string]$comService.QueryError }
     }
-    $script:Details["reset-$Stage"] = @{ cleaned = $true }
+    catch { $errors['service:com0com'] = $_.Exception.Message }
+    try { $driverKeyExists = [bool](Test-Path -LiteralPath $script:Com0comDriverKey) } catch { $errors['driver-registration-key'] = $_.Exception.Message }
+    if ($driverKeyExists) {
+        try { $ownerValue = Get-RegValue $script:Com0comDriverKey 'TauTermInstalled' } catch { $errors['driver-ownership-marker'] = $_.Exception.Message }
+    }
+    $inventory.Com0com = @{
+        ServiceExists = $comServiceExists
+        ServiceStatus = $comStatus
+        BinaryPath = $comBinary
+        DriverKeyExists = $driverKeyExists
+        OwnerValue = $ownerValue
+        Pairs = @()
+        PairsQueryOk = $true
+        PairsError = ''
+    }
+    if ($Purpose -eq 'Observe' -and ($comServiceExists -or $driverKeyExists)) {
+        try {
+            $preferred = ''
+            if ($null -ne $inventory.UninstallRegistration -and $inventory.UninstallRegistration.InstallDir) { $preferred = [string]$inventory.UninstallRegistration.InstallDir }
+            if (-not $preferred) { $preferred = $script:HarnessToolDir }
+            $listing = Get-SetupcState -PreferredDir $preferred
+            $inventory.Com0com.Pairs = @($listing.Pairs)
+            if ($null -eq $listing.ExitCode -or $listing.TimedOut -or $listing.ExitCode -ne 0) {
+                $inventory.Com0com.PairsQueryOk = $false
+                $inventory.Com0com.PairsError = if ($listing.TimedOut) { 'setupc list timed out' } elseif ($null -eq $listing.ExitCode) { 'no setupc.exe available' } else { ("setupc list exited {0}: {1}" -f $listing.ExitCode, $listing.StdErr) }
+            }
+        }
+        catch {
+            $inventory.Com0com.PairsQueryOk = $false
+            $inventory.Com0com.PairsError = $_.Exception.Message
+        }
+    }
+    elseif ($Purpose -eq 'Preflight' -and ($comServiceExists -or $driverKeyExists)) {
+        # Read-only preflight never executes setupc; an existing driver already refuses the run and
+        # the pair probe is reported as indeterminate instead of guessed.
+        $inventory.Com0com.PairsQueryOk = $false
+        $inventory.Com0com.PairsError = 'com0com driver present during preflight; setupc was not executed (read-only preflight)'
+    }
+    try { $inventory.Processes = @(Get-VerifyProcessInventory) } catch { $errors['processes'] = $_.Exception.Message }
+    $dataPaths = @()
+    foreach ($definition in @(Get-VerifyUserDataDefinitions)) {
+        $exists = $false
+        try { $exists = [bool](Test-Path -LiteralPath $definition.Path) } catch { $errors["data:$($definition.Id)"] = $_.Exception.Message }
+        $dataPaths += @{ Id = [string]$definition.Id; Path = [string]$definition.Path; Exists = $exists }
+    }
+    $inventory.DataPaths = $dataPaths
+    try {
+        $tempDir = [string]$env:TEMP
+        if ($tempDir -and (Test-Path -LiteralPath $tempDir)) {
+            $inventory.TempCrashDirs = @(Get-ChildItem -LiteralPath $tempDir -Directory -Filter 'TauTerm-crash-*' -ErrorAction Stop | ForEach-Object { [string]$_.FullName })
+        }
+    }
+    catch { $errors['data:temp-crash'] = $_.Exception.Message }
+    return $inventory
 }
 
-function Assert-CleanBaseline {
-    param([string]$Stage)
-    $state = Get-InstalledState
-    Assert-That ($null -eq $state) "baseline ($Stage): no TauTerm uninstall registration exists"
-    Assert-That (-not (Test-Path -LiteralPath $script:InstallDirDefault)) "baseline ($Stage): $($script:InstallDirDefault) is absent" $script:InstallDirDefault
-    Assert-That (-not (Get-ServiceSnapshot 'TauTermService').Exists) "baseline ($Stage): TauTermService is absent"
-    Assert-That (-not (Get-ServiceSnapshot 'com0com').Exists) "baseline ($Stage): com0com driver service is absent"
-    Assert-That (-not (Test-Path -LiteralPath (Join-Path $env:ProgramData 'TauTerm'))) "baseline ($Stage): ProgramData\TauTerm is absent"
-    Assert-That (-not (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TauTerm'))) "baseline ($Stage): LOCALAPPDATA\TauTerm is absent"
-    $desktopShortcut = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'TauTerm.lnk'
-    Assert-That (-not (Test-Path -LiteralPath $desktopShortcut)) "baseline ($Stage): desktop shortcut is absent"
-    Reset-TestState -Stage $Stage
+function Get-VerifyPreflightSnapshot {
+    <# Read-only startup snapshot. Must run before any work directory or mutation. #>
+    $inventory = Get-VerifyInventory -Purpose Preflight
+    return ConvertTo-OwnershipSnapshot -Inventory $inventory -Context (Get-VerifyOwnershipContext) -NowUtc (Get-UtcNowText)
+}
+
+function Get-Com0comPairListing {
+    <# Read-only helper for cleanup identity checks; uses the recorded harness setupc copy first. #>
+    param([string]$PreferredDir = '')
+    $service = Get-VerifyServiceProbe -Name 'com0com'
+    if (-not $service.QueryOk) { throw "com0com service query failed: $($service.QueryError)" }
+    $keyExists = $false
+    try { $keyExists = [bool](Test-Path -LiteralPath $script:Com0comDriverKey) } catch { throw "cannot query com0com driver key: $($_.Exception.Message)" }
+    if (-not $service.Exists -and -not $keyExists) {
+        return [pscustomobject]@{ DriverPresent = $false; Pairs = @(); PairsQueryOk = $true; PairsError = ''; Service = $service }
+    }
+    $listing = Get-SetupcState -PreferredDir $PreferredDir
+    $ok = ($null -ne $listing.ExitCode) -and (-not $listing.TimedOut) -and ($listing.ExitCode -eq 0)
+    $errorText = ''
+    if (-not $ok) {
+        $errorText = if ($listing.TimedOut) { 'setupc list timed out' } elseif ($null -eq $listing.ExitCode) { 'no setupc.exe available' } else { ("setupc list exited {0}: {1}" -f $listing.ExitCode, $listing.StdErr) }
+    }
+    return [pscustomobject]@{ DriverPresent = $true; Pairs = @($listing.Pairs); PairsQueryOk = $ok; PairsError = $errorText; Service = $service }
+}
+
+# ── Cleanup adapter (identity-verified, journal-driven operations only) ────────────────────────
+
+function Get-VerifyEntryStatus {
+    <#
+    Read-only status for one journal entry:
+      Present = the recorded owned identity exists with the recorded identity attributes;
+      Foreign = the owned identity is gone but an unrelated resource now occupies its name/PID/bus.
+    #>
+    param([Parameter(Mandatory = $true)]$Entry)
+    $identity = $Entry.Identity
+    switch ([string]$Entry.CleanupType) {
+        'stop-process' {
+            $process = Get-Process -Id ([int]$identity.Id) -ErrorAction SilentlyContinue
+            if ($null -eq $process) { return @{ Present = $false; Foreign = $false; Detail = ('process {0} is not running' -f $identity.Id) } }
+            $startTicks = [long]0
+            try { $startTicks = [long]$process.StartTime.ToUniversalTime().Ticks } catch { }
+            if ($startTicks -ne [long]$identity.StartTimeUtcTicks) {
+                return @{ Present = $false; Foreign = $true; Detail = ('PID {0} start time changed ({1} vs recorded {2}); preserved' -f $identity.Id, $startTicks, $identity.StartTimeUtcTicks) }
+            }
+            $path = ''
+            try { $path = [string]$process.Path } catch { }
+            if ($identity.Path -and $path -and ((Normalize-PathText $path) -ine (Normalize-PathText ([string]$identity.Path)))) {
+                return @{ Present = $false; Foreign = $true; Detail = ('PID {0} image path changed to {1}; preserved' -f $identity.Id, $path) }
+            }
+            return @{ Present = $true; Foreign = $false; Detail = ('pid {0} startTicks={1}' -f $identity.Id, $identity.StartTimeUtcTicks) }
+        }
+        'uninstaller' {
+            $path = [string]$identity.UninstallerPath
+            if ($path -and (Test-Path -LiteralPath $path)) { return @{ Present = $true; Foreign = $false; Detail = $path } }
+            return @{ Present = $false; Foreign = $false; Detail = ('uninstaller {0} is absent' -f $path) }
+        }
+        'remove-path' {
+            $path = [string]$identity.Path
+            if ($path -and (Test-Path -LiteralPath $path)) { return @{ Present = $true; Foreign = $false; Detail = $path } }
+            return @{ Present = $false; Foreign = $false; Detail = ('path {0} is absent' -f $path) }
+        }
+        'remove-registry-key' {
+            $key = [string]$identity.Path
+            if ($key -and (Test-Path -LiteralPath $key)) { return @{ Present = $true; Foreign = $false; Detail = $key } }
+            return @{ Present = $false; Foreign = $false; Detail = ('registry key {0} is absent' -f $key) }
+        }
+        'remove-service' {
+            $service = Get-VerifyServiceProbe -Name ([string]$identity.Name)
+            if (-not $service.QueryOk) { throw "TauTermService query failed: $($service.QueryError)" }
+            if (-not $service.Exists) { return @{ Present = $false; Foreign = $false; Detail = 'TauTermService is absent' } }
+            if ($identity.BinaryPath -and $service.BinaryPath -and ((Normalize-PathText ([string]$service.BinaryPath)) -ine (Normalize-PathText ([string]$identity.BinaryPath)))) {
+                return @{ Present = $false; Foreign = $true; Detail = ('TauTermService now points at {0}; preserved' -f $service.BinaryPath) }
+            }
+            return @{ Present = $true; Foreign = $false; Detail = ('TauTermService binPath={0}' -f $service.BinaryPath) }
+        }
+        'remove-pair' {
+            $toolDir = [string]$identity.ToolDir
+            $listing = Get-Com0comPairListing -PreferredDir $toolDir
+            if (-not $listing.DriverPresent) { return @{ Present = $false; Foreign = $false; Detail = 'com0com driver is absent' } }
+            if (-not $listing.PairsQueryOk) { throw "cannot list com0com pairs: $($listing.PairsError)" }
+            $bus = [int]$identity.BusIndex
+            $atBus = @(Get-OwnershipPairIdentities -Pairs @($listing.Pairs) | Where-Object { $_.BusIndex -eq $bus } | Select-Object -First 1)
+            if ($atBus.Count -eq 0) { return @{ Present = $false; Foreign = $false; Detail = ('com0com bus {0} has no port pair' -f $bus) } }
+            if ((@($atBus[0].Lines) -join '|') -ne (@($identity.Lines) -join '|')) {
+                return @{ Present = $false; Foreign = $true; Detail = ('com0com bus {0} now carries different endpoints ({1}); preserved' -f $bus, (@($atBus[0].Lines) -join ' | ')) }
+            }
+            return @{ Present = $true; Foreign = $false; Detail = (@($atBus[0].Lines) -join ' | ') }
+        }
+        'uninstall-driver' {
+            $service = Get-VerifyServiceProbe -Name 'com0com'
+            if (-not $service.QueryOk) { throw "com0com service query failed: $($service.QueryError)" }
+            $keyExists = $false
+            try { $keyExists = [bool](Test-Path -LiteralPath $script:Com0comDriverKey) } catch { throw "cannot query com0com driver key: $($_.Exception.Message)" }
+            if (-not $service.Exists -and -not $keyExists) { return @{ Present = $false; Foreign = $false; Detail = 'com0com driver is absent' } }
+            if ($service.Exists -and $identity.ServiceBinaryPath -and $service.BinaryPath -and ((Normalize-PathText ([string]$service.BinaryPath)) -ine (Normalize-PathText ([string]$identity.ServiceBinaryPath)))) {
+                return @{ Present = $false; Foreign = $true; Detail = ('com0com service now uses binary {0}; preserved' -f $service.BinaryPath) }
+            }
+            return @{ Present = $true; Foreign = $false; Detail = ('com0com service={0} driverKey={1}' -f $service.Exists, $keyExists) }
+        }
+        default { throw ("unknown cleanup strategy '{0}' for entry {1}" -f $Entry.CleanupType, $Entry.Id) }
+    }
+}
+
+function Stop-VerifyOwnedProcess {
+    param([Parameter(Mandatory = $true)]$Entry)
+    $identity = $Entry.Identity
+    $status = Get-VerifyEntryStatus -Entry $Entry
+    if (-not $status.Present) { return @{ Retained = $false } }
+    $process = Get-Process -Id ([int]$identity.Id) -ErrorAction SilentlyContinue
+    if ($null -eq $process) { return @{ Retained = $false } }
+    $startTicks = [long]0
+    try { $startTicks = [long]$process.StartTime.ToUniversalTime().Ticks } catch { }
+    if ($startTicks -ne [long]$identity.StartTimeUtcTicks) { throw "owned process PID $($identity.Id) identity changed before stop; refusing to stop it" }
+    Write-Log ("Cleanup: stopping owned process PID {0} (startTicks={1}, path={2})" -f $identity.Id, $identity.StartTimeUtcTicks, $identity.Path)
+    try {
+        Stop-Process -Id ([int]$identity.Id) -Force -ErrorAction Stop
+    }
+    catch {
+        $still = Get-Process -Id ([int]$identity.Id) -ErrorAction SilentlyContinue
+        if ($null -ne $still) { throw ("Stop-Process PID {0} failed: {1}" -f $identity.Id, $_.Exception.Message) }
+        return @{ Retained = $false }
+    }
+    $exited = Wait-Until { if ($null -eq (Get-Process -Id ([int]$identity.Id) -ErrorAction SilentlyContinue)) { $true } else { $null } } -TimeoutSeconds 15
+    if (-not $exited) { throw "owned process PID $($identity.Id) is still running after Stop-Process" }
+    return @{ Retained = $false }
+}
+
+function Invoke-VerifyOwnedUninstall {
+    param([Parameter(Mandatory = $true)]$Entry)
+    $uninstaller = [string]$Entry.Identity.UninstallerPath
+    $installDir = [string]$Entry.Identity.InstallDir
+    if (-not $uninstaller -or -not (Test-Path -LiteralPath $uninstaller)) { throw "owned uninstaller is missing: $uninstaller" }
+    if ((Normalize-PathText (Split-Path -Parent $uninstaller)) -ine (Normalize-PathText $installDir)) { throw "owned uninstaller $uninstaller is outside the recorded install directory $installDir" }
+    Write-Log ("Cleanup: invoking owned uninstaller {0} (entry {1})" -f $uninstaller, $Entry.Id)
+    $result = Invoke-Captured -FilePath $uninstaller -Arguments @('/S') -TimeoutSeconds 300
+    Write-Log ("Cleanup: uninstaller exit {0} (timedOut={1})" -f $result.ExitCode, $result.TimedOut)
+    if ($result.TimedOut -or $result.ExitCode -ne 0) {
+        $tail = ($result.StdErr.Trim() + ' ' + $result.StdOut.Trim()).Trim()
+        throw ("owned uninstaller failed: exit={0} timedOut={1} output={2}" -f $result.ExitCode, $result.TimedOut, $tail)
+    }
+    $gone = Wait-Until { if ((Test-Path -LiteralPath $installDir) -or (Test-Path -LiteralPath $uninstaller)) { $null } else { $true } } -TimeoutSeconds 300
+    if (-not $gone) { throw "owned uninstaller exited 0 but installation remains at $installDir" }
+    return @{ Retained = $false }
+}
+
+function Remove-VerifyOwnedPath {
+    param([Parameter(Mandatory = $true)]$Entry)
+    $path = [string]$Entry.Identity.Path
+    if (-not (Test-OwnershipRemovalPathSafe -Path $path)) { throw "refusing to remove unsafe owned path '$path'" }
+    if (-not (Test-Path -LiteralPath $path)) { return @{ Retained = $false } }
+    Write-Log ("Cleanup: removing owned path {0} (entry {1})" -f $path, $Entry.Id)
+    Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $path) { throw "owned path still exists after removal: $path" }
+    return @{ Retained = $false }
+}
+
+function Remove-VerifyOwnedRegistryKey {
+    param([Parameter(Mandatory = $true)]$Entry)
+    $key = [string]$Entry.Identity.Path
+    if ($key -notmatch '^HKLM:\\Software\\(TauTerm|Microsoft\\Windows\\CurrentVersion\\Uninstall\\TauTerm)$') {
+        throw "refusing to remove unexpected registry key '$key'"
+    }
+    if (-not (Test-Path -LiteralPath $key)) { return @{ Retained = $false } }
+    Write-Log ("Cleanup: removing owned registry key {0} (entry {1})" -f $key, $Entry.Id)
+    Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $key) { throw "owned registry key still exists after removal: $key" }
+    return @{ Retained = $false }
+}
+
+function Remove-VerifyOwnedService {
+    param([Parameter(Mandatory = $true)]$Entry)
+    $name = [string]$Entry.Identity.Name
+    if ($name -ne 'TauTermService') { throw "refusing to remove unexpected service '$name'" }
+    $status = Get-VerifyEntryStatus -Entry $Entry
+    if (-not $status.Present) { return @{ Retained = $false } }
+    Write-Log ("Cleanup: stopping and deleting owned service {0} (entry {1})" -f $name, $Entry.Id)
+    [void](Invoke-Captured -FilePath 'sc.exe' -Arguments @('stop', $name) -TimeoutSeconds 60)
+    $stopped = Wait-Until {
+        $probe = Get-VerifyServiceProbe -Name $name
+        if ((-not $probe.QueryOk) -or (-not $probe.Exists) -or ($probe.Status -eq 'STOPPED')) { $true } else { $null }
+    } -TimeoutSeconds 60
+    if (-not $stopped) { throw "owned service $name did not reach STOPPED/absent" }
+    $delete = Invoke-Captured -FilePath 'sc.exe' -Arguments @('delete', $name) -TimeoutSeconds 60
+    $gone = Wait-Until {
+        $probe = Get-VerifyServiceProbe -Name $name
+        if ($probe.QueryOk -and -not $probe.Exists) { $true } else { $null }
+    } -TimeoutSeconds 60
+    if (-not $gone) {
+        throw ("owned service {0} still exists after sc delete (exit={1}): {2}" -f $name, $delete.ExitCode, $delete.StdErr.Trim())
+    }
+    return @{ Retained = $false }
+}
+
+function Remove-VerifyOwnedPair {
+    param([Parameter(Mandatory = $true)]$Entry)
+    $identity = $Entry.Identity
+    $toolDir = [string]$identity.ToolDir
+    $bus = [int]$identity.BusIndex
+    $listing = Get-Com0comPairListing -PreferredDir $toolDir
+    if (-not $listing.DriverPresent) { return @{ Retained = $false } }
+    if (-not $listing.PairsQueryOk) { throw "cannot list com0com pairs before removing bus $bus`: $($listing.PairsError)" }
+    $atBus = @(Get-OwnershipPairIdentities -Pairs @($listing.Pairs) | Where-Object { $_.BusIndex -eq $bus } | Select-Object -First 1)
+    if ($atBus.Count -eq 0) { return @{ Retained = $false } }
+    if ((@($atBus[0].Lines) -join '|') -ne (@($identity.Lines) -join '|')) { throw "com0com bus $bus identity changed; refusing to remove a foreign pair" }
+    $setupc = Join-Path $toolDir 'setupc.exe'
+    if (-not $toolDir -or -not (Test-Path -LiteralPath $setupc)) { throw "owned setupc tool copy is missing: $setupc" }
+    Write-Log ("Cleanup: removing owned com0com port pair on bus {0} ({1})" -f $bus, (@($identity.Lines) -join ' | '))
+    $result = Invoke-Setupc -Directory $toolDir -Arguments @('--silent', 'remove', "$bus") -Name 'cleanup-remove-owned-pair' -TimeoutSeconds 120
+    if ($result.TimedOut -or $result.ExitCode -ne 0) { throw ("owned setupc remove {0} failed: exit={1} timedOut={2} stderr={3}" -f $bus, $result.ExitCode, $result.TimedOut, $result.StdErr.Trim()) }
+    return @{ Retained = $false }
+}
+
+function Uninstall-VerifyOwnedDriver {
+    param([Parameter(Mandatory = $true)]$Entry)
+    $identity = $Entry.Identity
+    $toolDir = [string]$identity.ToolDir
+    $listing = Get-Com0comPairListing -PreferredDir $toolDir
+    if (-not $listing.DriverPresent) { return @{ Retained = $false } }
+    if (-not $listing.PairsQueryOk) { throw "cannot list com0com pairs before driver uninstall: $($listing.PairsError)" }
+    $remaining = @($listing.Pairs | Where-Object { ([string]$_).Trim() -ne '' })
+    if ($remaining.Count -gt 0) {
+        return @{ Retained = $true; Reason = ('com0com port pairs remain ({0}); preserving the shared driver' -f ($remaining -join ' | ')) }
+    }
+    $setupc = Join-Path $toolDir 'setupc.exe'
+    if (-not $toolDir -or -not (Test-Path -LiteralPath $setupc)) { throw "owned setupc tool copy is missing: $setupc" }
+    Write-Log ("Cleanup: uninstalling owned com0com driver via {0} (entry {1})" -f $setupc, $Entry.Id)
+    $result = Invoke-Setupc -Directory $toolDir -Arguments @('--silent', 'uninstall') -Name 'cleanup-uninstall-owned-driver' -TimeoutSeconds 180
+    if ($result.TimedOut -or $result.ExitCode -ne 0) { throw ("owned setupc uninstall failed: exit={0} timedOut={1} stderr={2}" -f $result.ExitCode, $result.TimedOut, $result.StdErr.Trim()) }
+    $gone = Wait-Until {
+        $probe = Get-VerifyServiceProbe -Name 'com0com'
+        $keyExists = $false
+        try { $keyExists = [bool](Test-Path -LiteralPath $script:Com0comDriverKey) } catch { return $null }
+        if ($probe.QueryOk -and -not $probe.Exists -and -not $keyExists) { $true } else { $null }
+    } -TimeoutSeconds 90
+    if (-not $gone) { throw 'owned com0com driver service/registry key still present after setupc uninstall' }
+    return @{ Retained = $false }
+}
+
+function New-VerifyOwnershipAdapter {
+    return @{
+        GetEntryStatus = { param($Entry, $Context) Get-VerifyEntryStatus -Entry $Entry }
+        StopProcess = { param($Entry, $Context) Stop-VerifyOwnedProcess -Entry $Entry }
+        InvokeUninstall = { param($Entry, $Context) Invoke-VerifyOwnedUninstall -Entry $Entry }
+        RemovePath = { param($Entry, $Context) Remove-VerifyOwnedPath -Entry $Entry }
+        RemoveRegistryKey = { param($Entry, $Context) Remove-VerifyOwnedRegistryKey -Entry $Entry }
+        RemoveService = { param($Entry, $Context) Remove-VerifyOwnedService -Entry $Entry }
+        RemovePair = { param($Entry, $Context) Remove-VerifyOwnedPair -Entry $Entry }
+        UninstallDriver = { param($Entry, $Context) Uninstall-VerifyOwnedDriver -Entry $Entry }
+    }
+}
+
+# ── Evidence helpers and ownership lifecycle helpers ──────────────────────────────────────────
+
+function Save-OwnershipJournal {
+    param([Parameter(Mandatory = $true)]$Journal, [Parameter(Mandatory = $true)][string]$Path)
+    $directory = Split-Path -Parent $Path
+    if ($directory -and -not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Force -Path $directory | Out-Null }
+    [System.IO.File]::WriteAllText($Path, ($Journal | ConvertTo-Json -Depth 24), [System.Text.UTF8Encoding]::new($false))
+}
+
+function Save-VerifyJson {
+    param([Parameter(Mandatory = $true)][string]$Name, $Object)
+    if (-not $script:EvidenceDir) { return '' }
+    $path = Join-Path $script:EvidenceDir $Name
+    [System.IO.File]::WriteAllText($path, ($Object | ConvertTo-Json -Depth 24), [System.Text.UTF8Encoding]::new($false))
+    return $path
+}
+
+function Update-VerifyJournalEvidence {
+    if ($null -eq $script:Journal -or -not $script:EvidenceDir) { return }
+    try {
+        Save-OwnershipJournal -Journal $script:Journal -Path (Join-Path $script:EvidenceDir 'ownership-journal.json')
+    }
+    catch { Write-Log ("Ownership: could not persist ownership journal: {0}" -f $_.Exception.Message) }
+}
+
+function Invoke-VerifyOwnershipCleanup {
+    <# Run the ownership-journal cleanup through the real adapter and record checks + evidence. #>
+    param([string]$Scenario = '', [string]$Reason = '')
+    if ($null -eq $script:Journal) { return $null }
+    if ($null -eq $script:OwnershipAdapter) {
+        Add-Check 'fail' 'cleanup: ownership adapter is not initialized' 'cleanup cannot run without an adapter'
+        return $null
+    }
+    Write-Log ''
+    Write-Log ("Cleanup via ownership journal (scenario='{0}', reason={1})..." -f $Scenario, $Reason)
+    $result = $null
+    try {
+        $result = Invoke-OwnedCleanup -Journal $script:Journal -Adapter $script:OwnershipAdapter -Scenario $Scenario -Context @{}
+    }
+    catch {
+        Add-Check 'fail' 'cleanup: ownership cleanup engine error' $_.Exception.Message
+        Write-Log ("Cleanup engine error: {0}" -f $_.Exception.Message)
+        Update-VerifyJournalEvidence
+        return $null
+    }
+    $script:CleanupResults.Add($result)
+    Update-VerifyJournalEvidence
+    foreach ($operation in @($result.Operations)) {
+        Write-Log ("  cleanup[{0}] {1} {2} -> {3}{4}" -f $operation.EntryId, $operation.CleanupType, $operation.Key, $operation.Outcome, $(if ($operation.Error) { ': ' + $operation.Error } elseif ($operation.Detail) { ' (' + $operation.Detail + ')' } else { '' }))
+    }
+    foreach ($failure in @($result.Failures)) {
+        Add-Check 'fail' ("cleanup: {0} {1} ({2})" -f $failure.CleanupType, $failure.Key, $failure.Phase) ("entry={0}; attempts={1}; error={2}" -f $failure.EntryId, $failure.Attempts, $failure.Error)
+    }
+    if ($result.Retained -gt 0) {
+        $retainedText = (@($result.Operations | Where-Object { $_.Outcome -eq 'retained' } | ForEach-Object { '{0}: {1}' -f $_.Key, $_.Detail }) -join '; ')
+        Add-Check 'info' ("cleanup: {0} owned resource(s) retained to protect foreign state" -f $result.Retained) $retainedText
+    }
+    if ($result.Attempted -gt 0 -and $result.Failed -eq 0) {
+        Add-Check 'pass' ("cleanup: owned resources cleaned via the ownership journal ({0} operation(s))" -f $result.Attempted) ("cleaned={0} alreadyAbsent={1} retained={2}" -f $result.Cleaned, $result.AlreadyAbsent, $result.Retained)
+    }
+    return $result
+}
+
+function Assert-CleanEnvironment {
+    <# Read-only baseline assertion. It never resets or cleans anything. #>
+    param([string]$Stage, [switch]$UseStartupSnapshot)
+    $snapshot = if ($UseStartupSnapshot) { $script:StartupSnapshot } else { Get-VerifyPreflightSnapshot }
+    $decision = Get-OwnershipPreflightDecision -Snapshot $snapshot
+    $script:Details["baseline-$Stage"] = [ordered]@{
+        ok = $decision.Ok
+        existing = @($decision.Existing)
+        indeterminate = @($decision.Indeterminate)
+        missing = @($decision.Missing)
+        refusalReasons = @($decision.RefusalReasons)
+        destructiveOperations = $decision.DestructiveOperations
+    }
+    Assert-That ($decision.Ok) "baseline ($Stage): environment is clean and fully observable (read-only)" (($decision.RefusalReasons) -join '; ')
+}
+
+function Complete-VerifyScenario {
+    <# Journal-driven end-of-scenario cleanup, then a fresh read-only baseline check. #>
+    param([string]$Stage, [string]$Scenario = '')
+    if (-not $Scenario) { $Scenario = $script:CurrentScenario }
+    $result = Invoke-VerifyOwnershipCleanup -Scenario $Scenario -Reason ("scenario '{0}' completion" -f $Stage)
+    if ($null -eq $result -or -not $result.Ok -or $result.Failed -gt 0) {
+        $script:GateStopped = $true
+        throw "GATE STOP: ownership cleanup failed ($Stage)"
+    }
+    Assert-CleanEnvironment -Stage $Stage
+    return $result
+}
+
+function Register-VerifyInstallOwnership {
+    param([string]$ActionId, [string]$Scenario, [string]$ExpectedVersion, $BeforeInventory = $null)
+    $inventory = Get-VerifyInventory -Purpose Observe
+    $entries = @(Register-OwnedInstallResources -Journal $script:Journal -Inventory $inventory -BeforeInventory $BeforeInventory `
+        -ActionId $ActionId -ExpectedInstallDir $script:InstallDirDefault -ExpectedVersion $ExpectedVersion -ToolDir $script:HarnessToolDir `
+        -Scenario $Scenario -Context (Get-VerifyOwnershipContext) -NowUtc (Get-UtcNowText))
+    Update-VerifyJournalEvidence
+    return $entries
+}
+
+function Sync-VerifyDataOwnership {
+    param([string]$ActionId, [string]$Scenario, $BeforeInventory = $null)
+    if (-not $ActionId) { return @() }
+    $inventory = Get-VerifyInventory -Purpose Observe
+    $entries = @(Register-OwnedDataResources -Journal $script:Journal -Inventory $inventory -ActionId $ActionId -Scenario $Scenario -BeforeInventory $BeforeInventory -NowUtc (Get-UtcNowText))
+    Update-VerifyJournalEvidence
+    return $entries
+}
+
+function Sync-VerifyInstallDataOwnership {
+    param([string]$Scenario = '')
+    if (-not $script:LastInstallActionId) { return @() }
+    if (-not $Scenario) { $Scenario = $script:CurrentScenario }
+    # Re-observe after the service is running: data roots and com0com pairs may be created slightly
+    # after the installer exits (notably the hosted Server driver transaction). They are still
+    # attributed to the recorded install action only when absent before that action.
+    $inventory = Get-VerifyInventory -Purpose Observe
+    $entries = @(Register-OwnedDataResources -Journal $script:Journal -Inventory $inventory -ActionId $script:LastInstallActionId -Scenario $Scenario -BeforeInventory $script:LastInstallBeforeInventory -NowUtc (Get-UtcNowText))
+    $comEntries = @(Register-Com0comResources -Journal $script:Journal -Inventory $inventory -BeforeInventory $script:LastInstallBeforeInventory -ActionId $script:LastInstallActionId -ToolDir $script:HarnessToolDir -Scenario $Scenario -NowUtc (Get-UtcNowText))
+    Update-VerifyJournalEvidence
+    return @($entries + $comEntries)
+}
+
+function New-VerifyWorkDirectory {
+    <# Only called after read-only preflight has passed. Holds the run's own com0com payload copy. #>
+    $script:WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tauterm-windows-verify-{0}" -f [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $script:WorkDir | Out-Null
+    $script:HarnessToolDir = Join-Path $script:WorkDir 'com0com-tools'
+    New-Item -ItemType Directory -Force -Path $script:HarnessToolDir | Out-Null
+    Copy-Item -Path (Join-Path $script:RepoCom0comDir '*') -Destination $script:HarnessToolDir -Recurse -Force
+    if (-not (Test-Path -LiteralPath (Join-Path $script:HarnessToolDir 'setupc.exe'))) {
+        throw "failed to stage the repository com0com payload in $($script:HarnessToolDir)"
+    }
+    return $script:WorkDir
+}
+
+function Copy-VerifyInstalledCom0comTools {
+    param([string]$InstallDir)
+    foreach ($name in @('setupc.exe', 'setup.dll', 'com0com.sys', 'com0com.inf', 'com0com.cat', 'cncport.inf', 'comport.inf')) {
+        $source = Join-Path $InstallDir $name
+        if (-not (Test-Path -LiteralPath $source)) { throw "installed com0com toolset is missing $name" }
+        Copy-Item -LiteralPath $source -Destination (Join-Path $script:HarnessToolDir $name) -Force
+    }
+}
+
+# ── Core lifecycle assertions and actions ─────────────────────────────────────────────────────
+
+function Get-InstalledState {
+    $key = $script:UninstallKey
+    if (-not (Test-Path -LiteralPath $key)) { return $null }
+    $props = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+    if ($null -eq $props) { return $null }
+    $location = Get-Prop $props 'InstallLocation'
+    if ($null -eq $location) { return $null }
+    return [pscustomobject]@{
+        Key = $key
+        InstallDir = ([string]$location).Trim().Trim('"')
+        DisplayVersion = [string](Get-Prop $props 'DisplayVersion')
+        UninstallString = [string](Get-Prop $props 'UninstallString')
+        DisplayName = [string](Get-Prop $props 'DisplayName')
+    }
 }
 
 function Get-AppVersionInfo {
@@ -425,10 +999,26 @@ function Invoke-InstallerFile {
 function Install-TauTerm {
     param([string]$Installer, [string]$Label, [string]$ExpectedVersion)
     Assert-That (Test-Path -LiteralPath $Installer) "installer exists ($Label)" $Installer
+    $scenario = $script:CurrentScenario
+    $beforeInventory = Get-VerifyInventory -Purpose Observe
     $result = Invoke-InstallerFile -Installer $Installer -Label $Label -Arguments @('/S')
+    $outcome = if ($result.TimedOut) { 'timeout' } elseif ($result.ExitCode -eq 0) { 'succeeded' } else { 'failed' }
+    $actionId = Add-OwnershipAction -Journal $script:Journal -Kind 'install' -Label ("installer ({0})" -f $Label) -Outcome $outcome `
+        -ExitCode ([int]$result.ExitCode) -TimedOut ([bool]$result.TimedOut) `
+        -Detail @{ installer = $Installer; label = $Label; expectedVersion = $ExpectedVersion } -Scenario $scenario -NowUtc (Get-UtcNowText)
+    $script:LastInstallActionId = $actionId
+    $script:LastInstallBeforeInventory = $beforeInventory
+    # Record what this attempt actually created even when it failed or timed out; this is what makes
+    # an interrupted install recoverable without guessing from names or fixed paths.
+    $observedAfter = @(Register-VerifyInstallOwnership -ActionId $actionId -Scenario $scenario -ExpectedVersion $ExpectedVersion -BeforeInventory $beforeInventory)
+    if (-not ($result.ExitCode -eq 0 -and -not $result.TimedOut)) {
+        Add-Check 'info' "install attempt observation ($Label)" ("owned resources recorded from the partial state: {0}" -f (($observedAfter | ForEach-Object { $_.Key }) -join ', '))
+    }
     Assert-That ($result.ExitCode -eq 0 -and -not $result.TimedOut) "silent install exits 0 ($Label)" "exit=$($result.ExitCode) timedOut=$($result.TimedOut)"
     $state = Wait-Until { Get-InstalledState } -TimeoutSeconds 30
     Assert-That ($null -ne $state) "install writes the HKLM uninstall registration ($Label)"
+    # Refresh ownership from the settled post-install state using the same recorded action.
+    [void](Register-VerifyInstallOwnership -ActionId $actionId -Scenario $scenario -ExpectedVersion $ExpectedVersion -BeforeInventory $beforeInventory)
     Assert-That ($state.DisplayVersion -eq $ExpectedVersion) "uninstall registration DisplayVersion is $ExpectedVersion ($Label)" $state.DisplayVersion
     Assert-That ((Normalize-PathText $state.InstallDir) -ieq (Normalize-PathText $script:InstallDirDefault)) "per-machine install directory is under Program Files ($Label)" $state.InstallDir
     Assert-That (Test-Path -LiteralPath (Join-Path $state.InstallDir 'tauterm.exe')) "installed tauterm.exe exists ($Label)"
@@ -439,8 +1029,7 @@ function Install-TauTerm {
     Assert-That (Test-Path -LiteralPath (Join-Path $state.InstallDir 'conpty/win-x64/OpenConsole.exe')) "installed ConPTY engine exists ($Label)" 'conpty/win-x64/OpenConsole.exe'
     Assert-That (Test-Path -LiteralPath (Join-Path $state.InstallDir 'setupc.exe')) "installed com0com setupc.exe exists ($Label)"
     Assert-That (Test-Path -LiteralPath (Join-Path $state.InstallDir 'tauterm-setupc.exe')) "installed bounded setupc helper tauterm-setupc.exe exists ($Label)"
-    $desktopShortcut = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'TauTerm.lnk'
-    Assert-That (Test-Path -LiteralPath $desktopShortcut) "silent install creates the desktop shortcut ($Label)" $desktopShortcut
+    Assert-That (Test-Path -LiteralPath $script:DesktopShortcut) "silent install creates the desktop shortcut ($Label)" $script:DesktopShortcut
     return $state
 }
 
@@ -452,8 +1041,6 @@ function Assert-InstalledVersion {
     $versionInfo = Get-AppVersionInfo -Executable (Join-Path $state.InstallDir 'tauterm.exe')
     Assert-That (Test-VersionMatches $versionInfo.ProductVersion $ExpectedVersion) "tauterm.exe ProductVersion matches $ExpectedVersion ($Label)" "ProductVersion=$($versionInfo.ProductVersion)"
     Assert-That (Test-VersionMatches $versionInfo.FileVersion $ExpectedVersion) "tauterm.exe FileVersion matches $ExpectedVersion ($Label)" "FileVersion=$($versionInfo.FileVersion)"
-    # The native TRDP helper is a separate CMake-built executable with no Tauri version resource;
-    # its metadata is recorded for evidence but is not expected to carry the app version.
     $bridgeInfo = Get-AppVersionInfo -Executable (Join-Path $state.InstallDir 'tauterm-trdp-bridge.exe')
     Add-Check 'info' "tauterm-trdp-bridge.exe version resource ($Label)" "ProductVersion=$($bridgeInfo.ProductVersion) FileVersion=$($bridgeInfo.FileVersion)"
     $script:Details["version-$Label"] = @{
@@ -473,9 +1060,6 @@ function Assert-TauTermService {
     $expectedBinary = Normalize-PathText (Join-Path $InstallDir 'tauterm-service.exe')
     Assert-That ((Normalize-PathText $service.BinaryPath) -ieq $expectedBinary) "TauTermService binPath points at the installed service binary ($Label)" $service.BinaryPath
     Assert-That ($service.StartType -match 'AUTO_START' -and $service.StartType -match 'DELAYED') "TauTermService is delayed-auto start ($Label)" $service.StartType
-    # The PID printed by `sc query` is advisory: Server images were observed reporting RUNNING
-    # with PID 0 while the real tauterm-service.exe process was alive. Verify the live process
-    # by image path (preferring the reported PID, otherwise the unique running service image).
     $reportedPid = [int]$service.ProcessId
     $processId = $reportedPid
     $processPath = Get-TauTermServiceProcessPath -ProcessId $reportedPid
@@ -503,7 +1087,7 @@ function Assert-Com0comOwned {
     Assert-That ($state.ServiceExists) "com0com driver service exists after install ($Label)"
     Assert-That ($state.ServiceStatus -eq 'RUNNING' -or $state.ServiceStatus -eq 'STOPPED') "com0com driver service is queryable ($Label)" $state.ServiceStatus
     Assert-That ($state.OwnerValue -eq 1) "com0com is marked TauTerm-owned (TauTermInstalled=1) ($Label)" "TauTermInstalled=$($state.OwnerValue)"
-    Assert-That ($null -ne $state.ListExitCode -and $state.ListExitCode -eq 0 -and -not $state.TimedOut) "setupc list succeeds ($Label)" "exit=$($state.ListExitCode)"
+    Assert-That ($null -ne $state.ListExitCode -and $state.ListExitCode -eq 0 -and -not $state.ListTimedOut) "setupc list succeeds ($Label)" "exit=$($state.ListExitCode) timedOut=$($state.ListTimedOut)"
     Assert-That ($state.Pairs.Count -eq 0) "installer left no com0com port pairs behind ($Label)" ($state.Pairs -join ' | ')
     $script:Details["com0com-$Label"] = @{
         owner = $state.OwnerValue
@@ -513,11 +1097,21 @@ function Assert-Com0comOwned {
     }
 }
 
-function Assert-NoDriver {
-    param([string]$Label)
-    $state = Get-Com0comState
-    Assert-That (-not $state.ServiceExists) "com0com driver service is absent ($Label)" $state.ServiceStatus
-    Assert-That ($null -eq $state.OwnerValue) "com0com TauTermInstalled ownership marker is absent ($Label)" "TauTermInstalled=$($state.OwnerValue)"
+function Assert-PostUninstallCom0com {
+    <# Shared by hosted and full modes. Ownership is always attributed by the journal; this assertion
+       only records whether the product's uninstaller was expected to remove the driver. #>
+    param([string]$Label, [bool]$OwnedBefore)
+    $after = Get-Com0comState
+    if ($after.ServiceExists) {
+        if ($OwnedBefore) {
+            Assert-That ($false) "TauTerm-owned com0com driver is removed on uninstall when no port pairs remain ($Label)" "service=$($after.ServiceStatus)"
+        }
+        Add-Check 'info' "uninstall kept a com0com driver whose ownership TauTerm never recorded ($Label)" "service=$($after.ServiceStatus); the ownership journal attributes the driver to this run's install and cleanup handles it under the shared ownership rules"
+    }
+    else {
+        Assert-That ($null -eq $after.OwnerValue) "com0com ownership marker is gone after the driver is removed ($Label)" "TauTermInstalled=$($after.OwnerValue)"
+        Add-Check 'info' "TauTerm-owned com0com driver is removed on uninstall when no port pairs remain ($Label)" 'driver service absent'
+    }
 }
 
 function Copy-AppLogs {
@@ -616,6 +1210,34 @@ namespace TauTermVerify {
     })
 }
 
+function Get-VerifyLaunchedProcessIdentity {
+    <# Capture PID + start time + image path right after Start-Process; this is the only identity a
+       later cleanup may use to stop the process. #>
+    param([Parameter(Mandatory = $true)]$Process, [string]$Executable)
+    $processId = [int]$Process.Id
+    $startTicks = [long]0
+    try {
+        $Process.Refresh()
+        if (-not $Process.HasExited) { $startTicks = [long]$Process.StartTime.ToUniversalTime().Ticks }
+    }
+    catch { }
+    if ($startTicks -le 0) {
+        try { $startTicks = [long](Get-Process -Id $processId -ErrorAction Stop).StartTime.ToUniversalTime().Ticks } catch { }
+    }
+    if ($startTicks -le 0) {
+        try {
+            $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop
+            if ($null -ne $cim) { $startTicks = [long]([DateTime]$cim.CreationDate).ToUniversalTime().Ticks }
+        }
+        catch { }
+    }
+    $path = ''
+    try { $path = [string](Get-Process -Id $processId -ErrorAction Stop).Path } catch { }
+    if (-not $path) { $path = $Executable }
+    if ($startTicks -le 0) { throw "could not read the start time of launched process PID $processId; refusing to own an unidentifiable process" }
+    return @{ Id = $processId; StartTimeUtcTicks = $startTicks; Path = $path; Name = 'tauterm' }
+}
+
 function Invoke-AppLaunchChecks {
     param([string]$Label, [string]$ExpectedVersion)
     $state = Get-InstalledState
@@ -630,16 +1252,33 @@ function Invoke-AppLaunchChecks {
     $crashDir = Join-Path $env:LOCALAPPDATA 'TauTerm\crash'
     $stdoutPath = Join-Path $script:EvidenceDir "app-$Label.stdout.txt"
     $stderrPath = Join-Path $script:EvidenceDir "app-$Label.stderr.txt"
+    $beforeLaunch = Get-VerifyInventory -Purpose Observe
     $launchEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $process = Start-Process -FilePath $exe -WorkingDirectory $installDir -PassThru -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-    $script:RunningApp = $process
-    $script:RunningAppLabel = $Label
+    $launchActionId = ''
+    try {
+        $identity = Get-VerifyLaunchedProcessIdentity -Process $process -Executable $exe
+        $launchActionId = Add-OwnershipAction -Journal $script:Journal -Kind 'launch' -Label ("launch ({0})" -f $Label) -Outcome 'started' `
+            -Detail @{ pid = $identity.Id; startTimeUtcTicks = $identity.StartTimeUtcTicks; exe = $exe } -Scenario $script:CurrentScenario -NowUtc (Get-UtcNowText)
+        [void](Add-OwnedProcessResource -Journal $script:Journal -Process $identity -ActionId $launchActionId -Scenario $script:CurrentScenario -NowUtc (Get-UtcNowText))
+    }
+    catch {
+        # The process was created by this run but could not be given an ownership identity. Stop
+        # this exact Process object (never by name) before failing closed.
+        try { if (-not $process.HasExited) { $process.Kill() } } catch { }
+        throw
+    }
+    Update-VerifyJournalEvidence
     Write-Log "Launched $exe as PID $($process.Id) at epoch $launchEpoch ms (label $Label)."
 
+    # Data roots created during launch are registered against the launch action as soon as they are
+    # observable (baseline-absent + launch action + observation).
+    [void](Sync-VerifyDataOwnership -ActionId $launchActionId -Scenario $script:CurrentScenario -BeforeInventory $beforeLaunch)
     $window = $null
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
     while ([DateTime]::UtcNow -lt $deadline) {
         if ($process.HasExited) {
+            [void](Sync-VerifyDataOwnership -ActionId $launchActionId -Scenario $script:CurrentScenario -BeforeInventory $beforeLaunch)
             $earlyStderr = ''
             if (Test-Path -LiteralPath $stderrPath) { $earlyStderr = (Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue) ?? '' }
             Stop-Gate "TauTerm process stays alive until its main window appears ($Label)" "exited early with code $($process.ExitCode); stderr: $($earlyStderr.Trim())"
@@ -655,9 +1294,13 @@ function Invoke-AppLaunchChecks {
                 Responding = $main.Responding
             }
             Add-Check 'info' "top-level windows for installed TauTerm ($Label)" (($candidates | ForEach-Object { "$($_.Title) [$($_.ClassName)] visible=$($_.Visible) responding=$($_.Responding)" }) -join '; ')
+            [void](Sync-VerifyDataOwnership -ActionId $launchActionId -Scenario $script:CurrentScenario -BeforeInventory $beforeLaunch)
             break
         }
         Start-Sleep -Milliseconds 500
+    }
+    if ($null -eq $window) {
+        [void](Sync-VerifyDataOwnership -ActionId $launchActionId -Scenario $script:CurrentScenario -BeforeInventory $beforeLaunch)
     }
     Assert-That ($null -ne $window) "main window appears for the installed TauTerm ($Label)" 'no main window with a title appeared within 60s'
     Assert-That ($window.Title -eq 'TauTerm') "main window title is TauTerm ($Label)" "title=$($window.Title) handle=$($window.Handle)"
@@ -684,6 +1327,7 @@ function Invoke-AppLaunchChecks {
     $copied = Copy-AppLogs -Label $Label -LogDirs $logDirs -LaunchEpoch $launchEpoch
     Assert-That ($copied -gt 0) "captured application log file(s) for evidence ($Label)" "copied=$copied"
 
+    [void](Sync-VerifyDataOwnership -ActionId $launchActionId -Scenario $script:CurrentScenario -BeforeInventory $beforeLaunch)
     Assert-That (-not $process.HasExited -and $window.Responding) "TauTerm process remains alive and responding after log verification ($Label)" "pid=$($process.Id) windowResponding=$($window.Responding)"
     $details = @{
         pid = $process.Id
@@ -705,8 +1349,6 @@ function Invoke-AppLaunchChecks {
         if ($remaining.Count -eq 0) { $true } else { $null }
     } -TimeoutSeconds 20
     Assert-That ([bool]$noApp) "no tauterm.exe process (including the crash helper) remains after quit ($Label)" ((@(Get-Process -Name 'tauterm' -ErrorAction SilentlyContinue) | ForEach-Object { $_.Id }) -join ',')
-    $script:RunningApp = $null
-    $script:RunningAppLabel = ''
 }
 
 function Assert-UninstallCleanup {
@@ -723,9 +1365,6 @@ function Assert-UninstallCleanup {
         Write-Log ("processes at install-dir timeout: " + ($processes -join ', '))
     }
     Assert-That ([bool]$installDirGone) "install directory is removed after uninstall ($Label)" $InstallDir
-    # The generated template can remove $INSTDIR just before it deletes the HKLM uninstall key,
-    # and the real cleanup continues asynchronously in the %TEMP% copy after the launcher exits.
-    # Do not treat "install dir gone" as proof that the registry cleanup has finished.
     $registrationGone = Wait-Until {
         if ($null -eq (Get-InstalledState)) { $true } else { $null }
     } -TimeoutSeconds 90
@@ -743,15 +1382,11 @@ function Assert-UninstallCleanup {
     Assert-That ([bool]$vaultGone) "%LOCALAPPDATA%\TauTerm (credential vault and crash artifacts) is removed by uninstall ($Label)" (Join-Path $env:LOCALAPPDATA 'TauTerm')
     foreach ($pathProbe in @(
         @{ Path = (Join-Path $env:ProgramData 'TauTerm'); TimeoutSeconds = 90; Message = "%ProgramData%\TauTerm is removed after the service exited ($Label)" },
-        @{ Path = (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'TauTerm.lnk'); TimeoutSeconds = 60; Message = "desktop shortcut is removed after uninstall ($Label)" },
+        @{ Path = $script:DesktopShortcut; TimeoutSeconds = 60; Message = "desktop shortcut is removed after uninstall ($Label)" },
         @{ Path = (Join-Path $env:APPDATA 'com.tauterm.desktop'); TimeoutSeconds = 120; Message = "bundle-id application data is removed by silent uninstall ($Label)" },
         @{ Path = (Join-Path $env:LOCALAPPDATA 'com.tauterm.desktop'); TimeoutSeconds = 120; Message = "bundle-id application data is removed by silent uninstall ($Label)" },
-        @{ Path = 'HKLM:\Software\TauTerm'; TimeoutSeconds = 90; Message = "HKLM\Software\TauTerm install-location key is removed by silent uninstall ($Label)" }
+        @{ Path = $script:InstallLocationKey; TimeoutSeconds = 90; Message = "HKLM\Software\TauTerm install-location key is removed by silent uninstall ($Label)" }
     )) {
-        # The real uninstaller keeps running in its %TEMP% copy after the launcher returns.
-        # POSTUNINSTALL removes the vault, ProgramData ledger, bundle-id data and the install
-        # location key in sequence after the registry uninstall entry, so each observation must
-        # wait for the asynchronous cleanup rather than sampling one instant.
         $removed = Wait-Until {
             if (Test-Path -LiteralPath $pathProbe.Path) { $null } else { $true }
         } -TimeoutSeconds $pathProbe.TimeoutSeconds
@@ -767,17 +1402,23 @@ function Invoke-UninstallTauTerm {
     Assert-That ($result.ExitCode -eq 0 -and -not $result.TimedOut) "silent uninstall exits 0 ($Label)" "exit=$($result.ExitCode) timedOut=$($result.TimedOut)"
 }
 
+# ── Scenarios (hosted and full modes share preflight, journal, registration and cleanup) ───────
+
 function Invoke-ScenarioThirdParty {
     Write-Log ''
     Write-Log '=== Scenario 1: a pre-existing third-party com0com installation is reused and preserved ==='
-    Assert-CleanBaseline -Stage 'third-party'
+    $script:CurrentScenario = 'third-party'
+    Assert-CleanEnvironment -Stage 'third-party' -UseStartupSnapshot
 
-    $stageDir = Join-Path $script:WorkDir 'third-party-com0com'
-    New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-    Assert-That (Test-Path -LiteralPath (Join-Path $script:RepoCom0comDir 'setupc.exe')) 'staging: repository-bundled com0com setupc.exe is available' $script:RepoCom0comDir
-    Copy-Item -Path (Join-Path $script:RepoCom0comDir '*') -Destination $stageDir -Recurse -Force
-
-    $staged = Invoke-Setupc -Directory $stageDir -Arguments @('--silent', 'install', '0', '-', '-') -Name 'third-party-driver'
+    Assert-That (Test-Path -LiteralPath (Join-Path $script:HarnessToolDir 'setupc.exe')) 'staging: a private copy of repository-bundled com0com setupc.exe is available' $script:HarnessToolDir
+    $staged = Invoke-Setupc -Directory $script:HarnessToolDir -Arguments @('--silent', 'install', '0', '-', '-') -Name 'third-party-driver'
+    $stageOutcome = if ($staged.TimedOut) { 'timeout' } elseif ($staged.ExitCode -eq 0) { 'succeeded' } else { 'failed' }
+    $stageActionId = Add-OwnershipAction -Journal $script:Journal -Kind 'com0com-install' -Label 'stage third-party driver and pair' `
+        -Outcome $stageOutcome -ExitCode ([int]$staged.ExitCode) -TimedOut ([bool]$staged.TimedOut) -Detail @{ arguments = 'install 0 - -'; toolDir = $script:HarnessToolDir } -Scenario 'third-party' -NowUtc (Get-UtcNowText)
+    # Register whatever the staging action actually created even if it failed/timed out partially.
+    $observe = Get-VerifyInventory -Purpose Observe
+    [void](Register-Com0comResources -Journal $script:Journal -Inventory $observe -BeforeInventory $script:StartupSnapshot.Inventory -ActionId $stageActionId -ToolDir $script:HarnessToolDir -Scenario 'third-party' -NowUtc (Get-UtcNowText))
+    Update-VerifyJournalEvidence
     Assert-That ($staged.ExitCode -eq 0 -and -not $staged.TimedOut) 'staging: third-party com0com driver and a port pair are installed' "exit=$($staged.ExitCode) stderr=$($staged.StdErr.Trim())"
     $before = Get-Com0comState
     Assert-That ($before.ServiceExists) 'staging: com0com driver service exists before TauTerm install'
@@ -788,6 +1429,7 @@ function Invoke-ScenarioThirdParty {
     $installed = Install-TauTerm -Installer $CurrentInstaller -Label 'third-party-install' -ExpectedVersion $CurrentVersion
     Assert-InstalledVersion -Label 'third-party-install' -ExpectedVersion $CurrentVersion
     Assert-TauTermService -Label 'third-party-install' -InstallDir $installed.InstallDir
+    [void](Sync-VerifyInstallDataOwnership)
     $afterInstall = Get-Com0comState -InstalledDir $installed.InstallDir
     Assert-That ($afterInstall.ServiceExists) 'installer leaves the third-party com0com driver installed'
     Assert-That ($null -eq $afterInstall.OwnerValue) 'installer does not claim ownership of the existing third-party com0com driver' "TauTermInstalled=$($afterInstall.OwnerValue)"
@@ -802,41 +1444,44 @@ function Invoke-ScenarioThirdParty {
     $afterUninstallEndpoints = Get-Com0comPairEndpoints -Pairs $afterUninstall.Pairs
     Assert-That (($afterUninstallEndpoints -join ',') -eq ($beforeEndpoints -join ',')) 'uninstall preserves the third-party port pair(ies)' "before=$($beforeEndpoints -join ',') after=$($afterUninstallEndpoints -join ',')"
 
-    Write-Log 'Cleaning up the test-staged third-party com0com installation...'
-    $removedPair = Invoke-Setupc -Directory $stageDir -Arguments @('--silent', 'remove', '0') -Name 'third-party-remove-pair'
-    Assert-That ($removedPair.ExitCode -eq 0 -and -not $removedPair.TimedOut) 'cleanup: staged third-party port pair is removed' "exit=$($removedPair.ExitCode)"
-    $removedDriver = Invoke-Setupc -Directory $stageDir -Arguments @('--silent', 'uninstall') -Name 'third-party-remove-driver'
-    Assert-That ($removedDriver.ExitCode -eq 0 -and -not $removedDriver.TimedOut) 'cleanup: staged third-party com0com driver is removed' "exit=$($removedDriver.ExitCode)"
-    $driverGone = Wait-Until { if ((Get-ServiceSnapshot 'com0com').Exists) { $null } else { $true } } -TimeoutSeconds 60
-    Assert-That ([bool]$driverGone) 'cleanup: com0com driver service is gone after the test cleanup'
+    Write-Log 'Cleaning up the test-staged third-party com0com installation through the ownership journal...'
+    $cleanup = Complete-VerifyScenario -Stage 'third-party-cleanup'
+    $pairRemovedOp = @($cleanup.Operations | Where-Object { $_.CleanupType -eq 'remove-pair' -and $_.Outcome -eq 'removed' })
+    $driverRemovedOp = @($cleanup.Operations | Where-Object { $_.CleanupType -eq 'uninstall-driver' -and $_.Outcome -eq 'removed' })
+    Assert-That ($pairRemovedOp.Count -ge 1 -and $driverRemovedOp.Count -eq 1) 'cleanup (third-party): the owned pair and staged driver were removed via ownership-driven cleanup' ("pairOps=$($pairRemovedOp.Count) driverOps=$($driverRemovedOp.Count)")
     Write-Log 'Scenario 1 passed.'
 }
 
 function Invoke-ScenarioOwnedPair {
     Write-Log ''
     Write-Log '=== Scenario 2: TauTerm-owned com0com driver with a remaining port pair is preserved on uninstall ==='
-    Reset-TestState -Stage 'owned-pair'
-    Assert-CleanBaseline -Stage 'owned-pair'
+    $script:CurrentScenario = 'owned-pair'
+    Assert-CleanEnvironment -Stage 'owned-pair'
 
     $installed = Install-TauTerm -Installer $CurrentInstaller -Label 'owned-pair-install' -ExpectedVersion $CurrentVersion
     Assert-InstalledVersion -Label 'owned-pair-install' -ExpectedVersion $CurrentVersion
     Assert-TauTermService -Label 'owned-pair-install' -InstallDir $installed.InstallDir
+    [void](Sync-VerifyInstallDataOwnership)
     Assert-Com0comOwned -Label 'owned-pair-install' -InstallDir $installed.InstallDir
 
+    $beforePairCreate = Get-VerifyInventory -Purpose Observe
     $created = Invoke-Setupc -Directory $installed.InstallDir -Arguments @('--silent', 'install', '0', '-', '-') -Name 'owned-pair-create'
+    $pairOutcome = if ($created.TimedOut) { 'timeout' } elseif ($created.ExitCode -eq 0) { 'succeeded' } else { 'failed' }
+    $pairActionId = Add-OwnershipAction -Journal $script:Journal -Kind 'com0com-create-pair' -Label 'create port pair through installed setupc' `
+        -Outcome $pairOutcome -ExitCode ([int]$created.ExitCode) -TimedOut ([bool]$created.TimedOut) -Detail @{ arguments = 'install 0 - -'; setupc = (Join-Path $installed.InstallDir 'setupc.exe') } -Scenario 'owned-pair' -NowUtc (Get-UtcNowText)
+    # Register whatever the pair-creation action actually created even if it failed/timed out partially.
+    $pairObservation = Get-VerifyInventory -Purpose Observe
+    [void](Register-Com0comResources -Journal $script:Journal -Inventory $pairObservation -BeforeInventory $beforePairCreate -ActionId $pairActionId -ToolDir $script:HarnessToolDir -Scenario 'owned-pair' -NowUtc (Get-UtcNowText))
+    Update-VerifyJournalEvidence
     Assert-That ($created.ExitCode -eq 0 -and -not $created.TimedOut) 'staging: a port pair is created through the installed setupc.exe' "exit=$($created.ExitCode) stderr=$($created.StdErr.Trim())"
     $withPair = Get-Com0comState -InstalledDir $installed.InstallDir
     Assert-That ($withPair.Pairs.Count -gt 0) 'staging: setupc list reports the created port pair' ($withPair.Pairs -join ' | ')
     $pairEndpoints = Get-Com0comPairEndpoints -Pairs $withPair.Pairs
     $script:Details['owned-pair'] = @{ endpoints = @($pairEndpoints); pairLines = @($withPair.Pairs) }
 
-    # Keep a copy of the com0com toolset: uninstall removes the install directory, but the driver
-    # and pair must survive and this harness has to clean them up afterwards.
-    $toolDir = Join-Path $script:WorkDir 'com0com-tools'
-    New-Item -ItemType Directory -Force -Path $toolDir | Out-Null
-    foreach ($name in @('setupc.exe', 'setup.dll', 'com0com.sys', 'com0com.inf', 'com0com.cat', 'cncport.inf', 'comport.inf')) {
-        Copy-Item -LiteralPath (Join-Path $installed.InstallDir $name) -Destination (Join-Path $toolDir $name) -Force
-    }
+    # Keep a private copy of the installed com0com toolset: uninstall removes the install directory,
+    # but the driver and pair must survive and this harness has to clean them up afterwards.
+    Copy-VerifyInstalledCom0comTools -InstallDir $installed.InstallDir
 
     Invoke-UninstallTauTerm -Label 'owned-pair-uninstall' -InstallDir $installed.InstallDir
     Assert-UninstallCleanup -Label 'owned-pair-uninstall' -InstallDir $installed.InstallDir
@@ -846,26 +1491,24 @@ function Invoke-ScenarioOwnedPair {
     $leftEndpoints = Get-Com0comPairEndpoints -Pairs $left.Pairs
     Assert-That (($leftEndpoints -join ',') -eq ($pairEndpoints -join ',')) 'uninstall keeps the existing port pair' "before=$($pairEndpoints -join ',') after=$($leftEndpoints -join ',')"
 
-    Write-Log 'Cleaning up the driver and pair kept by the uninstaller...'
-    $removedPair = Invoke-Setupc -Directory $toolDir -Arguments @('--silent', 'remove', '0') -Name 'owned-pair-remove-pair'
-    Assert-That ($removedPair.ExitCode -eq 0 -and -not $removedPair.TimedOut) 'cleanup: kept port pair is removed by the harness' "exit=$($removedPair.ExitCode)"
-    $removedDriver = Invoke-Setupc -Directory $toolDir -Arguments @('--silent', 'uninstall') -Name 'owned-pair-remove-driver'
-    Assert-That ($removedDriver.ExitCode -eq 0 -and -not $removedDriver.TimedOut) 'cleanup: kept com0com driver is removed by the harness' "exit=$($removedDriver.ExitCode)"
-    $driverGone = Wait-Until { if ((Get-ServiceSnapshot 'com0com').Exists) { $null } else { $true } } -TimeoutSeconds 60
-    Assert-That ([bool]$driverGone) 'cleanup: com0com driver service is gone after the test cleanup'
-    Assert-CleanBaseline -Stage 'owned-pair-cleanup'
+    Write-Log 'Cleaning up the driver and pair kept by the uninstaller through the ownership journal...'
+    $cleanup = Complete-VerifyScenario -Stage 'owned-pair-cleanup'
+    $pairRemovedOp = @($cleanup.Operations | Where-Object { $_.CleanupType -eq 'remove-pair' -and $_.Outcome -eq 'removed' })
+    $driverRemovedOp = @($cleanup.Operations | Where-Object { $_.CleanupType -eq 'uninstall-driver' -and $_.Outcome -eq 'removed' })
+    Assert-That ($pairRemovedOp.Count -ge 1 -and $driverRemovedOp.Count -eq 1) 'cleanup (owned-pair): the owned pair and kept driver were removed via ownership-driven cleanup' ("pairOps=$($pairRemovedOp.Count) driverOps=$($driverRemovedOp.Count)")
     Write-Log 'Scenario 2 passed.'
 }
 
 function Invoke-ScenarioUpgrade {
     Write-Log ''
     Write-Log "=== Scenario 3: upgrade from published $PreviousVersion to $CurrentVersion, then full uninstall cleanup ==="
-    Reset-TestState -Stage 'upgrade'
-    Assert-CleanBaseline -Stage 'upgrade'
+    $script:CurrentScenario = 'upgrade'
+    Assert-CleanEnvironment -Stage 'upgrade'
 
     $previous = Install-TauTerm -Installer $PreviousInstaller -Label 'previous-install' -ExpectedVersion $PreviousVersion
     Assert-InstalledVersion -Label 'previous-install' -ExpectedVersion $PreviousVersion
     Assert-TauTermService -Label 'previous-install' -InstallDir $previous.InstallDir
+    [void](Sync-VerifyInstallDataOwnership)
     Assert-Com0comOwned -Label 'previous-install' -InstallDir $previous.InstallDir
     Invoke-AppLaunchChecks -Label 'previous' -ExpectedVersion $PreviousVersion
 
@@ -874,7 +1517,8 @@ function Invoke-ScenarioUpgrade {
     Assert-InstalledVersion -Label 'upgrade-install' -ExpectedVersion $CurrentVersion
     Assert-That ((Normalize-PathText $previous.InstallDir) -ieq (Normalize-PathText $upgraded.InstallDir)) 'upgrade keeps the same per-machine install directory' $upgraded.InstallDir
     Assert-TauTermService -Label 'upgrade-install' -InstallDir $upgraded.InstallDir
-    Assert-That ((Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\com0com' 'TauTermInstalled') -eq 1) 'upgrade preserves the com0com ownership marker' "TauTermInstalled=$(Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\com0com' 'TauTermInstalled')"
+    [void](Sync-VerifyInstallDataOwnership)
+    Assert-That ((Get-RegValue $script:Com0comDriverKey 'TauTermInstalled') -eq 1) 'upgrade preserves the com0com ownership marker' "TauTermInstalled=$(Get-RegValue $script:Com0comDriverKey 'TauTermInstalled')"
     Assert-Com0comOwned -Label 'upgrade-install' -InstallDir $upgraded.InstallDir
     Invoke-AppLaunchChecks -Label 'upgraded' -ExpectedVersion $CurrentVersion
 
@@ -883,9 +1527,11 @@ function Invoke-ScenarioUpgrade {
     $crashFiles = @(Get-ChildItem -LiteralPath $crashDir -Force -File -ErrorAction SilentlyContinue)
     Assert-That ($crashFiles.Count -eq 0) 'crash diagnostics directory is empty after the clean launches' (($crashFiles | ForEach-Object { $_.Name }) -join ', ')
 
-    # Plant canaries for the two uninstall cleanup contracts that cannot be produced without
-    # driving the release GUI: the encrypted vault under %LOCALAPPDATA%\TauTerm and the endpoint
-    # ownership ledger (plus a backup) under %ProgramData%\TauTerm\virtual-port.
+    # Plant canaries for the uninstall cleanup contracts that cannot be produced without driving the
+    # release GUI. They are created by this run after a read-only observation, so the ownership
+    # journal covers them if the product uninstaller fails to remove them.
+    $beforeCanary = Get-VerifyInventory -Purpose Observe
+    $canaryActionId = Add-OwnershipAction -Journal $script:Journal -Kind 'canary-plant' -Label 'plant uninstall canaries' -Outcome 'succeeded' -ExitCode 0 -Detail @{ label = 'upgrade' } -Scenario 'upgrade' -NowUtc (Get-UtcNowText)
     $vaultFile = Join-Path $env:LOCALAPPDATA 'TauTerm\TauTerm\data\credentials.vault.json'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $vaultFile) | Out-Null
     Set-Content -LiteralPath $vaultFile -Value '{"canary":"tauterm-package-verify-vault"}' -Encoding utf8
@@ -897,9 +1543,6 @@ function Invoke-ScenarioUpgrade {
     Set-Content -LiteralPath $ledgerFile -Value '{"schema_version":2,"owned_endpoints":[]}' -Encoding utf8
     Set-Content -LiteralPath $ledgerBackup -Value 'canary backup' -Encoding utf8
     Assert-That ((Test-Path -LiteralPath $ledgerFile) -and (Test-Path -LiteralPath $ledgerBackup)) 'canary: endpoint ledger and backup exist before uninstall' $ledgerDir
-
-    # Silent uninstall has no "delete app data" checkbox and the hooks default it to "delete".
-    # Seed both bundle-id data directories with canaries so their removal is actually observed.
     $bundleDataCanaries = @()
     foreach ($bundleDataDir in @((Join-Path $env:APPDATA 'com.tauterm.desktop'), (Join-Path $env:LOCALAPPDATA 'com.tauterm.desktop'))) {
         New-Item -ItemType Directory -Force -Path $bundleDataDir | Out-Null
@@ -909,12 +1552,14 @@ function Invoke-ScenarioUpgrade {
         $bundleDataCanaries += $canary
     }
     $script:Details['bundleIdCanaries'] = @($bundleDataCanaries)
+    $canaryInventory = Get-VerifyInventory -Purpose Observe
+    [void](Register-OwnedDataResources -Journal $script:Journal -Inventory $canaryInventory -BeforeInventory $beforeCanary -ActionId $canaryActionId -Scenario 'upgrade' -NowUtc (Get-UtcNowText))
+    Update-VerifyJournalEvidence
 
     Invoke-UninstallTauTerm -Label 'upgrade-uninstall' -InstallDir $upgraded.InstallDir
     Assert-UninstallCleanup -Label 'upgrade-uninstall' -InstallDir $upgraded.InstallDir
-
+    Assert-PostUninstallCom0com -Label 'upgrade-uninstall' -OwnedBefore $true
     $after = Get-Com0comState
-    Assert-That (-not $after.ServiceExists) 'TauTerm-owned com0com driver is removed on uninstall when no port pairs remain' "service=$($after.ServiceStatus)"
     Assert-That ($null -eq $after.OwnerValue) 'com0com ownership marker is gone after the driver is removed' "TauTermInstalled=$($after.OwnerValue)"
     Assert-That (-not (Test-Path -LiteralPath $ledgerFile)) 'uninstall removes the endpoint ownership ledger' $ledgerFile
     Assert-That (-not (Test-Path -LiteralPath $ledgerBackup)) 'uninstall removes ledger backup files' $ledgerBackup
@@ -922,82 +1567,38 @@ function Invoke-ScenarioUpgrade {
     Assert-That (-not (Test-Path -LiteralPath (Join-Path $env:ProgramData 'TauTerm'))) 'uninstall removes the emptied ProgramData\TauTerm root'
     Assert-That (-not (Test-Path -LiteralPath $vaultFile)) 'uninstall removes the vault canary under %LOCALAPPDATA%\TauTerm' $vaultFile
     Assert-That (-not (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TauTerm'))) '%LOCALAPPDATA%\TauTerm (vault and crash artifacts) is removed' (Join-Path $env:LOCALAPPDATA 'TauTerm')
-    Reset-TestState -Stage 'upgrade-cleanup'
-    Assert-CleanBaseline -Stage 'upgrade-cleanup'
-    Write-Log 'Scenario 3 passed.'
-}
 
-function Invoke-BestEffortCleanup {
-    if ($script:RunningApp -and -not $script:RunningApp.HasExited) {
-        try { Stop-Process -Id $script:RunningApp.Id -Force -ErrorAction SilentlyContinue } catch { }
-        Write-Log "Cleanup: stopped leftover TauTerm process $($script:RunningApp.Id) ($($script:RunningAppLabel))."
-    }
-    foreach ($name in @('tauterm', 'tauterm-service')) {
-        foreach ($process in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
-            try { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue } catch { }
-            Write-Log "Cleanup: stopped leftover $name process $($process.Id)."
-        }
-    }
-    $state = Get-InstalledState
-    if ($null -ne $state -and (Test-Path -LiteralPath (Join-Path $state.InstallDir 'uninstall.exe'))) {
-        Write-Log 'Cleanup: a failed scenario left TauTerm installed; running the silent uninstaller.'
-        try {
-            [void](Invoke-Captured -FilePath (Join-Path $state.InstallDir 'uninstall.exe') -Arguments @('/S') -TimeoutSeconds 300)
-            [void](Wait-Until { if (Test-Path -LiteralPath $state.InstallDir) { $null } else { $true } } -TimeoutSeconds 60)
-        }
-        catch { Write-Log "Cleanup: best-effort uninstall failed: $($_.Exception.Message)" }
-    }
-    if (Test-Path -LiteralPath $script:InstallDirDefault) {
-        Write-Log 'Cleanup: install directory remains after uninstall; removing test-owned leftovers.'
-        try {
-            Remove-Item -LiteralPath $script:InstallDirDefault -Recurse -Force -ErrorAction SilentlyContinue
-        }
-        catch { Write-Log "Cleanup: removing leftover install directory failed: $($_.Exception.Message)" }
-    }
-    if ((Get-ServiceSnapshot 'com0com').Exists) {
-        # The baseline assertion guarantees this driver was created by this verification run.
-        Write-Log 'Cleanup: removing the test-created com0com driver and any test port pair.'
-        $dirs = @()
-        if ($null -ne $state) { $dirs += $state.InstallDir }
-        $dirs += (Join-Path $script:WorkDir 'com0com-tools')
-        $dirs += $script:RepoCom0comDir
-        $cleanupDir = $null
-        foreach ($dir in $dirs) {
-            if ($dir -and (Test-Path -LiteralPath (Join-Path $dir 'setupc.exe'))) { $cleanupDir = $dir; break }
-        }
-        if ($cleanupDir) {
-            try {
-                [void](Invoke-Captured -FilePath (Join-Path $cleanupDir 'setupc.exe') -Arguments @('--silent', 'remove', '0') -WorkingDirectory $cleanupDir -TimeoutSeconds 120)
-                [void](Invoke-Captured -FilePath (Join-Path $cleanupDir 'setupc.exe') -Arguments @('--silent', 'uninstall') -WorkingDirectory $cleanupDir -TimeoutSeconds 180)
-            }
-            catch { Write-Log "Cleanup: best-effort com0com removal failed: $($_.Exception.Message)" }
-        }
-        else { Write-Log 'Cleanup: no setupc.exe available to remove the test-created com0com driver.' }
-    }
-    try { Reset-TestState -Stage 'final-cleanup' } catch { Write-Log "Cleanup: best-effort user data cleanup failed: $($_.Exception.Message)" }
+    # Journal cleanup reconciles leftovers the uninstaller does not know about (for example TEMP
+    # crash/log directories created during launch) and then asserts a fresh read-only baseline.
+    [void](Complete-VerifyScenario -Stage 'upgrade-cleanup')
+    Write-Log 'Scenario 3 passed.'
 }
 
 function Invoke-ScenarioHostedCurrent {
     <# Install the current package, launch it, plant cleanup canaries, uninstall and assert the
-       cleanup contract. Driver-ownership and baseline-upgrade scenarios are excluded because the
-       hosted Server image cannot run the published baseline installer or complete setupc. #>
+       cleanup contract. Upgrade and third-party-preservation scenarios are excluded because the
+       hosted Server image cannot run the published baseline installer or complete setupc; ownership
+       rules, preflight and cleanup are identical to full mode. #>
     Write-Log ''
     Write-Log "=== Hosted lifecycle: install current $CurrentVersion, launch, uninstall cleanup ==="
     Write-Log 'Hosted Server image: upgrade from the published baseline and driver-ownership scenarios are not run; see TESTING.md.'
-    Reset-TestState -Stage 'hosted'
-    Assert-CleanBaseline -Stage 'hosted'
+    $script:CurrentScenario = 'hosted'
+    Assert-CleanEnvironment -Stage 'hosted'
 
     $installed = Install-TauTerm -Installer $CurrentInstaller -Label 'hosted-install' -ExpectedVersion $CurrentVersion
     Assert-InstalledVersion -Label 'hosted-install' -ExpectedVersion $CurrentVersion
     Assert-TauTermService -Label 'hosted-install' -InstallDir $installed.InstallDir
+    [void](Sync-VerifyInstallDataOwnership)
     Invoke-AppLaunchChecks -Label 'hosted' -ExpectedVersion $CurrentVersion
 
     $driverBefore = Get-Com0comState -InstalledDir $installed.InstallDir
     Add-Check 'info' 'hosted: com0com state before uninstall' "service=$($driverBefore.ServiceExists) owner=$($driverBefore.OwnerValue) pairs=$($driverBefore.Pairs.Count)"
     $ownedBefore = ($null -ne $driverBefore.OwnerValue) -and ([string]$driverBefore.OwnerValue -eq '1')
 
-    # Plant canaries for the data the uninstaller must remove even when the service never created
-    # the files (the Server image may not complete the com0com driver transaction).
+    # Plant canaries for the data the uninstaller must remove even when the service never created the
+    # files (the Server image may not complete the com0com driver transaction).
+    $beforeCanary = Get-VerifyInventory -Purpose Observe
+    $canaryActionId = Add-OwnershipAction -Journal $script:Journal -Kind 'canary-plant' -Label 'plant hosted cleanup canaries' -Outcome 'succeeded' -ExitCode 0 -Detail @{ label = 'hosted' } -Scenario 'hosted' -NowUtc (Get-UtcNowText)
     $vaultFile = Join-Path $env:LOCALAPPDATA 'TauTerm\TauTerm\data\credentials.vault.json'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $vaultFile) | Out-Null
     Set-Content -LiteralPath $vaultFile -Value '{"canary":"tauterm-package-verify-vault"}' -Encoding utf8
@@ -1014,38 +1615,48 @@ function Invoke-ScenarioHostedCurrent {
         $bundleDataCanaries += $bundleDataDir
     }
     Assert-That ((Test-Path -LiteralPath $vaultFile) -and (Test-Path -LiteralPath $ledgerFile) -and (Test-Path -LiteralPath $ledgerBackup)) 'hosted: vault and endpoint-ledger canaries exist before uninstall' $ledgerDir
+    $canaryInventory = Get-VerifyInventory -Purpose Observe
+    [void](Register-OwnedDataResources -Journal $script:Journal -Inventory $canaryInventory -BeforeInventory $beforeCanary -ActionId $canaryActionId -Scenario 'hosted' -NowUtc (Get-UtcNowText))
+    Update-VerifyJournalEvidence
 
     Invoke-UninstallTauTerm -Label 'hosted-uninstall' -InstallDir $installed.InstallDir
     Assert-UninstallCleanup -Label 'hosted-uninstall' -InstallDir $installed.InstallDir
     foreach ($bundleDataDir in $bundleDataCanaries) {
         Assert-That (-not (Test-Path -LiteralPath $bundleDataDir)) "bundle-id canary directory is removed by silent uninstall ($bundleDataDir)"
     }
+    Assert-PostUninstallCom0com -Label 'hosted-uninstall' -OwnedBefore $ownedBefore
 
-    if ((Get-ServiceSnapshot 'com0com').Exists) {
-        if ($ownedBefore) {
-            Assert-That $false 'hosted: owned com0com driver is removed by uninstall' 'driver service still exists after uninstall'
-        }
-        else {
-            Add-Check 'info' 'hosted: uninstall preserved an unowned com0com driver' 'the installed driver transaction timed out on the Server image, so TauTerm never recorded ownership; the harness removes it before the final baseline check'
-            $tools = Join-Path $script:WorkDir 'com0com-tools'
-            if (-not (Test-Path -LiteralPath (Join-Path $tools 'setupc.exe'))) {
-                New-Item -ItemType Directory -Force -Path $tools | Out-Null
-                Copy-Item -Path (Join-Path $script:RepoCom0comDir '*') -Destination $tools -Recurse -Force
-            }
-            [void](Invoke-Setupc -Directory $tools -Arguments @('--silent', 'remove', '0') -Name 'hosted-cleanup-remove-pair' -TimeoutSeconds 120)
-            [void](Invoke-Setupc -Directory $tools -Arguments @('--silent', 'uninstall') -Name 'hosted-cleanup-uninstall' -TimeoutSeconds 180)
-            $gone = Wait-Until { if ((Get-ServiceSnapshot 'com0com').Exists) { $null } else { $true } } -TimeoutSeconds 90
-            Assert-That ([bool]$gone) 'hosted: harness removed the unowned com0com driver left by the timed-out install'
-        }
-    }
-    Reset-TestState -Stage 'hosted-cleanup'
-    Assert-CleanBaseline -Stage 'hosted-cleanup'
+    [void](Complete-VerifyScenario -Stage 'hosted-cleanup')
     Write-Log 'Hosted lifecycle scenario passed.'
 }
+
+# ── Summary and self-test ─────────────────────────────────────────────────────────────────────
 
 function Write-Summary {
     $totals = [ordered]@{ pass = 0; fail = 0; info = 0 }
     foreach ($check in $script:Checks) { $totals[$check.Status] += 1 }
+    if ($null -ne $script:Journal) {
+        try { $script:Details['ownershipJournal'] = Get-OwnershipJournalSummary -Journal $script:Journal } catch { }
+    }
+    $script:Details['cleanupRuns'] = @($script:CleanupResults | ForEach-Object {
+            [ordered]@{
+                scenario = $_.Scenario
+                ok = $_.Ok
+                attempted = $_.Attempted
+                cleaned = $_.Cleaned
+                alreadyAbsent = $_.AlreadyAbsent
+                retained = $_.Retained
+                failed = $_.Failed
+                failures = @($_.Failures)
+                operations = @($_.Operations)
+            }
+        })
+    $script:Details['cleanup'] = [ordered]@{
+        runs = @($script:CleanupResults).Count
+        attempted = @($script:CleanupResults | Measure-Object -Property Attempted -Sum).Sum
+        failed = @($script:CleanupResults | Measure-Object -Property Failed -Sum).Sum
+        retained = @($script:CleanupResults | Measure-Object -Property Retained -Sum).Sum
+    }
     $summary = [ordered]@{
         platform = 'windows'
         generatedAt = [DateTime]::UtcNow.ToString('o')
@@ -1056,7 +1667,7 @@ function Write-Summary {
         details = $script:Details
     }
     $summaryPath = Join-Path $script:EvidenceDir 'summary.json'
-    $summary | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $summaryPath -Encoding utf8
+    $summary | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $summaryPath -Encoding utf8
     Write-Log ''
     Write-Log ("Windows package verification {0}: {1} pass, {2} fail, {3} info." -f $(if ($summary.ok) { 'PASSED' } else { 'FAILED' }), $totals.pass, $totals.fail, $totals.info)
     if (-not $summary.ok) {
@@ -1065,17 +1676,19 @@ function Write-Summary {
 }
 
 function Invoke-SelfTest {
-    <# Pure helpers only: no services, registry, package manager or file system mutation. #>
-    $failures = 0
+    <# Pure helper checks plus the isolated ownership simulation (fake host + temp dirs only).
+       No service, registry, package manager, real desktop or real install is touched. #>
+    $script:SelfTestFailures = 0
+    $script:SelfTestChecks = 0
     function Check-Self {
         param([string]$Name, [bool]$Condition)
+        $script:SelfTestChecks += 1
         if ($Condition) { Write-Host "ok - $Name" }
         else {
             $script:SelfTestFailures += 1
             Write-Host "not ok - $Name" -ForegroundColor Red
         }
     }
-    $script:SelfTestFailures = 0
     Check-Self 'versionsMatch exact' (Test-VersionMatches '0.6.16' '0.6.16')
     Check-Self 'versionsMatch v-prefix' (Test-VersionMatches 'v0.6.16' '0.6.16')
     Check-Self 'versionsMatch four-part zero build' (Test-VersionMatches '0.6.16.0' '0.6.16')
@@ -1091,11 +1704,67 @@ function Invoke-SelfTest {
     $pairs = @('CNCA0 PortName=COM#', 'CNCB0 PortName=COM#', 'CNCA1 PortName=COM3')
     Check-Self 'pair endpoints split on whitespace and sort' (((Get-Com0comPairEndpoints -Pairs $pairs) -join ',') -eq 'CNCA0,CNCA1,CNCB0')
     Check-Self 'empty pair list yields no endpoints' (@(Get-Com0comPairEndpoints -Pairs @()).Count -eq 0)
+
+    # Pure ownership state-machine checks (in-memory only; no host probes or mutations).
+    $dataProbeIds = @('programdata-tauterm', 'localappdata-tauterm', 'appdata-bundle-id', 'localappdata-bundle-id', 'appdata-tauterm', 'localappdata-com-tauterm', 'temp-tauterm')
+    $cleanInventory = @{
+        ProbeErrors = @{}
+        UninstallRegistration = $null
+        InstallDirectoryExists = $false
+        InstallLocationKeyExists = $false
+        DesktopShortcutExists = $false
+        TauTermService = @{ Exists = $false; Name = 'TauTermService'; Status = 'missing'; BinaryPath = ''; StartType = ''; ProcessId = 0 }
+        Com0com = @{ ServiceExists = $false; ServiceStatus = 'missing'; BinaryPath = ''; DriverKeyExists = $false; OwnerValue = $null; Pairs = @(); PairsQueryOk = $true; PairsError = '' }
+        Processes = @()
+        DataPaths = @($dataProbeIds | ForEach-Object { @{ Id = $_; Path = ('C:\sim\' + $_); Exists = $false } })
+        TempCrashDirs = @()
+    }
+    $cleanSnapshot = ConvertTo-OwnershipSnapshot -Inventory $cleanInventory -Context @{} -NowUtc '2026-01-01T00:00:00Z'
+    $cleanDecision = Get-OwnershipPreflightDecision -Snapshot $cleanSnapshot
+    Check-Self 'ownership preflight accepts a clean, fully observed inventory' ($cleanDecision.Ok -and $cleanDecision.ProbeCount -eq 18)
+    $dirtySnapshot = New-OwnershipSnapshot -Probes @(New-OwnershipProbe -Id 'install-directory' -Label 'install directory' -State 'present' -Detail 'existing directory') -CapturedAtUtc '2026-01-01T00:00:00Z'
+    $dirtyDecision = Get-OwnershipPreflightDecision -Snapshot $dirtySnapshot
+    Check-Self 'ownership preflight refuses existing state with zero destructive operations' ((-not $dirtyDecision.Ok) -and ($dirtyDecision.Existing -contains 'install-directory') -and $dirtyDecision.DestructiveOperations -eq 0)
+    $emptyDecision = Get-OwnershipPreflightDecision -Snapshot (New-OwnershipSnapshot -Probes @())
+    Check-Self 'ownership preflight treats uncaptured probes as indeterminate' ((-not $emptyDecision.Ok) -and $emptyDecision.Missing.Count -eq 18)
+    $pairIdentities = @(Get-OwnershipPairIdentities -Pairs @('CNCB0 PortName=COM#', 'CNCA0 PortName=COM#', 'CNCA2 PortName=COM7'))
+    $bus0 = @($pairIdentities | Where-Object { $_.BusIndex -eq 0 } | Select-Object -First 1)
+    Check-Self 'pair identities group CNCA/CNCB lines by bus' ($pairIdentities.Count -eq 2 -and $bus0.Count -eq 1 -and $bus0[0].Lines.Count -eq 2 -and (($bus0[0].Endpoints | Sort-Object) -join ',') -eq 'CNCA0,CNCB0')
+    Check-Self 'safe removal path accepts an owned TauTerm directory' (Test-OwnershipRemovalPathSafe -Path 'C:\Program Files\TauTerm')
+    Check-Self 'safe removal path rejects drive/system roots' (-not (Test-OwnershipRemovalPathSafe -Path 'C:\Windows') -and -not (Test-OwnershipRemovalPathSafe -Path 'C:\'))
+    Check-Self 'safe removal path rejects relative and wildcard paths' (-not (Test-OwnershipRemovalPathSafe -Path 'relative\path') -and -not (Test-OwnershipRemovalPathSafe -Path 'C:\Temp\TauTerm*'))
+    Check-Self 'cleanup strategy mapping is explicit for every adapter operation' `
+        ((Get-OwnershipCleanupOperationName -CleanupType 'remove-path') -eq 'RemovePath' -and (Get-OwnershipCleanupOperationName -CleanupType 'uninstall-driver') -eq 'UninstallDriver' -and (Get-OwnershipCleanupOperationName -CleanupType 'stop-process') -eq 'StopProcess')
+
+    $simScript = Join-Path $PSScriptRoot 'test-windows-verify-ownership.ps1'
+    $simPassed = $false
+    if (-not (Test-Path -LiteralPath $simScript)) {
+        Write-Host 'not ok - isolated ownership simulation script exists' -ForegroundColor Red
+        $script:SelfTestFailures += 1
+    }
+    else {
+        $pwshExe = 'pwsh'
+        $localPwsh = Join-Path $PSHOME $(if ([System.IO.Path]::DirectorySeparatorChar -eq '\') { 'pwsh.exe' } else { 'pwsh' })
+        if (Test-Path -LiteralPath $localPwsh) { $pwshExe = $localPwsh }
+        Write-Host 'Running isolated ownership simulation (in-memory fake host + temp directories)...'
+        $simOutput = @(& $pwshExe -NoProfile -File $simScript 2>&1 | ForEach-Object { [string]$_ })
+        $simExit = $LASTEXITCODE
+        $simSummaryLine = @($simOutput | Where-Object { $_ -match '^Ownership simulation:' }) | Select-Object -Last 1
+        if ($simExit -eq 0) {
+            $simPassed = $true
+            Write-Host ("ok - isolated ownership simulation ({0})" -f $simSummaryLine)
+        }
+        else {
+            Write-Host 'not ok - isolated ownership simulation' -ForegroundColor Red
+            $simOutput | Select-Object -Last 30 | ForEach-Object { Write-Host "  $_" }
+            $script:SelfTestFailures += 1
+        }
+    }
     if ($script:SelfTestFailures -gt 0) {
         Write-Host "PowerShell self-test FAILED ($($script:SelfTestFailures) failure(s))." -ForegroundColor Red
         exit 1
     }
-    Write-Host 'PowerShell self-test passed (14 checks).'
+    Write-Host ("PowerShell self-test passed ({0} pure checks + isolated ownership simulation)." -f $script:SelfTestChecks)
     exit 0
 }
 
@@ -1118,12 +1787,7 @@ try {
     if ($null -eq $nodeCommand) { throw 'node is not available on PATH.' }
     $script:NodeExe = $nodeCommand.Source
     if (-not (Test-Path -LiteralPath $script:NodeScript)) { throw "Verifier helper not found: $($script:NodeScript)" }
-
-    $installerRoot = Join-Path $script:RepoRoot 'resources/com0com/x64'
-    if (-not (Test-Path -LiteralPath (Join-Path $installerRoot 'setupc.exe'))) { throw "Repository com0com payload is missing: $installerRoot" }
-
-    $script:WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tauterm-windows-verify-{0}" -f [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Force -Path $script:WorkDir | Out-Null
+    if (-not (Test-Path -LiteralPath (Join-Path $script:RepoCom0comDir 'setupc.exe'))) { throw "Repository com0com payload is missing: $($script:RepoCom0comDir)" }
 
     $os = Get-CimInstance Win32_OperatingSystem
     $webview = Get-RegValue 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' 'pv'
@@ -1138,7 +1802,7 @@ try {
         elevated = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     }
 
-    Write-Log 'TauTerm Windows package verification'
+    Write-Log 'TauTerm Windows package verification (read-only preflight + ownership journal)'
     Write-Log ("Current installer: {0} (version {1})" -f $CurrentInstaller, $CurrentVersion)
     Write-Log ("Previous installer: {0} (version {1})" -f $PreviousInstaller, $PreviousVersion)
     Write-Log ("Host: {0} {1} build {2}; PowerShell {3}; WebView2 {4}; elevated={5}" -f $script:Details.host.osCaption, $script:Details.host.osVersion, $script:Details.host.osBuild, $script:Details.host.powershell, $script:Details.host.webview2, $script:Details.host.elevated)
@@ -1149,11 +1813,34 @@ try {
     Assert-That ((Split-Path -Leaf $CurrentInstaller) -match [regex]::Escape($CurrentVersion)) 'current installer file name carries the package version' (Split-Path -Leaf $CurrentInstaller)
     Assert-That ((Split-Path -Leaf $PreviousInstaller) -match [regex]::Escape($PreviousVersion)) 'previous installer file name carries its release version' (Split-Path -Leaf $PreviousInstaller)
 
-    # The Windows runner is expected to start clean. User data left by an earlier rerun is
-    # test-owned and may be removed; an existing installation, service or com0com driver is a
-    # hard failure because installing over unknown state would invalidate every assertion below.
-    Reset-TestState -Stage 'startup'
-    Assert-CleanBaseline -Stage 'startup'
+    # ── Read-only preflight. Nothing below this block runs unless the host was clean and fully
+    #    observable. A refusal never creates the work directory and never enters cleanup. ──
+    $script:StartupSnapshot = Get-VerifyPreflightSnapshot
+    [void](Save-VerifyJson -Name 'startup-snapshot.json' -Object $script:StartupSnapshot)
+    $preflight = Get-OwnershipPreflightDecision -Snapshot $script:StartupSnapshot
+    [void](Save-VerifyJson -Name 'preflight-decision.json' -Object $preflight)
+    $script:Details['preflight'] = [ordered]@{
+        ok = $preflight.Ok
+        capturedAtUtc = $preflight.SnapshotCapturedAtUtc
+        existing = @($preflight.Existing)
+        indeterminate = @($preflight.Indeterminate)
+        missing = @($preflight.Missing)
+        refusalReasons = @($preflight.RefusalReasons)
+        destructiveOperations = $preflight.DestructiveOperations
+        snapshotFile = 'startup-snapshot.json'
+    }
+    if (-not $preflight.Ok) {
+        $reasonText = ($preflight.RefusalReasons -join '; ')
+        Write-Log ("Preflight refused: existing or indeterminate state was observed. The run stops here, preserves the machine state and performs no cleanup. {0}" -f $reasonText)
+        Stop-Gate 'preflight: environment is clean and fully observable before installation (read-only)' $reasonText
+    }
+    $script:PreflightPassed = $true
+    $runId = 'windows-verify-' + [Guid]::NewGuid().ToString('N')
+    $script:Journal = New-OwnershipJournal -Snapshot $script:StartupSnapshot -RunId $runId -NowUtc (Get-UtcNowText)
+    $script:OwnershipAdapter = New-VerifyOwnershipAdapter
+    [void](New-VerifyWorkDirectory)
+    Update-VerifyJournalEvidence
+    Write-Log ("Preflight passed (read-only, {0} probes). Ownership journal {1} initialized; work dir: {2}" -f $preflight.ProbeCount, $runId, $script:WorkDir)
 
     if ($HostedLifecycleOnly) {
         Invoke-ScenarioHostedCurrent
@@ -1167,19 +1854,43 @@ try {
     $exitCode = if ($script:Failures.Count -eq 0) { 0 } else { 1 }
 }
 catch {
+    $caught = $_
+    $message = $caught.Exception.Message
+    # Preserve the original failure before cleanup runs; cleanup must never replace this record.
+    $script:PrimaryFailure = [pscustomobject]@{
+        message = $message
+        gateStopped = [bool]$script:GateStopped
+        capturedAtUtc = Get-UtcNowText
+        scriptStackTrace = [string]$caught.ScriptStackTrace
+        position = [string]$caught.InvocationInfo.PositionMessage
+    }
+    $script:Details['primaryFailure'] = $script:PrimaryFailure
     if ($script:GateStopped) {
-        Write-Log "Stopped at failed assertion: $($_.Exception.Message)"
+        Write-Log "Stopped at failed assertion: $message"
     }
     else {
-        Add-Check 'fail' 'unexpected verifier error' $_.Exception.Message
-        Write-Log ($_ | Out-String)
+        Add-Check 'fail' 'unexpected verifier error' $message
+        Write-Log ($caught | Out-String)
     }
     $exitCode = 1
 }
 finally {
-    try { Invoke-BestEffortCleanup } catch { Write-Log "Cleanup error: $($_.Exception.Message)" }
+    # Ownership-driven teardown only. Preflight refusals have no journal, so this block does nothing
+    # for them. Cleanup errors are captured as checks without throwing over the original failure.
+    if ($script:PreflightPassed -and $null -ne $script:Journal) {
+        try {
+            [void](Invoke-VerifyOwnershipCleanup -Scenario '' -Reason 'verifier teardown')
+        }
+        catch {
+            $cleanupCrash = $_.Exception.Message
+            Write-Log ("Cleanup error (original failure preserved): {0}" -f $cleanupCrash)
+            try { Add-Check 'fail' 'cleanup: verifier teardown crashed' $cleanupCrash } catch { }
+            try { $script:Details['cleanupCrash'] = @{ message = $cleanupCrash; primaryFailure = $script:PrimaryFailure; stack = [string]$_.ScriptStackTrace } } catch { }
+        }
+        Update-VerifyJournalEvidence
+    }
     if ($script:WorkDir -and (Test-Path -LiteralPath $script:WorkDir)) {
-        Remove-Item -LiteralPath $script:WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+        try { Remove-Item -LiteralPath $script:WorkDir -Recurse -Force -ErrorAction SilentlyContinue } catch { Write-Log ("Work dir cleanup failed: {0}" -f $_.Exception.Message) }
     }
     try { Write-Summary } catch { Write-Host "Failed to write summary: $($_.Exception.Message)" }
 }

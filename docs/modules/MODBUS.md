@@ -37,7 +37,7 @@ Transport Runtime
 
 Transport 不知道 Unit ID、功能码、CRC/LRC、MBAP、异常码或寄存器模型；这些全部属于 Modbus 模块。UI 只负责编辑和展示，不负责决定某个标准功能在特定传输上是否合法，也不重新解析已经由 Rust 验证过的 PDU。
 
-Session JSON 中的 `ModbusConfig` 只是边界 DTO。连接开始后立即通过 `validated()` 转成 tagged runtime domain：endpoint 明确为 Serial 或 TCP，role 明确为 Client 或 Server。Client timeout/retry 与 Server max-clients/fault 分别只存在于对应角色语义中。 `ModbusAdapter` 作为 `PluginRuntime` 中唯一注册的插件实例持有 `SessionRuntimeRegistry<ModbusRuntime>` 弱索引，命令层通过该 Adapter 查找已连接 runtime；强生命周期仍由 SessionStore 的 SessionService capability 管理，不使用模块级静态 runtime registry。
+Session Library 资产配置中的 `ModbusConfig` 只是边界 DTO。连接开始后立即通过 `validated()` 转成 tagged runtime domain：endpoint 明确为 Serial 或 TCP，role 明确为 Client 或 Server。Client timeout/retry 与 Server max-clients/fault 分别只存在于对应角色语义中。 `ModbusAdapter` 作为 `PluginRuntime` 中唯一注册的插件实例持有 `SessionRuntimeRegistry<ModbusRuntime>` 弱索引，命令层通过该 Adapter 查找已连接 runtime；强生命周期仍由 SessionStore 的 SessionService capability 管理，不使用模块级静态 runtime registry。
 
 ## Target 与 Unit ID
 
@@ -168,7 +168,7 @@ Modbus 插件专属中英文文案由 `src/plugins/modbus/locales.ts` 所有，�
 
 ## 持久化边界
 
-Saved Session 只保存可重建稳定配置：mode/role/endpoint、Client default Unit 或 Server Unit、timeout/retry、Server 限制/default fault、Watch definitions/value formats、Server model initial points。
+保存资产把可重建配置拆成两层：连接配置保存 mode/role/endpoint、Client default Unit 或 Server Unit、timeout/retry 与 Server 限制；工程定义 `{ watchRows, serverModel, serverFault }` 保存 Watch definitions/value formats、Server model initial points 与初始故障配置。定义拥有独立 `definitionRevision`，运行实例连接时捕获快照并在各实例中独立编辑；自动保存先校验捕获修订，冲突保留草稿与错误，成功才同时推进库和实例。临时实例或已删除资产的编辑只留在实例内存，不创建资产。定义形状与修订规则由 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#持久化) 拥有。
 
 不能持久化 DataPlane、subscription、TID counter、running/watch-running、poll timer、transaction history/sequence cursor、当前 request、socket/serial handle 等 runtime state。
 
@@ -185,7 +185,7 @@ TauTerm 处于预稳定阶段。本模块 schema 直接以当前模型为唯一�
 - Watch 属于 Session Runtime，切页不停止；Polling 不积压、不重入。
 - 写超时保留 outcome unknown。
 - Transaction history 通过 sequence cursor 增量读取，不以全量轮询做运行时数据总线。
-- Server 管理定义与协议写入分离；协议写只能修改已定义地址，多地址修改原子。
+- Server 管理定义与协议写入分离；协议写只能修改已定义地址，多地址修改原子。通过工作台修改的 Server initial model / fault 属于工程定义，写入遵循定义修订；协议写仍只作用于当前运行实例。
 - Server transport delivery failure 与 request execution result 不混淆。
 - exact Raw ADU 不做协议修正，也不能冒充已验证 transaction。
 - Modbus 专属状态、locale 与连接配置合法性通过 plugin contracts 注入 UI Foundation，不继续增加全局协议分支。

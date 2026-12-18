@@ -262,6 +262,9 @@ jobs:
       - name: Session lifecycle and asynchronous race behavior
         run: npm run check:session-lifecycle
 
+      - name: Session Library projection, query and sequence contracts
+        run: npm run check:session-library
+
       - name: File-transfer lifecycle and responsive UI contract
         run: npm run check:file-transfer
 

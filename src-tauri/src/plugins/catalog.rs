@@ -188,6 +188,12 @@ pub fn build_runtime() -> PluginRuntime {
         modbus::ModbusAdapter::new(),
         modbus::session_connector,
     );
+    runtime
+        .register_contribution(
+            &plugin_id(modbus::PLUGIN_ID),
+            modbus::session_config_handler(),
+        )
+        .unwrap_or_else(|error| panic!("注册 Modbus Session 配置 contribution 失败: {error}"));
 
     for (id, handler) in [
         (ssh::PLUGIN_ID, ssh::application::session_config_handler()),

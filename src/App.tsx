@@ -21,15 +21,33 @@ import RightSidebar from "./components/RightSidebar/RightSidebar";
 import SessionRightSidebar from "./components/RightSidebar/SessionRightSidebar";
 import SettingsPage from "./components/Settings/SettingsPage";
 import CommandPalette from "./components/CommandPalette/CommandPalette";
-import ConnectDialog from "./components/Layout/ConnectDialog";
+import ViewSwitcherOverlay from "./components/Layout/ViewSwitcherOverlay";
+import { useViewSwitcher } from "./hooks/useViewSwitcher";
+import ConnectDialog, { type ConnectDialogMode } from "./components/Layout/ConnectDialog";
+import WorkGuardDialog from "./components/Layout/WorkGuardDialog";
+import DeleteAssetsDialog, { type AssetDeleteMode, type DeleteAssetAffectedInstance } from "./components/SessionLibrary/DeleteAssetsDialog";
 import { useToast } from "./context/ToastContext";
 import { useSession } from "./context/SessionContext";
+import { useSessionLibrary } from "./context/SessionLibraryContext";
+import { useSplitLayout } from "./context/SplitLayoutContext";
 import { useTransfer } from "./context/TransferContext";
-import { formatAppError } from "./utils/appError";
+import { appErrorDetail, formatAppError } from "./utils/appError";
 import { useKeyboard } from "./hooks/useKeyboard";
 import type { StartLayoutResize } from "./hooks/useLayoutResize";
 import { useTerminalActions } from "./hooks/useTerminalActions";
 import { pluginRegistry } from "./core/plugin-registry";
+import type { TemplateRecord } from "./core/session-library";
+import {
+  createUnknownExitDecision,
+  evaluateExitGuard,
+  listLocalRuntimeRootIds,
+  planExitCleanup,
+  type DisconnectGuardDecision,
+  type ExitGuardDecision,
+  type RuntimeGuardRoot,
+  type UnsavedEditorInfo,
+} from "./core/runtime-guard";
+import { getRuntimeGuardSummary, shutdownAllSessionsForExit } from "./services/runtimeGuardService";
 import { usePluginSendBarVisible, usePluginSendTargetVisible } from "./core/usePluginRuntime";
 import { ACTION_IDS } from "./shortcuts/actionIds";
 import "./i18n/index";
@@ -45,8 +63,20 @@ const RESIZE_DEBOUNCE_MS = 150;
 function AppInner() {
   const { t } = useTranslation();
   // Context hooks
-  const { state: sessionState, refreshEndpoints, disconnect, closeChannel, switchTab } = useSession();
-  const { state: transferState } = useTransfer();
+  const {
+    state: sessionState,
+    refreshEndpoints,
+    disconnect,
+    closeChannel,
+    detachSavedAssets,
+    removeInstanceTabs,
+    reconnectSession,
+    getSessionRuntimeId,
+    setDisconnectTaskConfirmHandler,
+  } = useSession();
+  const { snapshot: librarySnapshot, service: libraryService } = useSessionLibrary();
+  const { setWorkspacePersistenceSuspended } = useSplitLayout();
+  const { state: transferState, getActiveTaskForSession } = useTransfer();
   const { registerAction, executeAction } = useKeyboard();
   // Terminal commands (copy/paste/search/select-all/clear/reset) are global actions
   // that follow the active terminal surface; see useTerminalActions.
@@ -82,7 +112,8 @@ function AppInner() {
     showTargetBar: activeShowTargetBar,
   });
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [connectDialogOpen, setConnectDialogOpen] = useState(false);
+  const [quickOpenOpen, setQuickOpenOpen] = useState(false);
+  const { state: viewSwitcherState, switchRelative: switchViewRelative } = useViewSwitcher();
   const [sidebarVisible, setSidebarVisible] = useState(true);
   const [rightSidebarVisible, setRightSidebarVisible] = useState(true);
   useEffect(() => {
@@ -95,7 +126,26 @@ function AppInner() {
     return () => window.removeEventListener("tauterm:protocol-inspect", handleProtocolInspect);
   }, [sessionState.activeTabId]);
 
-  const [editSessionId, setEditSessionId] = useState<string | null>(null);
+  const [editorState, setEditorState] = useState<{
+    mode: ConnectDialogMode;
+    editAssetId?: string | null;
+    sourceSessionId?: string | null;
+    template?: TemplateRecord | null;
+  } | null>(null);
+  const [deleteRequest, setDeleteRequest] = useState<{ assetIds: string[]; folderId?: string } | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteGuardRoots, setDeleteGuardRoots] = useState<Record<string, RuntimeGuardRoot>>({});
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [disconnectGuardDecision, setDisconnectGuardDecision] = useState<DisconnectGuardDecision | null>(null);
+  const disconnectGuardResolveRef = useRef<((allowed: boolean) => void) | null>(null);
+  const [exitGuard, setExitGuard] = useState<{ decision: ExitGuardDecision; busy: boolean; error: string | null } | null>(null);
+  const exitGuardRef = useRef(exitGuard);
+  exitGuardRef.current = exitGuard;
+  const exitCheckBusyRef = useRef(false);
+  const destroyingRef = useRef(false);
+  const handleCloseRequestedRef = useRef<() => void>(() => {});
+  const sessionTabsRef = useRef(sessionState.tabs);
+  sessionTabsRef.current = sessionState.tabs;
   const [isMaximized, setIsMaximized] = useState(false);
 
   // ── 更新器（自定义 Hook 封装完整生命周期） ──
@@ -194,10 +244,216 @@ function AppInner() {
     };
   }, []);
 
+  // ── D25: App owns the single disconnect task-confirm presentation; SessionContext
+  // routes every disconnect() caller through it before touching the runtime. ──
+  useEffect(() => {
+    const handler = (decision: DisconnectGuardDecision) => new Promise<boolean>(resolve => {
+      disconnectGuardResolveRef.current?.(false);
+      disconnectGuardResolveRef.current = resolve;
+      setDisconnectGuardDecision(decision);
+    });
+    setDisconnectTaskConfirmHandler(handler);
+    return () => {
+      setDisconnectTaskConfirmHandler(null);
+      disconnectGuardResolveRef.current?.(false);
+      disconnectGuardResolveRef.current = null;
+    };
+  }, [setDisconnectTaskConfirmHandler]);
+
+  const resolveDisconnectGuard = useCallback((allowed: boolean) => {
+    const resolve = disconnectGuardResolveRef.current;
+    disconnectGuardResolveRef.current = null;
+    setDisconnectGuardDecision(null);
+    resolve?.(allowed);
+  }, []);
+
+  // Delete-confirmation task summary includes script tasks from the runtime guard.
+  useEffect(() => {
+    if (!deleteRequest) {
+      setDeleteGuardRoots({});
+      return;
+    }
+    setDeleteGuardRoots({});
+    let cancelled = false;
+    void getRuntimeGuardSummary().then(summary => {
+      if (cancelled) return;
+      const roots: Record<string, RuntimeGuardRoot> = {};
+      for (const root of summary.roots) roots[root.sessionId] = root;
+      setDeleteGuardRoots(roots);
+    }).catch(() => {
+      if (!cancelled) setDeleteGuardRoots({});
+    });
+    return () => { cancelled = true; };
+  }, [deleteRequest]);
+
+  useEffect(() => {
+    if (!editorState) setEditorDirty(false);
+  }, [editorState]);
+
+  const collectUnsavedEditors = useCallback((): UnsavedEditorInfo[] => {
+    if (!editorState || !editorDirty) return [];
+    return [{
+      id: "shared-session-editor",
+      title: t("workGuard.unsavedEditorTitle"),
+      detail: t("workGuard.unsavedEditorDetail"),
+    }];
+  }, [editorState, editorDirty, t]);
+
+  const runExitGuardCheck = useCallback(async () => {
+    if (exitCheckBusyRef.current) return;
+    exitCheckBusyRef.current = true;
+    const unsaved = collectUnsavedEditors();
+    try {
+      let summary: Awaited<ReturnType<typeof getRuntimeGuardSummary>>;
+      try {
+        summary = await getRuntimeGuardSummary();
+      } catch (cause) {
+        setExitGuard({
+          decision: createUnknownExitDecision(unsaved),
+          busy: false,
+          error: t("workGuard.guardUnavailable", { error: formatAppError(cause) }),
+        });
+        return;
+      }
+      const decision = evaluateExitGuard(summary, unsaved);
+      if (!decision.shouldPrompt) {
+        // No tasks and no unsaved draft: no guard dialog, destroy without recursion.
+        try {
+          destroyingRef.current = true;
+          await getCurrentWindow().destroy();
+        } catch (cause) {
+          destroyingRef.current = false;
+          setExitGuard({
+            decision: createUnknownExitDecision(unsaved),
+            busy: false,
+            error: t("workGuard.directDestroyFailed", { error: formatAppError(cause) }),
+          });
+        }
+        return;
+      }
+      setExitGuard({ decision, busy: false, error: null });
+    } finally {
+      exitCheckBusyRef.current = false;
+    }
+  }, [collectUnsavedEditors, t]);
+
+  const handleExitCancel = useCallback(() => {
+    if (exitGuardRef.current?.busy) return;
+    setExitGuard(null);
+  }, []);
+
+  const handleExitConfirm = useCallback(async () => {
+    const current = exitGuardRef.current;
+    if (!current || current.busy) return;
+    if (current.decision.reason === "unknown") {
+      setExitGuard(null);
+      void runExitGuardCheck();
+      return;
+    }
+    exitCheckBusyRef.current = true;
+    setExitGuard(previous => previous ? { ...previous, busy: true, error: null } : previous);
+    try {
+      let summary: Awaited<ReturnType<typeof getRuntimeGuardSummary>> | null = null;
+      try {
+        summary = await getRuntimeGuardSummary();
+      } catch { /* best-effort refresh before the authoritative shutdown */ }
+      const result = await shutdownAllSessionsForExit();
+      const localRoots = listLocalRuntimeRootIds(sessionTabsRef.current);
+      const cleanup = planExitCleanup(
+        summary ?? { activeRootCount: 0, activeTaskCount: 0, roots: [] },
+        result,
+        localRoots,
+      );
+      if (!cleanup.allSucceeded) {
+        const names = new Map<string, string>();
+        for (const item of current.decision.items) names.set(item.sessionId, item.name);
+        for (const tab of sessionTabsRef.current) if (!names.has(tab.id)) names.set(tab.id, tab.name);
+        const lines = cleanup.failed.map(({ sessionId, message: shutdownMessage }) => {
+          // Backend cleanup failures are plain diagnostic strings; cap them through the shared
+          // technical-detail helper instead of rendering raw error text as primary copy.
+          const detail = shutdownMessage ? appErrorDetail(new Error(shutdownMessage)) : undefined;
+          return t("workGuard.shutdownFailureLine", {
+            name: names.get(sessionId) ?? sessionId,
+            message: detail ?? t("workGuard.shutdownFailureUnknown"),
+          });
+        });
+        const errorText = `${t("workGuard.shutdownFailed", { count: cleanup.failed.length })}\n${lines.join("\n")}`;
+        let nextDecision = current.decision;
+        if (summary) {
+          const fresh = evaluateExitGuard(summary, collectUnsavedEditors());
+          if (fresh.shouldPrompt) nextDecision = fresh;
+        }
+        setExitGuard({ decision: nextDecision, busy: false, error: errorText });
+        return;
+      }
+      // Success: suspend layout persistence so clearing runtime tabs is not saved
+      // as an empty layout / asset deletion, clear the projection, then destroy.
+      setWorkspacePersistenceSuspended(true);
+      const localTabIds = sessionTabsRef.current.filter(tab => !tab.restored).map(tab => tab.id);
+      const clearIds = [...new Set([
+        ...(cleanup.removeRootSessionIds.length > 0 ? cleanup.removeRootSessionIds : localRoots),
+        ...localTabIds,
+      ])];
+      removeInstanceTabs(clearIds);
+      try {
+        destroyingRef.current = true;
+        await getCurrentWindow().destroy();
+      } catch (cause) {
+        destroyingRef.current = false;
+        setWorkspacePersistenceSuspended(false);
+        setExitGuard({
+          decision: current.decision,
+          busy: false,
+          error: t("workGuard.directDestroyFailed", { error: formatAppError(cause) }),
+        });
+      }
+    } catch (cause) {
+      setExitGuard({
+        decision: current.decision,
+        busy: false,
+        error: t("workGuard.shutdownFailedGeneric", { error: formatAppError(cause) }),
+      });
+    } finally {
+      exitCheckBusyRef.current = false;
+    }
+  }, [collectUnsavedEditors, removeInstanceTabs, setWorkspacePersistenceSuspended, t]);
+
+  const handleCloseRequested = useCallback(() => {
+    if (exitCheckBusyRef.current || exitGuardRef.current) return;
+    void runExitGuardCheck();
+  }, [runExitGuardCheck]);
+  handleCloseRequestedRef.current = handleCloseRequested;
+
+  // ── D51: single onCloseRequested listener (TitleBar close + OS close). Always
+  // preventDefault synchronously; the explicit destroy() bypasses this handler. ──
+  useEffect(() => {
+    const appWindow = getCurrentWindow();
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    appWindow.onCloseRequested((event) => {
+      // An explicit destroy()/close initiated by the guard must pass through,
+      // never be re-intercepted by our own listener.
+      if (destroyingRef.current) return;
+      event.preventDefault();
+      if (cancelled) return;
+      handleCloseRequestedRef.current();
+    }).then(remove => {
+      if (cancelled) remove();
+      else unlisten = remove;
+    }).catch(error => {
+      console.warn("WorkGuard: failed to register window close listener:", error);
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   // Global actions shared by keyboard, command palette and toolbar.
   useEffect(() => {
-    registerAction(ACTION_IDS.PALETTE_OPEN, () => setPaletteOpen(true));
-    registerAction(ACTION_IDS.SESSION_NEW, () => { setEditSessionId(null); setConnectDialogOpen(true); });
+    registerAction(ACTION_IDS.PALETTE_OPEN, () => { setQuickOpenOpen(false); setPaletteOpen(true); });
+    registerAction(ACTION_IDS.QUICK_OPEN, () => { setPaletteOpen(false); setQuickOpenOpen(true); });
+    registerAction(ACTION_IDS.SESSION_NEW, () => { setEditorState({ mode: "create" }); });
     registerAction(ACTION_IDS.SIDEBAR_TOGGLE, () => setSidebarVisible(v => !v));
     registerAction(ACTION_IDS.RIGHT_SIDEBAR_TOGGLE, () => setRightSidebarVisible(v => !v));
     registerAction(ACTION_IDS.SERIAL_REFRESH, refreshEndpoints);
@@ -216,20 +472,126 @@ function AppInner() {
       }
     });
     registerAction(ACTION_IDS.SESSION_NEXT, () => {
-      const tabs = sessionState.tabs;
-      if (tabs.length === 0) return;
-      const idx = tabs.findIndex(t => t.id === sessionState.activeTabId);
-      const next = tabs[(idx + 1) % tabs.length];
-      switchTab(next.id);
+      switchViewRelative(1);
     });
     registerAction(ACTION_IDS.SESSION_PREV, () => {
-      const tabs = sessionState.tabs;
-      if (tabs.length === 0) return;
-      const idx = tabs.findIndex(t => t.id === sessionState.activeTabId);
-      const prev = tabs[(idx - 1 + tabs.length) % tabs.length];
-      switchTab(prev.id);
+      switchViewRelative(-1);
     });
-  }, [registerAction, disconnect, closeChannel, switchTab, sessionState.tabs, sessionState.activeTabId]);
+  }, [registerAction, disconnect, closeChannel, switchViewRelative, sessionState.tabs, sessionState.activeTabId]);
+
+  // ── Asset deletion business flow (D08/D25) ──
+  const deleteAssetNames = deleteRequest
+    ? deleteRequest.assetIds.map(id => librarySnapshot?.sessions.find(session => session.id === id)?.name ?? id)
+    : [];
+  const deleteAffectedInstances: DeleteAssetAffectedInstance[] = deleteRequest
+    ? (() => {
+        const ids = new Set(deleteRequest.assetIds);
+        const boundTabs = sessionState.tabs.filter(tab => tab.savedSessionId && ids.has(tab.savedSessionId) && !tab.restored);
+        const roots = boundTabs.filter(tab => !tab.parentId);
+        return roots.map(root => {
+          const guardRoot = deleteGuardRoots[root.id];
+          const transferCount = guardRoot?.pendingTransferCount ?? 0;
+          const scriptCount = guardRoot?.runningScripts ?? 0;
+          const transferFallback = Boolean(getActiveTaskForSession(root.id))
+            || boundTabs.some(tab => tab.parentId === root.id && Boolean(getActiveTaskForSession(tab.id)));
+          return {
+            id: root.id,
+            name: root.name,
+            state: root.state,
+            hasActiveTask: (guardRoot ? transferCount + scriptCount > 0 : false) || transferFallback,
+            transferCount: guardRoot ? transferCount : undefined,
+            scriptCount: guardRoot ? scriptCount : undefined,
+          };
+        });
+      })()
+    : [];
+
+  const handleDeleteConfirm = useCallback(async (mode: AssetDeleteMode) => {
+    if (!deleteRequest || deleteBusy) return;
+    const assetIds = deleteRequest.assetIds;
+    setDeleteBusy(true);
+    try {
+      const affectedRootIds = sessionState.tabs
+        .filter(tab => !tab.parentId && !tab.restored && tab.savedSessionId && assetIds.includes(tab.savedSessionId))
+        .map(tab => tab.id);
+      if (mode === "disconnect-and-delete") {
+        const roots = sessionState.tabs.filter(tab =>
+          !tab.parentId && !tab.restored && tab.savedSessionId && assetIds.includes(tab.savedSessionId),
+        );
+        for (const root of roots) {
+          const registration = pluginRegistry.get(root.pluginId);
+          const menuConnection = registration?.workspace?.menuConnection;
+          if (menuConnection) {
+            try {
+              await menuConnection.setConnected(
+                { sessionId: root.id, reconnectSession, getSessionRuntimeId },
+                false,
+              );
+            } catch (error) {
+              showToast("error", t("sessionLibrary.disconnectBeforeDeleteFailed") + " " + formatAppError(error));
+              return;
+            }
+            // Workspace-owned controls (e.g. FTP roles) stop their work in the
+            // plugin runtime; the underlying Session handle is still connected.
+            // Disconnect it too so deleting the asset cannot orphan a live handle.
+            if (root.state !== "disconnected") {
+              // The delete dialog already showed active tasks and the user chose
+              // disconnect-and-delete; do not prompt a second time.
+              const ok = await disconnect(root.id, { skipTaskGuard: true });
+              if (!ok) {
+                showToast("error", t("sessionLibrary.disconnectBeforeDeleteFailed"));
+                return;
+              }
+            }
+          } else if (root.state !== "disconnected") {
+            const ok = await disconnect(root.id, { skipTaskGuard: true });
+            if (!ok) {
+              showToast("error", t("sessionLibrary.disconnectBeforeDeleteFailed"));
+              return;
+            }
+          }
+        }
+      }
+      if (assetIds.length === 1) await libraryService.remove(assetIds[0]);
+      else await libraryService.batchDelete(assetIds);
+      detachSavedAssets(assetIds, { removeInstances: mode === "disconnect-and-delete" });
+      if (mode === "disconnect-and-delete") {
+        // The library-changed event may race the explicit flow and detach missing
+        // assets as "keep instances" first. Remove the affected live roots by id so
+        // the user's explicit disconnect-and-delete choice is always honored.
+        removeInstanceTabs(affectedRootIds);
+      }
+      if (deleteRequest.folderId) {
+        // The recursive folder confirmation collected its descendant assets through
+        // this same guard/dialog. The tree is now empty of protected assets; remove
+        // its (possibly nested) empty folders and report separately if that fails.
+        try {
+          await libraryService.deleteFolder(deleteRequest.folderId, true);
+        } catch (cause) {
+          showToast("error", t("sessionLibrary.deleteFolderFailed", { error: formatAppError(cause) }));
+        }
+      }
+      setDeleteRequest(null);
+    } catch (cause) {
+      showToast("error", t("sessionLibrary.deleteFailed", { error: formatAppError(cause) }));
+    } finally {
+      setDeleteBusy(false);
+    }
+  }, [deleteRequest, deleteBusy, sessionState.tabs, libraryService, reconnectSession, getSessionRuntimeId, disconnect, detachSavedAssets, removeInstanceTabs, showToast, t]);
+
+  const openEditorForAsset = useCallback((assetId: string) => {
+    setEditorState({ mode: "edit", editAssetId: assetId });
+  }, []);
+
+  const saveInstanceAsAsset = useCallback((sessionId: string) => {
+    setEditorState({ mode: "saveAs", sourceSessionId: sessionId });
+  }, []);
+
+  const requestDeleteAssets = useCallback((assetIds: string[], folderId?: string) => {
+    if (assetIds.length > 0 || folderId) {
+      setDeleteRequest(folderId ? { assetIds, folderId } : { assetIds });
+    }
+  }, []);
 
   return (
     <div data-testid="app-root" className="app-root">
@@ -253,8 +615,12 @@ function AppInner() {
                 transition={{ duration: isResizingSidebar ? 0 : 0.2 }}
               >
                 <SessionSidebar
-                  onEditSession={(id) => { setEditSessionId(id); setConnectDialogOpen(true); }}
-                  onNewSession={() => { setEditSessionId(null); setConnectDialogOpen(true); }}
+                  onNewSession={() => setEditorState({ mode: "create" })}
+                  onQuickConnect={() => setEditorState({ mode: "quick" })}
+                  onEditAsset={openEditorForAsset}
+                  onSaveInstanceAs={saveInstanceAsAsset}
+                  onRequestDeleteAssets={requestDeleteAssets}
+                  onUseTemplate={(template) => setEditorState({ mode: "template", template })}
                   onSettingsClick={() => setSettingsOpen(true)}
                 />
               </motion.aside>
@@ -267,7 +633,11 @@ function AppInner() {
         <div className="main-content" ref={mainContentRef}>
           <div className="terminal-transmission-row">
             <main className="terminal-viewport">
-              <TabContentDispatcher />
+              <TabContentDispatcher
+                onEditAsset={openEditorForAsset}
+                onSaveInstanceAs={saveInstanceAsAsset}
+                onRequestDeleteAssets={requestDeleteAssets}
+              />
             </main>
             {/* 右侧栏 (按会话隔离，每 tab 一个独立实例；TFTP custom 内容类型无右侧栏) */}
             <AnimatePresence>
@@ -374,15 +744,51 @@ function AppInner() {
       {/* 命令面板 */}
       <CommandPalette
         isOpen={paletteOpen}
+        mode="commands"
         onClose={() => setPaletteOpen(false)}
         onExecute={executeAction}
       />
+      <CommandPalette
+        isOpen={quickOpenOpen}
+        mode="sessions"
+        onClose={() => setQuickOpenOpen(false)}
+      />
+      <ViewSwitcherOverlay state={viewSwitcherState} />
 
       {/* 连接对话框 */}
       <ConnectDialog
-        isOpen={connectDialogOpen}
-        onClose={() => { setConnectDialogOpen(false); setEditSessionId(null); }}
-        editSessionId={editSessionId}
+        isOpen={editorState !== null}
+        onClose={() => { setEditorState(null); setEditorDirty(false); }}
+        mode={editorState?.mode ?? "create"}
+        editAssetId={editorState?.editAssetId ?? null}
+        sourceSessionId={editorState?.sourceSessionId ?? null}
+        template={editorState?.template ?? null}
+        onDirtyChange={setEditorDirty}
+      />
+
+      <DeleteAssetsDialog
+        open={deleteRequest !== null}
+        assetNames={deleteAssetNames}
+        instances={deleteAffectedInstances}
+        busy={deleteBusy}
+        onCancel={() => { if (!deleteBusy) setDeleteRequest(null); }}
+        onConfirm={(mode) => { void handleDeleteConfirm(mode); }}
+      />
+
+      <WorkGuardDialog
+        open={disconnectGuardDecision !== null}
+        request={disconnectGuardDecision ? { kind: "disconnect", decision: disconnectGuardDecision } : null}
+        onCancel={() => resolveDisconnectGuard(false)}
+        onConfirm={() => resolveDisconnectGuard(true)}
+      />
+
+      <WorkGuardDialog
+        open={exitGuard !== null}
+        request={exitGuard ? { kind: "exit", decision: exitGuard.decision } : null}
+        busy={exitGuard?.busy ?? false}
+        error={exitGuard?.error ?? null}
+        onCancel={handleExitCancel}
+        onConfirm={() => { void handleExitConfirm(); }}
       />
 
       {pluginRegistry.getAll().map(plugin => {

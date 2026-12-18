@@ -85,6 +85,12 @@ async function findSessionEntry(name) {
   const entry = $(`[data-testid="session-entry"][data-session-name=${JSON.stringify(name)}]`);
   return await entry.isExisting() ? entry : null;
 }
+async function findInstanceEntry(name) {
+  for (const entry of await $$('[data-testid="instance-entry"]')) {
+    if (await entry.getAttribute("data-session-name") === name) return entry;
+  }
+  return null;
+}
 async function sessionEntry(name) {
   let entry;
   await browser.waitUntil(async () => Boolean(entry = await findSessionEntry(name)), {
@@ -95,26 +101,100 @@ async function sessionEntry(name) {
 async function expectSessionCard(name, endpoint) {
   const entry = await sessionEntry(name);
   await entry.waitForDisplayed();
-  const lines = await browser.execute(
+  const rawLines = await browser.execute(
     card => card.innerText.trim().split(/\s*\n\s*/),
     entry,
   );
-  expect(lines).toEqual([name, endpoint]);
+  // Favorite/active-count marks are inline badges; some themes lay them out on their own flex
+  // line, so strip pure badge lines before asserting the stable name + target contract.
+  const lines = rawLines.filter(line => !/^(?:★|\d+)(?:\s+(?:★|\d+))*$/.test(line));
+  // The asset row may carry an inline favorite marker or active-instance count. Its stable
+  // contract is still: first line starts with the asset name, second line is the target.
+  expect(lines[0]).toMatch(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s*★)?(?:\\s+\\d+)?$`));
+  expect(lines[1]).toBe(endpoint);
 }
-async function sessionAction(name, action) {
+async function openRowMenu(element) {
   await browser.releaseActions();
-  const entry = await sessionEntry(name);
-  await entry.click();
-  await entry.click({ button: "right" });
+  await element.click();
+  await element.click({ button: "right" });
   try { await $('[role="menu"]').waitForDisplayed(); }
   catch (error) {
     console.error("Context menu pointer trace:", await browser.execute(() => window.__tautermE2ePointerEvents));
     throw error;
   }
+}
+async function clickContextAction(action) {
   const item = testId(`context-action-${action}`);
-  await item.waitForDisplayed();
+  if (!(await item.isExisting()) || !(await item.isDisplayed())) return false;
   await item.click();
   await $('[role="menu"]').waitForExist({ reverse: true });
+  return true;
+}
+async function assetAction(name, action) {
+  const entry = await sessionEntry(name);
+  await openRowMenu(entry);
+  if (!(await clickContextAction(action))) {
+    throw new Error(`Asset action "${action}" is not available for ${name}`);
+  }
+}
+async function assetPluginId(name) {
+  const entry = await sessionEntry(name);
+  const assetId = await entry.getAttribute("data-asset-id");
+  return browser.executeAsync(async (id, done) => {
+    try {
+      const detail = await window.__TAURI_INTERNALS__.invoke("session_library_get", { savedSessionId: id });
+      done(detail.pluginId);
+    } catch { done(null); }
+  }, assetId);
+}
+async function tryInstanceAction(name, actions) {
+  const instance = await findInstanceEntry(name);
+  if (!instance) return false;
+  await openRowMenu(instance);
+  for (const action of actions) {
+    if (await clickContextAction(action)) return true;
+  }
+  await browser.keys("Escape");
+  await $('[role="menu"]').waitForExist({ reverse: true });
+  return false;
+}
+async function sessionAction(name, action) {
+  if (action === "configure") return assetAction(name, "edit");
+  if (["apply_latest", "reconnect_original", "reconnect_latest", "edit_asset", "delete_asset", "save_instance_as", "open_channel", "open_channel_elevated"].includes(action)) {
+    const clicked = await tryInstanceAction(name, [action]);
+    if (!clicked) throw new Error(`Instance action "${action}" is not available for ${name}`);
+    return;
+  }
+  if (action === "connect") {
+    const pluginId = await assetPluginId(name);
+    if (!(await findInstanceEntry(name))) {
+      await assetAction(name, "open");
+      await browser.waitUntil(async () => Boolean(await findInstanceEntry(name)), {
+        timeout: 10_000, timeoutMsg: `Instance entry missing after opening: ${name}`,
+      });
+    }
+    // Only the FTP workspace uses plugin-owned menu connection actions. Other protocols are
+    // already connected by opening them; do not open their menu merely to inspect it.
+    if (pluginId === "ftp") {
+      await tryInstanceAction(name, ["apply_latest", "menu_connect", "reconnect_original", "connect_restored"]);
+      return;
+    }
+    const runtime = await runtimeSnapshot(name);
+    if (runtime?.state === "connected") return;
+    // A disconnected captured instance reconnects its original target (same SessionId).
+    const applied = await tryInstanceAction(name, ["reconnect_original", "connect_restored"]);
+    if (!applied) {
+      const runtime = await runtimeSnapshot(name);
+      expect(runtime?.state).toBe("connected");
+    }
+    return;
+  }
+  if (action === "disconnect") {
+    const clicked = await tryInstanceAction(name, ["menu_disconnect", "disconnect", "close_channel"]);
+    if (!clicked) throw new Error(`No disconnect action is available for instance ${name}`);
+    return;
+  }
+  return assetAction(name, action);
 }
 async function saveNetwork(name, transport, port, role) {
   await testId("new-session-button").click();
@@ -144,9 +224,13 @@ async function send(text) {
   await (await visibleTestId("send-button")).click();
 }
 async function received(text) {
-  await browser.waitUntil(async () => (await (await visibleTestId("network-workspace")).getText()).includes(text), {
-    timeout: 10_000, timeoutMsg: `RX presentation missing: ${text}`,
-  });
+  try {
+    await browser.waitUntil(async () => (await (await visibleTestId("network-workspace")).getText()).includes(text), {
+      timeout: 10_000, timeoutMsg: `RX presentation missing: ${text}`,
+    });
+  } catch (error) {
+    throw error;
+  }
 }
 async function runtimeSnapshot(name) {
   return browser.executeAsync(async (sessionName, done) => {
@@ -161,9 +245,14 @@ async function removeSession(name) {
   const entry = await findSessionEntry(name);
   if (!entry) return;
   await sessionAction(name, "delete");
-  const confirm = $('[role="alertdialog"] [data-action="confirm"]');
-  await confirm.waitForDisplayed();
-  await confirm.click();
+  const disconnectAndDelete = testId("delete-disconnect-and-delete");
+  if (await disconnectAndDelete.isExisting()) {
+    await disconnectAndDelete.click();
+  } else {
+    const keep = testId("delete-keep-config");
+    await keep.waitForDisplayed();
+    await keep.click();
+  }
   await browser.waitUntil(async () => !(await findSessionEntry(name)), { timeout: 10_000 });
 }
 
@@ -293,7 +382,9 @@ describe("TauTerm runtime smoke", () => {
     const previousFixtures = [];
     for (const entry of await $$('[data-testid="session-entry"]')) {
       const name = await entry.getAttribute("data-session-name");
-      if (/^e2e (tcp|udp|server) \d+$/i.test(name)) previousFixtures.push(name);
+      if (/^e2e (tcp|udp|server) \d+$/i.test(name)
+        || /^TFTP @ /.test(name)
+        || /^FTP (?:@ |laboratory )/.test(name)) previousFixtures.push(name);
     }
     for (const name of previousFixtures) await removeSession(name);
   });
@@ -622,7 +713,7 @@ describe("TauTerm runtime smoke", () => {
     await dialog.waitForDisplayed({ reverse: true });
   });
 
-  it("activates a session and opens its context menu with the keyboard", async () => {
+  it("focuses a session library row and opens its context menu with the keyboard", async () => {
     const stamp = Date.now();
     const name = `e2e tcp ${stamp}`;
     const other = `e2e udp ${stamp}`;
@@ -637,16 +728,14 @@ describe("TauTerm runtime smoke", () => {
       await expect(entry.$("img")).not.toExist();
 
       await fill(search, name);
-      await browser.keys("Tab");
+      await browser.keys("ArrowDown");
       await expect(entry).toBeFocused();
-      await browser.keys("Enter");
-      await expect(entry).toHaveAttribute("aria-current", "true");
 
       await browser.keys(["Shift", "F10"]);
       await browser.releaseActions();
       const menu = $('[role="menu"]');
       await expect(menu).toBeDisplayed();
-      await expect(testId("context-action-connect")).toBeFocused();
+      await expect(testId("context-action-open")).toBeFocused();
       await browser.keys("Escape");
       await menu.waitForExist({ reverse: true });
       await expect(entry).toBeFocused();
@@ -661,9 +750,10 @@ describe("TauTerm runtime smoke", () => {
 
   it("reuses the theme selector in quick tools and preserves hidden tool state", async () => {
     const name = `e2e tcp ${Date.now()}`;
+    const peer = await tcpFixture();
     await withCleanup(async () => {
-      await saveNetwork(name, "tcp", await availableTcpPort(), "client");
-      await (await sessionEntry(name)).click();
+      await saveNetwork(name, "tcp", peer.port, "client");
+      await sessionAction(name, "connect");
       const family = await visibleTestId("quick-tool-family");
       const checksumHex = $('[data-segment-value="hex"]');
       const bitwise = $('[data-segment-value="bitwise"]');
@@ -699,7 +789,9 @@ describe("TauTerm runtime smoke", () => {
         return inactiveTool.querySelectorAll('[data-testid="selection-lens"]').length;
       });
       expect(inactiveLensCount).toBe(0);
-    }, async () => removeSession(name));
+    }, async () => {
+      try { await removeSession(name); } finally { await peer.close(); }
+    });
   });
 
   it("configures FTP in the session dialog and uses the standard sidebar connection actions", async () => {
@@ -744,9 +836,11 @@ describe("TauTerm runtime smoke", () => {
         await fill(server.$('input[name="passive_start"]'), "51000");
       }
       await testId("save-session").click();
-      await dialog.waitForExist({ reverse: true });
-      await expect(clientStatus).toHaveAttribute("data-active", "false");
-      await expect(serverStatus).toHaveAttribute("data-active", "false");
+      try { await dialog.waitForExist({ reverse: true }); }
+      catch (error) {
+        console.error("FTP SAVE ERROR", await browser.execute(() => document.querySelector('[data-testid="connect-dialog-overlay"]')?.innerText));
+        throw error;
+      }
       await expectSessionCard(defaultName, initialAddress);
       await sessionAction(defaultName, "connect");
       await expect(serverStatus).toHaveAttribute("data-active", "true");
@@ -760,7 +854,10 @@ describe("TauTerm runtime smoke", () => {
       await testId("ftp-save-client").click();
       await expect(clientStatus).toHaveAttribute("data-active", "false");
       await testId("ftp-toggle-client").click();
-      await expect(clientStatus).toHaveAttribute("data-active", "true");
+      try { await expect(clientStatus).toHaveAttribute("data-active", "true"); }
+      catch (error) {
+        throw error;
+      }
       await waitForListing();
       const clientRuntime = await runtimeSnapshot(defaultName);
 
@@ -774,25 +871,42 @@ describe("TauTerm runtime smoke", () => {
       await fill(port, String(editedPort));
       await fill(testId("session-name"), customName);
       await testId("save-session").click();
-      await dialog.waitForExist({ reverse: true });
+      try { await dialog.waitForExist({ reverse: true }); }
+      catch (error) {
+        console.error("FTP EDIT SAVE ERROR", await browser.execute(() => document.querySelector('[data-testid="connect-dialog-overlay"]')?.innerText));
+        throw error;
+      }
       await expectSessionCard(customName, editedAddress);
       expect((await runtimeSnapshot(customName))?.runtimeId).toEqual(clientRuntime?.runtimeId);
+      // D07: saving an edit never retargets the live instance; its captured server/client roles stay
+      // as they were until the user explicitly applies the latest configuration.
+      await expect(serverStatus).toHaveAttribute("data-active", "false");
+      await expect(clientStatus).toHaveAttribute("data-active", "true");
 
       const saved = await browser.executeAsync(async (sessionName, done) => {
         try {
-          const sessions = await window.__TAURI_INTERNALS__.invoke("load_sessions");
-          const config = sessions.find(session => session.name === sessionName)?.params;
+          const snapshot = await window.__TAURI_INTERNALS__.invoke("session_library_snapshot");
+          const asset = snapshot.sessions.find(session => session.name === sessionName);
+          const detail = asset
+            ? await window.__TAURI_INTERNALS__.invoke("session_library_get", { savedSessionId: asset.id })
+            : null;
+          const config = detail?.params;
           done(config ? { host: config.client?.host, root: config.server?.root, hasPassword: "password" in config.server } : null);
         } catch { done(null); }
       }, customName);
       expect(saved).toEqual({ host: "127.0.0.1", root, hasPassword: false });
 
+      await sessionAction(customName, "apply_latest");
+      expect((await runtimeSnapshot(customName))?.runtimeId).not.toEqual(clientRuntime?.runtimeId);
+      await expect(clientStatus).toHaveAttribute("data-active", "false");
+      await expect(serverStatus).toHaveAttribute("data-active", "false");
       await sessionAction(customName, "connect");
       await expect(serverStatus).toHaveAttribute("data-active", "true");
       await selectRole("server");
       await testId("ftp-toggle-server").click();
       await expect(serverStatus).toHaveAttribute("data-active", "false");
       await selectRole("client");
+      await testId("ftp-toggle-client").click();
       await expect(clientStatus).toHaveAttribute("data-active", "true");
       await waitForListing();
 
@@ -885,7 +999,6 @@ describe("TauTerm runtime smoke", () => {
       await expect(testId("session-name")).toHaveAttribute("placeholder", "TFTP @ lowercase-fixture-path");
       await fill(rootInput, root);
       await expect(testId("session-name")).toHaveAttribute("placeholder", name);
-      await fill(testId("session-name"), "TFTP @ " + root);
       await testId("save-session").click();
       await dialog.waitForExist({ reverse: true });
       await expectSessionCard(name, "0.0.0.0:69");
@@ -896,9 +1009,12 @@ describe("TauTerm runtime smoke", () => {
 
   it("shows built-in SendBar examples directly in all three modes while disconnected", async () => {
     const name = "e2e tcp " + Date.now();
+    const peer = await tcpFixture();
     await withCleanup(async () => {
-      await saveNetwork(name, "tcp", 9, "client");
-      await (await sessionEntry(name)).click();
+      await saveNetwork(name, "tcp", peer.port, "client");
+      await sessionAction(name, "connect");
+      await sessionAction(name, "disconnect");
+      await (await visibleTestId("send-input")).waitForEnabled({ reverse: true });
       for (const [mode, picker, example] of [
         ["command", "automation-command-selection", "builtin:linux"],
         ["auto-reply", "automation-reply-selection", "builtin:atReply"],
@@ -929,14 +1045,19 @@ describe("TauTerm runtime smoke", () => {
           });
         }
       }
-    }, () => removeSession(name));
+    }, async () => {
+      try { await removeSession(name); } finally { await peer.close(); }
+    });
   });
 
   it("lays out the SendBar command editor with readable actions", async () => {
     const name = "e2e tcp " + Date.now();
+    const peer = await tcpFixture();
     await withCleanup(async () => {
-      await saveNetwork(name, "tcp", 9, "client");
-      await (await sessionEntry(name)).click();
+      await saveNetwork(name, "tcp", peer.port, "client");
+      await sessionAction(name, "connect");
+      await sessionAction(name, "disconnect");
+      await (await visibleTestId("send-input")).waitForEnabled({ reverse: true });
 
       await (await visibleTestId("sendbar-mode-command")).click();
       await selectSendBarAsset("automation-command-selection", "builtin:linux");
@@ -953,7 +1074,9 @@ describe("TauTerm runtime smoke", () => {
       await browser.waitUntil(() => browser.execute(
         () => document.activeElement?.getAttribute("data-testid") === "automation-command-add",
       ));
-    }, () => removeSession(name));
+    }, async () => {
+      try { await removeSession(name); } finally { await peer.close(); }
+    });
   });
 
   it("runs the built-in SendBar Linux clock comparison without writing", async () => {
@@ -1124,9 +1247,13 @@ describe("TauTerm runtime smoke", () => {
       await createNetwork(name, "tcp", port, "server");
       peer = await tcpClient(port);
       await received("EARLY-PEER-DATA");
-      const entry = await sessionEntry(name);
-      const group = entry.parentElement().parentElement();
-      const disclosure = group.$('button[aria-expanded]');
+      let entry;
+      await browser.waitUntil(async () => Boolean(entry = await findInstanceEntry(name)), {
+        timeout: 10_000, timeoutMsg: `Active instance missing: ${name}`,
+      });
+      const row = entry.parentElement();
+      const group = row.parentElement();
+      const disclosure = row.$(':scope > button[aria-expanded]');
       const peerEntry = group.$(':scope > ul button');
       await expect(disclosure).toHaveAttribute("aria-expanded", "true");
       const rootLeft = await entry.getLocation("x");
@@ -1146,6 +1273,179 @@ describe("TauTerm runtime smoke", () => {
     }, async () => {
       peer?.socket.destroy();
       await removeSession(name);
+    });
+  });
+
+  it("keeps library selection separate from the active instance and opens a saved asset through Quick Open", async () => {
+    const peer = await tcpFixture();
+    const stamp = Date.now();
+    const alpha = `e2e tcp ${stamp}`;
+    const beta = `e2e tcp ${stamp + 1}`;
+    await withCleanup(async () => {
+      await saveNetwork(alpha, "tcp", peer.port, "client");
+      await saveNetwork(beta, "tcp", peer.port, "client");
+      // D06: save writes the asset only; no runtime, tab, or connection is created.
+      expect(await findInstanceEntry(alpha)).toBeNull();
+      expect(await findInstanceEntry(beta)).toBeNull();
+      const initiallyOpen = await browser.executeAsync(async done => {
+        try { done((await window.__TAURI_INTERNALS__.invoke("get_tabs")).map(tab => tab.name)); }
+        catch { done(null); }
+      });
+      expect(initiallyOpen).toEqual([]);
+
+      await sessionAction(alpha, "connect");
+      await (await visibleTestId("send-input")).waitForEnabled();
+      await received("GREETING-1");
+      expect(await (await findInstanceEntry(alpha)).getAttribute("aria-current")).toBe("true");
+
+      // D32/D33: a single library click selects the asset only. It must not open a second
+      // instance, steal the active Pane, or retarget the SendBar.
+      await (await sessionEntry(beta)).click();
+      await browser.pause(250);
+      expect(await findInstanceEntry(beta)).toBeNull();
+      expect(await (await findInstanceEntry(alpha)).getAttribute("aria-current")).toBe("true");
+      await send("library-alpha");
+      await browser.waitUntil(() => peer.clients[0]?.received.includes("library-alpha"));
+      await received("ECHO:library-alpha");
+
+      // D34: Quick Open queries saved assets rather than global commands and opens the selection
+      // in its own instance while the first instance remains alive.
+      await browser.keys(["Control", "p"]);
+      await testId("quick-open-overlay").waitForDisplayed();
+      await fill(testId("quick-open-input"), beta);
+      await testId("quick-open-entry").waitForDisplayed();
+      await browser.keys("Enter");
+      await testId("quick-open-overlay").waitForExist({ reverse: true });
+      await browser.waitUntil(async () => Boolean(await findInstanceEntry(beta)), { timeout: 10_000 });
+      await (await visibleTestId("send-input")).waitForEnabled();
+      await received("GREETING-2");
+      expect(await (await findInstanceEntry(beta)).getAttribute("aria-current")).toBe("true");
+      const openTabs = await browser.executeAsync(async done => {
+        try { done((await window.__TAURI_INTERNALS__.invoke("get_tabs")).filter(tab => !tab.parentId).map(tab => tab.name).sort()); }
+        catch { done(null); }
+      });
+      expect(openTabs).toEqual([alpha, beta].sort());
+    }, async () => {
+      try { await removeSession(beta); } catch (error) { console.error("beta cleanup failed", error); }
+      try { await removeSession(alpha); } finally { await peer.close(); }
+    });
+  });
+
+  it("guards a disconnect with a running script, cancels safely and disconnects cleanly after stopping it", async () => {
+    const peer = await tcpFixture();
+    const name = `e2e tcp ${Date.now()}`;
+    const guard = testId("work-guard-dialog");
+    const activeTaskCount = () => browser.executeAsync(async done => {
+      try {
+        const summary = await window.__TAURI_INTERNALS__.invoke("get_runtime_guard_summary");
+        done(summary.activeTaskCount);
+      } catch { done(-1); }
+    });
+    await withCleanup(async () => {
+      await createNetwork(name, "tcp", peer.port);
+      await received("GREETING-1");
+      await (await visibleTestId("sendbar-mode-script")).click();
+      await selectSendBarAsset("automation-script-selection", "builtin:linuxClock");
+      await (await visibleTestId("automation-script-start")).click();
+      await browser.waitUntil(async () => (await activeTaskCount()) >= 1, {
+        timeout: 10_000, timeoutMsg: "Running script was not reported by the runtime guard",
+      });
+
+      await sessionAction(name, "disconnect");
+      await guard.waitForDisplayed();
+      expect(await guard.getAttribute("data-guard-kind")).toBe("disconnect");
+      expect(await testId("work-guard-task-list").getText()).not.toBe("");
+      await testId("work-guard-cancel").click();
+      await guard.waitForExist({ reverse: true });
+      expect((await runtimeSnapshot(name))?.state).toBe("connected");
+      expect(await activeTaskCount()).toBeGreaterThanOrEqual(1);
+
+      await (await visibleTestId("automation-script-stop")).click();
+      await browser.waitUntil(async () => (await activeTaskCount()) === 0, {
+        timeout: 15_000, timeoutMsg: "Stopped script remained in the runtime guard",
+      });
+      await sessionAction(name, "disconnect");
+      await browser.waitUntil(
+        async () => {
+          const state = (await runtimeSnapshot(name))?.state;
+          return state === undefined || state === "disconnected" || await guard.isExisting();
+        },
+        { timeout: 10_000, timeoutMsg: "Session did not disconnect after stopping its task" },
+      );
+      expect(await guard.isExisting()).toBe(false);
+      const finalState = (await runtimeSnapshot(name))?.state;
+      expect(finalState === undefined || finalState === "disconnected").toBe(true);
+    }, async () => {
+      try { await removeSession(name); } finally { await peer.close(); }
+    });
+  });
+
+  it("batch edits selected assets and saves then reuses a template without connecting", async () => {
+    const peer = await tcpFixture();
+    const stamp = Date.now();
+    const alpha = `e2e tcp ${stamp}`;
+    const beta = `e2e tcp ${stamp + 1}`;
+    const templateName = `e2e template ${stamp}`;
+    const fromTemplate = `e2e tcp ${stamp + 2}`;
+    await withCleanup(async () => {
+      await saveNetwork(alpha, "tcp", peer.port, "client");
+      await saveNetwork(beta, "tcp", peer.port, "client");
+      // D33/D40: Ctrl-click adds to the library selection; the bar offers previewed batch actions.
+      await (await sessionEntry(alpha)).click();
+      await browser.execute(entry => entry.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true })), await sessionEntry(beta));
+      await testId("library-selection-bar").waitForDisplayed();
+      expect(await testId("selection-edit").isDisplayed()).toBe(true);
+      await testId("selection-edit").click();
+      await testId("batch-edit-dialog").waitForDisplayed();
+      await testId("batch-field-favorite").click();
+      await testId("batch-edit-favorite").selectByAttribute("value", "on");
+      await testId("batch-edit-submit").click();
+      await testId("batch-edit-dialog").waitForExist({ reverse: true });
+      await browser.waitUntil(async () => browser.executeAsync(async (names, done) => {
+        try {
+          const snapshot = await window.__TAURI_INTERNALS__.invoke("session_library_snapshot");
+          done(snapshot.sessions.filter(item => names.includes(item.name)).every(item => item.favorite === true));
+        } catch { done(false); }
+      }, [alpha, beta]), { timeout: 10_000, timeoutMsg: "Batch favorite edit was not committed" });
+      expect(await (await sessionEntry(alpha)).getText()).toContain("★");
+      expect(await findInstanceEntry(alpha)).toBeNull();
+
+      // Save an asset as a template. Creating from that template must open a prefilled shared
+      // editor and produce an independent saved asset only on save (no implicit connection).
+      await sessionAction(alpha, "save_template");
+      const nameInput = await visibleTestId("library-dialog-input");
+      await fill(nameInput, templateName);
+      await testId("library-dialog-confirm").click();
+      await testId("library-dialog-confirm").waitForExist({ reverse: true });
+      await testId("library-templates-button").click();
+      await testId("template-manager").waitForDisplayed();
+      let templateId = null;
+      await browser.waitUntil(async () => {
+        for (const item of await $$('[data-testid^="template-item-"]')) {
+          if ((await item.getText()).includes(templateName)) {
+            templateId = (await item.getAttribute("data-testid")).replace("template-item-", "");
+            return true;
+          }
+        }
+        return false;
+      }, { timeout: 10_000, timeoutMsg: "Saved template did not appear" });
+      await testId(`template-use-${templateId}`).click();
+      await testId("connect-dialog-overlay").waitForDisplayed();
+      expect(await testId("session-name").getValue()).toBe(templateName);
+      await fill(testId("session-name"), fromTemplate);
+      await testId("save-session").click();
+      await testId("connect-dialog-overlay").waitForExist({ reverse: true });
+      await (await sessionEntry(fromTemplate)).waitForDisplayed();
+      expect(await findInstanceEntry(fromTemplate)).toBeNull();
+      const openTabs = await browser.executeAsync(async done => {
+        try { done((await window.__TAURI_INTERNALS__.invoke("get_tabs")).map(tab => tab.name)); }
+        catch { done(null); }
+      });
+      expect(openTabs).not.toContain(fromTemplate);
+    }, async () => {
+      try { await removeSession(fromTemplate); } catch (error) { console.error("template asset cleanup failed", error); }
+      try { await removeSession(beta); } catch (error) { console.error("beta cleanup failed", error); }
+      try { await removeSession(alpha); } finally { await peer.close(); }
     });
   });
 

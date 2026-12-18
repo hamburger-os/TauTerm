@@ -38,24 +38,44 @@ async fn connect_session(
         transfer_protocol,
         send_bar_enabled,
         session_id,
+        saved_session_id,
         ..
     } = request;
 
     let effective_session_id = session_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let pending_ssh_credential = crate::plugins::ssh::application::prepare_session_params(
-        &state.credential_store,
-        &effective_session_id,
-        &mut params,
-    )
-    .map_err(|error| AppError::new("ssh_config_invalid", error))?;
-    let ssh_config = crate::plugins::ssh::application::hydrate_config_with_pending(
-        &state.credential_store,
-        &params,
-        pending_ssh_credential.as_ref(),
-    )
-    .map_err(|error| AppError::new("ssh_config_invalid", error))?;
+    // A saved asset uses its already-persisted canonical config and credential reference. Saving
+    // and credential rotation belong to the Session Library write flow; connecting must neither
+    // mint a new reference nor commit transient credentials.
+    //
+    // A temporary instance may carry plaintext input once: it becomes an in-memory pending
+    // credential for this connection only and is stripped before params are published or stored
+    // in the runtime handle. Nothing is written to the CredentialStore.
+    let ssh_config = if saved_session_id.is_some() {
+        crate::plugins::ssh::application::strip_secret_fields(&mut params)
+            .map_err(|error| AppError::new("ssh_config_invalid", error))?;
+        crate::plugins::ssh::application::hydrate_config(&state.credential_store, &params)
+            .map_err(|error| AppError::new("ssh_config_invalid", error))?
+    } else {
+        let pending = crate::plugins::ssh::application::prepare_ephemeral_session_params(
+            &effective_session_id,
+            &mut params,
+        )
+        .map_err(|error| AppError::new("ssh_config_invalid", error))?;
+        let Some(pending) = pending else {
+            return Err(AppError::new(
+                "ssh_config_invalid",
+                "SSH temporary session requires a password or private key; enter credentials and retry",
+            ));
+        };
+        crate::plugins::ssh::application::hydrate_config_with_pending(
+            &state.credential_store,
+            &params,
+            Some(&pending),
+        )
+        .map_err(|error| AppError::new("ssh_config_invalid", error))?
+    };
     let journald_enabled_val = params
         .get("journald_enabled")
         .and_then(Value::as_bool)
@@ -124,7 +144,7 @@ async fn connect_session(
     };
     let parent_id = runtime_identity.session_id.clone();
 
-    // 2. 建立首个 PTY、验证运行态并激活 DataPlane。父 Session 创建后到凭据提交前，
+    // 2. 建立首个 PTY、验证运行态并激活 DataPlane。父 Session 创建后到公告前，
     // 任意失败都统一回滚父 Session，避免分散的半连接清理分支。
     let setup_result: Result<_, AppError> = async {
         let ssh_runtime =
@@ -169,12 +189,6 @@ async fn connect_session(
 
         let channel0_connected =
             terminal_sub_channel_connected_payload(&state, &parent_id, &channel0_id)?;
-
-        // 凭据提交是连接事务的最后一个可失败步骤。失败时外层统一关闭父 Session。
-        if let Some(pending) = pending_ssh_credential {
-            crate::plugins::ssh::application::commit_credential(&state.credential_store, pending)
-                .map_err(|error| AppError::new("ssh_credentials_unavailable", error))?;
-        }
 
         Ok((
             host_key_fingerprint,

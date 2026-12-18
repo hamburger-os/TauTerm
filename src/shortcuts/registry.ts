@@ -19,8 +19,8 @@ export const DEFAULT_SHORTCUTS: ShortcutAction[] = [
   // Session
   { id: ACTION_IDS.SESSION_NEW, keys: "Ctrl+Shift+N", descriptionKey: "settings.shortcutsAction_newSession", description: "新建会话", category: "Session" },
   { id: ACTION_IDS.SESSION_CLOSE, keys: "Ctrl+Shift+W", descriptionKey: "settings.shortcutsAction_closeSession", description: "关闭当前会话", category: "Session" },
-  { id: ACTION_IDS.SESSION_NEXT, keys: "Ctrl+Tab", descriptionKey: "settings.shortcutsAction_nextTab", description: "下一个标签页", category: "Session" },
-  { id: ACTION_IDS.SESSION_PREV, keys: "Ctrl+Shift+Tab", descriptionKey: "settings.shortcutsAction_prevTab", description: "上一个标签页", category: "Session" },
+  { id: ACTION_IDS.SESSION_NEXT, keys: "Ctrl+Tab", descriptionKey: "settings.shortcutsAction_nextTab", description: "下一个视图（最近使用顺序）", category: "Session" },
+  { id: ACTION_IDS.SESSION_PREV, keys: "Ctrl+Shift+Tab", descriptionKey: "settings.shortcutsAction_prevTab", description: "上一个视图（最近使用顺序）", category: "Session" },
   // Terminal
   { id: ACTION_IDS.TERMINAL_COPY, keys: "Ctrl+Shift+C", descriptionKey: "settings.shortcutsAction_terminalCopy", description: "复制", category: "Terminal" },
   { id: ACTION_IDS.TERMINAL_PASTE, keys: "Ctrl+Shift+V", descriptionKey: "settings.shortcutsAction_terminalPaste", description: "粘贴", category: "Terminal" },
@@ -42,6 +42,7 @@ export const DEFAULT_SHORTCUTS: ShortcutAction[] = [
   { id: ACTION_IDS.WORKSPACE_SPLIT_DOWN, keys: "", descriptionKey: "settings.shortcutsAction_splitDown", description: "向下分屏", category: "Workspace" },
   // Application
   { id: ACTION_IDS.PALETTE_OPEN, keys: "Ctrl+Shift+P", descriptionKey: "settings.shortcutsAction_openPalette", description: "打开命令面板", category: "Application" },
+  { id: ACTION_IDS.QUICK_OPEN, keys: "Ctrl+P", descriptionKey: "settings.shortcutsAction_quickOpen", description: "快速打开保存的会话", category: "Application" },
   { id: ACTION_IDS.SIDEBAR_TOGGLE, keys: "Ctrl+Shift+B", descriptionKey: "settings.shortcutsAction_toggleSidebar", description: "切换左侧栏", category: "Application" },
   { id: ACTION_IDS.RIGHT_SIDEBAR_TOGGLE, keys: "Ctrl+Shift+E", descriptionKey: "settings.shortcutsAction_toggleRightSidebar", description: "切换右侧栏", category: "Application" },
   { id: ACTION_IDS.SERIAL_REFRESH, keys: "Ctrl+Shift+R", descriptionKey: "settings.shortcutsAction_refreshPorts", description: "刷新端口列表", category: "Application" },

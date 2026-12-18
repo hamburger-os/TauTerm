@@ -1,0 +1,4206 @@
+//! Session Library command layer.
+//!
+//! The SQLite [`SessionLibrary`] is the single durable owner of saved sessions, folders, tags and
+//! plugin definitions. This module is the only place that maps its structured errors into the IPC
+//! [`AppError`] envelope, publishes `session-library-changed` commits and coordinates the two
+//! cross-store steps around a library write:
+//!
+//! * plugin credential preparation/commit (secrets live only in `CredentialStore`, the library
+//!   row keeps a plugin-owned reference); a failed commit rolls the library write back on a best
+//!   effort basis and reports the combined failure;
+//! * runtime bookkeeping in `SessionStore` (detaching deleted assets, display-name sync, marking a
+//!   real successful connection as used). Runtime instances are never connected or disconnected by
+//!   an asset edit.
+//!
+//! Every command emits at most one `session-library-changed` event for its own committed library
+//! transaction. Multi-step flows (import) publish a single final event carrying the authoritative
+//! snapshot and `resyncRequired: true`; intermediate library commits are never emitted.
+//!
+//! Wire notes: the frontend `SessionDraft`/`SessionUpdateDraft`/`SessionDraftPatch` DTOs are
+//! camelCase; `TabInfo` keeps its existing camelCase fields and adds explicitly snake_case
+//! `saved_session_id` and `definition_revision`.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::app_error::AppError;
+use crate::kernel::session_library::{
+    DefinitionRecord, DuplicateOptions, Folder, FolderDeletion, LibraryChange, LibrarySnapshot,
+    SessionConfigUpdate, SessionDetail, SessionInput, SessionLibrary, SessionLibraryError,
+    SessionOptions, SessionPatch, SessionSummary, Tag, TemplateRecord,
+};
+#[cfg(test)]
+use crate::kernel::session_store::InstanceSource;
+use crate::kernel::session_store::{SessionState, SessionStore};
+use crate::plugin_application::{
+    ConnectSessionRequest, PreparedSessionConfig, SessionConfigHandler, SessionConfigServices,
+    SessionConnectHandler,
+};
+use crate::security::credential_store::CredentialStore;
+use crate::session::RuntimeId;
+use crate::AppState;
+
+/// Subdirectory of the application data directory that owns the SQLite database and its WAL
+/// sidecars. Legacy `sessions.json` stays directly under the application data directory (D14).
+const SESSION_LIBRARY_SUBDIR: &str = "library";
+/// Maximum concurrently connected root sessions (matches `SessionStore`'s runtime budget, D28).
+const BATCH_CONNECT_CAPACITY: usize = 64;
+
+/// Fixed data-directory layout owned by the command layer: the SQLite database lives under
+/// `<app data>/library/`, while the legacy `sessions.json` that D14 resets lives at the root of
+/// the application data directory. The application identifier keeps dev/e2e/prod roots isolated.
+pub(crate) fn library_paths(
+    app_data_dir: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    (
+        app_data_dir
+            .join(SESSION_LIBRARY_SUBDIR)
+            .join(crate::kernel::session_library::SESSION_LIBRARY_DB_FILE_NAME),
+        app_data_dir.join(crate::kernel::session_library::LEGACY_SESSION_LIBRARY_FILE_NAME),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Error and event plumbing
+// ---------------------------------------------------------------------------
+
+/// Map a structured library error into the IPC envelope with its stable `session_library_*` code.
+pub(crate) fn library_error(error: SessionLibraryError) -> AppError {
+    let code = error.code();
+    let mut detail = error.detail().to_string();
+    if let Some(path) = error.path() {
+        detail = format!("{detail} ({})", path.display());
+    }
+    AppError::new(code, detail)
+}
+
+/// `session-library-changed` payload. Identical to [`LibraryChange`] for ordinary commits plus an
+/// optional embedded authoritative snapshot for resync-style commits (import apply).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryChangeEvent {
+    sequence: u64,
+    kind: String,
+    upserted_sessions: Vec<SessionSummary>,
+    removed_session_ids: Vec<String>,
+    upserted_folders: Vec<Folder>,
+    removed_folder_ids: Vec<String>,
+    upserted_tags: Vec<Tag>,
+    removed_tag_ids: Vec<String>,
+    resync_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<LibrarySnapshot>,
+}
+
+impl LibraryChangeEvent {
+    fn from_change(change: LibraryChange) -> Self {
+        Self {
+            sequence: change.sequence,
+            kind: change.kind,
+            upserted_sessions: change.upserted_sessions,
+            removed_session_ids: change.removed_session_ids,
+            upserted_folders: change.upserted_folders,
+            removed_folder_ids: change.removed_folder_ids,
+            upserted_tags: change.upserted_tags,
+            removed_tag_ids: change.removed_tag_ids,
+            resync_required: change.resync_required,
+            snapshot: None,
+        }
+    }
+}
+
+fn emit_library_event(app: &AppHandle, payload: &LibraryChangeEvent) -> Result<(), AppError> {
+    app.emit("session-library-changed", payload)
+        .map_err(|error| {
+            AppError::new(
+                "session_event_emit_failed",
+                format!("emit session-library-changed failed: {error}"),
+            )
+        })
+}
+
+/// Publish one committed library delta.
+pub(crate) fn emit_library_change(app: &AppHandle, change: LibraryChange) -> Result<(), AppError> {
+    emit_library_event(app, &LibraryChangeEvent::from_change(change))
+}
+
+/// Publish the single final event of a multi-step transaction (import apply) together with the
+/// authoritative snapshot; the reducer replaces its catalog state with that snapshot. Intermediate
+/// library commits of the same command are never emitted individually.
+fn emit_resync(app: &AppHandle, kind: &str) -> Result<(), AppError> {
+    let snapshot = app
+        .state::<AppState>()
+        .session_library
+        .snapshot()
+        .map_err(library_error)?;
+    let event = LibraryChangeEvent {
+        sequence: snapshot.sequence,
+        kind: kind.to_string(),
+        upserted_sessions: Vec::new(),
+        removed_session_ids: Vec::new(),
+        upserted_folders: Vec::new(),
+        removed_folder_ids: Vec::new(),
+        upserted_tags: Vec::new(),
+        removed_tag_ids: Vec::new(),
+        resync_required: true,
+        snapshot: Some(snapshot),
+    };
+    emit_library_event(app, &event)
+}
+
+/// Publish the legacy display-name event for every live instance now bound to an asset.
+fn sync_linked_instance_names(
+    app: &AppHandle,
+    state: &AppState,
+    asset_id: &str,
+    new_name: &str,
+) -> Result<Vec<String>, AppError> {
+    let mut renamed: Vec<(String, RuntimeId)> = Vec::new();
+    {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let ids = store.rename_instances_for_saved(asset_id, new_name);
+        for id in ids {
+            if let Some(handle) = store.get_session(&id) {
+                renamed.push((id, handle.runtime_id));
+            }
+        }
+    }
+    for (session_id, runtime_id) in &renamed {
+        let _ = app.emit(
+            "session-renamed",
+            serde_json::json!({
+                "session_id": session_id,
+                "runtime_id": runtime_id,
+                "saved_session_id": asset_id,
+                "name": new_name,
+            }),
+        );
+    }
+    Ok(renamed.into_iter().map(|(id, _)| id).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Credential coordination helpers
+// ---------------------------------------------------------------------------
+
+fn cleanup_credentials_for_detail(state: &AppState, detail: &SessionDetail) {
+    let Some(handler) = state
+        .plugins
+        .contribution_by_str::<SessionConfigHandler>(&detail.summary.plugin_id)
+    else {
+        return;
+    };
+    let Some(delete) = handler.delete else {
+        return;
+    };
+    if let Err(error) = delete(&state.credential_store, detail) {
+        // The asset row is already gone; orphan cleanup is best-effort and must not resurrect it
+        // or make the delete command look unsuccessful. The failure stays visible in logs.
+        log::warn!(
+            "删除已保存会话 {} 的凭据引用失败（资产已删除）: {}",
+            detail.summary.id.as_str(),
+            error
+        );
+    }
+}
+
+fn validate_draft_params(
+    state: &AppState,
+    plugin_id: &str,
+    params: &Value,
+) -> Result<(), AppError> {
+    if let Some(handler) = state
+        .plugins
+        .contribution_by_str::<SessionConfigHandler>(plugin_id)
+    {
+        if let Some(validate) = handler.validate {
+            validate(params).map_err(|detail| AppError::new("session_config_invalid", detail))?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_initial_definition(
+    state: &AppState,
+    plugin_id: &str,
+    params: &mut Value,
+) -> Result<Option<Value>, AppError> {
+    let Some(handler) = state
+        .plugins
+        .contribution_by_str::<SessionConfigHandler>(plugin_id)
+    else {
+        return Ok(None);
+    };
+    let Some(extract) = handler.extract_definition else {
+        return Ok(None);
+    };
+    extract(params).map_err(|detail| AppError::new("session_config_invalid", detail))
+}
+
+fn prepare_draft_params(
+    state: &AppState,
+    plugin_id: &str,
+    asset_id: &str,
+    params: &mut Value,
+) -> Result<PreparedSessionConfig, AppError> {
+    let services = SessionConfigServices {
+        credential_store: &state.credential_store,
+    };
+    let map_error = |detail: String| AppError::new("session_config_prepare_failed", detail);
+    match state
+        .plugins
+        .contribution_by_str::<SessionConfigHandler>(plugin_id)
+    {
+        Some(handler) => (handler.prepare)(&services, asset_id, params).map_err(map_error),
+        None => crate::plugin_application::unchanged_session_config(&services, asset_id, params)
+            .map_err(map_error),
+    }
+}
+
+fn resolve_session_name(
+    state: &AppState,
+    plugin_id: &str,
+    requested: Option<&str>,
+    params: &Value,
+    endpoint: &str,
+) -> Result<String, AppError> {
+    if let Some(name) = requested.filter(|value| !value.trim().is_empty()) {
+        return Ok(name.to_string());
+    }
+    if let Some(handler) = state
+        .plugins
+        .contribution_by_str::<SessionConfigHandler>(plugin_id)
+    {
+        if let Some(default_name) = handler.default_name {
+            return default_name(params, endpoint)
+                .map_err(|detail| AppError::new("session_config_invalid", detail));
+        }
+    }
+    Ok(format!("{plugin_id} @ {endpoint}"))
+}
+
+fn config_update_from_detail(
+    detail: &SessionDetail,
+    expected_revision: u64,
+) -> SessionConfigUpdate {
+    SessionConfigUpdate {
+        id: detail.summary.id.as_str().to_string(),
+        expected_revision,
+        name: detail.summary.name.clone(),
+        plugin_id: detail.summary.plugin_id.clone(),
+        endpoint: detail.summary.endpoint.clone(),
+        params: detail.params.clone(),
+        transfer_enabled: detail.summary.transfer_enabled,
+        transfer_protocol: detail.summary.transfer_protocol.clone(),
+        send_bar_enabled: detail.summary.send_bar_enabled,
+    }
+}
+
+/// Commit a connection-config update and then its plugin credential step.
+///
+/// `previous` is the detail the update was based on (`update.expected_revision` must match it).
+/// When the credential step fails, the previous connection configuration is written back on a
+/// best-effort basis (that restore advances the config revision again) and the returned
+/// `session_library_credential_commit_failed` error reports whether the restore succeeded.
+/// Runtime instances are never connected/disconnected; only display names of instances linked to
+/// the asset follow a committed name change.
+pub(crate) fn commit_config_update(
+    app: &AppHandle,
+    state: &AppState,
+    update: SessionConfigUpdate,
+    previous: &SessionDetail,
+    commit: impl FnOnce(&CredentialStore, &std::sync::Mutex<SessionStore>) -> Result<(), String>,
+) -> Result<SessionDetail, AppError> {
+    let asset_id = update.id.clone();
+    let updated_name = update.name.clone();
+    let commit_result = state
+        .session_library
+        .update_session_config(update)
+        .map_err(library_error)?;
+    let new_detail = commit_result.value;
+    let update_change = commit_result.change;
+
+    if let Err(commit_error) = commit(&state.credential_store, &state.session_store) {
+        let rollback = config_update_from_detail(previous, new_detail.summary.revision);
+        return match state.session_library.update_session_config(rollback) {
+            Ok(restored) => {
+                if let Err(error) = emit_library_change(app, restored.change) {
+                    log::warn!("发布会话配置回滚事件失败: {}", error.detail);
+                }
+                Err(AppError::new(
+                    "session_library_credential_commit_failed",
+                    format!(
+                        "credential commit failed: {commit_error}; previous configuration restored"
+                    ),
+                ))
+            }
+            Err(rollback_error) => {
+                if let Err(error) = emit_library_change(app, update_change) {
+                    log::warn!("发布会话配置更新事件失败: {}", error.detail);
+                }
+                Err(AppError::new(
+                    "session_library_credential_commit_failed",
+                    format!(
+                        "credential commit failed: {commit_error}; restoring the previous configuration also failed: {}",
+                        library_error(rollback_error)
+                    ),
+                ))
+            }
+        };
+    }
+
+    // A plugin switch leaves the old plugin's private credential behind unless reclaimed.
+    if previous.summary.plugin_id != new_detail.summary.plugin_id {
+        cleanup_credentials_for_detail(state, previous);
+    }
+    if previous.summary.name != new_detail.summary.name {
+        if let Err(error) = sync_linked_instance_names(app, state, &asset_id, &updated_name) {
+            log::warn!("同步会话实例名称失败: {}", error.detail);
+        }
+    }
+    emit_library_change(app, update_change)?;
+    Ok(new_detail)
+}
+
+/// Resolve a runtime SessionId (preferred) or a saved asset id to the library asset id.
+/// Temporary instances have no asset and return `session_not_saved`.
+pub(crate) fn resolve_asset_id_for_session(
+    state: &AppState,
+    session_or_asset_id: &str,
+) -> Result<String, AppError> {
+    {
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        if let Some(handle) = store.get_session(session_or_asset_id) {
+            return handle.saved_session_id.clone().ok_or_else(|| {
+                AppError::new(
+                    "session_not_saved",
+                    "this runtime instance is temporary and has no saved library asset",
+                )
+            });
+        }
+    }
+    match state.session_library.get_session(session_or_asset_id) {
+        Ok(_) => Ok(session_or_asset_id.to_string()),
+        Err(SessionLibraryError::NotFound { .. }) => Err(AppError::new(
+            "session_not_found",
+            format!("session or saved asset not found: {session_or_asset_id}"),
+        )),
+        Err(error) => Err(library_error(error)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionDraftRequest {
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    pub(crate) plugin_id: String,
+    pub(crate) endpoint: String,
+    pub(crate) params: Value,
+    #[serde(default)]
+    pub(crate) transfer_enabled: bool,
+    #[serde(default)]
+    pub(crate) transfer_protocol: Option<String>,
+    #[serde(default)]
+    pub(crate) send_bar_enabled: bool,
+    /// Optional durable definition supplied by a save-as flow. Ordinary frontend drafts omit it;
+    /// TRDP drafts may carry the workspace in legacy `params.trdp_workspace` instead.
+    #[serde(default)]
+    pub(crate) definition: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionUpdateDraftRequest {
+    pub(crate) saved_session_id: String,
+    pub(crate) expected_revision: u64,
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    pub(crate) plugin_id: String,
+    pub(crate) endpoint: String,
+    pub(crate) params: Value,
+    #[serde(default)]
+    pub(crate) transfer_enabled: bool,
+    #[serde(default)]
+    pub(crate) transfer_protocol: Option<String>,
+    #[serde(default)]
+    pub(crate) send_bar_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeleteSessionResult {
+    pub(crate) saved_session_id: String,
+    pub(crate) detached_session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BatchDeleteResult {
+    pub(crate) deleted_ids: Vec<String>,
+    pub(crate) detached_session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeleteFolderResult {
+    pub(crate) deleted_folder_ids: Vec<String>,
+    pub(crate) detached_session_ids: Vec<String>,
+    pub(crate) moved_session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeleteTagResult {
+    pub(crate) deleted_tag_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TemplateDeleteResult {
+    pub(crate) template_id: String,
+}
+
+/// `BatchUpdatePatch` wire shape. `folderId` distinguishes "absent" (keep folder) from explicit
+/// `null` (move to library root), so it is captured as a double option with a custom deserializer.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct BatchUpdatePatchRequest {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(crate) folder_id: Option<Option<String>>,
+    pub(crate) favorite: Option<bool>,
+    pub(crate) add_tags: Option<Vec<String>>,
+    pub(crate) remove_tags: Option<Vec<String>>,
+    pub(crate) transfer_enabled: Option<bool>,
+    pub(crate) send_bar_enabled: Option<bool>,
+}
+
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+impl BatchUpdatePatchRequest {
+    fn into_session_patch(self) -> (SessionPatch, bool) {
+        let has_fields = self.folder_id.is_some()
+            || self.favorite.is_some()
+            || self.add_tags.as_ref().is_some_and(|tags| !tags.is_empty())
+            || self
+                .remove_tags
+                .as_ref()
+                .is_some_and(|tags| !tags.is_empty())
+            || self.transfer_enabled.is_some()
+            || self.send_bar_enabled.is_some();
+        (
+            SessionPatch {
+                folder_set: self.folder_id.is_some(),
+                folder_id: self.folder_id.flatten(),
+                favorite: self.favorite,
+                name: None,
+                add_tags: self.add_tags.unwrap_or_default(),
+                remove_tags: self.remove_tags.unwrap_or_default(),
+                transfer_enabled: self.transfer_enabled,
+                send_bar_enabled: self.send_bar_enabled,
+            },
+            has_fields,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BatchConnectPlanItem {
+    pub(crate) saved_session_id: String,
+    pub(crate) name: String,
+    pub(crate) status: &'static str,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) existing_session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BatchConnectPlan {
+    pub(crate) capacity: usize,
+    pub(crate) active_roots: usize,
+    pub(crate) slots: usize,
+    pub(crate) duplicate_target_ids: Vec<String>,
+    pub(crate) items: Vec<BatchConnectPlanItem>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionDefinitionState {
+    pub(crate) saved_session_id: Option<String>,
+    pub(crate) definition: Value,
+    pub(crate) revision: u64,
+    pub(crate) persisted: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers for plugin command modules
+// ---------------------------------------------------------------------------
+
+/// Persist a plugin-owned definition for a runtime instance (TRDP workspace / Modbus watch+server).
+///
+/// * Saved instance with an existing asset: optimistic compare-and-swap against the asset's
+///   current definition revision (`session_library_conflict` when another instance updated it
+///   first; the handle keeps its captured working copy). On success the instance snapshot is
+///   updated and `session-library-changed` is emitted.
+/// * Temporary instance, or an instance whose asset no longer exists: update only the in-memory
+///   snapshot (revision + 1) and never write to or recreate the library row. A dangling saved link
+///   is cleared so later edits stay local.
+pub(crate) fn persist_instance_definition(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: &str,
+    definition: Value,
+) -> Result<SessionDefinitionState, AppError> {
+    let (saved_asset, handle_revision) = {
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let (_, revision) = store.instance_definition(session_id).ok_or_else(|| {
+            AppError::new(
+                "session_not_found",
+                format!("session instance not found: {session_id}"),
+            )
+        })?;
+        (store.instance_saved_session_id(session_id), revision)
+    };
+    if let Some(asset_id) = saved_asset.as_deref() {
+        match state
+            .session_library
+            .update_definition(asset_id, handle_revision, definition.clone())
+        {
+            Ok(commit) => {
+                let DefinitionRecord {
+                    revision,
+                    definition: updated,
+                } = commit.value;
+                let updated = {
+                    let mut store = state.session_store.lock().map_err(|error| {
+                        AppError::internal(format!("session store lock poisoned: {error}"))
+                    })?;
+                    store
+                        .set_instance_definition(session_id, updated.clone(), revision)
+                        .map_err(|detail| AppError::new("session_not_found", detail))?;
+                    updated
+                };
+                emit_library_change(app, commit.change)?;
+                return Ok(SessionDefinitionState {
+                    saved_session_id: Some(asset_id.to_string()),
+                    definition: updated,
+                    revision,
+                    persisted: true,
+                });
+            }
+            Err(SessionLibraryError::NotFound { .. }) => {
+                // Asset disappeared without the detach having reached this store yet. Fall through
+                // to the temporary path below; `update_definition` never upserts.
+            }
+            Err(error) => return Err(library_error(error)),
+        }
+    }
+    // Temporary path (no asset, or the bound asset no longer exists).
+    if let Some(asset_id) = saved_asset.as_deref() {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store.detach_saved_session(asset_id);
+        let next_revision = handle_revision.saturating_add(1);
+        store
+            .set_instance_definition(session_id, definition.clone(), next_revision)
+            .map_err(|detail| AppError::new("session_not_found", detail))?;
+        return Ok(SessionDefinitionState {
+            saved_session_id: None,
+            definition,
+            revision: next_revision,
+            persisted: false,
+        });
+    }
+    let next_revision = handle_revision.saturating_add(1);
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    store
+        .set_instance_definition(session_id, definition.clone(), next_revision)
+        .map_err(|detail| AppError::new("session_not_found", detail))?;
+    Ok(SessionDefinitionState {
+        saved_session_id: None,
+        definition,
+        revision: next_revision,
+        persisted: false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot / detail commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn session_library_snapshot(
+    state: State<'_, AppState>,
+) -> Result<LibrarySnapshot, AppError> {
+    state.session_library.snapshot().map_err(library_error)
+}
+
+#[tauri::command]
+pub async fn session_library_get(
+    state: State<'_, AppState>,
+    saved_session_id: String,
+) -> Result<SessionDetail, AppError> {
+    state
+        .session_library
+        .get_session(&saved_session_id)
+        .map_err(library_error)
+}
+
+// ---------------------------------------------------------------------------
+// Session asset commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn session_library_create(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: SessionDraftRequest,
+) -> Result<SessionDetail, AppError> {
+    let asset_id = uuid::Uuid::new_v4().to_string();
+    let plugin_id = request.plugin_id;
+    let mut params = request.params;
+
+    validate_draft_params(&state, &plugin_id, &params)?;
+    let extracted_definition = extract_initial_definition(&state, &plugin_id, &mut params)?;
+    let initial_definition = request
+        .definition
+        .or(extracted_definition)
+        .unwrap_or(Value::Null);
+    let prepared = prepare_draft_params(&state, &plugin_id, &asset_id, &mut params)?;
+    let name = resolve_session_name(
+        &state,
+        &plugin_id,
+        request.name.as_deref(),
+        &params,
+        &request.endpoint,
+    )?;
+
+    let input = SessionInput {
+        name,
+        plugin_id,
+        endpoint: request.endpoint,
+        params,
+        options: SessionOptions {
+            transfer_enabled: request.transfer_enabled,
+            transfer_protocol: request.transfer_protocol,
+            send_bar_enabled: request.send_bar_enabled,
+            favorite: false,
+            folder_id: None,
+            tag_names: Vec::new(),
+            definition: (!initial_definition.is_null()).then_some(initial_definition),
+        },
+    };
+    let commit = state
+        .session_library
+        .create_session_with_id(asset_id.as_str(), input)
+        .map_err(library_error)?;
+
+    if let Err(commit_error) = prepared.commit(&state.credential_store, &state.session_store) {
+        return match state.session_library.delete_session(&asset_id) {
+            Ok(_) => Err(AppError::new(
+                "session_library_credential_commit_failed",
+                format!(
+                    "credential commit failed: {commit_error}; the unsaved asset was rolled back"
+                ),
+            )),
+            Err(rollback_error) => Err(AppError::new(
+                "session_library_credential_commit_failed",
+                format!(
+                    "credential commit failed: {commit_error}; rolling back the unsaved asset also failed: {rollback_error}"
+                ),
+            )),
+        };
+    }
+
+    emit_library_change(&app, commit.change)?;
+    Ok(commit.value)
+}
+
+#[tauri::command]
+pub async fn session_library_update_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: SessionUpdateDraftRequest,
+) -> Result<SessionDetail, AppError> {
+    let previous = state
+        .session_library
+        .get_session(&request.saved_session_id)
+        .map_err(library_error)?;
+    if previous.summary.revision != request.expected_revision {
+        return Err(AppError::new(
+            "session_library_conflict",
+            format!(
+                "session {} config revision conflict: expected {}, actual {}",
+                request.saved_session_id, request.expected_revision, previous.summary.revision
+            ),
+        ));
+    }
+
+    let plugin_id = request.plugin_id;
+    let mut params = request.params;
+    validate_draft_params(&state, &plugin_id, &params)?;
+    // Definition-owned fields carried by legacy drafts are stripped from connection params; the
+    // definition itself is only replaced by `session_definition_update` with its own revision.
+    let _ = extract_initial_definition(&state, &plugin_id, &mut params)?;
+    let prepared =
+        prepare_draft_params(&state, &plugin_id, &request.saved_session_id, &mut params)?;
+    let name = resolve_session_name(
+        &state,
+        &plugin_id,
+        request.name.as_deref(),
+        &params,
+        &request.endpoint,
+    )?;
+
+    let update = SessionConfigUpdate {
+        id: request.saved_session_id,
+        expected_revision: request.expected_revision,
+        name,
+        plugin_id,
+        endpoint: request.endpoint,
+        params,
+        transfer_enabled: request.transfer_enabled,
+        transfer_protocol: request.transfer_protocol,
+        send_bar_enabled: request.send_bar_enabled,
+    };
+    let mut prepared = Some(prepared);
+    commit_config_update(
+        &app,
+        &state,
+        update,
+        &previous,
+        move |store, session_store| match prepared.take() {
+            Some(prepared) => prepared.commit(store, session_store),
+            None => Ok(()),
+        },
+    )
+}
+
+#[tauri::command]
+pub async fn session_library_rename(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    saved_session_id: String,
+    new_name: String,
+) -> Result<SessionSummary, AppError> {
+    // Rename is display-only: keep the full config and bump the config revision so a draft based
+    // on the previous revision detects the change. A concurrent config edit is retried against
+    // the fresh row; any non-conflict error is reported unchanged.
+    let mut last_conflict: Option<SessionLibraryError> = None;
+    for _ in 0..4 {
+        let current = state
+            .session_library
+            .get_session(&saved_session_id)
+            .map_err(library_error)?;
+        let update = SessionConfigUpdate {
+            id: saved_session_id.clone(),
+            expected_revision: current.summary.revision,
+            name: new_name.clone(),
+            plugin_id: current.summary.plugin_id.clone(),
+            endpoint: current.summary.endpoint.clone(),
+            params: current.params.clone(),
+            transfer_enabled: current.summary.transfer_enabled,
+            transfer_protocol: current.summary.transfer_protocol.clone(),
+            send_bar_enabled: current.summary.send_bar_enabled,
+        };
+        match state.session_library.update_session_config(update) {
+            Ok(commit) => {
+                sync_linked_instance_names(&app, &state, &saved_session_id, &new_name)?;
+                emit_library_change(&app, commit.change)?;
+                return Ok(commit.value.summary);
+            }
+            Err(error @ SessionLibraryError::Conflict { .. }) => last_conflict = Some(error),
+            Err(error) => return Err(library_error(error)),
+        }
+    }
+    Err(library_error(last_conflict.unwrap_or_else(|| {
+        SessionLibraryError::Conflict {
+            detail: format!("could not rename session {saved_session_id} after concurrent edits"),
+            expected: None,
+            actual: None,
+        }
+    })))
+}
+
+#[tauri::command]
+pub async fn session_library_delete(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    saved_session_id: String,
+) -> Result<DeleteSessionResult, AppError> {
+    let commit = state
+        .session_library
+        .delete_session(&saved_session_id)
+        .map_err(library_error)?;
+    let Some(detail) = commit.value else {
+        // Idempotent: deleting a missing asset is a no-op and emits nothing.
+        return Ok(DeleteSessionResult {
+            saved_session_id,
+            detached_session_ids: Vec::new(),
+        });
+    };
+    let detached = {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store.detach_saved_session(&saved_session_id)
+    };
+    cleanup_credentials_for_detail(&state, &detail);
+    emit_library_change(&app, commit.change)?;
+    Ok(DeleteSessionResult {
+        saved_session_id,
+        detached_session_ids: detached,
+    })
+}
+
+#[tauri::command]
+pub async fn session_library_batch_delete(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<BatchDeleteResult, AppError> {
+    let commit = state
+        .session_library
+        .delete_sessions(&ids)
+        .map_err(library_error)?;
+    let removed = commit.value;
+    if removed.is_empty() {
+        return Ok(BatchDeleteResult {
+            deleted_ids: Vec::new(),
+            detached_session_ids: Vec::new(),
+        });
+    }
+    let mut detached: Vec<String> = Vec::new();
+    {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        for detail in &removed {
+            detached.extend(store.detach_saved_session(detail.summary.id.as_str()));
+        }
+    }
+    detached.sort();
+    detached.dedup();
+    for detail in &removed {
+        cleanup_credentials_for_detail(&state, detail);
+    }
+    let deleted_ids: Vec<String> = removed
+        .iter()
+        .map(|detail| detail.summary.id.as_str().to_string())
+        .collect();
+    emit_library_change(&app, commit.change)?;
+    Ok(BatchDeleteResult {
+        deleted_ids,
+        detached_session_ids: detached,
+    })
+}
+
+#[tauri::command]
+pub async fn session_library_set_favorite(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    saved_session_id: String,
+    favorite: bool,
+) -> Result<SessionSummary, AppError> {
+    let commit = state
+        .session_library
+        .set_favorite(&saved_session_id, favorite)
+        .map_err(library_error)?;
+    emit_library_change(&app, commit.change)?;
+    Ok(commit.value)
+}
+
+#[tauri::command]
+pub async fn session_library_move(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    saved_session_id: String,
+    folder_id: Option<String>,
+) -> Result<SessionSummary, AppError> {
+    let commit = state
+        .session_library
+        .move_session(&saved_session_id, folder_id.as_deref())
+        .map_err(library_error)?;
+    emit_library_change(&app, commit.change)?;
+    Ok(commit.value)
+}
+
+#[tauri::command]
+pub async fn session_library_set_tags(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    saved_session_id: String,
+    tag_names: Vec<String>,
+) -> Result<SessionSummary, AppError> {
+    let commit = state
+        .session_library
+        .set_session_tags(&saved_session_id, &tag_names)
+        .map_err(library_error)?;
+    emit_library_change(&app, commit.change)?;
+    Ok(commit.value)
+}
+
+#[tauri::command]
+pub async fn session_library_duplicate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    saved_session_id: String,
+    name: Option<String>,
+) -> Result<SessionDetail, AppError> {
+    // D47: the library copies configuration and definition only. Explicit sensitive/credential
+    // keys are stripped from params and credentials are never cloned; the copy's SSH credential
+    // account therefore requires re-entry before it can connect.
+    let options = DuplicateOptions {
+        name: name.filter(|value| !value.trim().is_empty()),
+        ..DuplicateOptions::default()
+    };
+    let commit = state
+        .session_library
+        .duplicate_session(&saved_session_id, Some(options))
+        .map_err(library_error)?;
+    emit_library_change(&app, commit.change)?;
+    Ok(commit.value)
+}
+
+#[tauri::command]
+pub async fn session_library_batch_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    patch: BatchUpdatePatchRequest,
+    expected_revisions: Option<HashMap<String, u64>>,
+) -> Result<Vec<SessionSummary>, AppError> {
+    let (session_patch, has_fields) = patch.into_session_patch();
+    if ids.is_empty() {
+        return Err(AppError::new(
+            "session_library_invalid",
+            "batch update requires at least one session id",
+        ));
+    }
+    if let Some(expected) = expected_revisions.as_ref() {
+        // Validate every pinned revision before touching the library. The library transaction is
+        // atomic; this pre-check intentionally runs immediately before it, so only a concurrent
+        // editor racing inside that window could still commit first.
+        for id in &ids {
+            if let Some(expected_revision) = expected.get(id) {
+                let summary = state
+                    .session_library
+                    .get_session_summary(id)
+                    .map_err(library_error)?;
+                if summary.revision != *expected_revision {
+                    return Err(AppError::new(
+                        "session_library_conflict",
+                        format!(
+                            "session {id} config revision conflict: expected {expected_revision}, actual {}",
+                            summary.revision
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let commit = state
+        .session_library
+        .batch_update(&ids, &session_patch)
+        .map_err(library_error)?;
+    if has_fields {
+        emit_library_change(&app, commit.change)?;
+    }
+    Ok(commit.value)
+}
+
+// ---------------------------------------------------------------------------
+// Folder commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn session_library_create_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    parent_id: Option<String>,
+) -> Result<Folder, AppError> {
+    let commit = state
+        .session_library
+        .create_folder(&name, parent_id.as_deref())
+        .map_err(library_error)?;
+    emit_library_change(&app, commit.change)?;
+    Ok(commit.value)
+}
+
+#[tauri::command]
+pub async fn session_library_rename_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: String,
+    name: String,
+) -> Result<Folder, AppError> {
+    let commit = state
+        .session_library
+        .rename_folder(&folder_id, &name)
+        .map_err(library_error)?;
+    emit_library_change(&app, commit.change)?;
+    Ok(commit.value)
+}
+
+#[tauri::command]
+pub async fn session_library_move_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: String,
+    parent_id: Option<String>,
+) -> Result<Folder, AppError> {
+    let commit = state
+        .session_library
+        .move_folder(&folder_id, parent_id.as_deref())
+        .map_err(library_error)?;
+    emit_library_change(&app, commit.change)?;
+    Ok(commit.value)
+}
+
+#[tauri::command]
+pub async fn session_library_delete_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: String,
+    recursive: bool,
+) -> Result<DeleteFolderResult, AppError> {
+    let commit = state
+        .session_library
+        .delete_folder(&folder_id, recursive)
+        .map_err(library_error)?;
+    let FolderDeletion {
+        folder_ids,
+        session_ids,
+        sessions,
+    } = commit.value;
+    let mut detached: Vec<String> = Vec::new();
+    if !session_ids.is_empty() {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        for id in &session_ids {
+            detached.extend(store.detach_saved_session(id));
+        }
+    }
+    detached.sort();
+    detached.dedup();
+    for detail in &sessions {
+        cleanup_credentials_for_detail(&state, detail);
+    }
+    // Non-recursive deletion promotes sessions to the parent folder; the library change carries
+    // the updated summaries. Recursive deletion removes sessions and lists them in the same event.
+    let moved_session_ids: Vec<String> = if recursive {
+        Vec::new()
+    } else {
+        commit
+            .change
+            .upserted_sessions
+            .iter()
+            .map(|summary| summary.id.as_str().to_string())
+            .collect()
+    };
+    emit_library_change(&app, commit.change)?;
+    Ok(DeleteFolderResult {
+        deleted_folder_ids: folder_ids,
+        detached_session_ids: detached,
+        moved_session_ids,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tag commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn session_library_create_tag(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<Tag, AppError> {
+    let commit = state
+        .session_library
+        .create_tag(&name)
+        .map_err(library_error)?;
+    emit_library_change(&app, commit.change)?;
+    Ok(commit.value)
+}
+
+#[tauri::command]
+pub async fn session_library_rename_tag(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tag_id: String,
+    name: String,
+) -> Result<Tag, AppError> {
+    let commit = state
+        .session_library
+        .rename_tag(&tag_id, &name)
+        .map_err(library_error)?;
+    emit_library_change(&app, commit.change)?;
+    Ok(commit.value)
+}
+
+#[tauri::command]
+pub async fn session_library_delete_tag(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tag_id: String,
+) -> Result<DeleteTagResult, AppError> {
+    let commit = state
+        .session_library
+        .delete_tag(&tag_id)
+        .map_err(library_error)?;
+    if commit.value.is_some() {
+        emit_library_change(&app, commit.change)?;
+    }
+    // Idempotent: a missing tag still reports the requested id so callers can retire it locally.
+    Ok(DeleteTagResult {
+        deleted_tag_id: tag_id,
+    })
+}
+
+#[tauri::command]
+pub async fn session_library_mark_used(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    saved_session_id: String,
+) -> Result<SessionSummary, AppError> {
+    let commit = state
+        .session_library
+        .mark_session_used(&saved_session_id)
+        .map_err(library_error)?;
+    emit_library_change(&app, commit.change)?;
+    Ok(commit.value)
+}
+
+// ---------------------------------------------------------------------------
+// Batch connect planning
+// ---------------------------------------------------------------------------
+
+fn build_batch_connect_plan(
+    library: &SessionLibrary,
+    store: &SessionStore,
+    ids: &[String],
+    plugin_available: impl Fn(&str) -> bool,
+) -> Result<BatchConnectPlan, AppError> {
+    let capacity = BATCH_CONNECT_CAPACITY;
+    let active_roots = store.tab_ids().len();
+    let slots = capacity.saturating_sub(active_roots);
+
+    let mut existing_by_asset: HashMap<String, Vec<String>> = HashMap::new();
+    for tab_id in store.tab_ids() {
+        if let Some(handle) = store.get_session(&tab_id) {
+            if handle.state == SessionState::Disconnected {
+                continue;
+            }
+            if let Some(asset_id) = &handle.saved_session_id {
+                existing_by_asset
+                    .entry(asset_id.clone())
+                    .or_default()
+                    .push(handle.id.clone());
+            }
+        }
+    }
+    for instances in existing_by_asset.values_mut() {
+        instances.sort();
+    }
+
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let mut first_by_target: HashMap<String, String> = HashMap::new();
+    let mut duplicate_target_ids: Vec<String> = Vec::new();
+    let mut items: Vec<BatchConnectPlanItem> = Vec::new();
+    let mut slots_left = slots;
+
+    for raw_id in ids {
+        let id = raw_id.as_str();
+        if !seen_ids.insert(id) {
+            continue;
+        }
+        let summary = match library.get_session_summary(id) {
+            Ok(summary) => summary,
+            Err(SessionLibraryError::NotFound { .. }) => {
+                items.push(BatchConnectPlanItem {
+                    saved_session_id: id.to_string(),
+                    name: id.to_string(),
+                    status: "not_found",
+                    reason: Some("session_not_found"),
+                    existing_session_ids: Vec::new(),
+                });
+                continue;
+            }
+            Err(error) => return Err(library_error(error)),
+        };
+        let is_duplicate = match first_by_target.get(&summary.target_digest) {
+            Some(first_id) => first_id != id,
+            None => {
+                first_by_target.insert(summary.target_digest.clone(), id.to_string());
+                false
+            }
+        };
+        if is_duplicate {
+            duplicate_target_ids.push(id.to_string());
+        }
+        let existing = existing_by_asset.get(id).cloned().unwrap_or_default();
+        let (status, reason) = if !plugin_available(&summary.plugin_id) {
+            // Reason tokens are diagnostics data, not AppError codes.
+            ("invalid", Some("connector_unavailable"))
+        } else if !existing.is_empty() {
+            ("already_open", Some("already_open"))
+        } else if slots_left == 0 {
+            ("over_capacity", Some("capacity_exceeded"))
+        } else {
+            slots_left -= 1;
+            ("executable", is_duplicate.then_some("duplicate_target"))
+        };
+        items.push(BatchConnectPlanItem {
+            saved_session_id: id.to_string(),
+            name: summary.name,
+            status,
+            reason,
+            existing_session_ids: if status == "already_open" {
+                existing
+            } else {
+                Vec::new()
+            },
+        });
+    }
+
+    Ok(BatchConnectPlan {
+        capacity,
+        active_roots,
+        slots,
+        duplicate_target_ids,
+        items,
+    })
+}
+
+#[tauri::command]
+pub async fn session_library_batch_connect_plan(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<BatchConnectPlan, AppError> {
+    let store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    build_batch_connect_plan(&state.session_library, &store, &ids, |plugin_id| {
+        crate::kernel::plugin_adapter::PluginId::parse(plugin_id)
+            .ok()
+            .and_then(|pid| {
+                state
+                    .plugins
+                    .contribution::<SessionConnectHandler>(&pid)
+                    .is_some()
+                    .then_some(())
+            })
+            .is_some()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Template commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn session_library_templates_list(
+    state: State<'_, AppState>,
+) -> Result<Vec<TemplateRecord>, AppError> {
+    state
+        .session_library
+        .list_templates()
+        .map_err(library_error)
+}
+
+#[tauri::command]
+pub async fn session_library_template_get(
+    state: State<'_, AppState>,
+    template_id: String,
+) -> Result<TemplateRecord, AppError> {
+    state
+        .session_library
+        .get_template(&template_id)
+        .map_err(library_error)
+}
+
+#[tauri::command]
+pub async fn session_library_template_save_from_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    saved_session_id: String,
+    name: String,
+) -> Result<TemplateRecord, AppError> {
+    let commit = state
+        .session_library
+        .save_template_from_session(&saved_session_id, &name)
+        .map_err(library_error)?;
+    // The library sequence advances even though `LibraryChange` carries no template list; emit so
+    // clients keep sequence continuity and refresh templates from the returned record.
+    emit_library_change(&app, commit.change)?;
+    Ok(commit.value)
+}
+
+#[tauri::command]
+pub async fn session_library_template_delete(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    template_id: String,
+) -> Result<TemplateDeleteResult, AppError> {
+    let commit = state
+        .session_library
+        .delete_template(&template_id)
+        .map_err(library_error)?;
+    if commit.value.is_some() {
+        emit_library_change(&app, commit.change)?;
+    }
+    Ok(TemplateDeleteResult { template_id })
+}
+
+// ---------------------------------------------------------------------------
+// Engineering definition commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn session_definition_get(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<SessionDefinitionState, AppError> {
+    let instance = {
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store
+            .instance_definition(&session_id)
+            .map(|(definition, revision)| {
+                (
+                    store.instance_saved_session_id(&session_id),
+                    definition,
+                    revision,
+                )
+            })
+    };
+    let (saved_asset, instance_definition, instance_revision) = match instance {
+        Some(instance) => instance,
+        None => {
+            // An asset may not have a runtime handle yet (for example the edit
+            // form's Save As needs the source asset's current definition). Fall
+            // back to the Session Library row only when no runtime instance uses
+            // this id; a saved asset's definition is non-secret and readable.
+            match state.session_library.get_session(&session_id) {
+                Ok(_) => match state.session_library.get_definition(&session_id) {
+                    Ok(DefinitionRecord {
+                        revision,
+                        definition,
+                    }) => {
+                        return Ok(SessionDefinitionState {
+                            saved_session_id: Some(session_id),
+                            definition,
+                            revision,
+                            persisted: true,
+                        });
+                    }
+                    Err(SessionLibraryError::NotFound { .. }) => {
+                        return Err(AppError::new(
+                            "session_not_found",
+                            format!("saved session definition not found: {session_id}"),
+                        ));
+                    }
+                    Err(error) => return Err(library_error(error)),
+                },
+                Err(SessionLibraryError::NotFound { .. }) => {
+                    return Err(AppError::new(
+                        "session_not_found",
+                        format!("session instance or saved asset not found: {session_id}"),
+                    ));
+                }
+                Err(error) => return Err(library_error(error)),
+            }
+        }
+    };
+    let Some(asset_id) = saved_asset else {
+        return Ok(SessionDefinitionState {
+            saved_session_id: None,
+            definition: instance_definition,
+            revision: instance_revision,
+            persisted: false,
+        });
+    };
+    match state.session_library.get_session(&asset_id) {
+        Ok(_) => {}
+        Err(SessionLibraryError::NotFound { .. }) => {
+            // The asset was deleted; this instance is now temporary even if its link was not yet
+            // cleared. Never recreate or upsert an asset from a definition read.
+            return Ok(SessionDefinitionState {
+                saved_session_id: None,
+                definition: instance_definition,
+                revision: instance_revision,
+                persisted: false,
+            });
+        }
+        Err(error) => return Err(library_error(error)),
+    }
+    // The handle holds this instance's captured working copy. Only when it has no definition at
+    // all (captured before the first edit) does the library's current definition serve as the
+    // starting point.
+    if !instance_definition.is_null() {
+        return Ok(SessionDefinitionState {
+            saved_session_id: Some(asset_id),
+            definition: instance_definition,
+            revision: instance_revision,
+            persisted: true,
+        });
+    }
+    match state.session_library.get_definition(&asset_id) {
+        Ok(DefinitionRecord {
+            revision,
+            definition,
+        }) => Ok(SessionDefinitionState {
+            saved_session_id: Some(asset_id),
+            definition,
+            revision,
+            persisted: true,
+        }),
+        Err(SessionLibraryError::NotFound { .. }) => Ok(SessionDefinitionState {
+            saved_session_id: None,
+            definition: instance_definition,
+            revision: instance_revision,
+            persisted: false,
+        }),
+        Err(error) => Err(library_error(error)),
+    }
+}
+
+/// Bind an existing temporary runtime instance to a newly created saved asset
+/// (Save As from a temporary instance). No reconnect occurs: the instance keeps
+/// its SessionId, RuntimeId, captured connection params and live I/O. Its saved
+/// link and definition snapshot are aligned to the newly created library row so
+/// later plugin definition saves become durable and instance-target rules see
+/// the asset.
+#[tauri::command]
+pub async fn session_library_bind_instance(
+    state: State<'_, AppState>,
+    session_id: String,
+    saved_session_id: String,
+) -> Result<SessionDefinitionState, AppError> {
+    let detail = state
+        .session_library
+        .get_session(&saved_session_id)
+        .map_err(library_error)?;
+    let DefinitionRecord {
+        revision,
+        definition,
+    } = state
+        .session_library
+        .get_definition(&saved_session_id)
+        .map_err(library_error)?;
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    let plugin_id = store
+        .instance_plugin_id(&session_id)
+        .ok_or_else(|| AppError::new("session_not_found", store.session_not_found(&session_id)))?;
+    if plugin_id != detail.summary.plugin_id {
+        return Err(AppError::new(
+            "session_library_invalid",
+            format!(
+                "cannot bind instance {session_id} ({plugin_id}) to saved session {} ({})",
+                detail.summary.id.as_str(),
+                detail.summary.plugin_id
+            ),
+        ));
+    }
+    store
+        .bind_instance_to_saved_asset(&session_id, &saved_session_id, definition.clone(), revision)
+        .map_err(|detail| AppError::new("session_library_conflict", detail))?;
+    Ok(SessionDefinitionState {
+        saved_session_id: Some(saved_session_id),
+        definition,
+        revision,
+        persisted: true,
+    })
+}
+
+#[tauri::command]
+pub async fn session_definition_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    expected_revision: u64,
+    definition: Value,
+    runtime_id: Option<RuntimeId>,
+) -> Result<SessionDefinitionState, AppError> {
+    let (saved_asset, handle_definition, handle_revision) = {
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        // Optional generation guard. Callers that pass the runtime id they captured get a hard
+        // stale-instance rejection; callers that only pass sessionId are still protected by the
+        // optimistic revision check below, but cannot distinguish two instances that share a
+        // runtime SessionId across a reconnect beyond that revision.
+        if let Some(runtime_id) = runtime_id {
+            let identity = crate::session::RuntimeIdentity {
+                session_id: session_id.clone(),
+                runtime_id,
+            };
+            if !store.matches_runtime(&identity) {
+                return Err(AppError::new(
+                    "session_runtime_changed",
+                    format!(
+                        "session {session_id} no longer has runtime {}; refusing to edit a stale instance",
+                        runtime_id.0
+                    ),
+                ));
+            }
+        }
+        let Some((definition, revision)) = store.instance_definition(&session_id) else {
+            return Err(AppError::new(
+                "session_not_found",
+                store.session_not_found(&session_id),
+            ));
+        };
+        (
+            store.instance_saved_session_id(&session_id),
+            definition,
+            revision,
+        )
+    };
+    let _ = handle_definition;
+
+    let temp_update = |state: &AppState,
+                       detach_asset: Option<&str>,
+                       definition: &Value|
+     -> Result<SessionDefinitionState, AppError> {
+        if expected_revision != handle_revision {
+            return Err(AppError::new(
+                "session_library_conflict",
+                format!(
+                    "definition revision conflict for instance {session_id}: expected {expected_revision}, actual {handle_revision}"
+                ),
+            ));
+        }
+        let next_revision = handle_revision.saturating_add(1);
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        if let Some(asset_id) = detach_asset {
+            store.detach_saved_session(asset_id);
+        }
+        store
+            .set_instance_definition(&session_id, definition.clone(), next_revision)
+            .map_err(|detail| AppError::new("session_not_found", detail))?;
+        Ok(SessionDefinitionState {
+            saved_session_id: None,
+            definition: definition.clone(),
+            revision: next_revision,
+            persisted: false,
+        })
+    };
+
+    let Some(asset_id) = saved_asset else {
+        return temp_update(&state, None, &definition);
+    };
+    // A missing asset is treated as temporary: detach the dangling link in memory and never
+    // upsert/recreate the asset.
+    match state.session_library.get_session(&asset_id) {
+        Ok(_) => {}
+        Err(SessionLibraryError::NotFound { .. }) => {
+            return temp_update(&state, Some(&asset_id), &definition);
+        }
+        Err(error) => return Err(library_error(error)),
+    }
+
+    match state
+        .session_library
+        .update_definition(&asset_id, expected_revision, definition.clone())
+    {
+        Ok(commit) => {
+            let record = commit.value;
+            {
+                let mut store = state.session_store.lock().map_err(|error| {
+                    AppError::internal(format!("session store lock poisoned: {error}"))
+                })?;
+                store
+                    .set_instance_definition(
+                        &session_id,
+                        record.definition.clone(),
+                        record.revision,
+                    )
+                    .map_err(|detail| AppError::new("session_not_found", detail))?;
+            }
+            emit_library_change(&app, commit.change)?;
+            Ok(SessionDefinitionState {
+                saved_session_id: Some(asset_id),
+                definition: record.definition,
+                revision: record.revision,
+                persisted: true,
+            })
+        }
+        Err(SessionLibraryError::NotFound { .. }) => {
+            temp_update(&state, Some(&asset_id), &definition)
+        }
+        Err(error) => Err(library_error(error)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection request resolution (saved / latest / preserved / temporary)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct CapturedHandle {
+    state: SessionState,
+    saved_session_id: Option<String>,
+    plugin_id: String,
+    endpoint: String,
+    name: String,
+    params: Value,
+    transfer_enabled: bool,
+    transfer_protocol: Option<String>,
+    send_bar_enabled: bool,
+    definition: Value,
+    definition_revision: u64,
+}
+
+fn captured_handle(store: &SessionStore, session_id: &str) -> Option<CapturedHandle> {
+    store.get_session(session_id).map(|handle| CapturedHandle {
+        state: handle.state.clone(),
+        saved_session_id: handle.saved_session_id.clone(),
+        plugin_id: handle.plugin_id.clone(),
+        endpoint: handle.endpoint.clone(),
+        name: handle.name.clone(),
+        params: handle.params.clone(),
+        transfer_enabled: handle.transfer_enabled,
+        transfer_protocol: handle.transfer_protocol.clone(),
+        send_bar_enabled: handle.send_bar_enabled,
+        definition: handle.definition.clone(),
+        definition_revision: handle.definition_revision,
+    })
+}
+
+#[derive(Debug)]
+struct ResolvedConnect {
+    request: ConnectSessionRequest,
+    saved_session_id: Option<String>,
+}
+
+fn validate_runtime_session_id(raw: Option<String>) -> Result<Option<String>, AppError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    if uuid::Uuid::parse_str(&raw).is_err() {
+        return Err(AppError::new(
+            "session_invalid_id",
+            format!("runtime session id must be a UUID: {raw}"),
+        ));
+    }
+    Ok(Some(raw))
+}
+
+/// Resolve an incoming connect request into the single authoritative connection parameters.
+///
+/// * `preserveCaptured`: reuse the disconnected runtime instance's captured config/definition.
+///   The runtime SessionId must already exist; a missing instance, a connected/connecting handle
+///   or a saved-link mismatch is rejected instead of silently switching to the latest target
+///   (D23/D46). If the linked asset was deleted, reconnect is refused with
+///   `session_library_not_found` and the deleted asset's private credentials are never reused.
+/// * otherwise, with `savedSessionId`: load the asset and force its current config, options and
+///   definition/revision over the request (latest configuration for a new instance or an explicit
+///   "apply latest and reconnect"). Runtime SessionId is the caller's UUID or a fresh UUID.
+/// * otherwise: temporary instance from the request's own params/definition; runtime SessionId is
+///   the caller's UUID or a fresh UUID. A savedSessionId is never inferred from request fields.
+fn resolve_connect_request_with(
+    library: &SessionLibrary,
+    store: &mut SessionStore,
+    mut request: ConnectSessionRequest,
+) -> Result<ResolvedConnect, AppError> {
+    let requested_session_id = validate_runtime_session_id(request.session_id.take())?;
+    let requested_saved = request.saved_session_id.clone();
+    let captured = requested_session_id
+        .as_deref()
+        .and_then(|session_id| captured_handle(store, session_id));
+
+    if request.preserve_captured {
+        let Some(session_id) = requested_session_id.clone() else {
+            return Err(AppError::new(
+                "session_runtime_changed",
+                "preserveCaptured requires the runtime session id of the instance being reconnected",
+            ));
+        };
+        let Some(handle) = captured else {
+            return Err(AppError::new(
+                "session_runtime_changed",
+                format!(
+                    "runtime instance {session_id} no longer exists; refusing to substitute the latest configuration for a preserved retry"
+                ),
+            ));
+        };
+        match (&requested_saved, &handle.saved_session_id) {
+            (Some(requested_asset), Some(handle_asset)) if requested_asset == handle_asset => {}
+            (None, None) => {}
+            (Some(requested_asset), None) => {
+                // The handle is temporary (or detached after delete). If the requested asset was
+                // deleted, report that explicitly; if it still exists, the links disagree.
+                return match library.get_session(requested_asset) {
+                    Ok(_) => Err(AppError::new(
+                        "session_saved_link_mismatch",
+                        format!(
+                            "preserved instance {session_id} is not bound to saved asset {requested_asset}"
+                        ),
+                    )),
+                    Err(SessionLibraryError::NotFound { .. }) => Err(AppError::new(
+                        "session_library_not_found",
+                        format!("saved session {requested_asset} no longer exists"),
+                    )),
+                    Err(error) => Err(library_error(error)),
+                };
+            }
+            (None, Some(handle_asset)) => {
+                return Err(AppError::new(
+                    "session_saved_link_mismatch",
+                    format!(
+                        "preserved instance {session_id} is bound to saved asset {handle_asset}; pass its savedSessionId"
+                    ),
+                ));
+            }
+            (Some(requested_asset), Some(handle_asset)) => {
+                return Err(AppError::new(
+                    "session_saved_link_mismatch",
+                    format!(
+                        "preserved instance {session_id} is bound to saved asset {handle_asset}, not {requested_asset}"
+                    ),
+                ));
+            }
+        }
+        if handle.state != SessionState::Disconnected {
+            return Err(AppError::new(
+                "session_already_connected",
+                format!("runtime instance {session_id} is still connected or connecting"),
+            ));
+        }
+        if let Some(asset_id) = handle.saved_session_id.as_deref() {
+            match library.get_session(asset_id) {
+                Ok(_) => {}
+                Err(SessionLibraryError::NotFound { .. }) => {
+                    return Err(AppError::new(
+                        "session_library_not_found",
+                        format!(
+                            "saved session {asset_id} no longer exists; refusing to retry with deleted credentials"
+                        ),
+                    ));
+                }
+                Err(error) => return Err(library_error(error)),
+            }
+        }
+        // Use only the instance's captured snapshot; ignore client-supplied connection fields.
+        request.plugin_id = handle.plugin_id;
+        request.endpoint = handle.endpoint;
+        request.params = handle.params;
+        request.name = Some(handle.name);
+        request.transfer_enabled = Some(handle.transfer_enabled);
+        request.transfer_protocol = handle.transfer_protocol;
+        request.send_bar_enabled = Some(handle.send_bar_enabled);
+        request.definition = Some(handle.definition);
+        request.definition_revision = Some(handle.definition_revision);
+        request.saved_session_id = handle.saved_session_id.clone();
+        request.session_id = Some(session_id);
+        let saved_session_id = request.saved_session_id.clone();
+        return Ok(ResolvedConnect {
+            request,
+            saved_session_id,
+        });
+    }
+
+    // Not preserving captured state: a new connection must never overwrite a live instance.
+    if let Some(handle) = captured.as_ref() {
+        if handle.state != SessionState::Disconnected {
+            return Err(AppError::new(
+                "session_already_connected",
+                format!(
+                    "runtime session {requested_session_id:?} is still connected or connecting"
+                ),
+            ));
+        }
+    }
+    let runtime_session_id =
+        requested_session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    request.session_id = Some(runtime_session_id.clone());
+
+    if let Some(asset_id) = requested_saved {
+        let detail = library
+            .get_session(&asset_id)
+            .map_err(|error| match error {
+                SessionLibraryError::NotFound { .. } => AppError::new(
+                    "session_library_not_found",
+                    format!("saved session {asset_id} does not exist"),
+                ),
+                other => library_error(other),
+            })?;
+        let definition = library.get_definition(&asset_id).map_err(library_error)?;
+        // Latest saved configuration always wins for a new instance (D23).
+        request.plugin_id = detail.summary.plugin_id.clone();
+        request.endpoint = detail.summary.endpoint.clone();
+        request.params = detail.params.clone();
+        request.name = Some(detail.summary.name.clone());
+        request.transfer_enabled = Some(detail.summary.transfer_enabled);
+        request.transfer_protocol = detail.summary.transfer_protocol.clone();
+        request.send_bar_enabled = Some(detail.summary.send_bar_enabled);
+        request.definition = Some(definition.definition);
+        request.definition_revision = Some(definition.revision);
+        request.saved_session_id = Some(asset_id.clone());
+        return Ok(ResolvedConnect {
+            request,
+            saved_session_id: Some(asset_id),
+        });
+    }
+
+    // Temporary instance: only the caller's own params/definition are used.
+    let definition = request.definition.take().unwrap_or(Value::Null);
+    let definition_revision = request.definition_revision.take().unwrap_or(0);
+    request.saved_session_id = None;
+    request.definition = Some(definition);
+    request.definition_revision = Some(definition_revision);
+    Ok(ResolvedConnect {
+        request,
+        saved_session_id: None,
+    })
+}
+
+/// Command-layer entry used by `commands::connect_session`.
+pub(crate) fn resolve_connect_request(
+    state: &AppState,
+    request: ConnectSessionRequest,
+) -> Result<(ConnectSessionRequest, Option<String>), AppError> {
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    let resolved = resolve_connect_request_with(&state.session_library, &mut store, request)?;
+    Ok((resolved.request, resolved.saved_session_id))
+}
+
+/// After a successful connector call, record real usage for a connected root instance bound to a
+/// live saved asset (D18). Failures are logged and never turn a live connection into an error.
+pub(crate) fn mark_connected_session_used(
+    app: &AppHandle,
+    state: &AppState,
+    runtime_session_id: &str,
+) -> Result<(), AppError> {
+    let asset_id = {
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let Some(handle) = store.get_session(runtime_session_id) else {
+            return Ok(());
+        };
+        if handle.state != SessionState::Connected {
+            return Ok(());
+        }
+        let Some(asset_id) = handle.saved_session_id.clone() else {
+            return Ok(());
+        };
+        // A root instance is the only runtime whose `tab_ids` membership triggers usage.
+        if !store.tab_ids().iter().any(|id| id == runtime_session_id) {
+            return Ok(());
+        }
+        asset_id
+    };
+    match state.session_library.mark_session_used(&asset_id) {
+        Ok(commit) => {
+            if let Err(error) = emit_library_change(app, commit.change) {
+                log::warn!("发布会话使用记录事件失败: {}", error.detail);
+            }
+        }
+        Err(error) => {
+            // The asset may have been deleted between connect preparation and success. The
+            // connection itself stays valid as a temporary instance; no row is recreated.
+            log::warn!(
+                "连接成功但更新保存会话 {} 最近使用失败: {}",
+                asset_id,
+                error
+            );
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Versioned exchange (export / import preview / import apply)
+// ---------------------------------------------------------------------------
+
+const EXCHANGE_FORMAT: &str = "tauterm-session-library-exchange";
+const EXCHANGE_FORMAT_VERSION: u32 = 1;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+fn name_key(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Export scope argument shape from `ExportScope` in the frontend contract.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub(crate) enum ExportScopeRequest {
+    Sessions {
+        #[serde(default)]
+        ids: Vec<String>,
+    },
+    Folder {
+        #[serde(rename = "folderId")]
+        folder_id: String,
+    },
+    All,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExchangeFolder {
+    id: String,
+    #[serde(default)]
+    parent_id: Option<String>,
+    name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExchangeTag {
+    id: String,
+    name: String,
+}
+
+/// One exported session. Never contains credentials, local credential references, usage history,
+/// runtime state, logs, or `params` entries matched by `strip_sensitive_params`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExchangeSession {
+    id: String,
+    name: String,
+    plugin_id: String,
+    endpoint: String,
+    params: Value,
+    #[serde(default)]
+    transfer_enabled: bool,
+    #[serde(default)]
+    transfer_protocol: Option<String>,
+    #[serde(default)]
+    send_bar_enabled: bool,
+    #[serde(default)]
+    favorite: bool,
+    #[serde(default)]
+    folder_id: Option<String>,
+    #[serde(default)]
+    tag_ids: Vec<String>,
+    #[serde(default)]
+    definition: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExchangeFile {
+    format: String,
+    format_version: u32,
+    #[serde(default)]
+    exported_at: u64,
+    #[serde(default)]
+    folders: Vec<ExchangeFolder>,
+    #[serde(default)]
+    tags: Vec<ExchangeTag>,
+    #[serde(default)]
+    sessions: Vec<ExchangeSession>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExportResult {
+    pub(crate) path: String,
+    pub(crate) format_version: u32,
+    pub(crate) session_count: usize,
+    pub(crate) folder_count: usize,
+    pub(crate) tag_count: usize,
+    pub(crate) warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImportPreviewSession {
+    pub(crate) index: usize,
+    pub(crate) name: String,
+    pub(crate) plugin_id: String,
+    pub(crate) endpoint: String,
+    pub(crate) conflicts: bool,
+    pub(crate) existing_id: Option<String>,
+    pub(crate) differences: Vec<String>,
+    pub(crate) valid: bool,
+    pub(crate) reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImportPreview {
+    pub(crate) format_version: u32,
+    pub(crate) digest: String,
+    pub(crate) folder_count: usize,
+    pub(crate) tag_count: usize,
+    pub(crate) sessions: Vec<ImportPreviewSession>,
+    pub(crate) missing_plugins: Vec<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImportApplyDecision {
+    pub(crate) index: usize,
+    pub(crate) action: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImportApplyResult {
+    pub(crate) created: Vec<String>,
+    pub(crate) replaced: Vec<String>,
+    pub(crate) skipped: Vec<String>,
+    pub(crate) changed_session_ids: Vec<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+fn connector_available(state: &AppState, plugin_id: &str) -> bool {
+    crate::kernel::plugin_adapter::PluginId::parse(plugin_id)
+        .ok()
+        .and_then(|pid| state.plugins.contribution::<SessionConnectHandler>(&pid))
+        .is_some()
+}
+
+/// Host services the exchange flow needs. Implemented by `AppState` in production and by an
+/// isolated test double in unit tests so preview/apply semantics are covered without a Tauri app.
+trait ImportEnvironment {
+    fn session_library(&self) -> &SessionLibrary;
+    fn connector_available(&self, plugin_id: &str) -> bool;
+    fn extract_definition(
+        &self,
+        plugin_id: &str,
+        params: &mut Value,
+    ) -> Result<Option<Value>, String>;
+    fn validate_params(&self, plugin_id: &str, params: &Value) -> Result<(), String>;
+    fn cleanup_credentials(&self, detail: &SessionDetail);
+}
+
+impl ImportEnvironment for AppState {
+    fn session_library(&self) -> &SessionLibrary {
+        &self.session_library
+    }
+
+    fn connector_available(&self, plugin_id: &str) -> bool {
+        connector_available(self, plugin_id)
+    }
+
+    fn extract_definition(
+        &self,
+        plugin_id: &str,
+        params: &mut Value,
+    ) -> Result<Option<Value>, String> {
+        match self
+            .plugins
+            .contribution_by_str::<SessionConfigHandler>(plugin_id)
+        {
+            Some(handler) => match handler.extract_definition {
+                Some(extract) => extract(params),
+                None => Ok(None),
+            },
+            None => Ok(None),
+        }
+    }
+
+    fn validate_params(&self, plugin_id: &str, params: &Value) -> Result<(), String> {
+        validate_draft_params(self, plugin_id, params).map_err(|error| error.detail)
+    }
+
+    fn cleanup_credentials(&self, detail: &SessionDetail) {
+        cleanup_credentials_for_detail(self, detail);
+    }
+}
+
+fn folder_depth(folder_id: &str, folders: &HashMap<&str, &Folder>) -> usize {
+    let mut depth = 0;
+    let mut cursor = folder_id;
+    while let Some(folder) = folders.get(cursor) {
+        depth += 1;
+        match folder.parent_id.as_deref() {
+            Some(parent) if depth < 1024 => cursor = parent,
+            _ => break,
+        }
+    }
+    depth
+}
+
+fn export_library_inner(
+    library: &SessionLibrary,
+    path: &str,
+    scope: ExportScopeRequest,
+) -> Result<ExportResult, AppError> {
+    let snapshot = library.snapshot().map_err(library_error)?;
+    let folder_by_id: HashMap<&str, &Folder> = snapshot
+        .folders
+        .iter()
+        .map(|folder| (folder.id.as_str(), folder))
+        .collect();
+    let tag_ids: HashSet<&str> = snapshot.tags.iter().map(|tag| tag.id.as_str()).collect();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // (selected session ids in output order, exported folder ids parent-first, exported tag ids)
+    let (session_ids, folder_ids, exported_tag_ids): (Vec<String>, Vec<String>, Vec<String>) =
+        match &scope {
+            ExportScopeRequest::All => (
+                snapshot
+                    .sessions
+                    .iter()
+                    .map(|summary| summary.id.as_str().to_string())
+                    .collect(),
+                snapshot
+                    .folders
+                    .iter()
+                    .map(|folder| folder.id.clone())
+                    .collect(),
+                snapshot.tags.iter().map(|tag| tag.id.clone()).collect(),
+            ),
+            ExportScopeRequest::Sessions { ids } => {
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut selected: Vec<String> = Vec::new();
+                let mut folder_set: HashSet<String> = HashSet::new();
+                let mut tag_set: HashSet<String> = HashSet::new();
+                for id in ids {
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    let summary = library.get_session_summary(id).map_err(library_error)?;
+                    let mut cursor = summary.folder_id.clone();
+                    while let Some(folder_id) = cursor {
+                        if !folder_set.insert(folder_id.clone()) {
+                            break;
+                        }
+                        let Some(folder) = folder_by_id.get(folder_id.as_str()) else {
+                            break;
+                        };
+                        cursor = folder.parent_id.clone();
+                    }
+                    for tag_id in &summary.tag_ids {
+                        if tag_ids.contains(tag_id.as_str()) {
+                            tag_set.insert(tag_id.clone());
+                        }
+                    }
+                    selected.push(id.clone());
+                }
+                let mut folders: Vec<String> = folder_set.into_iter().collect();
+                folders.sort_by_key(|folder_id| folder_depth(folder_id, &folder_by_id));
+                let tags = snapshot
+                    .tags
+                    .iter()
+                    .filter(|tag| tag_set.contains(&tag.id))
+                    .map(|tag| tag.id.clone())
+                    .collect();
+                (selected, folders, tags)
+            }
+            ExportScopeRequest::Folder { folder_id } => {
+                if !folder_by_id.contains_key(folder_id.as_str()) {
+                    return Err(AppError::new(
+                        "session_library_not_found",
+                        format!("folder not found: {folder_id}"),
+                    ));
+                }
+                // Breadth-first subtree order keeps every parent before its children.
+                let mut subtree: Vec<String> = Vec::new();
+                let mut frontier: Vec<String> = vec![folder_id.clone()];
+                while !frontier.is_empty() {
+                    let mut next: Vec<String> = Vec::new();
+                    for current in frontier {
+                        if subtree.contains(&current) {
+                            continue;
+                        }
+                        subtree.push(current.clone());
+                        for folder in &snapshot.folders {
+                            if folder.parent_id.as_deref() == Some(current.as_str()) {
+                                next.push(folder.id.clone());
+                            }
+                        }
+                    }
+                    frontier = next;
+                }
+                let subtree_set: HashSet<&str> = subtree.iter().map(String::as_str).collect();
+                let mut selected: Vec<String> = Vec::new();
+                let mut tag_set: HashSet<String> = HashSet::new();
+                for summary in &snapshot.sessions {
+                    if summary
+                        .folder_id
+                        .as_deref()
+                        .is_some_and(|folder| subtree_set.contains(folder))
+                    {
+                        selected.push(summary.id.as_str().to_string());
+                        for tag_id in &summary.tag_ids {
+                            if tag_ids.contains(tag_id.as_str()) {
+                                tag_set.insert(tag_id.clone());
+                            }
+                        }
+                    }
+                }
+                let tags = snapshot
+                    .tags
+                    .iter()
+                    .filter(|tag| tag_set.contains(&tag.id))
+                    .map(|tag| tag.id.clone())
+                    .collect();
+                (selected, subtree, tags)
+            }
+        };
+
+    let folder_scope_root: Option<&str> = match &scope {
+        ExportScopeRequest::Folder { folder_id } => Some(folder_id.as_str()),
+        _ => None,
+    };
+    let exported_folder_set: HashSet<&str> = folder_ids.iter().map(String::as_str).collect();
+    let mut folders: Vec<ExchangeFolder> = Vec::with_capacity(folder_ids.len());
+    for folder_id in &folder_ids {
+        let Some(folder) = folder_by_id.get(folder_id.as_str()) else {
+            continue;
+        };
+        let parent_id = if folder_scope_root == Some(folder_id.as_str()) {
+            None
+        } else {
+            folder
+                .parent_id
+                .clone()
+                .filter(|parent| exported_folder_set.contains(parent.as_str()))
+        };
+        folders.push(ExchangeFolder {
+            id: folder.id.clone(),
+            parent_id,
+            name: folder.name.clone(),
+        });
+    }
+    let exported_tag_set: HashSet<&str> = exported_tag_ids.iter().map(String::as_str).collect();
+    let tags: Vec<ExchangeTag> = snapshot
+        .tags
+        .iter()
+        .filter(|tag| exported_tag_set.contains(tag.id.as_str()))
+        .map(|tag| ExchangeTag {
+            id: tag.id.clone(),
+            name: tag.name.clone(),
+        })
+        .collect();
+
+    let mut sessions: Vec<ExchangeSession> = Vec::with_capacity(session_ids.len());
+    for session_id in &session_ids {
+        let detail = library.get_session(session_id).map_err(library_error)?;
+        let definition_record = library.get_definition(session_id).map_err(library_error)?;
+        let sanitized_params =
+            crate::kernel::session_library::strip_sensitive_params(&detail.params);
+        if sanitized_params != detail.params {
+            warnings.push(format!(
+                "session \"{}\": secret or credential parameter fields were omitted from the export",
+                detail.summary.name
+            ));
+        }
+        let sanitized_definition =
+            crate::kernel::session_library::strip_sensitive_params(&definition_record.definition);
+        if sanitized_definition != definition_record.definition {
+            warnings.push(format!(
+                "session \"{}\": secret or credential definition fields were omitted from the export",
+                detail.summary.name
+            ));
+        }
+        let session_tag_ids: Vec<String> = detail
+            .summary
+            .tag_ids
+            .iter()
+            .filter(|tag_id| exported_tag_set.contains(tag_id.as_str()))
+            .cloned()
+            .collect();
+        let folder_id = detail
+            .summary
+            .folder_id
+            .clone()
+            .filter(|folder| exported_folder_set.contains(folder.as_str()));
+        sessions.push(ExchangeSession {
+            id: detail.summary.id.as_str().to_string(),
+            name: detail.summary.name.clone(),
+            plugin_id: detail.summary.plugin_id.clone(),
+            endpoint: detail.summary.endpoint.clone(),
+            params: sanitized_params,
+            transfer_enabled: detail.summary.transfer_enabled,
+            transfer_protocol: detail.summary.transfer_protocol.clone(),
+            send_bar_enabled: detail.summary.send_bar_enabled,
+            favorite: detail.summary.favorite,
+            folder_id,
+            tag_ids: session_tag_ids,
+            definition: sanitized_definition,
+        });
+    }
+
+    let file = ExchangeFile {
+        format: EXCHANGE_FORMAT.to_string(),
+        format_version: EXCHANGE_FORMAT_VERSION,
+        exported_at: now_ms(),
+        folders,
+        tags,
+        sessions,
+    };
+    let bytes = serde_json::to_vec_pretty(&file).map_err(|error| {
+        AppError::new(
+            "session_library_export_failed",
+            format!("serialize export failed: {error}"),
+        )
+    })?;
+    let target = std::path::Path::new(path);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                AppError::new(
+                    "session_library_export_failed",
+                    format!("create export directory failed: {error}"),
+                )
+            })?;
+        }
+    }
+    std::fs::write(target, &bytes).map_err(|error| {
+        AppError::new(
+            "session_library_export_failed",
+            format!("write export file failed: {error}"),
+        )
+    })?;
+    Ok(ExportResult {
+        path: path.to_string(),
+        format_version: EXCHANGE_FORMAT_VERSION,
+        session_count: file.sessions.len(),
+        folder_count: file.folders.len(),
+        tag_count: file.tags.len(),
+        warnings,
+    })
+}
+
+fn import_invalid(detail: impl Into<String>) -> AppError {
+    AppError::new("session_library_import_invalid", detail)
+}
+
+/// Stable parent-before-child order for archive folders; rejects cycles and duplicate ids.
+fn ordered_archive_folders(archive: &ExchangeFile) -> Result<Vec<usize>, AppError> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for folder in &archive.folders {
+        if folder.id.trim().is_empty() {
+            return Err(import_invalid("a folder entry has an empty id"));
+        }
+        if folder.name.trim().is_empty() {
+            return Err(import_invalid(format!(
+                "folder {} has an empty name",
+                folder.id
+            )));
+        }
+        if !seen.insert(folder.id.as_str()) {
+            return Err(import_invalid(format!(
+                "duplicate folder id in import file: {}",
+                folder.id
+            )));
+        }
+    }
+    let mut emitted: HashSet<&str> = HashSet::new();
+    let mut order: Vec<usize> = Vec::new();
+    let mut remaining: Vec<usize> = (0..archive.folders.len()).collect();
+    loop {
+        let mut next_remaining: Vec<usize> = Vec::new();
+        let mut progressed = false;
+        for &index in &remaining {
+            let folder = &archive.folders[index];
+            let parent_ready = match folder.parent_id.as_deref() {
+                None => true,
+                Some(parent) if !seen.contains(parent) => true,
+                Some(parent) => emitted.contains(parent),
+            };
+            if parent_ready {
+                order.push(index);
+                emitted.insert(folder.id.as_str());
+                progressed = true;
+            } else {
+                next_remaining.push(index);
+            }
+        }
+        remaining = next_remaining;
+        if remaining.is_empty() {
+            break;
+        }
+        if !progressed {
+            return Err(import_invalid(
+                "folder tree contains a cycle or a missing parent chain",
+            ));
+        }
+    }
+    Ok(order)
+}
+
+fn validate_archive(archive: &ExchangeFile) -> Result<(), AppError> {
+    if archive.format != EXCHANGE_FORMAT {
+        return Err(import_invalid(format!(
+            "unsupported import format: {}",
+            archive.format
+        )));
+    }
+    if archive.format_version != EXCHANGE_FORMAT_VERSION {
+        return Err(import_invalid(format!(
+            "unsupported import formatVersion: {}",
+            archive.format_version
+        )));
+    }
+    let _ = ordered_archive_folders(archive)?;
+    let mut tag_ids: HashSet<&str> = HashSet::new();
+    for tag in &archive.tags {
+        if tag.id.trim().is_empty() || tag.name.trim().is_empty() {
+            return Err(import_invalid("a tag entry has an empty id or name"));
+        }
+        if !tag_ids.insert(tag.id.as_str()) {
+            return Err(import_invalid(format!(
+                "duplicate tag id in import file: {}",
+                tag.id
+            )));
+        }
+    }
+    let mut session_ids: HashSet<&str> = HashSet::new();
+    for session in &archive.sessions {
+        if session.id.trim().is_empty() {
+            return Err(import_invalid("a session entry has an empty id"));
+        }
+        if !session_ids.insert(session.id.as_str()) {
+            return Err(import_invalid(format!(
+                "duplicate session id in import file: {}",
+                session.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strip secret/credential keys from imported params/definition, then hand legacy
+/// definition-owned fields to the plugin's extraction hook so imported payloads end up in the
+/// same shape a fresh save produces. Returns `(params, definition)`.
+fn normalize_import_session_payload(
+    env: &dyn ImportEnvironment,
+    session: &ExchangeSession,
+) -> Result<(Value, Value), String> {
+    let mut params = crate::kernel::session_library::strip_sensitive_params(&session.params);
+    let mut definition =
+        crate::kernel::session_library::strip_sensitive_params(&session.definition);
+    if let Some(extracted) = env.extract_definition(&session.plugin_id, &mut params)? {
+        if definition.is_null() {
+            definition = crate::kernel::session_library::strip_sensitive_params(&extracted);
+        }
+    }
+    if !params.is_object() {
+        return Err("params must be a JSON object".into());
+    }
+    Ok((params, definition))
+}
+
+fn build_import_preview(
+    env: &dyn ImportEnvironment,
+    archive: &ExchangeFile,
+    digest: String,
+) -> Result<ImportPreview, AppError> {
+    let archive_folder_ids: HashSet<&str> = archive.folders.iter().map(|f| f.id.as_str()).collect();
+    let mut warnings: Vec<String> = Vec::new();
+    for folder in &archive.folders {
+        if let Some(parent) = folder.parent_id.as_deref() {
+            if !archive_folder_ids.contains(parent) {
+                warnings.push(format!(
+                    "folder \"{}\": missing parent folder was moved to the library root",
+                    folder.name
+                ));
+            }
+        }
+    }
+    let mut missing_plugins: Vec<String> = Vec::new();
+    let mut sessions: Vec<ImportPreviewSession> = Vec::with_capacity(archive.sessions.len());
+    for (index, session) in archive.sessions.iter().enumerate() {
+        let mut differences: Vec<String> = Vec::new();
+        let existing = match env.session_library().get_session(&session.id) {
+            Ok(detail) => Some(detail),
+            Err(SessionLibraryError::NotFound { .. }) => None,
+            Err(error) => return Err(library_error(error)),
+        };
+        let mut valid = true;
+        let mut reason: Option<String> = None;
+        let plugin_ok = env.connector_available(&session.plugin_id);
+        let normalized = normalize_import_session_payload(env, session);
+        if !plugin_ok {
+            valid = false;
+            reason = Some("missing_plugin".to_string());
+            if !missing_plugins.contains(&session.plugin_id) {
+                missing_plugins.push(session.plugin_id.clone());
+            }
+        }
+        if normalized.is_err() {
+            valid = false;
+            reason = Some("invalid_config".to_string());
+        }
+        if let Ok((params, definition)) = &normalized {
+            if *params != session.params || *definition != session.definition {
+                warnings.push(format!(
+                    "session \"{}\": sensitive or definition-owned fields were normalized on import",
+                    session.name
+                ));
+            }
+            if session.name.trim().is_empty()
+                || session.plugin_id.trim().is_empty()
+                || session.endpoint.trim().is_empty()
+            {
+                valid = false;
+                reason.get_or_insert_with(|| "invalid_config".to_string());
+            } else if plugin_ok && env.validate_params(&session.plugin_id, params).is_err() {
+                valid = false;
+                reason.get_or_insert_with(|| "invalid_config".to_string());
+            }
+            if let Some(folder_id) = session.folder_id.as_deref() {
+                if !archive_folder_ids.contains(folder_id) {
+                    warnings.push(format!(
+                        "session \"{}\": unknown folder reference was cleared",
+                        session.name
+                    ));
+                }
+            }
+            if let Some(existing) = &existing {
+                let existing_definition = env
+                    .session_library()
+                    .get_definition(&session.id)
+                    .map(|record| record.definition)
+                    .unwrap_or(Value::Null);
+                if existing.summary.name != session.name {
+                    differences.push("name".to_string());
+                }
+                if existing.summary.plugin_id != session.plugin_id {
+                    differences.push("pluginId".to_string());
+                }
+                if existing.summary.endpoint != session.endpoint {
+                    differences.push("endpoint".to_string());
+                }
+                if existing.params != *params {
+                    differences.push("params".to_string());
+                }
+                if existing_definition != *definition {
+                    differences.push("definition".to_string());
+                }
+                if existing.summary.favorite != session.favorite {
+                    differences.push("favorite".to_string());
+                }
+                if existing.summary.transfer_enabled != session.transfer_enabled {
+                    differences.push("transferEnabled".to_string());
+                }
+                if existing.summary.transfer_protocol != session.transfer_protocol {
+                    differences.push("transferProtocol".to_string());
+                }
+                if existing.summary.send_bar_enabled != session.send_bar_enabled {
+                    differences.push("sendBarEnabled".to_string());
+                }
+                if existing.summary.folder_id != session.folder_id {
+                    differences.push("folderId".to_string());
+                }
+                let existing_tags: HashSet<&str> = existing
+                    .summary
+                    .tag_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let archive_tags: HashSet<&str> =
+                    session.tag_ids.iter().map(String::as_str).collect();
+                if existing_tags != archive_tags {
+                    differences.push("tagIds".to_string());
+                }
+            }
+        }
+        sessions.push(ImportPreviewSession {
+            index,
+            name: session.name.clone(),
+            plugin_id: session.plugin_id.clone(),
+            endpoint: session.endpoint.clone(),
+            conflicts: existing.is_some(),
+            existing_id: existing.map(|detail| detail.summary.id.as_str().to_string()),
+            differences,
+            valid,
+            reason,
+        });
+    }
+    Ok(ImportPreview {
+        format_version: archive.format_version,
+        digest,
+        folder_count: archive.folders.len(),
+        tag_count: archive.tags.len(),
+        sessions,
+        missing_plugins,
+        warnings,
+    })
+}
+
+fn load_import(
+    env: &dyn ImportEnvironment,
+    path: &str,
+) -> Result<(ExchangeFile, ImportPreview), AppError> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| import_invalid(format!("cannot read import file: {error}")))?;
+    let digest = sha256_hex(&bytes);
+    let archive: ExchangeFile = serde_json::from_slice(&bytes)
+        .map_err(|error| import_invalid(format!("invalid import file: {error}")))?;
+    validate_archive(&archive)?;
+    let preview = build_import_preview(env, &archive, digest)?;
+    Ok((archive, preview))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportAction {
+    Create,
+    Replace,
+    Skip,
+}
+
+fn plan_import_actions(
+    preview: &ImportPreview,
+    decisions: &[ImportApplyDecision],
+) -> Result<Vec<ImportAction>, AppError> {
+    let mut chosen: HashMap<usize, ImportAction> = HashMap::new();
+    for decision in decisions {
+        if decision.index >= preview.sessions.len() {
+            return Err(import_invalid(format!(
+                "decision index {} is out of range",
+                decision.index
+            )));
+        }
+        let action = match decision.action.as_str() {
+            "create" => ImportAction::Create,
+            "replace" => ImportAction::Replace,
+            "skip" => ImportAction::Skip,
+            other => {
+                return Err(import_invalid(format!(
+                    "unknown import action \"{other}\" for index {}",
+                    decision.index
+                )))
+            }
+        };
+        if chosen.insert(decision.index, action).is_some() {
+            return Err(import_invalid(format!(
+                "duplicate decision for session index {}",
+                decision.index
+            )));
+        }
+    }
+    let mut plan: Vec<ImportAction> = Vec::with_capacity(preview.sessions.len());
+    for (index, session) in preview.sessions.iter().enumerate() {
+        // An omitted decision is a conservative skip.
+        let action = chosen.get(&index).copied().unwrap_or(ImportAction::Skip);
+        match action {
+            ImportAction::Skip => {}
+            ImportAction::Create | ImportAction::Replace => {
+                if !session.valid {
+                    return Err(import_invalid(format!(
+                        "session at index {index} cannot be imported: {}",
+                        session.reason.as_deref().unwrap_or("invalid_session")
+                    )));
+                }
+            }
+        }
+        if action == ImportAction::Replace && session.existing_id.is_none() {
+            return Err(import_invalid(format!(
+                "session at index {index} has no existing local asset with id {}; replace is not possible",
+                session.existing_id.as_deref().unwrap_or("<missing>")
+            )));
+        }
+        plan.push(action);
+    }
+    Ok(plan)
+}
+
+fn execute_import(
+    env: &dyn ImportEnvironment,
+    archive: &ExchangeFile,
+    plan: &[ImportAction],
+    warnings: &[String],
+    mutated: &mut bool,
+) -> Result<ImportApplyResult, AppError> {
+    let library = env.session_library();
+    if plan.iter().all(|action| *action == ImportAction::Skip) {
+        // Nothing is applied: the archive's folders/tags/sessions are all left untouched.
+        return Ok(ImportApplyResult {
+            created: Vec::new(),
+            replaced: Vec::new(),
+            skipped: archive.sessions.iter().map(|s| s.id.clone()).collect(),
+            changed_session_ids: Vec::new(),
+            warnings: warnings.to_vec(),
+        });
+    }
+    let snapshot = library.snapshot().map_err(library_error)?;
+
+    // Local folder view: (id, parentId, name). Updated as folders are created so sibling-name
+    // dedupe also sees folders created earlier in this same import.
+    let mut local_folders: Vec<(String, Option<String>, String)> = snapshot
+        .folders
+        .iter()
+        .map(|folder| {
+            (
+                folder.id.clone(),
+                folder.parent_id.clone(),
+                folder.name.clone(),
+            )
+        })
+        .collect();
+    let mut folder_map: HashMap<String, String> = HashMap::new();
+    for index in ordered_archive_folders(archive)? {
+        let folder = &archive.folders[index];
+        if local_folders.iter().any(|(id, _, _)| id == &folder.id) {
+            folder_map.insert(folder.id.clone(), folder.id.clone());
+            continue;
+        }
+        let parent_local = folder
+            .parent_id
+            .as_ref()
+            .and_then(|parent| folder_map.get(parent))
+            .cloned();
+        let key = name_key(&folder.name);
+        if let Some((existing_id, _, _)) = local_folders
+            .iter()
+            .find(|(_, parent, name)| *parent == parent_local && name_key(name) == key)
+        {
+            folder_map.insert(folder.id.clone(), existing_id.clone());
+            continue;
+        }
+        let created = library
+            .create_folder(&folder.name, parent_local.as_deref())
+            .map_err(library_error)?;
+        *mutated = true;
+        local_folders.push((
+            created.value.id.clone(),
+            created.value.parent_id.clone(),
+            created.value.name.clone(),
+        ));
+        folder_map.insert(folder.id.clone(), created.value.id);
+    }
+
+    // Tag mapping: exported tag id -> local tag name (library session options accept names).
+    let mut local_tags: Vec<(String, String)> = snapshot
+        .tags
+        .iter()
+        .map(|tag| (tag.id.clone(), tag.name.clone()))
+        .collect();
+    let mut tag_map: HashMap<String, String> = HashMap::new();
+    for tag in &archive.tags {
+        if let Some((_, name)) = local_tags.iter().find(|(id, _)| id == &tag.id) {
+            tag_map.insert(tag.id.clone(), name.clone());
+            continue;
+        }
+        let key = name_key(&tag.name);
+        if let Some((_, name)) = local_tags.iter().find(|(_, name)| name_key(name) == key) {
+            tag_map.insert(tag.id.clone(), name.clone());
+            continue;
+        }
+        let created = library.create_tag(&tag.name).map_err(library_error)?;
+        *mutated = true;
+        local_tags.push((created.value.id.clone(), created.value.name.clone()));
+        tag_map.insert(tag.id.clone(), created.value.name);
+    }
+
+    let mut created_ids: Vec<String> = Vec::new();
+    let mut replaced_ids: Vec<String> = Vec::new();
+    let mut skipped_ids: Vec<String> = Vec::new();
+
+    for (index, session) in archive.sessions.iter().enumerate() {
+        let action = plan.get(index).copied().unwrap_or(ImportAction::Skip);
+        if action == ImportAction::Skip {
+            skipped_ids.push(session.id.clone());
+            continue;
+        }
+        let (params, definition) =
+            normalize_import_session_payload(env, session).map_err(import_invalid)?;
+        let folder_local = session
+            .folder_id
+            .as_ref()
+            .and_then(|folder| folder_map.get(folder));
+        let mut tag_names: Vec<String> = Vec::new();
+        for tag_id in &session.tag_ids {
+            if let Some(name) = tag_map.get(tag_id) {
+                if !tag_names.contains(name) {
+                    tag_names.push(name.clone());
+                }
+            }
+        }
+        match action {
+            ImportAction::Create => {
+                let new_id = uuid::Uuid::new_v4().to_string();
+                let input = SessionInput {
+                    name: session.name.clone(),
+                    plugin_id: session.plugin_id.clone(),
+                    endpoint: session.endpoint.clone(),
+                    params,
+                    options: SessionOptions {
+                        transfer_enabled: session.transfer_enabled,
+                        transfer_protocol: session.transfer_protocol.clone(),
+                        send_bar_enabled: session.send_bar_enabled,
+                        favorite: session.favorite,
+                        folder_id: folder_local.cloned(),
+                        tag_names,
+                        definition: Some(definition),
+                    },
+                };
+                library
+                    .create_session_with_id(&new_id, input)
+                    .map_err(library_error)?;
+                *mutated = true;
+                created_ids.push(new_id);
+            }
+            ImportAction::Replace => {
+                let existing_id = session.id.clone();
+                let previous = library.get_session(&existing_id).map_err(|error| match error {
+                    SessionLibraryError::NotFound { .. } => AppError::new(
+                        "session_library_conflict",
+                        format!(
+                            "replace target {existing_id} no longer exists; preview the import again"
+                        ),
+                    ),
+                    other => library_error(other),
+                })?;
+                let update = SessionConfigUpdate {
+                    id: existing_id.clone(),
+                    expected_revision: previous.summary.revision,
+                    name: session.name.clone(),
+                    plugin_id: session.plugin_id.clone(),
+                    endpoint: session.endpoint.clone(),
+                    params,
+                    transfer_enabled: session.transfer_enabled,
+                    transfer_protocol: session.transfer_protocol.clone(),
+                    send_bar_enabled: session.send_bar_enabled,
+                };
+                library
+                    .update_session_config(update)
+                    .map_err(library_error)?;
+                *mutated = true;
+                library
+                    .set_favorite(&existing_id, session.favorite)
+                    .map_err(library_error)?;
+                library
+                    .move_session(&existing_id, folder_local.map(String::as_str))
+                    .map_err(library_error)?;
+                library
+                    .set_session_tags(&existing_id, &tag_names)
+                    .map_err(library_error)?;
+                let current_definition = library
+                    .get_definition(&existing_id)
+                    .map_err(library_error)?;
+                library
+                    .update_definition(&existing_id, current_definition.revision, definition)
+                    .map_err(library_error)?;
+                // Imported exchange never carries credentials. Old credentials owned by the
+                // replaced asset (SSH private references, FTP per-asset secrets) must not be
+                // reused by the imported target, so they are reclaimed after the replacement.
+                env.cleanup_credentials(&previous);
+                replaced_ids.push(existing_id);
+            }
+            ImportAction::Skip => unreachable!("skip handled above"),
+        }
+    }
+
+    let mut changed_session_ids = created_ids.clone();
+    changed_session_ids.extend(replaced_ids.iter().cloned());
+    Ok(ImportApplyResult {
+        created: created_ids,
+        replaced: replaced_ids,
+        skipped: skipped_ids,
+        changed_session_ids,
+        warnings: warnings.to_vec(),
+    })
+}
+
+#[tauri::command]
+pub async fn session_library_export(
+    state: State<'_, AppState>,
+    path: String,
+    scope: ExportScopeRequest,
+) -> Result<ExportResult, AppError> {
+    export_library_inner(&state.session_library, &path, scope)
+}
+
+#[tauri::command]
+pub async fn session_library_import_preview(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ImportPreview, AppError> {
+    let (_archive, preview) = load_import(&*state, &path)?;
+    Ok(preview)
+}
+
+#[tauri::command]
+pub async fn session_library_import_apply(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    expected_digest: String,
+    decisions: Vec<ImportApplyDecision>,
+) -> Result<ImportApplyResult, AppError> {
+    let (archive, preview) = load_import(&*state, &path)?;
+    if preview.digest != expected_digest.trim().to_ascii_lowercase() {
+        return Err(AppError::new(
+            "session_library_import_changed",
+            "the import file changed after preview; preview again before applying",
+        ));
+    }
+    let plan = plan_import_actions(&preview, &decisions)?;
+    let mut mutated = false;
+    match execute_import(&*state, &archive, &plan, &preview.warnings, &mut mutated) {
+        Ok(result) => {
+            emit_resync(&app, "library_imported")?;
+            Ok(result)
+        }
+        Err(error) => {
+            // A partial multi-step import must converge the frontend: publish the authoritative
+            // snapshot once even on failure (no intermediate event was emitted).
+            if mutated {
+                if let Err(emit_error) = emit_resync(&app, "library_import_partial") {
+                    log::warn!("导入失败后发布会话库快照失败: {}", emit_error.detail);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::session_library::LEGACY_SESSION_LIBRARY_FILE_NAME;
+    use std::path::Path;
+
+    fn open_library(dir: &Path) -> SessionLibrary {
+        let db = dir
+            .join(SESSION_LIBRARY_SUBDIR)
+            .join(crate::kernel::session_library::SESSION_LIBRARY_DB_FILE_NAME);
+        let legacy = dir.join(LEGACY_SESSION_LIBRARY_FILE_NAME);
+        let (library, _init) = SessionLibrary::open(db, legacy).expect("open test library");
+        library
+    }
+
+    struct TestEnv {
+        library: SessionLibrary,
+        missing_plugins: Vec<String>,
+        invalid_plugins: Vec<String>,
+        cleaned: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl TestEnv {
+        fn new(library: SessionLibrary) -> Self {
+            Self {
+                library,
+                missing_plugins: Vec::new(),
+                invalid_plugins: Vec::new(),
+                cleaned: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ImportEnvironment for TestEnv {
+        fn session_library(&self) -> &SessionLibrary {
+            &self.library
+        }
+
+        fn connector_available(&self, plugin_id: &str) -> bool {
+            !self
+                .missing_plugins
+                .iter()
+                .any(|missing| missing == plugin_id)
+        }
+
+        fn extract_definition(
+            &self,
+            plugin_id: &str,
+            params: &mut Value,
+        ) -> Result<Option<Value>, String> {
+            if plugin_id == "trdp" {
+                if let Some(object) = params.as_object_mut() {
+                    if let Some(workspace) = object.remove("trdp_workspace") {
+                        if !workspace.is_null() {
+                            return Ok(Some(workspace));
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        }
+
+        fn validate_params(&self, plugin_id: &str, params: &Value) -> Result<(), String> {
+            if self
+                .invalid_plugins
+                .iter()
+                .any(|invalid| invalid == plugin_id)
+            {
+                return Err("test validation failure".into());
+            }
+            if !params.is_object() {
+                return Err("params must be a JSON object".into());
+            }
+            Ok(())
+        }
+
+        fn cleanup_credentials(&self, detail: &SessionDetail) {
+            self.cleaned
+                .borrow_mut()
+                .push(detail.summary.id.as_str().to_string());
+        }
+    }
+
+    fn create_via_library(
+        library: &SessionLibrary,
+        name: &str,
+        plugin: &str,
+        endpoint: &str,
+    ) -> SessionDetail {
+        let id = uuid::Uuid::new_v4().to_string();
+        library
+            .create_session_with_id(
+                id,
+                SessionInput {
+                    name: name.into(),
+                    plugin_id: plugin.into(),
+                    endpoint: endpoint.into(),
+                    params: serde_json::json!({ "encoding": "utf-8" }),
+                    options: SessionOptions::default(),
+                },
+            )
+            .expect("create")
+            .value
+    }
+
+    fn connect_req(plugin: &str, endpoint: &str, params: Value) -> ConnectSessionRequest {
+        ConnectSessionRequest {
+            endpoint: endpoint.into(),
+            params,
+            name: None,
+            plugin_id: plugin.into(),
+            transfer_enabled: None,
+            transfer_protocol: None,
+            send_bar_enabled: None,
+            session_id: None,
+            initial_elevated: false,
+            saved_session_id: None,
+            preserve_captured: false,
+            definition: None,
+            definition_revision: None,
+        }
+    }
+
+    fn bind_instance(
+        store: &mut SessionStore,
+        session_id: &str,
+        asset_id: Option<&str>,
+        definition: Value,
+        revision: u64,
+    ) {
+        store
+            .prepare_instance_source(
+                session_id,
+                InstanceSource {
+                    saved_session_id: asset_id.map(str::to_string),
+                    definition,
+                    definition_revision: revision,
+                },
+            )
+            .unwrap();
+        let uuid = uuid::Uuid::parse_str(session_id).unwrap().to_string();
+        store
+            .create_container_session(
+                crate::kernel::session_store::ContainerSessionCreateOptions {
+                    name: "instance".into(),
+                    plugin_id: "ssh".into(),
+                    endpoint: "127.0.0.1:22".into(),
+                    params: serde_json::json!({ "host": "127.0.0.1" }),
+                    transfer_enabled: false,
+                    transfer_protocol: None,
+                    send_bar_enabled: false,
+                    id_override: Some(uuid),
+                },
+                crate::kernel::session_store::ContainerSessionRuntime::default(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn batch_patch_distinguishes_missing_folder_from_explicit_null() {
+        let keep: BatchUpdatePatchRequest =
+            serde_json::from_value(serde_json::json!({ "favorite": true })).unwrap();
+        let (patch, has_fields) = keep.into_session_patch();
+        assert!(!patch.folder_set);
+        assert!(has_fields);
+        assert_eq!(patch.favorite, Some(true));
+
+        let root: BatchUpdatePatchRequest =
+            serde_json::from_value(serde_json::json!({ "folderId": null })).unwrap();
+        let (patch, _) = root.into_session_patch();
+        assert!(patch.folder_set);
+        assert_eq!(patch.folder_id, None);
+
+        let moved: BatchUpdatePatchRequest =
+            serde_json::from_value(serde_json::json!({ "folderId": "folder-a" })).unwrap();
+        let (patch, _) = moved.into_session_patch();
+        assert!(patch.folder_set);
+        assert_eq!(patch.folder_id.as_deref(), Some("folder-a"));
+
+        let empty: BatchUpdatePatchRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        let (_, has_fields) = empty.into_session_patch();
+        assert!(!has_fields);
+    }
+
+    #[test]
+    fn batch_update_patch_conversion_preserves_tag_names_and_flags() {
+        let request: BatchUpdatePatchRequest = serde_json::from_value(serde_json::json!({
+            "folderId": "f1",
+            "favorite": false,
+            "addTags": ["lab", "critical"],
+            "removeTags": ["old"],
+            "transferEnabled": true,
+            "sendBarEnabled": false
+        }))
+        .unwrap();
+        let (patch, has_fields) = request.into_session_patch();
+        assert!(has_fields);
+        assert!(patch.folder_set);
+        assert_eq!(patch.folder_id.as_deref(), Some("f1"));
+        assert_eq!(patch.favorite, Some(false));
+        assert_eq!(
+            patch.add_tags,
+            vec!["lab".to_string(), "critical".to_string()]
+        );
+        assert_eq!(patch.remove_tags, vec!["old".to_string()]);
+        assert_eq!(patch.transfer_enabled, Some(true));
+        assert_eq!(patch.send_bar_enabled, Some(false));
+        assert!(patch.name.is_none());
+    }
+
+    #[test]
+    fn batch_connect_plan_orders_capacity_duplicates_and_existing_instances() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = open_library(temp.path());
+        let a = create_via_library(&library, "ssh a", "ssh", "10.0.0.1:22");
+        let b = create_via_library(&library, "ssh b", "ssh", "10.0.0.2:22");
+        let dup = create_via_library(&library, "ssh a dup", "ssh", "10.0.0.1:22");
+        let mut store = SessionStore::new();
+        let open_id = uuid::Uuid::new_v4().to_string();
+        bind_instance(
+            &mut store,
+            &open_id,
+            Some(b.summary.id.as_str()),
+            Value::Null,
+            0,
+        );
+        let stale_id = uuid::Uuid::new_v4().to_string();
+
+        let ids = vec![
+            a.summary.id.as_str().to_string(),
+            b.summary.id.as_str().to_string(),
+            dup.summary.id.as_str().to_string(),
+            stale_id.clone(),
+            a.summary.id.as_str().to_string(),
+        ];
+        let plan = build_batch_connect_plan(&library, &store, &ids, |plugin| plugin == "ssh")
+            .expect("plan");
+        assert_eq!(plan.capacity, 64);
+        assert_eq!(plan.active_roots, 1);
+        assert_eq!(plan.slots, 63);
+        assert_eq!(
+            plan.duplicate_target_ids,
+            vec![dup.summary.id.as_str().to_string()]
+        );
+        assert_eq!(plan.items.len(), 4, "duplicate input ids are collapsed");
+        assert_eq!(plan.items[0].status, "executable");
+        assert_eq!(plan.items[0].reason, None);
+        assert_eq!(plan.items[1].status, "already_open");
+        assert_eq!(plan.items[1].existing_session_ids, vec![open_id.clone()]);
+        assert_eq!(plan.items[2].status, "executable");
+        assert_eq!(plan.items[2].reason, Some("duplicate_target"));
+        assert_eq!(plan.items[3].status, "not_found");
+        assert_eq!(plan.items[3].reason, Some("session_not_found"));
+        for id in store.tab_ids() {
+            if let Some(identity) = store.runtime_identity(&id) {
+                let _ = store
+                    .close_if_current(&identity)
+                    .map(|c| c.join_resources());
+            }
+        }
+    }
+
+    #[test]
+    fn batch_connect_plan_reports_over_capacity_and_invalid_plugins() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = open_library(temp.path());
+        let a = create_via_library(&library, "a", "ssh", "10.0.0.1:22");
+        let b = create_via_library(&library, "b", "ssh", "10.0.0.2:22");
+        let store = SessionStore::new();
+
+        let plan = build_batch_connect_plan(
+            &library,
+            &store,
+            &[
+                a.summary.id.as_str().to_string(),
+                b.summary.id.as_str().to_string(),
+            ],
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(plan.slots, 64);
+        assert!(plan.items.iter().all(|item| item.status == "executable"));
+
+        let invalid = build_batch_connect_plan(
+            &library,
+            &store,
+            &[a.summary.id.as_str().to_string()],
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(invalid.items[0].status, "invalid");
+        assert_eq!(invalid.items[0].reason, Some("connector_unavailable"));
+    }
+
+    #[test]
+    fn resolved_saved_connect_forces_latest_library_configuration_and_definition() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = open_library(temp.path());
+        let asset = create_via_library(&library, "saved", "ssh", "10.0.0.9:22");
+        let asset_id = asset.summary.id.as_str().to_string();
+        library
+            .update_definition(
+                &asset_id,
+                1,
+                serde_json::json!({ "format": "tauterm-trdp-workspace/v2", "objects": [] }),
+            )
+            .unwrap();
+        let mut store = SessionStore::new();
+        let mut request = connect_req("telnet", "stale:23", serde_json::json!({ "stale": true }));
+        request.saved_session_id = Some(asset_id.clone());
+        let runtime_session = uuid::Uuid::new_v4().to_string();
+        request.session_id = Some(runtime_session.clone());
+        let resolved = resolve_connect_request_with(&library, &mut store, request).unwrap();
+        assert_eq!(
+            resolved.saved_session_id.as_deref(),
+            Some(asset_id.as_str())
+        );
+        assert_eq!(resolved.request.plugin_id, "ssh");
+        assert_eq!(resolved.request.endpoint, "10.0.0.9:22");
+        assert_eq!(resolved.request.name.as_deref(), Some("saved"));
+        assert_eq!(
+            resolved.request.params,
+            serde_json::json!({ "encoding": "utf-8" })
+        );
+        assert_eq!(
+            resolved.request.session_id.as_deref(),
+            Some(runtime_session.as_str())
+        );
+        assert_eq!(resolved.request.definition_revision, Some(2));
+        assert_eq!(
+            resolved.request.definition.as_ref().unwrap()["format"],
+            "tauterm-trdp-workspace/v2"
+        );
+    }
+
+    #[test]
+    fn resolved_temporary_connect_keeps_request_params_and_generates_a_uuid() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = open_library(temp.path());
+        let mut store = SessionStore::new();
+        let mut request = connect_req(
+            "modbus",
+            "tcp://127.0.0.1:502",
+            serde_json::json!({ "mode": "tcp" }),
+        );
+        request.definition = Some(serde_json::json!({ "watchRows": [] }));
+        request.definition_revision = Some(0);
+        let resolved = resolve_connect_request_with(&library, &mut store, request).unwrap();
+        assert_eq!(resolved.saved_session_id, None);
+        assert!(uuid::Uuid::parse_str(resolved.request.session_id.as_deref().unwrap()).is_ok());
+        assert_eq!(resolved.request.saved_session_id, None);
+        assert_eq!(resolved.request.params["mode"], "tcp");
+        assert_eq!(resolved.request.definition_revision, Some(0));
+    }
+
+    #[test]
+    fn resolved_missing_saved_asset_is_rejected_and_never_falls_back_to_request_params() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = open_library(temp.path());
+        let mut store = SessionStore::new();
+        let mut request = connect_req(
+            "ssh",
+            "attacker:22",
+            serde_json::json!({ "host": "attacker" }),
+        );
+        request.saved_session_id = Some("missing-asset".into());
+        let error = resolve_connect_request_with(&library, &mut store, request).unwrap_err();
+        assert_eq!(error.code, "session_library_not_found");
+    }
+
+    #[test]
+    fn preserved_reconnect_uses_captured_handle_and_ignores_client_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = open_library(temp.path());
+        let asset = create_via_library(&library, "saved", "ssh", "10.0.0.1:22");
+        let asset_id = asset.summary.id.as_str().to_string();
+        library.set_favorite(&asset_id, true).unwrap();
+        // Change the latest library config; a preserved retry must still use the captured target.
+        let latest = library.get_session(&asset_id).unwrap();
+        library
+            .update_session_config(SessionConfigUpdate {
+                id: asset_id.clone(),
+                expected_revision: latest.summary.revision,
+                name: "renamed in library".into(),
+                plugin_id: "ssh".into(),
+                endpoint: "10.0.0.2:22".into(),
+                params: serde_json::json!({ "host": "10.0.0.2" }),
+                transfer_enabled: false,
+                transfer_protocol: None,
+                send_bar_enabled: false,
+            })
+            .unwrap();
+        let mut store = SessionStore::new();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        bind_instance(
+            &mut store,
+            &session_id,
+            Some(&asset_id),
+            serde_json::json!({ "format": "tauterm-trdp-workspace/v2", "objects": [] }),
+            3,
+        );
+        let identity = store.runtime_identity(&session_id).unwrap();
+        store.close_if_current(&identity).unwrap().join_resources();
+
+        let mut request = connect_req("telnet", "wrong:1", serde_json::json!({ "host": "wrong" }));
+        request.session_id = Some(session_id.clone());
+        request.saved_session_id = Some(asset_id.clone());
+        request.preserve_captured = true;
+        let resolved = resolve_connect_request_with(&library, &mut store, request).unwrap();
+        assert_eq!(resolved.request.plugin_id, "ssh");
+        assert_eq!(resolved.request.endpoint, "127.0.0.1:22");
+        assert_eq!(resolved.request.name.as_deref(), Some("instance"));
+        assert_eq!(
+            resolved.request.params,
+            serde_json::json!({ "host": "127.0.0.1" })
+        );
+        assert_eq!(resolved.request.definition_revision, Some(3));
+        assert_eq!(
+            resolved.request.session_id.as_deref(),
+            Some(session_id.as_str())
+        );
+        assert_eq!(
+            resolved.saved_session_id.as_deref(),
+            Some(asset_id.as_str())
+        );
+    }
+
+    #[test]
+    fn preserved_reconnect_rejects_deleted_asset_and_missing_or_mismatched_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = open_library(temp.path());
+        let asset = create_via_library(&library, "saved", "ssh", "10.0.0.1:22");
+        let asset_id = asset.summary.id.as_str().to_string();
+        let mut store = SessionStore::new();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        bind_instance(&mut store, &session_id, Some(&asset_id), Value::Null, 0);
+        let identity = store.runtime_identity(&session_id).unwrap();
+        store.close_if_current(&identity).unwrap().join_resources();
+        library.delete_session(&asset_id).unwrap();
+
+        let mut request = connect_req("ssh", "x", serde_json::json!({}));
+        request.session_id = Some(session_id.clone());
+        request.saved_session_id = Some(asset_id.clone());
+        request.preserve_captured = true;
+        let error = resolve_connect_request_with(&library, &mut store, request).unwrap_err();
+        assert_eq!(error.code, "session_library_not_found");
+
+        // Handle link cleared (detached): preserve with a stale saved id is still refused.
+        store.detach_saved_session(&asset_id);
+        let mut request = connect_req("ssh", "x", serde_json::json!({}));
+        request.session_id = Some(session_id.clone());
+        request.saved_session_id = Some(asset_id.clone());
+        request.preserve_captured = true;
+        assert_eq!(
+            resolve_connect_request_with(&library, &mut store, request)
+                .unwrap_err()
+                .code,
+            "session_library_not_found"
+        );
+
+        // A preserved temporary instance requires `savedSessionId: null`.
+        let mut request = connect_req("ssh", "x", serde_json::json!({}));
+        request.session_id = Some(session_id.clone());
+        request.saved_session_id = None;
+        request.preserve_captured = true;
+        let resolved = resolve_connect_request_with(&library, &mut store, request).unwrap();
+        assert_eq!(resolved.saved_session_id, None);
+        assert_eq!(resolved.request.plugin_id, "ssh");
+
+        // Unknown runtime SessionId is refused instead of falling back to the latest config.
+        let mut request = connect_req("ssh", "x", serde_json::json!({}));
+        request.session_id = Some(uuid::Uuid::new_v4().to_string());
+        request.preserve_captured = true;
+        assert_eq!(
+            resolve_connect_request_with(&library, &mut store, request)
+                .unwrap_err()
+                .code,
+            "session_runtime_changed"
+        );
+    }
+
+    #[test]
+    fn a_connected_handle_cannot_be_rebound_or_overwritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = open_library(temp.path());
+        let mut store = SessionStore::new();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        bind_instance(&mut store, &session_id, None, Value::Null, 0);
+
+        let mut request = connect_req("ssh", "x", serde_json::json!({}));
+        request.session_id = Some(session_id.clone());
+        assert_eq!(
+            resolve_connect_request_with(&library, &mut store, request)
+                .unwrap_err()
+                .code,
+            "session_already_connected"
+        );
+        let mut request = connect_req("ssh", "x", serde_json::json!({}));
+        request.session_id = Some(session_id.clone());
+        request.preserve_captured = true;
+        assert_eq!(
+            resolve_connect_request_with(&library, &mut store, request)
+                .unwrap_err()
+                .code,
+            "session_already_connected"
+        );
+    }
+
+    #[test]
+    fn definition_update_on_temporary_instance_only_changes_memory() {
+        // This exercises the same store transition the command uses for temporary instances.
+        let temp = tempfile::tempdir().unwrap();
+        let library = open_library(temp.path());
+        let mut store = SessionStore::new();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        bind_instance(&mut store, &session_id, None, Value::Null, 0);
+        store
+            .set_instance_definition(&session_id, serde_json::json!({ "edited": 1 }), 1)
+            .unwrap();
+        assert_eq!(library.snapshot().unwrap().sessions.len(), 0);
+        assert_eq!(
+            store.instance_definition(&session_id),
+            Some((serde_json::json!({ "edited": 1 }), 1))
+        );
+    }
+
+    fn export_session(
+        library: &SessionLibrary,
+        id: &str,
+        name: &str,
+        plugin: &str,
+        endpoint: &str,
+        params: Value,
+        options: SessionOptions,
+    ) {
+        library
+            .create_session_with_id(
+                id,
+                SessionInput {
+                    name: name.into(),
+                    plugin_id: plugin.into(),
+                    endpoint: endpoint.into(),
+                    params,
+                    options,
+                },
+            )
+            .expect("seed export session");
+    }
+
+    #[test]
+    fn exchange_export_is_versioned_scoped_and_excludes_secrets_and_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = open_library(temp.path());
+        let work = library.create_folder("Work", None).unwrap().value;
+        let prod = library.create_folder("Prod", Some(&work.id)).unwrap().value;
+        let other = library.create_folder("Other", None).unwrap().value;
+        let tag = library.create_tag("lab").unwrap().value;
+        let a_id = uuid::Uuid::new_v4().to_string();
+        let b_id = uuid::Uuid::new_v4().to_string();
+        let c_id = uuid::Uuid::new_v4().to_string();
+        export_session(
+            &library,
+            &a_id,
+            "A",
+            "ssh",
+            "10.0.0.1:22",
+            serde_json::json!({
+                "host": "10.0.0.1",
+                "username": "engineer",
+                "password": "super-secret",
+                "token": "tok-value",
+                "credential_account": "credential-account-ref",
+                "nested": { "private_key": "keydata", "keep": 1 }
+            }),
+            SessionOptions {
+                favorite: true,
+                folder_id: Some(work.id.clone()),
+                tag_names: vec!["lab".into()],
+                definition: Some(serde_json::json!({
+                    "workspace": { "apiKey": "abc", "safe": 1 }
+                })),
+                ..SessionOptions::default()
+            },
+        );
+        library.mark_session_used(&a_id).unwrap();
+        export_session(
+            &library,
+            &b_id,
+            "B",
+            "ssh",
+            "10.0.0.2:22",
+            serde_json::json!({ "host": "10.0.0.2" }),
+            SessionOptions {
+                folder_id: Some(prod.id.clone()),
+                ..SessionOptions::default()
+            },
+        );
+        export_session(
+            &library,
+            &c_id,
+            "C",
+            "ssh",
+            "10.0.0.3:22",
+            serde_json::json!({ "host": "10.0.0.3" }),
+            SessionOptions {
+                folder_id: Some(other.id.clone()),
+                ..SessionOptions::default()
+            },
+        );
+
+        // Whole library.
+        let all_path = temp.path().join("out").join("all.json");
+        let all = export_library_inner(
+            &library,
+            &all_path.to_string_lossy(),
+            ExportScopeRequest::All,
+        )
+        .unwrap();
+        assert_eq!(all.format_version, 1);
+        assert_eq!(all.session_count, 3);
+        assert_eq!(all.folder_count, 3);
+        assert_eq!(all.tag_count, 1);
+        assert_eq!(all.warnings.len(), 2);
+        let raw = std::fs::read_to_string(&all_path).unwrap();
+        for leaked in [
+            "super-secret",
+            "tok-value",
+            "credential-account-ref",
+            "keydata",
+            "\"abc\"",
+        ] {
+            assert!(!raw.contains(leaked), "export leaked {leaked}");
+        }
+        assert!(!raw.contains("lastUsedAt"));
+        assert!(!raw.contains("useCount"));
+        let parsed: ExchangeFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.format, EXCHANGE_FORMAT);
+        assert_eq!(parsed.format_version, EXCHANGE_FORMAT_VERSION);
+        let a = parsed.sessions.iter().find(|s| s.id == a_id).unwrap();
+        assert!(a.params.get("password").is_none());
+        assert!(a.params.get("token").is_none());
+        assert!(a.params.get("credential_account").is_none());
+        assert!(a.params["nested"].get("private_key").is_none());
+        assert_eq!(a.params["nested"]["keep"], 1);
+        assert_eq!(
+            a.definition,
+            serde_json::json!({ "workspace": { "safe": 1 } })
+        );
+        assert!(a.favorite);
+        assert_eq!(a.folder_id.as_deref(), Some(work.id.as_str()));
+        assert_eq!(a.tag_ids, vec![tag.id.clone()]);
+
+        // Folder scope: subtree only, root parent cleared, only referenced tags/sessions.
+        let work_path = temp.path().join("work.json");
+        let work_export = export_library_inner(
+            &library,
+            &work_path.to_string_lossy(),
+            ExportScopeRequest::Folder {
+                folder_id: work.id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(work_export.session_count, 2);
+        assert_eq!(work_export.folder_count, 2);
+        assert_eq!(work_export.tag_count, 1);
+        let work_file: ExchangeFile =
+            serde_json::from_slice(&std::fs::read(&work_path).unwrap()).unwrap();
+        assert_eq!(
+            work_file
+                .sessions
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<HashSet<_>>(),
+            HashSet::from([a_id.as_str(), b_id.as_str()])
+        );
+        let exported_work = work_file.folders.iter().find(|f| f.id == work.id).unwrap();
+        assert_eq!(exported_work.parent_id, None);
+        let exported_prod = work_file.folders.iter().find(|f| f.id == prod.id).unwrap();
+        assert_eq!(exported_prod.parent_id.as_deref(), Some(work.id.as_str()));
+
+        // Selected-session scope: the session's folder chain is included so placement survives
+        // re-import; unreferenced folders/tags are not.
+        let c_path = temp.path().join("c.json");
+        let c_export = export_library_inner(
+            &library,
+            &c_path.to_string_lossy(),
+            ExportScopeRequest::Sessions {
+                ids: vec![c_id.clone()],
+            },
+        )
+        .unwrap();
+        assert_eq!(c_export.session_count, 1);
+        assert_eq!(c_export.folder_count, 1);
+        assert_eq!(c_export.tag_count, 0);
+
+        let missing = export_library_inner(
+            &library,
+            &temp.path().join("missing.json").to_string_lossy(),
+            ExportScopeRequest::Sessions {
+                ids: vec!["missing-asset".into()],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(missing.code, "session_library_not_found");
+        let missing_folder = export_library_inner(
+            &library,
+            &temp.path().join("missing-folder.json").to_string_lossy(),
+            ExportScopeRequest::Folder {
+                folder_id: "missing-folder".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(missing_folder.code, "session_library_not_found");
+    }
+
+    fn exchange_session(
+        id: &str,
+        name: &str,
+        plugin: &str,
+        endpoint: &str,
+        params: Value,
+    ) -> ExchangeSession {
+        ExchangeSession {
+            id: id.into(),
+            name: name.into(),
+            plugin_id: plugin.into(),
+            endpoint: endpoint.into(),
+            params,
+            transfer_enabled: false,
+            transfer_protocol: None,
+            send_bar_enabled: false,
+            favorite: false,
+            folder_id: None,
+            tag_ids: Vec::new(),
+            definition: Value::Null,
+        }
+    }
+
+    #[test]
+    fn exchange_import_creates_independent_ids_replaces_explicitly_and_skips_cleanly() {
+        let source_temp = tempfile::tempdir().unwrap();
+        let source = open_library(source_temp.path());
+        let work = source.create_folder("Work", None).unwrap().value;
+        let prod = source.create_folder("Prod", Some(&work.id)).unwrap().value;
+        source.create_tag("lab").unwrap();
+        let a_id = uuid::Uuid::new_v4().to_string();
+        let b_id = uuid::Uuid::new_v4().to_string();
+        export_session(
+            &source,
+            &a_id,
+            "A",
+            "ssh",
+            "10.0.0.1:22",
+            serde_json::json!({
+                "host": "10.0.0.1",
+                "password": "should-not-import",
+                "credential_account": "ssh-session:a:old",
+                "nested": { "token": "t", "keep": 1 }
+            }),
+            SessionOptions {
+                favorite: true,
+                folder_id: Some(work.id.clone()),
+                tag_names: vec!["lab".into()],
+                definition: Some(serde_json::json!({ "workspace": { "safe": 1 } })),
+                ..SessionOptions::default()
+            },
+        );
+        export_session(
+            &source,
+            &b_id,
+            "B",
+            "ssh",
+            "10.0.0.2:22",
+            serde_json::json!({ "host": "10.0.0.2" }),
+            SessionOptions {
+                folder_id: Some(prod.id.clone()),
+                ..SessionOptions::default()
+            },
+        );
+        let export_path = source_temp.path().join("exchange.json");
+        export_library_inner(
+            &source,
+            &export_path.to_string_lossy(),
+            ExportScopeRequest::All,
+        )
+        .unwrap();
+        let export_path = export_path.to_string_lossy().to_string();
+
+        // Empty target: default create mints new local ids and reconstructs folder/tag topology.
+        let target_temp = tempfile::tempdir().unwrap();
+        let env = TestEnv::new(open_library(target_temp.path()));
+        let (archive, preview) = load_import(&env, &export_path).unwrap();
+        assert_eq!(preview.digest.len(), 64);
+        assert_eq!(preview.folder_count, 2);
+        assert_eq!(preview.tag_count, 1);
+        assert_eq!(preview.sessions.len(), 2);
+        assert!(preview.sessions.iter().all(|s| s.valid
+            && !s.conflicts
+            && s.existing_id.is_none()
+            && s.differences.is_empty()));
+        let index_a = preview.sessions.iter().position(|s| s.name == "A").unwrap();
+        let index_b = preview.sessions.iter().position(|s| s.name == "B").unwrap();
+        let decide = |index: usize, action: &str| ImportApplyDecision {
+            index,
+            action: action.into(),
+        };
+        let decisions = vec![decide(index_a, "create"), decide(index_b, "create")];
+        let plan = plan_import_actions(&preview, &decisions).unwrap();
+        let mut mutated = false;
+        let result =
+            execute_import(&env, &archive, &plan, &preview.warnings, &mut mutated).unwrap();
+        assert!(mutated);
+        assert_eq!(result.created.len(), 2);
+        assert!(result.replaced.is_empty());
+        assert!(result.skipped.is_empty());
+        assert!(!result.created.contains(&a_id));
+        assert!(!result.created.contains(&b_id));
+        let snapshot = env.session_library().snapshot().unwrap();
+        assert_eq!(snapshot.sessions.len(), 2);
+        assert_eq!(snapshot.folders.len(), 2);
+        assert_eq!(snapshot.tags.len(), 1);
+        let created_id_for = |env: &TestEnv, ids: &[String], name: &str| {
+            ids.iter()
+                .find(|id| {
+                    env.session_library()
+                        .get_session(id)
+                        .map(|detail| detail.summary.name == name)
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .unwrap()
+        };
+        let created_a_id = created_id_for(&env, &result.created, "A");
+        let created_b_id = created_id_for(&env, &result.created, "B");
+        let imported_a = env.session_library().get_session(&created_a_id).unwrap();
+        assert_eq!(imported_a.summary.name, "A");
+        assert_eq!(imported_a.summary.endpoint, "10.0.0.1:22");
+        assert!(imported_a.summary.favorite);
+        assert!(imported_a.params.get("password").is_none());
+        assert!(imported_a.params.get("credential_account").is_none());
+        assert_eq!(imported_a.params["nested"]["keep"], 1);
+        assert!(imported_a.params["nested"].get("token").is_none());
+        assert_eq!(imported_a.summary.tag_ids.len(), 1);
+        let imported_work_id = imported_a.summary.folder_id.clone().unwrap();
+        let imported_work = snapshot
+            .folders
+            .iter()
+            .find(|f| f.id == imported_work_id)
+            .unwrap();
+        assert_eq!(imported_work.name, "Work");
+        assert!(imported_work.parent_id.is_none());
+        let imported_b = env.session_library().get_session(&created_b_id).unwrap();
+        let imported_prod = snapshot
+            .folders
+            .iter()
+            .find(|f| Some(&f.id) == imported_b.summary.folder_id.as_ref())
+            .unwrap();
+        assert_eq!(imported_prod.name, "Prod");
+        assert_eq!(
+            imported_prod.parent_id.as_deref(),
+            Some(imported_work_id.as_str())
+        );
+        let def_a = env.session_library().get_definition(&created_a_id).unwrap();
+        assert_eq!(
+            def_a.definition,
+            serde_json::json!({ "workspace": { "safe": 1 } })
+        );
+        assert!(env.cleaned.borrow().is_empty());
+
+        // Target with the same-id asset and a same-name local folder: preview flags the conflict
+        // and differences; replace keeps the id, maps folder to the existing local one, and
+        // reclaims the replaced asset's old credentials.
+        let replace_temp = tempfile::tempdir().unwrap();
+        let replace_library = open_library(replace_temp.path());
+        let local_work = replace_library.create_folder("Work", None).unwrap().value;
+        replace_library
+            .create_session_with_id(
+                &a_id,
+                SessionInput {
+                    name: "Old A".into(),
+                    plugin_id: "ssh".into(),
+                    endpoint: "old:22".into(),
+                    params: serde_json::json!({ "host": "old" }),
+                    options: SessionOptions {
+                        folder_id: Some(local_work.id.clone()),
+                        ..SessionOptions::default()
+                    },
+                },
+            )
+            .unwrap();
+        let env = TestEnv::new(replace_library);
+        let (archive, preview) = load_import(&env, &export_path).unwrap();
+        let index_a = preview.sessions.iter().position(|s| s.name == "A").unwrap();
+        let index_b = preview.sessions.iter().position(|s| s.name == "B").unwrap();
+        let decide = |index: usize, action: &str| ImportApplyDecision {
+            index,
+            action: action.into(),
+        };
+        let preview_a = &preview.sessions[index_a];
+        assert!(preview_a.conflicts);
+        assert_eq!(preview_a.existing_id.as_deref(), Some(a_id.as_str()));
+        for field in ["name", "endpoint", "params", "definition"] {
+            assert!(
+                preview_a.differences.contains(&field.to_string()),
+                "missing difference {field}"
+            );
+        }
+        assert!(!preview.sessions[index_b].conflicts);
+        let bad_plan = plan_import_actions(
+            &preview,
+            &[decide(index_a, "replace"), decide(index_b, "replace")],
+        );
+        assert_eq!(bad_plan.unwrap_err().code, "session_library_import_invalid");
+        let plan = plan_import_actions(
+            &preview,
+            &[decide(index_a, "replace"), decide(index_b, "create")],
+        )
+        .unwrap();
+        let mut mutated = false;
+        let result =
+            execute_import(&env, &archive, &plan, &preview.warnings, &mut mutated).unwrap();
+        assert_eq!(result.replaced, vec![a_id.clone()]);
+        assert_eq!(result.created.len(), 1);
+        assert!(!result.created.contains(&b_id));
+        assert_eq!(result.changed_session_ids.len(), 2);
+        let replaced = env.session_library().get_session(&a_id).unwrap();
+        assert_eq!(replaced.summary.name, "A");
+        assert_eq!(replaced.summary.endpoint, "10.0.0.1:22");
+        assert!(replaced.summary.favorite);
+        assert_eq!(
+            replaced.summary.folder_id.as_deref(),
+            Some(local_work.id.as_str())
+        );
+        assert!(replaced.params.get("password").is_none());
+        assert!(replaced.params.get("credential_account").is_none());
+        let snapshot = env.session_library().snapshot().unwrap();
+        assert_eq!(
+            snapshot.folders.len(),
+            2,
+            "Work is reused, only Prod is new"
+        );
+        let new_prod = snapshot.folders.iter().find(|f| f.name == "Prod").unwrap();
+        assert_eq!(new_prod.parent_id.as_deref(), Some(local_work.id.as_str()));
+        assert_eq!(env.cleaned.borrow().as_slice(), std::slice::from_ref(&a_id));
+
+        // Skip-only apply performs no library mutation at all.
+        let skip_temp = tempfile::tempdir().unwrap();
+        let env = TestEnv::new(open_library(skip_temp.path()));
+        let (archive, preview) = load_import(&env, &export_path).unwrap();
+        let plan = plan_import_actions(
+            &preview,
+            &[decide(index_a, "skip"), decide(index_b, "skip")],
+        )
+        .unwrap();
+        let mut mutated = false;
+        let result =
+            execute_import(&env, &archive, &plan, &preview.warnings, &mut mutated).unwrap();
+        assert!(!mutated);
+        let expected_skipped: Vec<String> = archive.sessions.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(result.skipped, expected_skipped);
+        assert!(result.created.is_empty());
+        assert!(result.replaced.is_empty());
+        assert!(result.changed_session_ids.is_empty());
+        let snapshot = env.session_library().snapshot().unwrap();
+        assert_eq!(snapshot.sequence, 0);
+        assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.folders.is_empty());
+        assert!(snapshot.tags.is_empty());
+
+        // Missing decision defaults to skip (conservative).
+        let env = TestEnv::new(open_library(skip_temp.path()));
+        let (archive, preview) = load_import(&env, &export_path).unwrap();
+        let plan = plan_import_actions(&preview, &[]).unwrap();
+        assert!(plan.iter().all(|action| *action == ImportAction::Skip));
+        let mut mutated = false;
+        let result =
+            execute_import(&env, &archive, &plan, &preview.warnings, &mut mutated).unwrap();
+        assert!(!mutated);
+        assert_eq!(result.skipped.len(), 2);
+    }
+
+    #[test]
+    fn exchange_import_validates_plugins_sessions_decisions_and_extracts_definitions() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut env = TestEnv::new(open_library(temp.path()));
+        env.missing_plugins.push("ghost".into());
+        let archive = ExchangeFile {
+            format: EXCHANGE_FORMAT.into(),
+            format_version: EXCHANGE_FORMAT_VERSION,
+            exported_at: 0,
+            folders: vec![ExchangeFolder {
+                id: "folder-1".into(),
+                parent_id: None,
+                name: "Work".into(),
+            }],
+            tags: vec![ExchangeTag {
+                id: "tag-1".into(),
+                name: "lab".into(),
+            }],
+            sessions: vec![
+                exchange_session(
+                    "ghost-asset",
+                    "Ghost",
+                    "ghost",
+                    "ghost://x",
+                    serde_json::json!({ "a": 1 }),
+                ),
+                ExchangeSession {
+                    folder_id: Some("folder-1".into()),
+                    tag_ids: vec!["tag-1".into()],
+                    params: serde_json::json!({
+                        "mode": "node",
+                        "password": "plaintext-must-not-be-stored",
+                        "trdp_workspace": {
+                            "format": "tauterm-trdp-workspace/v2",
+                            "objects": []
+                        }
+                    }),
+                    ..exchange_session("trdp-asset", "TRDP", "trdp", "trdp://node", Value::Null)
+                },
+            ],
+        };
+        let path = temp.path().join("manual.json");
+        std::fs::write(&path, serde_json::to_vec(&archive).unwrap()).unwrap();
+        let path = path.to_string_lossy().to_string();
+        let (loaded, preview) = load_import(&env, &path).unwrap();
+        assert_eq!(preview.missing_plugins, vec!["ghost".to_string()]);
+        assert!(!preview.sessions[0].valid);
+        assert_eq!(
+            preview.sessions[0].reason.as_deref(),
+            Some("missing_plugin")
+        );
+        assert!(preview.sessions[1].valid);
+        assert_eq!(preview.sessions[1].reason, None);
+        assert!(preview.warnings.iter().any(|w| w.contains("normalized")));
+        assert_eq!(preview.format_version, EXCHANGE_FORMAT_VERSION);
+
+        // Invalid / duplicate / out-of-range decisions are rejected before any write.
+        for decisions in [
+            vec![ImportApplyDecision {
+                index: 1,
+                action: "merge".into(),
+            }],
+            vec![
+                ImportApplyDecision {
+                    index: 1,
+                    action: "create".into(),
+                },
+                ImportApplyDecision {
+                    index: 1,
+                    action: "skip".into(),
+                },
+            ],
+            vec![ImportApplyDecision {
+                index: 9,
+                action: "create".into(),
+            }],
+        ] {
+            let error = plan_import_actions(&preview, &decisions).unwrap_err();
+            assert_eq!(error.code, "session_library_import_invalid");
+        }
+        let error = plan_import_actions(
+            &preview,
+            &[ImportApplyDecision {
+                index: 0,
+                action: "create".into(),
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "session_library_import_invalid");
+        let error = plan_import_actions(
+            &preview,
+            &[ImportApplyDecision {
+                index: 1,
+                action: "replace".into(),
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "session_library_import_invalid");
+
+        // Skip the unavailable plugin, create the valid one. Sensitive params are stripped and
+        // the legacy trdp_workspace field is promoted to the durable definition.
+        let plan = plan_import_actions(
+            &preview,
+            &[
+                ImportApplyDecision {
+                    index: 0,
+                    action: "skip".into(),
+                },
+                ImportApplyDecision {
+                    index: 1,
+                    action: "create".into(),
+                },
+            ],
+        )
+        .unwrap();
+        let mut mutated = false;
+        let result = execute_import(&env, &loaded, &plan, &preview.warnings, &mut mutated).unwrap();
+        assert!(mutated);
+        assert_eq!(result.skipped, vec!["ghost-asset".to_string()]);
+        assert_eq!(result.created.len(), 1);
+        let created = env
+            .session_library()
+            .get_session(&result.created[0])
+            .unwrap();
+        assert!(created.params.get("password").is_none());
+        assert!(created.params.get("trdp_workspace").is_none());
+        assert_eq!(created.params["mode"], "node");
+        let definition = env
+            .session_library()
+            .get_definition(&result.created[0])
+            .unwrap();
+        assert_eq!(definition.definition["format"], "tauterm-trdp-workspace/v2");
+        let imported_folder = env
+            .session_library()
+            .snapshot()
+            .unwrap()
+            .folders
+            .into_iter()
+            .find(|folder| Some(&folder.id) == created.summary.folder_id.as_ref())
+            .expect("imported folder mapping");
+        assert_eq!(imported_folder.name, "Work");
+
+        // A revised file yields a different digest (stale preview detection compares the digest).
+        let mut changed = archive.clone();
+        changed.sessions[1].name = "TRDP revised".into();
+        let revised_path = temp.path().join("manual-revised.json");
+        std::fs::write(&revised_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let (_, revised_preview) = load_import(&env, &revised_path.to_string_lossy()).unwrap();
+        assert_ne!(preview.digest, revised_preview.digest);
+
+        // Missing plugin vs invalid config are distinguished; format/version/cycles are rejected.
+        env.missing_plugins.push("trdp".into());
+        let (_, missing_preview) = load_import(&env, &path).unwrap();
+        assert!(!missing_preview.sessions[1].valid);
+        assert_eq!(
+            missing_preview.sessions[1].reason.as_deref(),
+            Some("missing_plugin")
+        );
+        env.missing_plugins.clear();
+        env.invalid_plugins.push("trdp".into());
+        let (_, invalid_preview) = load_import(&env, &path).unwrap();
+        assert!(!invalid_preview.sessions[1].valid);
+        assert_eq!(
+            invalid_preview.sessions[1].reason.as_deref(),
+            Some("invalid_config")
+        );
+
+        let mut bad_format = archive.clone();
+        bad_format.format = "other-format".into();
+        assert_eq!(
+            validate_archive(&bad_format).unwrap_err().code,
+            "session_library_import_invalid"
+        );
+        let mut bad_version = archive.clone();
+        bad_version.format_version = 2;
+        assert_eq!(
+            validate_archive(&bad_version).unwrap_err().code,
+            "session_library_import_invalid"
+        );
+        let mut cycle = archive.clone();
+        cycle.folders = vec![
+            ExchangeFolder {
+                id: "f1".into(),
+                parent_id: Some("f2".into()),
+                name: "One".into(),
+            },
+            ExchangeFolder {
+                id: "f2".into(),
+                parent_id: Some("f1".into()),
+                name: "Two".into(),
+            },
+        ];
+        assert_eq!(
+            validate_archive(&cycle).unwrap_err().code,
+            "session_library_import_invalid"
+        );
+        let mut duplicate = archive.clone();
+        duplicate.sessions.push(duplicate.sessions[0].clone());
+        assert_eq!(
+            validate_archive(&duplicate).unwrap_err().code,
+            "session_library_import_invalid"
+        );
+    }
+}

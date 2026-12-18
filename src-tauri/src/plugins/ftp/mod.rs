@@ -23,9 +23,8 @@ use crate::{
     kernel::{
         plugin_adapter::{SessionAttach, SessionService},
         plugin_runtime::SessionRuntimeRegistry,
-        session_store::{
-            ContainerSessionCreateOptions, ContainerSessionRuntime, SavedSession, SessionStore,
-        },
+        session_library::{SessionConfigUpdate, SessionDetail},
+        session_store::{ContainerSessionCreateOptions, ContainerSessionRuntime},
     },
     plugin_application::{
         capture_session_runtime, publish_session_connected, ConnectSessionRequest,
@@ -139,8 +138,8 @@ impl SessionAttach for Attachment {
     }
 }
 
-fn saved_profiles(saved: &SavedSession) -> Result<Profiles, String> {
-    if saved.plugin_id != PLUGIN_ID {
+fn saved_profiles(saved: &SessionDetail) -> Result<Profiles, String> {
+    if saved.summary.plugin_id != PLUGIN_ID {
         return Err("This is not an FTP session".into());
     }
     serde_json::from_value(saved.params.clone()).map_err(|error| error.to_string())
@@ -181,19 +180,30 @@ fn server_input(params: &mut Value) -> Result<(ServerConfig, Option<Zeroizing<St
 pub(super) fn config_handler() -> SessionConfigHandler {
     SessionConfigHandler {
         validate: None,
-        prepare: |_, id, params| {
+        prepare: |services, id, params| {
+            // The shared editor sends the full saved draft. Keep an already-saved client profile
+            // when only the server form is being edited, otherwise a server-only save would erase
+            // the other role from the asset. A blank password keeps the existing credential
+            // scope when the stored secret still matches the username.
+            let client = params
+                .get("client")
+                .filter(|value| !value.is_null())
+                .cloned()
+                .map(serde_json::from_value::<ClientConfig>)
+                .transpose()
+                .map_err(|error| error.to_string())?;
             let (server, password) = server_input(params)?;
-            let mut secrets = Secrets::default();
+            let mut secrets = Secrets::load(services.credential_store, id)?;
             secrets.configure_server(&server, password.as_deref().map(String::as_str))?;
             *params = serde_json::to_value(Profiles {
-                client: None,
+                client,
                 server: Some(server),
             })
             .map_err(|error| error.to_string())?;
             let id = id.to_owned();
-            Ok(PreparedSessionConfig::with_commit(move |store| {
-                secrets.save(store, &id)
-            }))
+            Ok(PreparedSessionConfig::with_commit(
+                move |store, _session_store| secrets.save(store, &id),
+            ))
         },
         default_name: Some(|params, _| {
             let root = params["server"]["root"].as_str().unwrap_or_default();
@@ -203,29 +213,31 @@ pub(super) fn config_handler() -> SessionConfigHandler {
                 .unwrap_or(root);
             Ok(format!("FTP @ {directory}"))
         }),
-        sanitize_saved: Some(|saved| {
-            let params =
-                serde_json::to_value(saved_profiles(saved)?).map_err(|error| error.to_string())?;
-            let changed = saved.params != params;
-            saved.params = params;
-            Ok(changed)
-        }),
+        extract_definition: None,
         delete: Some(|store, saved| {
             if saved_profiles(saved)?.uses_credentials() || store.status().native_available {
-                credentials::delete(store, &saved.id)?;
+                credentials::delete(store, saved.summary.id.as_str())?;
             }
             Ok(())
         }),
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct SavedFtpClientProfiles {
+    #[serde(flatten)]
+    profiles: Profiles,
+    revision: u64,
+}
+
 #[tauri::command]
 pub(crate) async fn ftp_save_client(
     app: AppHandle,
     session_id: String,
+    saved_session_id: Option<String>,
     config: Value,
     password: Option<String>,
-) -> Result<Profiles, AppError> {
+) -> Result<SavedFtpClientProfiles, AppError> {
     let password = password
         .filter(|value| !value.is_empty())
         .map(Zeroizing::new);
@@ -236,32 +248,100 @@ pub(crate) async fn ftp_save_client(
         }
         let state = app.state::<AppState>();
         let store = &state.credential_store;
-        let id = session_id.as_str();
-        SessionStore::update_saved_config(&app, id, |saved| {
-            let mut profiles = saved_profiles(saved)?;
-            let mut secrets = if profiles.uses_credentials() {
-                Secrets::load(store, &session_id)?
-            } else {
-                Secrets::default()
-            };
-            let password = password.as_ref().map(|value| value.as_str());
-            let config: ClientConfig =
-                serde_json::from_value(config).map_err(|error| error.to_string())?;
-            config.validate()?;
-            let changed = secrets.configure_client(&config, password)?;
-            profiles.client = Some(config);
-            saved.params = serde_json::to_value(&profiles).map_err(|error| error.to_string())?;
-            Ok((profiles, move || {
+        // The FTP workspace is addressed by its runtime SessionId; credentials and the library
+        // row are owned by the saved asset the instance is bound to. Offline-opened workbenches
+        // have a frontend view id with no runtime handle, so the view supplies the stable saved
+        // asset id explicitly and the command adopts params only when a runtime handle exists.
+        let asset_id = match saved_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            Some(asset_id) => {
+                state
+                    .session_library
+                    .get_session(asset_id)
+                    .map_err(crate::commands::session_library::library_error)?;
+                asset_id.to_string()
+            }
+            None => {
+                crate::commands::session_library::resolve_asset_id_for_session(&state, &session_id)?
+            }
+        };
+        let detail = state
+            .session_library
+            .get_session(&asset_id)
+            .map_err(crate::commands::session_library::library_error)?;
+        let mut profiles =
+            saved_profiles(&detail).map_err(|error| AppError::new("ftp_save_failed", error))?;
+        let mut secrets = if profiles.uses_credentials() {
+            Secrets::load(store, &asset_id)
+                .map_err(|error| AppError::new("ftp_save_failed", error))?
+        } else {
+            Secrets::default()
+        };
+        let password = password.as_ref().map(|value| value.as_str());
+        let config: ClientConfig = serde_json::from_value(config)
+            .map_err(|error| AppError::new("ftp_save_failed", error.to_string()))?;
+        config
+            .validate()
+            .map_err(|error| AppError::new("ftp_save_failed", error))?;
+        let changed = secrets
+            .configure_client(&config, password)
+            .map_err(|error| AppError::new("ftp_save_failed", error))?;
+        profiles.client = Some(config);
+        let params = serde_json::to_value(&profiles)
+            .map_err(|error| AppError::new("ftp_save_failed", error.to_string()))?;
+        let update = ftp_config_update(&detail, params, detail.summary.name.clone());
+        let asset_for_commit = asset_id.clone();
+        let committed_params = serde_json::to_value(&profiles)
+            .map_err(|error| AppError::new("ftp_save_failed", error.to_string()))?;
+        let runtime_session_id = session_id;
+        let updated = crate::commands::session_library::commit_config_update(
+            &app,
+            &state,
+            update,
+            &detail,
+            move |credential_store, session_store| {
                 if changed {
-                    secrets.save(store, id)?;
+                    secrets.save(credential_store, &asset_for_commit)?;
+                }
+                // FTP client profiles are edited inside the always-available workspace. Saving the
+                // form commits the asset and adopts the new profile in this same instance (keeping
+                // SessionId/RuntimeId); the next start reads the captured params. Shared-asset
+                // edits still wait for an explicit apply-and-reconnect.
+                let mut store = session_store
+                    .lock()
+                    .map_err(|error| format!("session store lock poisoned: {error}"))?;
+                if store.get_session(&runtime_session_id).is_some() {
+                    store.replace_instance_params(&runtime_session_id, committed_params)?;
                 }
                 Ok(())
-            }))
+            },
+        )?;
+        let profiles =
+            saved_profiles(&updated).map_err(|error| AppError::new("ftp_save_failed", error))?;
+        Ok(SavedFtpClientProfiles {
+            profiles,
+            revision: updated.summary.revision,
         })
-        .map_err(|error| AppError::new("ftp_save_failed", error))
     })
     .await
     .map_err(|error| ftp_lock_error("FTP save client task failed", error))?
+}
+
+fn ftp_config_update(detail: &SessionDetail, params: Value, name: String) -> SessionConfigUpdate {
+    SessionConfigUpdate {
+        id: detail.summary.id.as_str().to_string(),
+        expected_revision: detail.summary.revision,
+        name,
+        plugin_id: detail.summary.plugin_id.clone(),
+        endpoint: detail.summary.endpoint.clone(),
+        params,
+        transfer_enabled: detail.summary.transfer_enabled,
+        transfer_protocol: detail.summary.transfer_protocol.clone(),
+        send_bar_enabled: detail.summary.send_bar_enabled,
+    }
 }
 
 #[tauri::command]
@@ -269,9 +349,29 @@ pub(crate) async fn ftp_save_server_config(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
+    saved_session_id: Option<String>,
     name: String,
     mut params: Value,
 ) -> Result<Profiles, AppError> {
+    // Resolve the runtime SessionId to its saved asset before taking the role lock; the same
+    // helper accepts an offline saved asset id when no runtime handle exists. An offline view
+    // may also pass its stable saved asset id explicitly.
+    let asset_id = match saved_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(asset_id) => {
+            state
+                .session_library
+                .get_session(asset_id)
+                .map_err(crate::commands::session_library::library_error)?;
+            asset_id.to_string()
+        }
+        None => {
+            crate::commands::session_library::resolve_asset_id_for_session(&state, &session_id)?
+        }
+    };
     let runtime = state
         .plugin::<FtpPlugin>(PLUGIN_ID)
         .runtimes
@@ -298,33 +398,39 @@ pub(crate) async fn ftp_save_server_config(
             server_input(&mut params).map_err(|error| AppError::new("ftp_save_failed", error))?;
         let state = app.state::<AppState>();
         let store = &state.credential_store;
-        let session_store = &state.session_store;
-        let id = session_id.as_str();
-        SessionStore::update_saved_config(&app, id, |saved| {
-            let mut profiles = saved_profiles(saved)?;
-            let mut secrets = if profiles.uses_credentials() {
-                Secrets::load(store, id)?
-            } else {
-                Secrets::default()
-            };
-            let changed =
-                secrets.configure_server(&server, password.as_deref().map(String::as_str))?;
-            profiles.server = Some(server);
-            saved.name.clone_from(&name);
-            saved.params = serde_json::to_value(&profiles).map_err(|error| error.to_string())?;
-            Ok((profiles, move || {
+        let detail = state
+            .session_library
+            .get_session(&asset_id)
+            .map_err(crate::commands::session_library::library_error)?;
+        let mut profiles =
+            saved_profiles(&detail).map_err(|error| AppError::new("ftp_save_failed", error))?;
+        let mut secrets = if profiles.uses_credentials() {
+            Secrets::load(store, &asset_id)
+                .map_err(|error| AppError::new("ftp_save_failed", error))?
+        } else {
+            Secrets::default()
+        };
+        let changed = secrets
+            .configure_server(&server, password.as_deref().map(String::as_str))
+            .map_err(|error| AppError::new("ftp_save_failed", error))?;
+        profiles.server = Some(server);
+        let params = serde_json::to_value(&profiles)
+            .map_err(|error| AppError::new("ftp_save_failed", error.to_string()))?;
+        let update = ftp_config_update(&detail, params, name);
+        let asset_for_commit = asset_id.clone();
+        let updated = crate::commands::session_library::commit_config_update(
+            &app,
+            &state,
+            update,
+            &detail,
+            move |credential_store, _session_store| {
                 if changed {
-                    secrets.save(store, id)?;
-                }
-                if let Ok(mut runtime_store) = session_store.lock() {
-                    if runtime_store.get_session(id).is_some() {
-                        runtime_store.rename_session(id, &name)?;
-                    }
+                    secrets.save(credential_store, &asset_for_commit)?;
                 }
                 Ok(())
-            }))
-        })
-        .map_err(|error| AppError::new("ftp_save_failed", error))
+            },
+        )?;
+        saved_profiles(&updated).map_err(|error| AppError::new("ftp_save_failed", error))
     })
     .await
     .map_err(|error| ftp_lock_error("FTP save server task failed", error))?
@@ -335,28 +441,25 @@ pub(super) fn session_connector(
     request: ConnectSessionRequest,
 ) -> SessionConnectFuture {
     Box::pin(async move {
-        let id = request.session_id.ok_or_else(|| {
-            AppError::new(
-                "ftp_connect_failed",
-                "Create the FTP session before opening its workspace",
-            )
-        })?;
-        let (name, profiles) = tauri::async_runtime::spawn_blocking({
-            let app = app.clone();
-            let id = id.clone();
-            move || {
-                SessionStore::read_saved_config(&app, &id, |saved| {
-                    Ok((saved.name.clone(), saved_profiles(saved)?))
-                })
-            }
-        })
-        .await
-        .map_err(|error| ftp_lock_error("FTP session config load task failed", error))?
-        .map_err(|error| AppError::new("ftp_connect_failed", error))?;
+        // The command layer resolves the saved asset (or a temporary draft) into `params`; the
+        // connector must not read the Session Library again by an id that may also be a runtime
+        // SessionId. A missing name is allowed for temporary instances.
+        let ConnectSessionRequest {
+            endpoint,
+            params,
+            name,
+            session_id,
+            ..
+        } = request;
         let state = app.state::<AppState>();
-        let params = serde_json::to_value(profiles).map_err(|error| {
-            AppError::internal(format!("serialize FTP profiles failed: {error}"))
-        })?;
+        let name = name
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "FTP".to_string());
+        // Validate the captured profiles here so a broken request fails before a runtime handle
+        // exists. Unknown top-level fields (for example a future credential reference) are kept
+        // in `params` and are not lost by serializing `Profiles` back.
+        let _: Profiles = serde_json::from_value(params.clone())
+            .map_err(|error| AppError::new("ftp_connect_failed", error.to_string()))?;
         let runtime = Arc::new(Runtime::default());
         let registry = state.plugin::<FtpPlugin>(PLUGIN_ID).runtimes.clone();
         let identity = state
@@ -365,10 +468,10 @@ pub(super) fn session_connector(
             .map_err(|error| ftp_lock_error("session store lock poisoned", error))?
             .create_container_session(
                 ContainerSessionCreateOptions {
-                    id_override: Some(id),
+                    id_override: session_id,
                     name: name.clone(),
                     plugin_id: PLUGIN_ID.into(),
-                    endpoint: String::new(),
+                    endpoint,
                     params: params.clone(),
                     transfer_enabled: false,
                     transfer_protocol: None,
@@ -427,12 +530,24 @@ async fn start_profile(
 ) -> Result<StartProfile, AppError> {
     tauri::async_runtime::spawn_blocking(move || -> Result<StartProfile, AppError> {
         let state = app.state::<AppState>();
-        let saved = SessionStore::read_saved_config(&app, &session_id, |saved| {
-            Ok::<_, String>(saved.clone())
-        })
-        .map_err(|error| AppError::new("ftp_start_failed", error))?;
-        let profiles =
-            saved_profiles(&saved).map_err(|error| AppError::new("ftp_profile_invalid", error))?;
+        // Use the captured runtime params, not the current Session Library row: retrying the
+        // original target must keep the target it was connected with even if the saved asset was
+        // edited/deleted in the meantime. Credential references are not migrated yet: keep the
+        // historic `ftp-session:<saved asset id>` lookup while a saved-asset link is still present
+        // (after deletion the binding is cleared, so the old secret cannot be reused).
+        let (params, saved_session_id) = {
+            let store = state
+                .session_store
+                .lock()
+                .map_err(|error| ftp_lock_error("session store lock poisoned", error))?;
+            let handle = store
+                .get_session(&session_id)
+                .ok_or_else(workspace_closed)?;
+            (handle.params.clone(), handle.saved_session_id.clone())
+        };
+        let profiles: Profiles = serde_json::from_value(params)
+            .map_err(|error| AppError::new("ftp_profile_invalid", error.to_string()))?;
+        let credential_key = saved_session_id.as_deref().unwrap_or(session_id.as_str());
         match role {
             Role::Client => {
                 let config = profiles.client.ok_or_else(|| {
@@ -444,7 +559,7 @@ async fn start_profile(
                 let password = if config.anonymous {
                     Zeroizing::default()
                 } else {
-                    Secrets::load(&state.credential_store, &session_id)
+                    Secrets::load(&state.credential_store, credential_key)
                         .and_then(|secrets| secrets.client_password(&config))
                         .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?
                 };
@@ -457,9 +572,10 @@ async fn start_profile(
                 config
                     .validate()
                     .map_err(|error| AppError::new("ftp_invalid_config", error))?;
-                let (verifier, certificate) = Secrets::load(&state.credential_store, &session_id)
-                    .and_then(|secrets| secrets.server_material(&config))
-                    .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?;
+                let (verifier, certificate) =
+                    Secrets::load(&state.credential_store, credential_key)
+                        .and_then(|secrets| secrets.server_material(&config))
+                        .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?;
                 Ok(StartProfile::Server(config, verifier, certificate))
             }
         }

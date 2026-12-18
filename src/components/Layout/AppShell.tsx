@@ -1,5 +1,6 @@
 import { type ReactNode } from "react";
 import { SessionProvider } from "../../context/SessionContext";
+import { SessionLibraryProvider } from "../../context/SessionLibraryContext";
 import { ThemeProvider } from "../../context/ThemeContext";
 import { TransferProvider } from "../../context/TransferContext";
 import { ToastProvider } from "../../context/ToastContext";
@@ -17,15 +18,17 @@ interface AppShellProps {
 export default function AppShell({ children }: AppShellProps) {
   return (
     <ThemeProvider>
-      <SessionProvider>
-        <SplitLayoutProvider>
-          <TransferProvider>
-            <ToastProvider>
-              {children}
-            </ToastProvider>
-          </TransferProvider>
-        </SplitLayoutProvider>
-      </SessionProvider>
+      <SessionLibraryProvider>
+        <SessionProvider>
+          <SplitLayoutProvider>
+            <TransferProvider>
+              <ToastProvider>
+                {children}
+              </ToastProvider>
+            </TransferProvider>
+          </SplitLayoutProvider>
+        </SessionProvider>
+      </SessionLibraryProvider>
     </ThemeProvider>
   );
 }

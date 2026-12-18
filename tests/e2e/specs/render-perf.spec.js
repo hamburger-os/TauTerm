@@ -167,7 +167,9 @@ async function sessionAction(name, action) {
   const entry = await sessionEntry(name);
   await entry.click();
   await entry.click({ button: "right" });
-  const item = testId(`context-action-${action}`);
+  // The Session Library asset menu opens a new running instance; the old direct "connect"
+  // action is now an explicit "open" on the saved asset.
+  const item = testId(`context-action-${action === "connect" ? "open" : action}`);
   await item.waitForDisplayed();
   await item.click();
   await $('[role="menu"]').waitForExist({ reverse: true });
@@ -177,9 +179,14 @@ async function removeSession(name) {
   const entry = await findSessionEntry(name);
   if (!entry) return;
   await sessionAction(name, "delete");
-  const confirm = $('[role="alertdialog"] [data-action="confirm"]');
-  await confirm.waitForDisplayed();
-  await confirm.click();
+  const disconnectAndDelete = testId("delete-disconnect-and-delete");
+  if (await disconnectAndDelete.isExisting()) {
+    await disconnectAndDelete.click();
+  } else {
+    const keep = testId("delete-keep-config");
+    await keep.waitForDisplayed();
+    await keep.click();
+  }
   await browser.waitUntil(async () => !(await findSessionEntry(name)), { timeout: 10_000 });
 }
 
