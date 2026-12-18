@@ -14,7 +14,7 @@ use crate::kernel::plugin_adapter::{SessionAttach, SessionService};
 use crate::kernel::plugin_runtime::SessionRuntimeRegistry;
 use crate::kernel::session_store::{ContainerSessionCreateOptions, ContainerSessionRuntime};
 use crate::plugin_application::{
-    unchanged_session_config, ConnectSessionRequest, SessionConfigHandler, SessionConnectFuture,
+    ConnectSessionRequest, SessionConfigHandler, SessionConnectFuture,
 };
 use crate::session::AutomationIo;
 use crate::AppState;
@@ -71,13 +71,10 @@ fn default_session_name(params: &Value, _endpoint: &str) -> Result<String, Strin
 }
 
 pub(crate) fn session_config_handler() -> SessionConfigHandler {
-    SessionConfigHandler {
-        validate: Some(validate_session_config),
-        prepare: unchanged_session_config,
-        default_name: Some(default_session_name),
-        extract_definition: None,
-        delete: None,
-    }
+    crate::plugin_application::plain_session_config_handler(
+        Some(validate_session_config),
+        Some(default_session_name),
+    )
 }
 
 pub(crate) fn session_connector(

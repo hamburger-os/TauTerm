@@ -4,3 +4,6 @@
 # and every row would otherwise be reported as trailing whitespace by
 # `git diff --check`.
 tests/fixtures/** -text -diff
+
+# Generated ts-rs DTOs are compared byte-for-byte by the freshness gate on every OS.
+src/core/generated/** text eol=lf

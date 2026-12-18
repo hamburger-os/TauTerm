@@ -13,7 +13,7 @@ use crate::session::{
 };
 use crate::transfer::scheduler::TransferScheduler;
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -162,6 +162,8 @@ pub struct RuntimeGuardRoot {
     pub running_scripts: usize,
     pub child_count: usize,
     pub activities: Vec<RuntimeGuardActivity>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
@@ -172,6 +174,26 @@ pub struct RuntimeGuardSummary {
     /// Sum of pending transfers and running scripts across the listed roots.
     pub active_task_count: usize,
     pub roots: Vec<RuntimeGuardRoot>,
+}
+
+/// Opaque lease for one registered long-running activity (journald, Modbus watch, TRDP capture).
+/// The lease is released when the task stops or its owning runtime closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ActivityLease(pub u64);
+
+struct RegisteredActivity {
+    root_session_id: String,
+    runtime_id: RuntimeId,
+    kind: String,
+    label: Option<String>,
+    cancel: Option<Arc<dyn Fn() + Send + Sync>>,
+    done: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl RegisteredActivity {
+    fn is_done(&self) -> bool {
+        self.done.as_ref().is_some_and(|done| done())
+    }
 }
 
 /// A root or cleanup step that failed during the exit shutdown. Cleanup failures are reported in
@@ -389,6 +411,11 @@ pub struct SessionStore {
     session_names: HashMap<TabId, String>,
     /// 关闭顺序队列，用于淘汰 `session_names` 中最旧的已删除会话条目
     removed_order: VecDeque<TabId>,
+    /// Plugin-registered unfinished work owned by one live runtime generation.
+    registered_activities: HashMap<u64, RegisteredActivity>,
+    next_activity_id: u64,
+    /// Roots currently refusing new work while waiting for active work to stop.
+    draining_roots: HashSet<TabId>,
 }
 
 const DEFAULT_MAX_ACTIVE_ROOT_SESSIONS: usize = 64;
@@ -467,7 +494,26 @@ impl SessionStore {
             max_active_root_sessions: DEFAULT_MAX_ACTIVE_ROOT_SESSIONS,
             session_names: HashMap::new(),
             removed_order: VecDeque::new(),
+            registered_activities: HashMap::new(),
+            next_activity_id: 1,
+            draining_roots: HashSet::new(),
         }
+    }
+
+    /// Configured budget of active (non-`Disconnected`) root sessions.
+    pub fn max_active_root_sessions(&self) -> usize {
+        self.max_active_root_sessions
+    }
+
+    /// Roots that are live (`Connected` or `Connecting`).
+    ///
+    /// Disconnected handles are retained for D23 original-target retry and do not consume the
+    /// active-root budget. Children live inside their root handle and are never counted.
+    pub fn active_root_count(&self) -> usize {
+        self.sessions
+            .values()
+            .filter(|handle| handle.state != SessionState::Disconnected)
+            .count()
     }
 
     /// Record saved-asset metadata for the next runtime created with `session_id`.
@@ -556,6 +602,23 @@ impl SessionStore {
         Some((handle.definition.clone(), handle.definition_revision))
     }
 
+    /// Current runtime generation, saved-asset link and plugin id of the owning root handle.
+    ///
+    /// Children resolve to their root. The runtime id is issued fresh on every reconnect and is
+    /// returned for command-layer definition/credential fencing of the current instance generation.
+    pub fn session_generation(
+        &self,
+        session_id: &str,
+    ) -> Option<(RuntimeId, Option<String>, String)> {
+        let root_id = self.root_instance_session_id(session_id)?;
+        let handle = self.sessions.get(&root_id)?;
+        Some((
+            handle.runtime_id,
+            handle.saved_session_id.clone(),
+            handle.plugin_id.clone(),
+        ))
+    }
+
     /// Whether any captured runtime configuration still names a credential reference.
     ///
     /// A disconnected instance may retry its original target (D23), so its captured reference is
@@ -622,21 +685,27 @@ impl SessionStore {
 
     /// Attach a temporary runtime instance to a newly created saved asset without
     /// reconnecting (Save As from a temporary instance). The instance keeps its
-    /// SessionId, RuntimeId and captured connection params; its definition snapshot
-    /// is aligned to the new asset's authoritative definition/revision so future
-    /// optimistic definition writes target the library row instead of a temporary
-    /// in-memory copy. An already-bound instance may only be rebound to the same
-    /// asset; rebinding it to a different asset is rejected.
+    /// SessionId and RuntimeId; its saved-asset link, captured connection params,
+    /// definition snapshot and definition revision are aligned with the new asset.
+    /// `params` must be the prepared persisted asset params (a JSON object), so later
+    /// normal or preserveCaptured reconnects resolve the new asset's credential
+    /// reference instead of temporary connect-time params. An already-bound instance
+    /// may only be rebound to the same asset; rebinding it to a different asset is
+    /// rejected without changing any captured state.
     pub fn bind_instance_to_saved_asset(
         &mut self,
         session_id: &str,
         asset_id: &str,
+        params: serde_json::Value,
         definition: serde_json::Value,
         definition_revision: u64,
     ) -> Result<(), String> {
         let root_id = self
             .root_instance_session_id(session_id)
             .ok_or_else(|| self.session_not_found(session_id))?;
+        if !params.is_object() {
+            return Err("session params must be a JSON object".to_string());
+        }
         let not_found = self.session_not_found(&root_id);
         let handle = self.sessions.get_mut(&root_id).ok_or(not_found)?;
         if let Some(existing) = handle.saved_session_id.as_deref() {
@@ -647,6 +716,7 @@ impl SessionStore {
             }
         }
         handle.saved_session_id = Some(asset_id.to_string());
+        handle.params = params;
         handle.definition = definition;
         handle.definition_revision = definition_revision;
         Ok(())
@@ -696,11 +766,33 @@ impl SessionStore {
     pub fn create_session(
         &mut self,
         options: SessionCreateOptions,
-        mut conn: ProtocolConnection,
+        conn: ProtocolConnection,
         on_data: Box<dyn Fn(RuntimeIdentity, Vec<u8>) + Send + 'static>,
         on_disconnect: Box<dyn Fn(RuntimeIdentity, DisconnectInfo) + Send + 'static>,
         app_handle: tauri::AppHandle,
     ) -> Result<RuntimeIdentity, String> {
+        self.create_session_with_stats(
+            options,
+            conn,
+            on_data,
+            on_disconnect,
+            move |identity, io, connected_at, cancel_flag| {
+                Self::start_stats_collector(app_handle, identity, io, connected_at, cancel_flag);
+            },
+        )
+    }
+
+    fn create_session_with_stats<F>(
+        &mut self,
+        options: SessionCreateOptions,
+        mut conn: ProtocolConnection,
+        on_data: Box<dyn Fn(RuntimeIdentity, Vec<u8>) + Send + 'static>,
+        on_disconnect: Box<dyn Fn(RuntimeIdentity, DisconnectInfo) + Send + 'static>,
+        start_stats: F,
+    ) -> Result<RuntimeIdentity, String>
+    where
+        F: FnOnce(RuntimeIdentity, Arc<SessionIo>, Option<u64>, Arc<AtomicBool>),
+    {
         let SessionCreateOptions {
             name,
             plugin_id,
@@ -711,35 +803,36 @@ impl SessionStore {
             send_bar_enabled,
             id_override,
         } = options;
-        // Capture the binding of a disconnected handle before it is removed for reuse. If the
-        // command layer did not prepare a new source, reconnecting keeps the previous binding.
-        let previous_source = id_override
-            .as_deref()
-            .and_then(|raw| self.sessions.get(raw))
-            .filter(|handle| handle.state == SessionState::Disconnected)
-            .map(Self::instance_source_from_handle);
-        if let Some(raw) = id_override.as_ref() {
+        let id = if let Some(raw) = id_override.as_ref() {
             if uuid::Uuid::parse_str(raw).is_err() {
                 return Err(format!("无效的 session_id 格式: {}", raw));
             }
-            match self.sessions.get(raw).map(|handle| handle.state.clone()) {
-                Some(SessionState::Disconnected) => {
-                    self.sessions.remove(raw);
-                }
-                Some(_) => {
-                    return Err(format!("会话 {} 已存在且未断开，拒绝覆盖活动运行时", raw));
-                }
-                None => {}
+            raw.clone()
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        match self.sessions.get(&id).map(|handle| handle.state.clone()) {
+            Some(SessionState::Disconnected) => {}
+            Some(_) => {
+                return Err(format!("会话 {} 已存在且未断开，拒绝覆盖活动运行时", id));
             }
+            None => {}
         }
-        self.purge_zombies();
-        if self.sessions.len() >= self.max_active_root_sessions {
+        if self.active_root_count() >= self.max_active_root_sessions {
             return Err(format!(
                 "已达到最大活动根会话数限制 ({})",
                 self.max_active_root_sessions
             ));
         }
-        let id = id_override.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        // Capture the binding of a disconnected handle that may be replaced at the final commit.
+        // The handle itself stays in `self.sessions` until every fallible step has succeeded, so
+        // a failed attempt keeps the D23 retry snapshot intact. If the command layer did not
+        // prepare a new source, reconnecting keeps the previous binding.
+        let previous_source = self
+            .sessions
+            .get(&id)
+            .filter(|handle| handle.state == SessionState::Disconnected)
+            .map(Self::instance_source_from_handle);
         let tab_name = if name.is_empty() {
             format!("{} @ {}", plugin_id, endpoint)
         } else {
@@ -764,8 +857,7 @@ impl SessionStore {
             SessionDataPlane::attach_paused(runtime, identity.clone(), on_data, on_disconnect)
                 .map_err(|e| e.to_string())?;
         let stats_cancel_flag = Arc::new(AtomicBool::new(false));
-        Self::start_stats_collector(
-            app_handle,
+        start_stats(
             identity.clone(),
             io.clone(),
             connected_at,
@@ -774,6 +866,8 @@ impl SessionStore {
         if let Some(attach) = conn.on_attached.as_ref() {
             attach.on_attached(&id);
         }
+        // No fallible work remains: consume the prepared source and replace any disconnected
+        // handle with the same id atomically at final commit.
         let source = self.take_instance_source(&id, previous_source);
         let handle = ActiveSessionHandle {
             published: false,
@@ -806,29 +900,17 @@ impl SessionStore {
             sub_connections: Vec::new(),
             next_child_index: 0,
         };
-        debug_assert!(!self.sessions.contains_key(&id));
-        self.tab_order.retain(|tid| tid != &id);
+        debug_assert!(self
+            .sessions
+            .get(&id)
+            .is_none_or(|handle| handle.state == SessionState::Disconnected));
+        self.draining_roots.remove(&id);
         self.sessions.insert(id.clone(), handle);
+        self.tab_order.retain(|tid| tid != &id);
         self.tab_order.push(id.clone());
         self.session_names.insert(id.clone(), tab_name);
         self.active_id = Some(id.clone());
         Ok(identity)
-    }
-
-    /// 清理所有 Disconnected 状态的僵尸会话，以免占用 max_sessions 名额。
-    fn purge_zombies(&mut self) {
-        let zombie_ids: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|(_, h)| h.state == SessionState::Disconnected)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &zombie_ids {
-            self.sessions.remove(id);
-        }
-        if !zombie_ids.is_empty() {
-            log::info!("已清理 {} 个僵尸会话", zombie_ids.len());
-        }
     }
 
     /// 创建终端父容器（无 I/O loop）。
@@ -867,33 +949,32 @@ impl SessionStore {
         } else {
             uuid::Uuid::new_v4().to_string()
         };
-        let preserved_next_child_index = self
-            .sessions
-            .get(&id)
-            .filter(|h| h.state == SessionState::Disconnected)
-            .map(|h| h.next_child_index)
-            .unwrap_or(0);
-        let previous_source = self
-            .sessions
-            .get(&id)
-            .filter(|h| h.state == SessionState::Disconnected)
-            .map(Self::instance_source_from_handle);
         match self.sessions.get(&id).map(|handle| handle.state.clone()) {
-            Some(SessionState::Disconnected) => {
-                self.sessions.remove(&id);
-            }
+            Some(SessionState::Disconnected) => {}
             Some(_) => {
                 return Err(format!("会话 {} 已存在且未断开，拒绝覆盖活动运行时", id));
             }
             None => {}
         }
-        self.purge_zombies();
-        if self.sessions.len() >= self.max_active_root_sessions {
+        if self.active_root_count() >= self.max_active_root_sessions {
             return Err(format!(
                 "已达到最大活动根会话数限制 ({})",
                 self.max_active_root_sessions
             ));
         }
+        // Keep any disconnected handle in place until final commit: it is the captured snapshot
+        // used to retry the original target if this creation attempt fails.
+        let preserved_next_child_index = self
+            .sessions
+            .get(&id)
+            .filter(|handle| handle.state == SessionState::Disconnected)
+            .map(|handle| handle.next_child_index)
+            .unwrap_or(0);
+        let previous_source = self
+            .sessions
+            .get(&id)
+            .filter(|handle| handle.state == SessionState::Disconnected)
+            .map(Self::instance_source_from_handle);
         let connected_at = Some(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -906,6 +987,11 @@ impl SessionStore {
             name
         };
         let identity = self.allocate_runtime_identity(id.clone())?;
+        if let Some(attach) = attachment.as_ref() {
+            attach.on_attached(&id);
+        }
+        // No fallible work remains: consume the prepared source and replace any disconnected
+        // handle with the same id only now, at final commit.
         let source = self.take_instance_source(&id, previous_source);
         let handle = ActiveSessionHandle {
             published: false,
@@ -938,9 +1024,11 @@ impl SessionStore {
             sub_connections: Vec::new(),
             next_child_index: preserved_next_child_index,
         };
-        if let Some(attach) = attachment.as_ref() {
-            attach.on_attached(&id);
-        }
+        debug_assert!(self
+            .sessions
+            .get(&id)
+            .is_none_or(|handle| handle.state == SessionState::Disconnected));
+        self.draining_roots.remove(&id);
         self.sessions.insert(id.clone(), handle);
         self.tab_order.retain(|tid| tid != &id);
         self.tab_order.push(id.clone());
@@ -950,6 +1038,9 @@ impl SessionStore {
     }
 
     pub fn close_session(&mut self, session_id: &str) -> Result<SessionCleanup, String> {
+        self.draining_roots.remove(session_id);
+        self.registered_activities
+            .retain(|_, activity| activity.root_session_id != session_id);
         let mut handle = self
             .sessions
             .remove(session_id)
@@ -1066,6 +1157,7 @@ impl SessionStore {
         parent_id: &str,
         sub: SubConnection,
     ) -> Result<(), String> {
+        self.ensure_work_admitted(parent_id)?;
         let not_found = self.session_not_found(parent_id);
         let handle = self
             .sessions
@@ -1226,6 +1318,7 @@ impl SessionStore {
         code: String,
         app_handle: tauri::AppHandle,
     ) -> Result<(), String> {
+        self.ensure_work_admitted(session_id)?;
         let not_found = self.session_not_found(session_id);
         let (script, automation) = if let Some(handle) = self.sessions.get_mut(session_id) {
             let automation = handle
@@ -1299,6 +1392,20 @@ impl SessionStore {
         ids
     }
 
+    /// Current identities of live (`Connected`/`Connecting`) root sessions in deterministic order.
+    pub fn live_root_identities(&self) -> Vec<RuntimeIdentity> {
+        self.ordered_root_ids()
+            .into_iter()
+            .filter_map(|session_id| {
+                let handle = self.sessions.get(&session_id)?;
+                (handle.state != SessionState::Disconnected).then_some(RuntimeIdentity {
+                    session_id,
+                    runtime_id: handle.runtime_id,
+                })
+            })
+            .collect()
+    }
+
     /// Pending transfer work for one root: the scheduler's reserved active tasks and the
     /// unfinished spawned transfer tasks, whichever is larger (a single transfer can be present in
     /// both while its spawned task is starting or finishing).
@@ -1341,11 +1448,34 @@ impl SessionStore {
             };
             let pending_transfer_count = Self::pending_transfer_count(handle);
             let running_scripts = Self::running_script_count(handle);
+            let registered = self
+                .registered_activities
+                .values()
+                .filter(|activity| {
+                    activity.root_session_id == session_id
+                        && activity.runtime_id == handle.runtime_id
+                        && !activity.is_done()
+                })
+                .count();
             let live = handle.state != SessionState::Disconnected;
-            if !live && pending_transfer_count == 0 && running_scripts == 0 {
+            if !live && pending_transfer_count == 0 && running_scripts == 0 && registered == 0 {
                 continue;
             }
-            let activities = build_guard_activities(pending_transfer_count, running_scripts);
+            let mut activities = build_guard_activities(pending_transfer_count, running_scripts);
+            let mut grouped: std::collections::BTreeMap<(String, Option<String>), usize> =
+                std::collections::BTreeMap::new();
+            for activity in self.registered_activities.values().filter(|activity| {
+                activity.root_session_id == session_id
+                    && activity.runtime_id == handle.runtime_id
+                    && !activity.is_done()
+            }) {
+                *grouped
+                    .entry((activity.kind.clone(), activity.label.clone()))
+                    .or_insert(0) += 1;
+            }
+            for ((kind, label), count) in grouped {
+                activities.push(RuntimeGuardActivity { kind, label, count });
+            }
             roots.push(RuntimeGuardRoot {
                 session_id: handle.id.clone(),
                 runtime_id: handle.runtime_id,
@@ -1364,6 +1494,7 @@ impl SessionStore {
                 // terminals, which are discarded when the root closes).
                 child_count: handle.sub_connections.len(),
                 activities,
+                draining: self.draining_roots.contains(&session_id),
             });
         }
         let active_root_count = roots
@@ -1372,13 +1503,154 @@ impl SessionStore {
             .count();
         let active_task_count = roots
             .iter()
-            .map(|root| root.pending_transfer_count + root.running_scripts)
+            .map(|root| {
+                root.pending_transfer_count
+                    + root.running_scripts
+                    + root
+                        .activities
+                        .iter()
+                        .filter(|activity| activity.kind != "transfer" && activity.kind != "script")
+                        .map(|activity| activity.count)
+                        .sum::<usize>()
+            })
             .sum();
         RuntimeGuardSummary {
             active_root_count,
             active_task_count,
             roots,
         }
+    }
+
+    /// Register a long-running activity owned by the live runtime generation that owns
+    /// `session_id` (a root or one of its children). Refuses closed or draining runtimes, so no
+    /// new work can start after an orderly close has begun. `cancel` is invoked (outside the store
+    /// lock) when an authoritative drain requests work to stop.
+    pub fn begin_activity(
+        &mut self,
+        session_id: &str,
+        kind: &str,
+        label: Option<String>,
+        cancel: Option<Arc<dyn Fn() + Send + Sync>>,
+        done: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<ActivityLease, String> {
+        if kind.trim().is_empty() || kind == "transfer" || kind == "script" {
+            return Err("activity kind must be a non-empty plugin-owned kind".into());
+        }
+        let root_id = self
+            .root_instance_session_id(session_id)
+            .ok_or_else(|| self.session_not_found(session_id))?;
+        let handle = self
+            .sessions
+            .get(&root_id)
+            .ok_or_else(|| self.session_not_found(session_id))?;
+        if handle.state == SessionState::Disconnected {
+            return Err("session runtime is closed; new work is not admitted".into());
+        }
+        if self.draining_roots.contains(&root_id) {
+            return Err("session runtime is draining; new work is not admitted".into());
+        }
+        self.registered_activities
+            .retain(|_, activity| !activity.is_done());
+        let id = self.next_activity_id;
+        self.next_activity_id = self
+            .next_activity_id
+            .checked_add(1)
+            .ok_or("activity lease id exhausted")?;
+        self.registered_activities.insert(
+            id,
+            RegisteredActivity {
+                root_session_id: root_id,
+                runtime_id: handle.runtime_id,
+                kind: kind.to_string(),
+                label,
+                cancel,
+                done,
+            },
+        );
+        Ok(ActivityLease(id))
+    }
+
+    fn ensure_work_admitted(&self, session_id: &str) -> Result<(), String> {
+        if let Some(root) = self.root_instance_session_id(session_id) {
+            if self.draining_roots.contains(&root) {
+                return Err("session runtime is draining; new work is not admitted".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Release one activity lease; idempotent.
+    pub fn end_activity(&mut self, lease: ActivityLease) {
+        self.registered_activities.remove(&lease.0);
+    }
+
+    /// Root id whose drain currently rejects new work, if any.
+    pub fn draining_root_for(&self, session_id: &str) -> Option<String> {
+        let root = self.root_instance_session_id(session_id)?;
+        self.draining_roots.contains(&root).then_some(root)
+    }
+
+    /// Unfinished work owned by the current generation: scheduled/spawned transfers, running
+    /// root/child scripts, and registered plugin activities.
+    pub fn active_work_count(&self, identity: &RuntimeIdentity) -> Result<usize, String> {
+        if !self.matches_runtime(identity) {
+            return Err("会话运行时已变化".into());
+        }
+        let Some(handle) = self.sessions.get(&identity.session_id) else {
+            return Ok(0);
+        };
+        let registered = self
+            .registered_activities
+            .values()
+            .filter(|activity| {
+                activity.root_session_id == handle.id
+                    && activity.runtime_id == handle.runtime_id
+                    && !activity.is_done()
+            })
+            .count();
+        Ok(Self::pending_transfer_count(handle) + Self::running_script_count(handle) + registered)
+    }
+
+    /// Enter the draining state for a live root generation, cancel its intrinsic tasks (transfers
+    /// and scripts) and return plugin cancel callbacks to be invoked after the lock is released.
+    /// Repeated calls while still draining are idempotent.
+    pub fn mark_draining(
+        &mut self,
+        identity: &RuntimeIdentity,
+    ) -> Result<Vec<Arc<dyn Fn() + Send + Sync>>, String> {
+        if !self.matches_runtime(identity) {
+            return Err("会话运行时已变化".into());
+        }
+        let Some(handle) = self.sessions.get_mut(&identity.session_id) else {
+            return Err(self.session_not_found(&identity.session_id));
+        };
+        if handle.state == SessionState::Disconnected {
+            return Err("session runtime is already closed".into());
+        }
+        if handle.runtime_id != identity.runtime_id {
+            return Err("会话运行时已变化".into());
+        }
+        self.draining_roots.insert(identity.session_id.clone());
+        handle.transfer_scheduler.cancel_for_shutdown();
+        if let Some(script) = &handle.script {
+            script.cancel();
+        }
+        for child in &mut handle.sub_connections {
+            if let Some(script) = &child.script {
+                script.cancel();
+            }
+        }
+        let callbacks: Vec<Arc<dyn Fn() + Send + Sync>> = self
+            .registered_activities
+            .values()
+            .filter(|activity| {
+                activity.root_session_id == identity.session_id
+                    && activity.runtime_id == identity.runtime_id
+                    && !activity.is_done()
+            })
+            .filter_map(|activity| activity.cancel.clone())
+            .collect();
+        Ok(callbacks)
     }
 
     /// Close every live root (and its children) while holding the store lock and detach their
@@ -1451,6 +1723,7 @@ impl SessionStore {
         session_id: &str,
         transfer_id: &str,
     ) -> Result<std::sync::Arc<std::sync::atomic::AtomicBool>, String> {
+        self.ensure_work_admitted(session_id)?;
         let not_found = self.session_not_found(session_id);
         let handle = self.sessions.get_mut(session_id).ok_or(not_found)?;
         handle.transfer_scheduler.reserve_inline(transfer_id)
@@ -1462,6 +1735,7 @@ impl SessionStore {
         session_id: &str,
         transfer_id: &str,
     ) -> Result<Arc<AtomicBool>, String> {
+        self.ensure_work_admitted(session_id)?;
         let not_found = self.session_not_found(session_id);
         let handle = self.sessions.get_mut(session_id).ok_or(not_found)?;
         handle.transfer_scheduler.reserve_auxiliary(transfer_id)
@@ -1676,30 +1950,38 @@ impl Drop for SessionStore {
 mod persistence_tests {
     use super::*;
 
+    fn try_create_test_container(
+        store: &mut SessionStore,
+        id: &str,
+        name: &str,
+        params: serde_json::Value,
+    ) -> Result<RuntimeIdentity, String> {
+        store.create_container_session(
+            ContainerSessionCreateOptions {
+                name: name.into(),
+                plugin_id: "dummy".into(),
+                endpoint: "local".into(),
+                params,
+                transfer_enabled: false,
+                transfer_protocol: None,
+                send_bar_enabled: false,
+                id_override: Some(id.into()),
+            },
+            ContainerSessionRuntime::default(),
+        )
+    }
+
+    fn create_test_container_with(
+        store: &mut SessionStore,
+        id: &str,
+        name: &str,
+        params: serde_json::Value,
+    ) -> RuntimeIdentity {
+        try_create_test_container(store, id, name, params).unwrap()
+    }
+
     fn create_test_container(store: &mut SessionStore, id: &str) -> RuntimeIdentity {
-        store
-            .create_container_session(
-                ContainerSessionCreateOptions {
-                    name: "test".into(),
-                    plugin_id: "dummy".into(),
-                    endpoint: "local".into(),
-                    params: serde_json::json!({}),
-                    transfer_enabled: false,
-                    transfer_protocol: None,
-                    send_bar_enabled: false,
-                    id_override: Some(id.into()),
-                },
-                ContainerSessionRuntime {
-                    service: None,
-                    file_transfer: None,
-                    channel_factory: None,
-                    io: None,
-                    automation_io: None,
-                    attachment: None,
-                    teardown_delay: Duration::ZERO,
-                },
-            )
-            .unwrap()
+        create_test_container_with(store, id, "test", serde_json::json!({}))
     }
 
     struct TestStream(std::sync::mpsc::Receiver<Vec<u8>>);
@@ -1760,6 +2042,66 @@ mod persistence_tests {
             input,
             delivery,
         )
+    }
+
+    fn try_create_test_stream_with_connection(
+        store: &mut SessionStore,
+        id: &str,
+        params: serde_json::Value,
+        conn: ProtocolConnection,
+    ) -> Result<RuntimeIdentity, String> {
+        store.create_session_with_stats(
+            SessionCreateOptions {
+                name: "test".into(),
+                plugin_id: "dummy".into(),
+                endpoint: "local".into(),
+                params,
+                transfer_enabled: false,
+                transfer_protocol: None,
+                send_bar_enabled: false,
+                id_override: Some(id.into()),
+            },
+            conn,
+            Box::new(|_, _| {}),
+            Box::new(|_, _| {}),
+            |_, _, _, _| {},
+        )
+    }
+
+    fn create_test_stream_with(
+        store: &mut SessionStore,
+        id: &str,
+        params: serde_json::Value,
+    ) -> (
+        Result<RuntimeIdentity, String>,
+        std::sync::mpsc::Sender<Vec<u8>>,
+    ) {
+        let (input, rx) = std::sync::mpsc::channel();
+        let runtime = crate::transport::DataPlaneRuntime::spawn(Box::new(TestStream(rx)));
+        let conn = ProtocolConnection {
+            data_plane: Some(runtime),
+            service: None,
+            file_transfer: None,
+            channel_factory: None,
+            on_attached: None,
+            teardown_delay: Duration::ZERO,
+        };
+        let result = try_create_test_stream_with_connection(store, id, params, conn);
+        (result, input)
+    }
+
+    fn close_all_test_sessions(store: &mut SessionStore) {
+        let ids: Vec<String> = store.sessions.keys().cloned().collect();
+        for id in ids {
+            if let Some(identity) = store.runtime_identity(&id) {
+                if store.session_state(&id) != Some(SessionState::Disconnected) {
+                    if let Ok(cleanup) = store.close_if_current(&identity) {
+                        cleanup.join_resources();
+                    }
+                }
+            }
+        }
+        store.sessions.clear();
     }
 
     #[test]
@@ -1847,6 +2189,416 @@ mod persistence_tests {
         assert!(store.credential_reference_in_use("ssh-session:asset:old"));
         store.sessions.clear();
         assert!(!store.credential_reference_in_use("ssh-session:asset:old"));
+    }
+
+    #[test]
+    fn creating_an_unrelated_session_keeps_disconnected_handles_and_captured_source() {
+        let mut store = SessionStore::new();
+        assert_eq!(store.max_active_root_sessions(), 64);
+        assert_eq!(store.active_root_count(), 0);
+        let id_a = uuid::Uuid::new_v4().to_string();
+        let id_b = uuid::Uuid::new_v4().to_string();
+        let id_c = uuid::Uuid::new_v4().to_string();
+        let asset = "asset-a";
+        let definition = serde_json::json!({ "workspace": { "safe": 1 } });
+        let params_a = serde_json::json!({ "host": "a.example", "encoding": "utf-8" });
+
+        store
+            .prepare_instance_source(&id_a, source(Some(asset), definition.clone(), 7))
+            .unwrap();
+        let old_a = create_test_container_with(&mut store, &id_a, "A", params_a.clone());
+        assert_eq!(store.active_root_count(), 1);
+        store.close_if_current(&old_a).unwrap().join_resources();
+        assert_eq!(store.session_state(&id_a), Some(SessionState::Disconnected));
+        assert_eq!(store.active_root_count(), 0);
+
+        // Another disconnected handle C exists before B is created.
+        let old_c = create_test_container_with(
+            &mut store,
+            &id_c,
+            "C",
+            serde_json::json!({ "host": "c.example" }),
+        );
+        store.close_if_current(&old_c).unwrap().join_resources();
+
+        let b = create_test_container(&mut store, &id_b);
+        assert_eq!(store.active_root_count(), 1);
+        assert_eq!(store.get_session(&id_b).unwrap().runtime_id, b.runtime_id);
+        assert_eq!(store.tab_ids(), vec![id_b.clone()]);
+
+        // Creating B neither purged A/C nor changed A's captured retry snapshot.
+        let handle_a = store
+            .get_session(&id_a)
+            .expect("A remains after creating B");
+        assert_eq!(handle_a.state, SessionState::Disconnected);
+        assert_eq!(handle_a.runtime_id, old_a.runtime_id);
+        assert_eq!(handle_a.saved_session_id.as_deref(), Some(asset));
+        assert_eq!(handle_a.definition, definition);
+        assert_eq!(handle_a.definition_revision, 7);
+        assert_eq!(handle_a.params, params_a);
+        assert_eq!(
+            store.instance_saved_session_id(&id_a).as_deref(),
+            Some(asset)
+        );
+        assert_eq!(
+            store.instance_definition(&id_a),
+            Some((definition.clone(), 7))
+        );
+        assert_eq!(
+            store.session_generation(&id_a),
+            Some((
+                old_a.runtime_id,
+                Some(asset.to_string()),
+                "dummy".to_string()
+            ))
+        );
+        let handle_c = store
+            .get_session(&id_c)
+            .expect("C remains after creating B");
+        assert_eq!(handle_c.state, SessionState::Disconnected);
+        assert_eq!(handle_c.runtime_id, old_c.runtime_id);
+
+        // The reconnect resolver reads the preserved snapshot from the retained handle and
+        // prepares it for the new runtime generation.
+        let preserved_source = InstanceSource {
+            saved_session_id: store.instance_saved_session_id(&id_a),
+            definition: store.instance_definition(&id_a).unwrap().0,
+            definition_revision: store.instance_definition(&id_a).unwrap().1,
+        };
+        assert_eq!(preserved_source, source(Some(asset), definition.clone(), 7));
+        store
+            .prepare_instance_source(&id_a, preserved_source)
+            .unwrap();
+        let new_a = create_test_container_with(
+            &mut store,
+            &id_a,
+            "A",
+            serde_json::json!({ "host": "retry.example", "encoding": "utf-8" }),
+        );
+        assert!(new_a.runtime_id.0 > old_a.runtime_id.0);
+        assert!(store.pending_instance_source(&id_a).is_none());
+        assert_eq!(store.session_state(&id_a), Some(SessionState::Connected));
+        assert_eq!(
+            store.instance_saved_session_id(&id_a).as_deref(),
+            Some(asset)
+        );
+        assert_eq!(
+            store.instance_definition(&id_a),
+            Some((definition.clone(), 7))
+        );
+        assert_eq!(
+            store.get_session(&id_a).unwrap().params["host"],
+            "retry.example"
+        );
+        assert_eq!(store.active_root_count(), 2);
+        assert_eq!(
+            store.sessions.len(),
+            3,
+            "A, B and the still-disconnected C all remain"
+        );
+
+        // Children resolve to the owning root's current generation.
+        let child_id = "generation-child".to_string();
+        let (child, _child_input, _delivery) = test_child(&new_a.for_session(child_id.clone()));
+        store.add_sub_connection(&id_a, child).unwrap();
+        assert_eq!(
+            store.session_generation(&child_id),
+            Some((
+                new_a.runtime_id,
+                Some(asset.to_string()),
+                "dummy".to_string()
+            ))
+        );
+        assert_eq!(store.session_generation("missing-session"), None);
+
+        close_all_test_sessions(&mut store);
+    }
+
+    #[test]
+    fn creating_a_stream_session_keeps_disconnected_snapshots_and_reconnects_with_captured_source()
+    {
+        let mut store = SessionStore::new();
+        let id_a = uuid::Uuid::new_v4().to_string();
+        let id_b = uuid::Uuid::new_v4().to_string();
+        let id_c = uuid::Uuid::new_v4().to_string();
+        let asset = "stream-asset-a";
+        let definition = serde_json::json!({ "layout": ["x"] });
+        let params_a = serde_json::json!({ "encoding": "utf-8", "host": "stream-a.example" });
+
+        store
+            .prepare_instance_source(&id_a, source(Some(asset), definition.clone(), 11))
+            .unwrap();
+        let (created_a, _input_a) = create_test_stream_with(&mut store, &id_a, params_a.clone());
+        let old_a = created_a.unwrap();
+        store.close_if_current(&old_a).unwrap().join_resources();
+        assert_eq!(store.session_state(&id_a), Some(SessionState::Disconnected));
+        assert_eq!(store.active_root_count(), 0);
+
+        let old_c = create_test_container(&mut store, &id_c);
+        store.close_if_current(&old_c).unwrap().join_resources();
+
+        let (created_b, _input_b) = create_test_stream_with(
+            &mut store,
+            &id_b,
+            serde_json::json!({ "encoding": "utf-8" }),
+        );
+        let b = created_b.unwrap();
+        assert_eq!(store.active_root_count(), 1);
+        assert_eq!(store.session_state(&id_a), Some(SessionState::Disconnected));
+        assert_eq!(store.session_state(&id_c), Some(SessionState::Disconnected));
+        assert_eq!(
+            store.instance_saved_session_id(&id_a).as_deref(),
+            Some(asset)
+        );
+        assert_eq!(
+            store.instance_definition(&id_a),
+            Some((definition.clone(), 11))
+        );
+        assert_eq!(store.get_session(&id_a).unwrap().params, params_a);
+
+        // No new pending source: the retry uses the captured binding from the preserved handle.
+        let (retried_a, _input_retried_a) = create_test_stream_with(
+            &mut store,
+            &id_a,
+            serde_json::json!({ "encoding": "utf-8", "host": "retry.example" }),
+        );
+        let new_a = retried_a.unwrap();
+        assert!(new_a.runtime_id.0 > old_a.runtime_id.0);
+        assert_eq!(store.session_state(&id_a), Some(SessionState::Connected));
+        assert_eq!(
+            store.instance_saved_session_id(&id_a).as_deref(),
+            Some(asset)
+        );
+        assert_eq!(store.instance_definition(&id_a), Some((definition, 11)));
+        assert_eq!(
+            store.get_session(&id_a).unwrap().params["host"],
+            "retry.example"
+        );
+        assert!(store.pending_instance_source(&id_a).is_none());
+        assert_eq!(store.session_state(&id_c), Some(SessionState::Disconnected));
+        assert_eq!(store.active_root_count(), 2);
+
+        assert_eq!(
+            store.session_generation(&id_a),
+            Some((
+                new_a.runtime_id,
+                Some(asset.to_string()),
+                "dummy".to_string()
+            ))
+        );
+        assert_eq!(
+            store.session_generation(&id_b),
+            Some((b.runtime_id, None, "dummy".to_string()))
+        );
+        close_all_test_sessions(&mut store);
+    }
+
+    #[test]
+    fn failed_replacement_attempts_keep_disconnected_handle_and_pending_source_intact() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let asset = "asset-retry";
+        let definition = serde_json::json!({ "workspace": { "safe": 1 } });
+        let params = serde_json::json!({ "host": "original.example", "encoding": "utf-8" });
+        store
+            .prepare_instance_source(&id, source(Some(asset), definition.clone(), 3))
+            .unwrap();
+        let (created, _input) = create_test_stream_with(&mut store, &id, params.clone());
+        let old = created.unwrap();
+
+        // A connected handle is never overwritten.
+        let connected_error =
+            try_create_test_container(&mut store, &id, "replacement", serde_json::json!({}))
+                .unwrap_err();
+        assert!(connected_error.contains("拒绝覆盖"), "{connected_error}");
+        assert_eq!(store.get_session(&id).unwrap().runtime_id, old.runtime_id);
+        assert_eq!(store.session_state(&id), Some(SessionState::Connected));
+
+        store.close_if_current(&old).unwrap().join_resources();
+        assert_eq!(store.session_state(&id), Some(SessionState::Disconnected));
+
+        let pending_definition = serde_json::json!({ "workspace": { "pending": true } });
+        store
+            .prepare_instance_source(&id, source(Some(asset), pending_definition.clone(), 9))
+            .unwrap();
+        let before_order = store.tab_ids();
+        let before_names = store.session_names.clone();
+        let before_pending = store.pending_instance_source(&id).cloned();
+
+        // Invalid id (container creation validator).
+        let invalid_error =
+            try_create_test_container(&mut store, "not-a-uuid", "invalid", serde_json::json!({}))
+                .unwrap_err();
+        assert!(
+            invalid_error.contains("无效的 session_id 格式"),
+            "{invalid_error}"
+        );
+
+        // A stream creation without a DataPlane fails after capacity/overwrite checks.
+        let missing_plane_error = try_create_test_stream_with_connection(
+            &mut store,
+            &id,
+            serde_json::json!({ "encoding": "utf-8" }),
+            ProtocolConnection {
+                data_plane: None,
+                service: None,
+                file_transfer: None,
+                channel_factory: None,
+                on_attached: None,
+                teardown_delay: Duration::ZERO,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            missing_plane_error.contains("requires a DataPlane"),
+            "{missing_plane_error}"
+        );
+
+        let handle = store
+            .get_session(&id)
+            .expect("disconnected handle survives failed attempts");
+        assert_eq!(handle.state, SessionState::Disconnected);
+        assert_eq!(handle.runtime_id, old.runtime_id);
+        assert_eq!(handle.saved_session_id.as_deref(), Some(asset));
+        assert_eq!(handle.definition, definition);
+        assert_eq!(handle.definition_revision, 3);
+        assert_eq!(handle.params, params);
+        assert_eq!(store.tab_ids(), before_order);
+        assert_eq!(store.session_names, before_names);
+        assert_eq!(store.pending_instance_source(&id).cloned(), before_pending);
+        assert_eq!(store.active_root_count(), 0);
+
+        // The preserved pending source is still consumed by a later successful replacement.
+        let replacement = create_test_container_with(
+            &mut store,
+            &id,
+            "replaced",
+            serde_json::json!({ "host": "new.example" }),
+        );
+        assert!(replacement.runtime_id.0 > old.runtime_id.0);
+        assert_eq!(
+            store.instance_definition(&id),
+            Some((pending_definition, 9))
+        );
+        assert!(store.pending_instance_source(&id).is_none());
+        close_all_test_sessions(&mut store);
+    }
+
+    #[test]
+    fn active_root_budget_counts_only_live_roots_and_rejects_replacement_at_capacity() {
+        let mut store = SessionStore::new();
+        let max = store.max_active_root_sessions();
+        assert_eq!(max, 64);
+        let id_a = uuid::Uuid::new_v4().to_string();
+        let asset = "asset-capacity";
+        let definition = serde_json::json!({ "rows": [1] });
+        let params = serde_json::json!({ "host": "a.example" });
+        store
+            .prepare_instance_source(&id_a, source(Some(asset), definition.clone(), 5))
+            .unwrap();
+        let old_a = create_test_container_with(&mut store, &id_a, "A", params.clone());
+        store.close_if_current(&old_a).unwrap().join_resources();
+        assert_eq!(store.active_root_count(), 0);
+        assert_eq!(store.sessions.len(), 1);
+
+        let mut live = Vec::new();
+        for _ in 0..max {
+            let id = uuid::Uuid::new_v4().to_string();
+            live.push((id.clone(), create_test_container(&mut store, &id)));
+        }
+        assert_eq!(store.active_root_count(), max);
+        assert_eq!(
+            store.sessions.len(),
+            max + 1,
+            "the disconnected snapshot is retained and does not consume the budget"
+        );
+
+        // Disconnecting one live root opens exactly one budget slot; the snapshot remains.
+        let (freed_id, freed_identity) = live.pop().unwrap();
+        store
+            .close_if_current(&freed_identity)
+            .unwrap()
+            .join_resources();
+        assert_eq!(store.active_root_count(), max - 1);
+        assert_eq!(store.sessions.len(), max + 1);
+
+        // Refill the slot with a fresh session.
+        let extra_id = uuid::Uuid::new_v4().to_string();
+        let extra = create_test_container(&mut store, &extra_id);
+        assert_eq!(store.active_root_count(), max);
+        assert_eq!(store.sessions.len(), max + 2);
+        assert_eq!(store.session_state(&id_a), Some(SessionState::Disconnected));
+        assert_eq!(
+            store.session_state(&freed_id),
+            Some(SessionState::Disconnected)
+        );
+
+        // Reconnecting A would add another active root, so it is rejected at capacity while
+        // its snapshot, pending source, tab order and cached names remain intact.
+        let pending_definition = serde_json::json!({ "rows": [2, 3] });
+        store
+            .prepare_instance_source(&id_a, source(Some(asset), pending_definition.clone(), 6))
+            .unwrap();
+        let pending_before = store.pending_instance_source(&id_a).cloned();
+        let order_before = store.tab_ids();
+        let names_before = store.session_names.clone();
+        let error = try_create_test_container(&mut store, &id_a, "A retry", serde_json::json!({}))
+            .unwrap_err();
+        assert!(error.contains(&max.to_string()), "{error}");
+        let handle_a = store.get_session(&id_a).unwrap();
+        assert_eq!(handle_a.state, SessionState::Disconnected);
+        assert_eq!(handle_a.runtime_id, old_a.runtime_id);
+        assert_eq!(handle_a.saved_session_id.as_deref(), Some(asset));
+        assert_eq!(handle_a.definition, definition);
+        assert_eq!(handle_a.definition_revision, 5);
+        assert_eq!(handle_a.params, params);
+        assert_eq!(
+            store.pending_instance_source(&id_a).cloned(),
+            pending_before
+        );
+        assert_eq!(store.tab_ids(), order_before);
+        assert_eq!(store.session_names, names_before);
+        assert_eq!(store.active_root_count(), max);
+        assert_eq!(store.sessions.len(), max + 2);
+
+        // Creating a brand-new session at capacity is also rejected without consuming its
+        // pending source or touching existing handles.
+        let new_id = uuid::Uuid::new_v4().to_string();
+        store
+            .prepare_instance_source(&new_id, source(None, serde_json::json!({ "new": true }), 1))
+            .unwrap();
+        let new_error =
+            try_create_test_container(&mut store, &new_id, "new", serde_json::json!({}))
+                .unwrap_err();
+        assert!(new_error.contains(&max.to_string()), "{new_error}");
+        assert!(store.get_session(&new_id).is_none());
+        assert!(store.pending_instance_source(&new_id).is_some());
+        assert_eq!(store.sessions.len(), max + 2);
+
+        // Release one slot; retrying A now succeeds using the pending source and snapshot.
+        store.close_if_current(&extra).unwrap().join_resources();
+        assert_eq!(store.active_root_count(), max - 1);
+        let new_a = create_test_container_with(
+            &mut store,
+            &id_a,
+            "A",
+            serde_json::json!({ "host": "retry" }),
+        );
+        assert!(new_a.runtime_id.0 > old_a.runtime_id.0);
+        assert_eq!(store.active_root_count(), max);
+        assert_eq!(
+            store.instance_definition(&id_a),
+            Some((pending_definition, 6))
+        );
+        assert!(store.pending_instance_source(&id_a).is_none());
+        assert_eq!(
+            store
+                .pending_instance_source(&new_id)
+                .map(|pending| pending.definition.clone()),
+            Some(serde_json::json!({ "new": true }))
+        );
+
+        close_all_test_sessions(&mut store);
     }
 
     #[test]
@@ -1959,12 +2711,33 @@ mod persistence_tests {
     fn binding_a_temporary_instance_attaches_the_saved_asset_without_rebinding() {
         let mut store = SessionStore::new();
         let id = uuid::Uuid::new_v4().to_string();
-        let identity = create_test_container(&mut store, &id);
+        let temp_params = serde_json::json!({
+            "host": "temp.example",
+            "auth": { "credential_account": "temp-credential" }
+        });
+        let identity = create_test_container_with(&mut store, &id, "test", temp_params);
         assert_eq!(store.instance_saved_session_id(&id), None);
+        let persisted_params = serde_json::json!({
+            "host": "saved.example",
+            "auth": { "credential_account": "ssh-session:asset-new:credential" }
+        });
         let definition = serde_json::json!({ "watch_rows": [1, 2] });
         store
-            .bind_instance_to_saved_asset(&id, "asset-new", definition.clone(), 4)
+            .bind_instance_to_saved_asset(
+                &id,
+                "asset-new",
+                persisted_params.clone(),
+                definition.clone(),
+                4,
+            )
             .unwrap();
+        assert_eq!(
+            store.get_session(&id).unwrap().params,
+            persisted_params,
+            "Save As adopts the asset's persisted params (including credential references)"
+        );
+        assert!(store.credential_reference_in_use("ssh-session:asset-new:credential"));
+        assert!(!store.credential_reference_in_use("temp-credential"));
         assert_eq!(
             store.instance_saved_session_id(&id).as_deref(),
             Some("asset-new")
@@ -1974,11 +2747,35 @@ mod persistence_tests {
             Some((definition.clone(), 4))
         );
         assert_eq!(store.instance_plugin_id(&id).as_deref(), Some("dummy"));
-        assert_eq!(store.runtime_identity(&id), Some(identity));
+        assert_eq!(store.runtime_identity(&id), Some(identity.clone()));
+
+        // Non-object params are rejected exactly like replace_instance_params, without
+        // changing the existing binding, definition or params.
+        let error = store
+            .bind_instance_to_saved_asset(
+                &id,
+                "asset-new",
+                serde_json::json!("not-object"),
+                serde_json::json!({}),
+                9,
+            )
+            .unwrap_err();
+        assert!(error.contains("JSON object"), "{error}");
+        assert_eq!(store.get_session(&id).unwrap().params, persisted_params);
+        assert_eq!(
+            store.instance_definition(&id),
+            Some((definition.clone(), 4))
+        );
 
         // A bound instance cannot silently jump to a different asset.
         let error = store
-            .bind_instance_to_saved_asset(&id, "asset-other", serde_json::json!({}), 1)
+            .bind_instance_to_saved_asset(
+                &id,
+                "asset-other",
+                serde_json::json!({ "host": "other" }),
+                serde_json::json!({}),
+                1,
+            )
             .unwrap_err();
         assert!(error.contains("asset-new"), "{error}");
         assert_eq!(
@@ -1986,6 +2783,10 @@ mod persistence_tests {
             Some("asset-new")
         );
         assert_eq!(store.instance_definition(&id), Some((definition, 4)));
+        assert_eq!(store.get_session(&id).unwrap().params, persisted_params);
+        assert_eq!(store.runtime_identity(&id), Some(identity.clone()));
+        store.close_if_current(&identity).unwrap().join_resources();
+        store.sessions.clear();
     }
 
     #[test]
@@ -2347,10 +3148,11 @@ mod persistence_tests {
             .transfer_tasks
             .extend([pending_one, pending_two]);
 
-        // C: created before D (creating a new root purges idle closed handles). Close it only
-        // after all creations; without unfinished work it would be omitted. A transfer task left
-        // attached to this already-closed handle keeps it in the `disconnected` guard projection;
-        // exit shutdown intentionally skips already-disconnected roots.
+        // C: created before D and closed only after all creations. Its closed handle is retained
+        // (creating a new root no longer purges disconnected handles); without unfinished work it
+        // would be omitted. A transfer task left attached to this already-closed handle keeps it
+        // in the `disconnected` guard projection; exit shutdown intentionally skips
+        // already-disconnected roots.
         let c = create_test_container(&mut store, &root_c);
         store.close_if_current(&c).unwrap().join_resources();
         let lingering_task = transfer_runtime.spawn(async { std::future::pending::<()>().await });
@@ -2615,5 +3417,59 @@ mod persistence_tests {
         assert_eq!(library.snapshot().unwrap().sessions.len(), 1);
         assert_eq!(b.runtime_id, store.get_session(&root_b).unwrap().runtime_id);
         store.sessions.clear();
+    }
+
+    #[test]
+    fn registered_activity_leases_join_the_guard_and_draining_rejects_new_work() {
+        let mut store = SessionStore::new();
+        let id = "11111111-1111-4111-8111-111111111111";
+        let identity = create_test_container(&mut store, id);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_probe = Arc::clone(&done);
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancelled);
+        let lease = store
+            .begin_activity(
+                id,
+                "modbus_watch",
+                Some("Holdings".into()),
+                Some(Arc::new(move || {
+                    cancel_flag.store(true, Ordering::Release);
+                    done_probe.store(true, Ordering::Release);
+                })),
+                Some(Arc::new(move || {
+                    // The external flag is shared with the cancellation closure above through
+                    // `cancelled`; a done probe only completes once the task has stopped.
+                    cancelled.load(Ordering::Acquire)
+                })),
+            )
+            .unwrap();
+        let summary = store.runtime_guard_summary();
+        assert_eq!(summary.active_task_count, 1);
+        let root = &summary.roots[0];
+        assert_eq!(root.pending_transfer_count, 0);
+        assert_eq!(root.activities.len(), 1);
+        assert_eq!(root.activities[0].kind, "modbus_watch");
+        assert_eq!(root.activities[0].label.as_deref(), Some("Holdings"));
+        assert!(!root.draining);
+
+        let callbacks = store.mark_draining(&identity).unwrap();
+        assert_eq!(callbacks.len(), 1);
+        // Callbacks execute outside the store lock in production; here the store is not locked.
+        callbacks[0]();
+        assert_eq!(store.active_work_count(&identity).unwrap(), 0);
+        assert!(store.draining_root_for(id).is_some());
+        assert!(store
+            .begin_activity(id, "journald", None, None, None)
+            .is_err());
+        assert!(store.reserve_inline_transfer(id, "after-drain").is_err());
+        assert!(store.draining_root_for(id).is_some());
+        let summary = store.runtime_guard_summary();
+        assert!(summary.roots[0].draining);
+        assert_eq!(summary.active_task_count, 0);
+
+        store.end_activity(lease);
+        drop(store.close_session(id).unwrap());
+        assert!(store.draining_root_for(id).is_none());
     }
 }

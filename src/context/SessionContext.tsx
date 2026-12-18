@@ -470,7 +470,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     pendingOperations.current.add(sessionId);
     dispatch({ type: "SET_TAB_STATE", id: sessionId, state: "disconnecting" });
     try {
-      const ack = await invoke<{ session_id: string; runtime_id: string }>("disconnect_session", { sessionId, runtimeId: tab.runtimeId });
+      const ack = await invoke<{ session_id: string; runtime_id: string }>("disconnect_session", {
+        sessionId,
+        runtimeId: tab.runtimeId,
+        // Reaching this point means the shared task guard (or a delete flow's own explicit
+        // confirmation) already confirmed stopping active work. The backend still authoritatively
+        // rejects stale/race work that appeared after confirmation.
+        stopActiveWork: true,
+      });
       if (!isCurrent() || tabsRef.current.find(item => item.id === sessionId)?.runtimeId !== ack.runtime_id) return false;
       dispatch({ type: "SESSION_DISCONNECTED", id: sessionId, runtimeId: ack.runtime_id });
       return true;

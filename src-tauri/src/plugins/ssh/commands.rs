@@ -740,6 +740,46 @@ pub async fn sftp_save_document_cmd(
 
 // ── Journald 日志查看器命令 ──────────────────────────
 
+fn begin_journald_activity(
+    state: &State<'_, AppState>,
+    session_id: &str,
+    label: &str,
+    runtime: &crate::plugins::ssh::journald::JournaldRuntime,
+) -> Result<
+    (
+        crate::kernel::session_store::ActivityLease,
+        crate::plugins::ssh::journald::JournaldActivityHandle,
+    ),
+    AppError,
+> {
+    let handle = runtime.activity_handle();
+    let cancel_handle = handle.clone();
+    let done_handle = handle.clone();
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    let lease = store
+        .begin_activity(
+            session_id,
+            "journald",
+            Some(label.to_string()),
+            Some(std::sync::Arc::new(move || cancel_handle.cancel_running())),
+            Some(std::sync::Arc::new(move || done_handle.is_completed())),
+        )
+        .map_err(|detail| AppError::new("session_busy", detail))?;
+    Ok((lease, handle))
+}
+
+fn finish_journald_activity(
+    state: &State<'_, AppState>,
+    lease: crate::kernel::session_store::ActivityLease,
+) {
+    if let Ok(mut store) = state.session_store.lock() {
+        store.end_activity(lease);
+    }
+}
+
 /// 启动 journald 实时流式追踪
 ///
 /// 在远程 SSH 会话上打开 exec 通道，执行 `journalctl -o json -f`，
@@ -767,17 +807,41 @@ pub async fn start_journald_stream(
         since: None,
         until: None,
     };
-    crate::plugins::ssh::journald::start_journald_stream(
+    let (lease, activity) = begin_journald_activity(
+        &state,
+        &session_id,
+        "journald stream",
+        &ssh_runtime.journald,
+    )?;
+    let completion = activity.completion_flag();
+    let result = crate::plugins::ssh::journald::start_journald_stream(
         &ssh_runtime.journald,
         &ssh_runtime.handle(),
         app,
         crate::session::RuntimeIdentity {
-            session_id,
+            session_id: session_id.clone(),
             runtime_id,
         },
         &filters,
+        Some(completion),
     )
-    .await
+    .await;
+    if result.is_ok() && activity.is_cancelled() {
+        crate::plugins::ssh::journald::stop_journald_stream_confirm(
+            &ssh_runtime.journald,
+            &session_id,
+        )
+        .await;
+        finish_journald_activity(&state, lease);
+        return Err(AppError::new(
+            "session_busy",
+            "journald stream was cancelled while the session was draining",
+        ));
+    }
+    if result.is_err() {
+        finish_journald_activity(&state, lease);
+    }
+    result
 }
 
 /// 停止 journald 实时追踪
@@ -866,18 +930,37 @@ pub async fn start_journald_export(
         since,
         until,
     };
-    crate::plugins::ssh::journald::start_journald_export(
+    let (lease, activity) = begin_journald_activity(
+        &state,
+        &session_id,
+        "journald export",
+        &ssh_runtime.journald,
+    )?;
+    let completion = activity.completion_flag();
+    let result = crate::plugins::ssh::journald::start_journald_export(
         &ssh_runtime.journald,
         &ssh_runtime.handle(),
         app,
         crate::session::RuntimeIdentity {
-            session_id,
+            session_id: session_id.clone(),
             runtime_id,
         },
         &filters,
         file_path,
+        Some(completion),
     )
-    .await
+    .await;
+    if result.is_ok() && activity.is_cancelled() {
+        crate::plugins::ssh::journald::stop_journald_export(&ssh_runtime.journald, &session_id);
+        return Err(AppError::new(
+            "session_busy",
+            "journald export was cancelled while the session was draining",
+        ));
+    }
+    if result.is_err() {
+        finish_journald_activity(&state, lease);
+    }
+    result
 }
 
 /// 停止 journald 日志导出

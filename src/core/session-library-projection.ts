@@ -145,12 +145,54 @@ export interface LibraryFolderStructure {
   readonly duplicateSessionIds: string[];
 }
 
+/** Folded search fields for one saved session; normalization happens once per snapshot. */
+export interface LibrarySessionSearchText {
+  readonly name: string;
+  readonly id: string;
+  readonly endpoint: string;
+  readonly targetDigest: string;
+}
+
+/**
+ * Snapshot-scoped catalog index. Built lazily once per snapshot object and reused
+ * by query/search/row projection. Snapshots are immutable by contract (the state
+ * reducers create a new snapshot object on every accepted change).
+ */
+export interface LibrarySnapshotIndex {
+  readonly structure: LibraryFolderStructure;
+  /** Unique valid folders in snapshot order. */
+  readonly folders: readonly Folder[];
+  /** Unique valid sessions in snapshot order. */
+  readonly sessions: readonly SessionSummary[];
+  /** Unique valid tags in snapshot order. */
+  readonly tags: readonly Tag[];
+  /** Unique valid tags ordered for display (natural name, then id). */
+  readonly sortedTags: readonly Tag[];
+  /** Tag ids attached to each session (deduped, snapshot order). */
+  readonly tagIdsBySessionId: ReadonlyMap<string, readonly string[]>;
+  /** Session ids per tag id in session order (includes unknown tag ids). */
+  readonly sessionIdsByTagId: ReadonlyMap<string, readonly string[]>;
+  /** Session ids per plugin id in session order. */
+  readonly sessionIdsByPluginId: ReadonlyMap<string, readonly string[]>;
+  /** Sessions with no tag id matching a known snapshot tag, in session order. */
+  readonly untaggedSessionIds: readonly string[];
+  /** Pre-normalized search fields per session id. */
+  readonly searchTextBySessionId: ReadonlyMap<string, LibrarySessionSearchText>;
+}
+
+/** Loose snapshot input accepted by the index/projection builders. */
+export interface LibrarySnapshotIndexInput {
+  readonly folders?: readonly Folder[];
+  readonly sessions?: readonly SessionSummary[];
+  readonly tags?: readonly Tag[];
+}
+
 /**
  * Build the defensive folder/session index. Complexity O(F + S + F log F);
  * duplicate ids keep the first occurrence. Never mutates the snapshot.
  */
-export function buildFolderStructure(
-  snapshot: Pick<LibrarySnapshot, "folders" | "sessions">,
+function buildFolderStructureUncached(
+  snapshot: LibrarySnapshotIndexInput,
 ): LibraryFolderStructure {
   const folderById = new Map<string, Folder>();
   const duplicateFolderIds: string[] = [];
@@ -287,6 +329,126 @@ export function buildFolderStructure(
   };
 }
 
+/** Dedupe tag rows by id (first wins) and drop malformed entries. */
+function indexTags(tags: readonly Tag[] | undefined): Tag[] {
+  const seen = new Set<string>();
+  const result: Tag[] = [];
+  for (const tag of tags ?? []) {
+    if (!isRecord(tag) || typeof tag.id !== "string" || tag.id.length === 0) continue;
+    if (seen.has(tag.id)) continue;
+    seen.add(tag.id);
+    result.push(tag);
+  }
+  return result;
+}
+
+function foldSearchText(value: unknown): string {
+  return typeof value === "string" && value.length > 0
+    ? value.normalize("NFC").toLowerCase()
+    : "";
+}
+
+/**
+ * Build one reusable index for a snapshot: folder structure, tagged/tag/protocol
+ * memberships and pre-folded search fields. Tag membership is built once per
+ * session's own tag list, so the tag view is O(S + tag references + T log T)
+ * instead of scanning every session for every tag.
+ */
+export function buildLibrarySnapshotIndex(
+  snapshot: LibrarySnapshotIndexInput,
+): LibrarySnapshotIndex {
+  const structure = buildFolderStructureUncached(snapshot);
+  const folders = [...structure.folderById.values()];
+  const sessions = [...structure.sessionById.values()];
+  const tags = indexTags(snapshot.tags);
+  const sortedTags = [...tags].sort((left, right) =>
+    compareNatural(left.name, right.name) || compareCodeUnits(left.id, right.id));
+  const knownTagIds = new Set(tags.map(tag => tag.id));
+  const tagIdsBySessionId = new Map<string, readonly string[]>();
+  const sessionIdsByTagId = new Map<string, string[]>();
+  const sessionIdsByPluginId = new Map<string, string[]>();
+  const untaggedSessionIds: string[] = [];
+  const searchTextBySessionId = new Map<string, LibrarySessionSearchText>();
+
+  for (const session of sessions) {
+    const sessionId = session.id;
+    const tagIds: string[] = [];
+    const seenTagIds = new Set<string>();
+    const rawTagIds: unknown = session.tagIds;
+    if (Array.isArray(rawTagIds)) {
+      for (const rawTagId of rawTagIds) {
+        if (typeof rawTagId !== "string" || seenTagIds.has(rawTagId)) continue;
+        seenTagIds.add(rawTagId);
+        tagIds.push(rawTagId);
+        let members = sessionIdsByTagId.get(rawTagId);
+        if (!members) {
+          members = [];
+          sessionIdsByTagId.set(rawTagId, members);
+        }
+        members.push(sessionId);
+      }
+    }
+    tagIdsBySessionId.set(sessionId, tagIds);
+    if (!tagIds.some(tagId => knownTagIds.has(tagId))) untaggedSessionIds.push(sessionId);
+
+    const pluginId = session.pluginId ?? "";
+    let pluginMembers = sessionIdsByPluginId.get(pluginId);
+    if (!pluginMembers) {
+      pluginMembers = [];
+      sessionIdsByPluginId.set(pluginId, pluginMembers);
+    }
+    pluginMembers.push(sessionId);
+
+    searchTextBySessionId.set(sessionId, {
+      name: foldSearchText(session.name),
+      id: foldSearchText(session.id),
+      endpoint: foldSearchText(session.endpoint),
+      targetDigest: foldSearchText(session.targetDigest),
+    });
+  }
+
+  return {
+    structure,
+    folders,
+    sessions,
+    tags,
+    sortedTags,
+    tagIdsBySessionId,
+    sessionIdsByTagId,
+    sessionIdsByPluginId,
+    untaggedSessionIds,
+    searchTextBySessionId,
+  };
+}
+
+const snapshotIndexCache = new WeakMap<object, LibrarySnapshotIndex>();
+
+/**
+ * Return the snapshot-scoped index. Cached in a WeakMap keyed by the snapshot
+ * object so the index is shared by search, query and projection without keeping
+ * old snapshots alive. Callers must not mutate snapshot arrays in place.
+ */
+export function getLibrarySnapshotIndex(
+  snapshot: LibrarySnapshotIndexInput,
+): LibrarySnapshotIndex {
+  const key = snapshot as object;
+  const cached = snapshotIndexCache.get(key);
+  if (cached) return cached;
+  const index = buildLibrarySnapshotIndex(snapshot);
+  snapshotIndexCache.set(key, index);
+  return index;
+}
+
+/**
+ * Build the defensive folder/session index. Complexity O(F + S + F log F);
+ * duplicate ids keep the first occurrence. Never mutates the snapshot.
+ */
+export function buildFolderStructure(
+  snapshot: LibrarySnapshotIndexInput,
+): LibraryFolderStructure {
+  return getLibrarySnapshotIndex(snapshot).structure;
+}
+
 /**
  * True when `folderId` is `ancestorId` or lives in its effective subtree.
  * Safe for unknown ids (returns false). Iterative parent walk.
@@ -393,7 +555,7 @@ export function flattenFolderRows(
   snapshot: Pick<LibrarySnapshot, "folders" | "sessions">,
   options: FlattenFolderRowsOptions = {},
 ): FolderTreeRow[] {
-  const structure = buildFolderStructure(snapshot);
+  const structure = getLibrarySnapshotIndex(snapshot).structure;
   const {
     sortMode = "natural",
     activeCountBySavedId,
@@ -500,33 +662,20 @@ export interface BuildVisibleLibraryRowsOptions extends FlattenFolderRowsOptions
   collapsedGroupKeys?: LibraryIdCollection;
 }
 
-/** Dedupe tag rows by id (first wins) and drop malformed entries. */
-function indexTags(tags: readonly Tag[] | undefined): Tag[] {
-  const seen = new Set<string>();
-  const result: Tag[] = [];
-  for (const tag of tags ?? []) {
-    if (!isRecord(tag) || typeof tag.id !== "string" || tag.id.length === 0) continue;
-    if (seen.has(tag.id)) continue;
-    seen.add(tag.id);
-    result.push(tag);
-  }
-  return result;
-}
-
 function buildGroupedRows(
-  structure: LibraryFolderStructure,
-  rawTags: readonly Tag[] | undefined,
+  index: LibrarySnapshotIndex,
   viewMode: "protocol" | "tag",
   options: BuildVisibleLibraryRowsOptions,
 ): LibraryRow[] {
+  const structure = index.structure;
   const { sortMode = "natural", activeCountBySavedId } = options;
   const visibleSet = toIdSet(options.visibleSessionIds);
   const collapsedSet = toIdSet(options.collapsedGroupKeys);
   const sessionComparator = (leftId: string, rightId: string): number =>
     compareSessionSummaries(structure.sessionById.get(leftId)!, structure.sessionById.get(rightId)!, sortMode);
 
-  const visibleSessionIds = [...structure.sessionById.keys()]
-    .filter(id => visibleSet === null || visibleSet.has(id));
+  const visibleMembers = (sessionIds: readonly string[]): string[] =>
+    visibleSet === null ? [...sessionIds] : sessionIds.filter(id => visibleSet.has(id));
 
   interface GroupBucket {
     groupKey: string;
@@ -540,18 +689,10 @@ function buildGroupedRows(
   const buckets: GroupBucket[] = [];
 
   if (viewMode === "protocol") {
-    const byPlugin = new Map<string, string[]>();
-    for (const sessionId of visibleSessionIds) {
-      const pluginId = structure.sessionById.get(sessionId)!.pluginId ?? "";
-      let bucket = byPlugin.get(pluginId);
-      if (!bucket) {
-        bucket = [];
-        byPlugin.set(pluginId, bucket);
-      }
-      bucket.push(sessionId);
-    }
-    const pluginIds = [...byPlugin.keys()].sort(compareNaturalText);
+    const pluginIds = [...index.sessionIdsByPluginId.keys()].sort(compareNaturalText);
     for (const pluginId of pluginIds) {
+      const sessionIds = visibleMembers(index.sessionIdsByPluginId.get(pluginId) ?? []);
+      if (sessionIds.length === 0) continue;
       buckets.push({
         groupKey: `${PROTOCOL_GROUP_KEY_PREFIX}${pluginId}`,
         groupKind: "protocol",
@@ -559,33 +700,12 @@ function buildGroupedRows(
         pluginId,
         tagId: null,
         tagName: null,
-        sessionIds: byPlugin.get(pluginId)!,
+        sessionIds,
       });
     }
   } else {
-    const tags: Tag[] = indexTags(rawTags);
-    tags.sort((left, right) =>
-      compareNatural(left.name, right.name) || compareCodeUnits(left.id, right.id));
-    const untaggedSessionIds: string[] = [];
-    const taggedIds = new Set<string>();
-    for (const sessionId of visibleSessionIds) {
-      const session = structure.sessionById.get(sessionId)!;
-      const sessionTagIds = Array.isArray(session.tagIds) ? session.tagIds : [];
-      let matched = false;
-      for (const tag of tags) {
-        if (sessionTagIds.includes(tag.id)) {
-          matched = true;
-          taggedIds.add(tag.id);
-        }
-      }
-      if (!matched) untaggedSessionIds.push(sessionId);
-    }
-    for (const tag of tags) {
-      if (!taggedIds.has(tag.id)) continue;
-      const sessionIds = visibleSessionIds.filter(sessionId => {
-        const sessionTagIds = structure.sessionById.get(sessionId)!.tagIds;
-        return Array.isArray(sessionTagIds) && sessionTagIds.includes(tag.id);
-      });
+    for (const tag of index.sortedTags) {
+      const sessionIds = visibleMembers(index.sessionIdsByTagId.get(tag.id) ?? []);
       if (sessionIds.length === 0) continue;
       buckets.push({
         groupKey: `${TAG_GROUP_KEY_PREFIX}${tag.id}`,
@@ -597,6 +717,7 @@ function buildGroupedRows(
         sessionIds,
       });
     }
+    const untaggedSessionIds = visibleMembers(index.untaggedSessionIds);
     if (untaggedSessionIds.length > 0) {
       buckets.push({
         groupKey: UNTAGGED_TAG_GROUP_KEY,
@@ -648,11 +769,12 @@ export function buildVisibleLibraryRows(
   snapshot: Pick<LibrarySnapshot, "folders" | "tags" | "sessions">,
   options: BuildVisibleLibraryRowsOptions,
 ): LibraryRow[] {
+  const index = getLibrarySnapshotIndex(snapshot);
   const viewMode = options.viewMode ?? "folders";
   if (viewMode === "folders") {
     return flattenFolderRows(snapshot, options);
   }
-  const structure = buildFolderStructure(snapshot);
+  const structure = index.structure;
   if (viewMode === "flat") {
     const visibleSet = toIdSet(options.visibleSessionIds);
     const sortMode = options.sortMode ?? "natural";
@@ -664,7 +786,7 @@ export function buildVisibleLibraryRows(
       makeSessionRow(structure.sessionById.get(sessionId)!, 0, options.activeCountBySavedId));
   }
   if (viewMode === "protocol" || viewMode === "tag") {
-    return buildGroupedRows(structure, snapshot.tags, viewMode, options);
+    return buildGroupedRows(index, viewMode, options);
   }
   return flattenFolderRows(snapshot, options);
 }
@@ -697,20 +819,15 @@ export function summarizeLibrary(
   snapshot: Pick<LibrarySnapshot, "folders" | "tags" | "sessions">,
   options: LibrarySummaryOptions = {},
 ): LibrarySummary {
+  const index = getLibrarySnapshotIndex(snapshot);
   const recentLimit = Math.max(0, Math.floor(options.recentLimit ?? 5));
-  const seenSessions = new Set<string>();
-  const uniqueSessions: SessionSummary[] = [];
   let favoriteCount = 0;
   let taggedSessionCount = 0;
   let transferEnabledCount = 0;
   let sendBarEnabledCount = 0;
   let lastUsedAt: number | null = null;
 
-  for (const session of snapshot.sessions ?? []) {
-    if (!isRecord(session) || typeof session.id !== "string" || session.id.length === 0) continue;
-    if (seenSessions.has(session.id)) continue;
-    seenSessions.add(session.id);
-    uniqueSessions.push(session);
+  for (const session of index.sessions) {
     if (session.favorite === true) favoriteCount += 1;
     if (Array.isArray(session.tagIds) && session.tagIds.length > 0) taggedSessionCount += 1;
     if (session.transferEnabled === true) transferEnabledCount += 1;
@@ -720,7 +837,7 @@ export function summarizeLibrary(
     }
   }
 
-  const recentSessions = uniqueSessions
+  const recentSessions = index.sessions
     .filter(session => typeof session.lastUsedAt === "number" && Number.isFinite(session.lastUsedAt))
     .sort((left, right) => {
       const leftUsed = left.lastUsedAt ?? Number.NEGATIVE_INFINITY;
@@ -730,19 +847,10 @@ export function summarizeLibrary(
     })
     .slice(0, recentLimit);
 
-  const folderIds = new Set<string>();
-  for (const folder of snapshot.folders ?? []) {
-    if (isRecord(folder) && typeof folder.id === "string" && folder.id.length > 0) folderIds.add(folder.id);
-  }
-  const tagIds = new Set<string>();
-  for (const tag of snapshot.tags ?? []) {
-    if (isRecord(tag) && typeof tag.id === "string" && tag.id.length > 0) tagIds.add(tag.id);
-  }
-
   return {
-    sessionCount: uniqueSessions.length,
-    folderCount: folderIds.size,
-    tagCount: tagIds.size,
+    sessionCount: index.sessions.length,
+    folderCount: index.folders.length,
+    tagCount: index.tags.length,
     favoriteCount,
     taggedSessionCount,
     transferEnabledCount,

@@ -81,6 +81,17 @@ jobs:
       - name: Rust tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
+      - name: Verify generated Session Library DTO freshness
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain -- src/core/generated)" ]; then
+            echo "::error::src/core/generated is stale after ts-rs export tests"
+            git status --short -- src/core/generated
+            git diff -- src/core/generated
+            exit 1
+          fi
+
       - name: Windows installer hooks runtime contract
         if: runner.os == 'Windows'
         shell: pwsh

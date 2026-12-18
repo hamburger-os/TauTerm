@@ -31,9 +31,6 @@
 //!
 //! 本模块不构造 `AppError`；命令层按 [`SessionLibraryError::code`] 映射并本地化。
 
-// 该模块是供命令层集成的独立核心 API；在命令层接入前，部分公开方法尚无人调用。
-#![allow(dead_code)]
-
 use rusqlite::{
     params, Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior,
 };
@@ -45,12 +42,19 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use ts_rs::TS;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 /// SQLite `application_id` 魔数（ASCII `TTLB`，TauTerm Library）。
 pub const LIBRARY_APPLICATION_ID: u32 = 0x5454_4C42;
 /// 当前数据库 schema 版本，写入 `PRAGMA user_version`。
 pub const LIBRARY_SCHEMA_VERSION: u32 = 1;
+type LibraryMigration = fn(&Transaction<'_>) -> Result<(), rusqlite::Error>;
+/// Forward-only migrations, each entry migrates `target - 1` to `target` in order. v1 is the
+/// baseline created by this application version; migrations are added here before a schema
+/// version is bumped. No backward/down migrations exist.
+const LIBRARY_MIGRATIONS: &[(u32, LibraryMigration)] = &[];
 /// 调用方可使用的正式库文件名；模块本身不硬编码应用数据目录。
 pub const SESSION_LIBRARY_DB_FILE_NAME: &str = "sessions.sqlite3";
 /// 调用方可传入 `configure` 的旧 JSON 会话库文件名（D14 删除对象）。
@@ -60,62 +64,6 @@ pub const SESSION_LIBRARY_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const TARGET_DIGEST_DOMAIN: &[u8] = b"tauterm.session-target.v1";
-
-const REQUIRED_TABLES: &[(&str, &[&str])] = &[
-    ("meta", &["key", "value"]),
-    (
-        "folders",
-        &[
-            "id",
-            "name",
-            "name_key",
-            "parent_id",
-            "created_at",
-            "updated_at",
-        ],
-    ),
-    (
-        "sessions",
-        &[
-            "id",
-            "name",
-            "plugin_id",
-            "endpoint",
-            "params_json",
-            "folder_id",
-            "favorite",
-            "transfer_enabled",
-            "transfer_protocol",
-            "send_bar_enabled",
-            "created_at",
-            "updated_at",
-            "last_used_at",
-            "use_count",
-            "revision",
-            "definition_revision",
-            "definition_json",
-            "target_digest",
-        ],
-    ),
-    ("tags", &["id", "name", "name_key", "created_at"]),
-    ("session_tags", &["session_id", "tag_id"]),
-    (
-        "templates",
-        &[
-            "id",
-            "name",
-            "plugin_id",
-            "endpoint",
-            "params_json",
-            "transfer_enabled",
-            "transfer_protocol",
-            "send_bar_enabled",
-            "definition_json",
-            "created_at",
-            "updated_at",
-        ],
-    ),
-];
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE meta (
@@ -352,8 +300,9 @@ fn not_found_tag(id: &str) -> SessionLibraryError {
 // ---------------------------------------------------------------------------
 
 /// 已保存会话的稳定身份（UUID v4 文本）。重命名不会改变它。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
 #[serde(transparent)]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct SavedSessionId(String);
 
 impl SavedSessionId {
@@ -399,8 +348,9 @@ impl From<SavedSessionId> for String {
 }
 
 /// 目录视图使用的会话摘要。**不包含** `params`/`definition`；摘要查询也不读取它们。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct SessionSummary {
     pub id: SavedSessionId,
     pub name: String,
@@ -413,45 +363,58 @@ pub struct SessionSummary {
     pub transfer_enabled: bool,
     pub transfer_protocol: Option<String>,
     pub send_bar_enabled: bool,
+    #[ts(type = "number")]
     pub created_at: u64,
+    #[ts(type = "number")]
     pub updated_at: u64,
     /// 仅由 [`SessionLibrary::mark_session_used`] 更新；`None` 表示从未成功使用。
+    #[ts(type = "number | null")]
     pub last_used_at: Option<u64>,
+    #[ts(type = "number")]
     pub use_count: u64,
     /// 连接配置修订。初值 1；`update_session_config` 成功时 +1。
+    #[ts(type = "number")]
     pub revision: u64,
     /// 工程定义修订。初值 1；`update_definition` 成功时 +1；与 `revision` 独立。
+    #[ts(type = "number")]
     pub definition_revision: u64,
     /// 从规范化的 `plugin_id + endpoint` 确定性派生的目标摘要；不含 `params`。
     pub target_digest: String,
 }
 
 /// 单个会话的完整详情。序列化时摘要字段与 `params` 平铺在同一 JSON 对象中。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct SessionDetail {
     #[serde(flatten)]
     pub summary: SessionSummary,
     /// 插件拥有的持久化参数（仅作为 JSON 保存；秘密应由插件 prepare 阶段剥离）。
+    #[ts(type = "Record<string, unknown>")]
     pub params: Value,
 }
 
 /// 目录节点。根目录以 `parent_id: null` 表示；同级名称大小写不敏感唯一。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct Folder {
     pub id: String,
     pub name: String,
     pub parent_id: Option<String>,
+    #[ts(type = "number")]
     pub created_at: u64,
+    #[ts(type = "number")]
     pub updated_at: u64,
 }
 
 /// 库内标签。名称大小写不敏感唯一；`session_tags` 保存与会话的关联。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct Tag {
     pub id: String,
     pub name: String,
+    #[ts(type = "number")]
     pub created_at: u64,
 }
 
@@ -508,25 +471,40 @@ pub struct DefinitionRecord {
 }
 
 /// 可复用模板记录（D50）。模板只保存可复用配置、选项与工程定义，不保存会话身份、目录、标签、
-/// 收藏、使用历史或运行态。`params` 在创建时经 [`strip_sensitive_params`] 清理；`definition` 原样保留。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// 收藏、使用历史或运行态。`params` 与 `definition` 均由插件声明投影/校验后传入，内核不猜测秘密字段。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct TemplateRecord {
     pub id: String,
     pub name: String,
     pub plugin_id: String,
     pub endpoint: String,
+    #[ts(type = "Record<string, unknown>")]
     pub params: Value,
     pub transfer_enabled: bool,
     pub transfer_protocol: Option<String>,
     pub send_bar_enabled: bool,
+    #[ts(type = "unknown")]
     pub definition: Value,
+    #[ts(type = "number")]
     pub created_at: u64,
+    #[ts(type = "number")]
     pub updated_at: u64,
 }
 
-/// 模板列表与详情使用同一形状；[`TemplateRecord`] 的别名。
-pub type TemplateSummary = TemplateRecord;
+/// Plugin-declared reusable projection and display metadata for a template; credentials never
+/// enter this payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateSource {
+    pub plugin_id: String,
+    pub endpoint: String,
+    pub params: Value,
+    pub definition: Value,
+    pub transfer_enabled: bool,
+    pub transfer_protocol: Option<String>,
+    pub send_bar_enabled: bool,
+}
 
 /// 复制保存会话的选项（[`SessionLibrary::duplicate_session`]）。默认值即“无 options 参数”的语义。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -544,6 +522,10 @@ pub struct DuplicateOptions {
     pub inherit_favorite: bool,
     /// 显式覆盖工程定义；`None` 复制源资产当前定义。副本的 `definition_revision` 恒为 1。
     pub definition_override: Option<Value>,
+    /// Plugin-declared reusable params projection supplied by the application layer.
+    /// `None` copies source params verbatim for internal/test callers; all production copy flows
+    /// must provide this value from the plugin asset policy.
+    pub params_override: Option<Value>,
 }
 
 impl Default for DuplicateOptions {
@@ -555,6 +537,7 @@ impl Default for DuplicateOptions {
             inherit_tags: true,
             inherit_favorite: false,
             definition_override: None,
+            params_override: None,
         }
     }
 }
@@ -617,9 +600,11 @@ pub enum LibraryInitStatus {
 }
 
 /// 目录读取所需的权威快照：全局序列 + 文件夹 + 标签 + 会话摘要。**不含** `params`/`definition`。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct LibrarySnapshot {
+    #[ts(type = "number")]
     pub sequence: u64,
     pub folders: Vec<Folder>,
     pub tags: Vec<Tag>,
@@ -632,9 +617,11 @@ pub struct LibrarySnapshot {
 /// 内核构造的 `LibraryChange` 中 `resync_required` 恒为 `false`；命令层导入 apply 不逐条广播
 /// 中间事务，而是在提交后发送 `resync_required = true` 并附带权威完整快照的事件（见
 /// `commands/session_library.rs` 的 `emit_resync`）。客户端仍应处理序列缺口与解码失败。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct LibraryChange {
+    #[ts(type = "number")]
     pub sequence: u64,
     /// 稳定的事件种类，例如 `session_created`、`session_updated`、`sessions_deleted`、
     /// `folder_deleted`、`tags_updated`。仅作诊断/日志，状态以列表字段为准。
@@ -654,6 +641,82 @@ pub struct LibraryChange {
 pub struct LibraryCommit<T> {
     pub value: T,
     pub change: LibraryChange,
+}
+
+/// One validated exchange folder, in parent-before-child order. `archive_id` is the identifier
+/// from the exchange file; the kernel maps it to an existing local folder (same id or sibling
+/// name) or creates a new one atomically.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportFolderSpec {
+    pub archive_id: String,
+    pub parent_archive_id: Option<String>,
+    pub name: String,
+}
+
+/// One validated exchange tag reachable from a selected session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportTagSpec {
+    pub archive_id: String,
+    pub name: String,
+}
+
+/// What the user chose for one exchange session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportSessionDecision {
+    Create,
+    Replace {
+        target_id: String,
+        expected_revision: u64,
+    },
+    Skip,
+}
+
+/// One normalized exchange session. Plugin-owned validation/sanitization happened before this
+/// point; the kernel transaction still pins local revisions and validates all names/uploads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportSessionSpec {
+    pub archive_id: String,
+    pub decision: ImportSessionDecision,
+    pub name: String,
+    pub plugin_id: String,
+    pub endpoint: String,
+    pub params: Value,
+    pub transfer_enabled: bool,
+    pub transfer_protocol: Option<String>,
+    pub send_bar_enabled: bool,
+    pub favorite: bool,
+    pub definition: Value,
+    pub folder_archive_id: Option<String>,
+    pub tag_archive_ids: Vec<String>,
+}
+
+/// Complete, already-validated import plan (folders parent-first, tags, then sessions).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportApplyPlan {
+    pub folders: Vec<ImportFolderSpec>,
+    pub tags: Vec<ImportTagSpec>,
+    pub sessions: Vec<ImportSessionSpec>,
+}
+
+/// Result of one atomic import transaction. `replaced_details` holds the previous rows (with
+/// params) so the application layer can retire credentials only after the commit succeeded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportApplyOutcome {
+    pub created: Vec<String>,
+    pub replaced: Vec<String>,
+    pub skipped: Vec<String>,
+    pub changed_session_ids: Vec<String>,
+    pub replaced_details: Vec<SessionDetail>,
+}
+
+/// Result of an explicit, user-confirmed library reset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LibraryResetOutcome {
+    pub backup_path: PathBuf,
+    pub removed_sessions: Vec<SessionDetail>,
+    pub removed_folder_ids: Vec<String>,
+    pub removed_tag_ids: Vec<String>,
+    pub removed_template_ids: Vec<String>,
 }
 
 /// 由 `plugin_id` + `endpoint` 派生的确定性目标摘要（SHA-256 小写十六进制，64 字符）。
@@ -677,71 +740,6 @@ pub fn target_digest(plugin_id: &str, endpoint: &str) -> String {
         let _ = write!(encoded, "{byte:02x}");
     }
     encoded
-}
-
-/// 从 `params` 中移除显式敏感/凭据键（递归处理对象与数组），用于 D47 复制与 D19/D50 交换/模板。
-///
-/// 键名归一化为小写 ASCII 字母数字后匹配：`password` / `passwd` / `pass` / `pwd` / `passphrase`、
-/// 含 `privatekey`、`credentialaccount` / `credential` / `credentials` / `credentialref(s)` / `credentialid`、
-/// `token` / 含 `accesstoken`、`refreshtoken`、`idtoken`、`authtoken`、`bearertoken`、`sessiontoken`、
-/// `secret` / `clientsecret` / `secretkey`、含 `apikey`、`identityfile` / `identityfilepath`。
-/// 这是“默认不复制凭据”的兜底；插件仍负责不把秘密放进持久化参数。模块不解释其它参数语义。
-pub fn strip_sensitive_params(params: &Value) -> Value {
-    match params {
-        Value::Object(object) => {
-            let mut sanitized = serde_json::Map::with_capacity(object.len());
-            for (key, value) in object {
-                if is_sensitive_param_key(key) {
-                    continue;
-                }
-                sanitized.insert(key.clone(), strip_sensitive_params(value));
-            }
-            Value::Object(sanitized)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(strip_sensitive_params).collect()),
-        other => other.clone(),
-    }
-}
-
-fn is_sensitive_param_key(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .map(|character| character.to_ascii_lowercase())
-        .collect();
-    if matches!(
-        normalized.as_str(),
-        "password"
-            | "passwd"
-            | "pass"
-            | "pwd"
-            | "passphrase"
-            | "secret"
-            | "token"
-            | "credential"
-            | "credentials"
-    ) {
-        return true;
-    }
-    const SENSITIVE_FRAGMENTS: &[&str] = &[
-        "privatekey",
-        "credentialaccount",
-        "credentialref",
-        "credentialid",
-        "accesstoken",
-        "refreshtoken",
-        "idtoken",
-        "authtoken",
-        "bearertoken",
-        "sessiontoken",
-        "apikey",
-        "clientsecret",
-        "secretkey",
-        "identityfile",
-    ];
-    SENSITIVE_FRAGMENTS
-        .iter()
-        .any(|fragment| normalized.contains(fragment))
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,7 +1026,7 @@ fn validate_existing_database(db_path: &Path) -> Result<Connection, SessionLibra
             datastore_error(db_path, "cannot enable session library foreign keys", error)
         })?;
 
-    {
+    let user_version = {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| {
@@ -1053,87 +1051,249 @@ fn validate_existing_database(db_path: &Path) -> Result<Connection, SessionLibra
             .map_err(|error| {
                 datastore_error(db_path, "cannot read session library schema version", error)
             })?;
-        if user_version != LIBRARY_SCHEMA_VERSION {
+        if user_version == LIBRARY_SCHEMA_VERSION {
+            validate_schema(&transaction, db_path)?;
+            transaction.commit().map_err(|error| {
+                datastore_error(db_path, "cannot finish session library validation", error)
+            })?;
+        } else {
+            transaction.rollback().map_err(|error| {
+                datastore_error(db_path, "cannot release validation transaction", error)
+            })?;
+        }
+        user_version
+    };
+
+    if user_version > LIBRARY_SCHEMA_VERSION {
+        return Err(SessionLibraryError::Unsupported {
+            path: db_path.to_path_buf(),
+            detail: format!(
+                "session library schema version {user_version} is newer than supported version \
+                 {LIBRARY_SCHEMA_VERSION}"
+            ),
+        });
+    }
+    if user_version < LIBRARY_SCHEMA_VERSION {
+        if migration_target(user_version, LIBRARY_MIGRATIONS) != Some(LIBRARY_SCHEMA_VERSION) {
             return Err(SessionLibraryError::Unsupported {
                 path: db_path.to_path_buf(),
                 detail: format!(
-                    "session library schema version {user_version} is not supported \
-                     (expected {LIBRARY_SCHEMA_VERSION})"
+                    "session library schema version {user_version} has no forward migration path \
+                     to {LIBRARY_SCHEMA_VERSION}"
                 ),
             });
         }
+        backup_before_migration(&connection, db_path, user_version)?;
+        let migrated = run_migrations(&mut connection, db_path, user_version, LIBRARY_MIGRATIONS)?;
+        debug_assert_eq!(migrated, LIBRARY_SCHEMA_VERSION);
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| {
+                datastore_error(db_path, "cannot validate migrated session library", error)
+            })?;
         validate_schema(&transaction, db_path)?;
         transaction.commit().map_err(|error| {
-            datastore_error(db_path, "cannot finish session library validation", error)
+            datastore_error(db_path, "cannot finish migrated library validation", error)
         })?;
     }
 
     Ok(connection)
 }
 
-fn validate_schema(conn: &Connection, path: &Path) -> Result<(), SessionLibraryError> {
-    let tables: HashSet<String> = {
-        let mut statement = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .map_err(|error| datastore_error(path, "cannot list session library tables", error))?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|error| datastore_error(path, "cannot list session library tables", error))?;
-        let mut tables = HashSet::new();
-        for row in rows {
-            tables.insert(row.map_err(|error| {
-                datastore_error(path, "cannot list session library tables", error)
-            })?);
+fn migration_target(from: u32, steps: &[(u32, LibraryMigration)]) -> Option<u32> {
+    let mut current = from;
+    for (target, _) in steps {
+        if *target <= current {
+            continue;
         }
-        tables
-    };
-    let missing_tables: Vec<&str> = REQUIRED_TABLES
-        .iter()
-        .filter(|(table, _)| !tables.contains(*table))
-        .map(|(table, _)| *table)
-        .collect();
-    if !missing_tables.is_empty() {
+        if *target != current + 1 {
+            return None;
+        }
+        current = *target;
+    }
+    Some(current)
+}
+
+fn run_migrations(
+    conn: &mut Connection,
+    path: &Path,
+    from: u32,
+    steps: &[(u32, LibraryMigration)],
+) -> Result<u32, SessionLibraryError> {
+    let mut current = from;
+    for (target, migrate) in steps {
+        if *target <= current {
+            continue;
+        }
+        if *target != current + 1 {
+            return Err(SessionLibraryError::Unsupported {
+                path: path.to_path_buf(),
+                detail: format!("session library migration gap at version {current}"),
+            });
+        }
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| {
+                datastore_error(path, "cannot start session library migration", error)
+            })?;
+        migrate(&transaction)
+            .map_err(|error| datastore_error(path, "session library migration failed", error))?;
+        transaction
+            .pragma_update(None, "user_version", *target)
+            .map_err(|error| datastore_error(path, "cannot record schema version", error))?;
+        transaction.commit().map_err(|error| {
+            datastore_error(path, "cannot commit session library migration", error)
+        })?;
+        current = *target;
+    }
+    Ok(current)
+}
+
+fn backup_before_migration(
+    conn: &Connection,
+    db_path: &Path,
+    from_version: u32,
+) -> Result<PathBuf, SessionLibraryError> {
+    let parent = db_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let backup_dir = parent.join("backups");
+    std::fs::create_dir_all(&backup_dir).map_err(|error| {
+        io_unavailable(
+            &backup_dir,
+            "cannot create migration backup directory",
+            error,
+        )
+    })?;
+    // Keep one pre-migration snapshot: remove older ones only after the new backup succeeds.
+    let backup_path = backup_dir.join(format!(
+        "sessions-pre-v{from_version}-{}.sqlite3",
+        Uuid::new_v4().simple()
+    ));
+    if let Err(error) = conn.execute(
+        "VACUUM INTO ?1",
+        params![backup_path.to_string_lossy().to_string()],
+    ) {
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(datastore_error(
+            db_path,
+            "cannot back up before migration",
+            error,
+        ));
+    }
+    if let Ok(entries) = std::fs::read_dir(&backup_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_pre_migration = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("sessions-pre-v"))
+                && path != backup_path;
+            if is_pre_migration {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    Ok(backup_path)
+}
+
+fn normalize_schema_sql(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn schema_objects(
+    conn: &Connection,
+    path: &Path,
+) -> Result<Vec<(String, String, String)>, SessionLibraryError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_schema \
+             WHERE sql IS NOT NULL ORDER BY type, name",
+        )
+        .map_err(|error| datastore_error(path, "cannot list session library schema", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                normalize_schema_sql(&row.get::<_, String>(2)?),
+            ))
+        })
+        .map_err(|error| datastore_error(path, "cannot list session library schema", error))?;
+    let mut objects = Vec::new();
+    for row in rows {
+        objects
+            .push(row.map_err(|error| datastore_error(path, "cannot read schema object", error))?);
+    }
+    Ok(objects)
+}
+
+fn expected_schema_objects() -> Result<Vec<(String, String, String)>, SessionLibraryError> {
+    let memory = Connection::open_in_memory().map_err(|error| {
+        datastore_error(
+            Path::new("<memory>"),
+            "cannot create expected schema",
+            error,
+        )
+    })?;
+    memory.execute_batch(SCHEMA_SQL).map_err(|error| {
+        datastore_error(Path::new("<memory>"), "cannot build expected schema", error)
+    })?;
+    schema_objects(&memory, Path::new("<memory>"))
+}
+
+fn validate_schema(conn: &Connection, path: &Path) -> Result<(), SessionLibraryError> {
+    // Compare the canonical schema SQL, not only table/column names. This covers declared
+    // constraints, unique indexes, foreign-key actions and triggers, so a restored database
+    // missing them cannot silently accept orphan rows or duplicate names.
+    let actual = schema_objects(conn, path)?;
+    let expected = expected_schema_objects()?;
+    if actual != expected {
+        let describe = |objects: &[(String, String, String)]| {
+            objects
+                .iter()
+                .map(|(kind, name, sql)| format!("{kind}:{name}:{sql}"))
+                .collect::<Vec<_>>()
+        };
+        let actual_lines = describe(&actual);
+        let expected_lines = describe(&expected);
+        let missing: Vec<&String> = expected_lines
+            .iter()
+            .filter(|line| !actual_lines.contains(line))
+            .collect();
+        let unexpected: Vec<&String> = actual_lines
+            .iter()
+            .filter(|line| !expected_lines.contains(line))
+            .collect();
         return Err(SessionLibraryError::Corrupt {
             path: path.to_path_buf(),
             detail: format!(
-                "session library schema is missing table(s): {}",
-                missing_tables.join(", ")
+                "session library schema differs from version {}: missing or changed {missing:?}; unexpected {unexpected:?}",
+                LIBRARY_SCHEMA_VERSION
             ),
         });
     }
-    for (table, columns) in REQUIRED_TABLES {
-        let pragma = format!("PRAGMA table_info({table})");
-        let mut statement = conn.prepare(&pragma).map_err(|error| {
-            datastore_error(path, "cannot inspect session library columns", error)
-        })?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|error| {
-                datastore_error(path, "cannot inspect session library columns", error)
-            })?;
-        let mut present = HashSet::new();
-        for row in rows {
-            present.insert(row.map_err(|error| {
-                datastore_error(path, "cannot inspect session library columns", error)
-            })?);
-        }
-        let missing_columns: Vec<&str> = columns
-            .iter()
-            .copied()
-            .filter(|column| !present.contains(*column))
-            .collect();
-        if !missing_columns.is_empty() {
+    // `meta` 必须已有 sequence 行；否则视为不完整 schema。
+    read_sequence(conn, path)?;
+    {
+        let mut statement = conn
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(|error| datastore_error(path, "cannot run foreign_key_check", error))?;
+        let mut rows = statement
+            .query([])
+            .map_err(|error| datastore_error(path, "cannot run foreign_key_check", error))?;
+        if rows
+            .next()
+            .map_err(|error| datastore_error(path, "cannot read foreign_key_check", error))?
+            .is_some()
+        {
             return Err(SessionLibraryError::Corrupt {
                 path: path.to_path_buf(),
-                detail: format!(
-                    "session library table {table} is missing column(s): {}",
-                    missing_columns.join(", ")
-                ),
+                detail: "session library violates a foreign key constraint".to_string(),
             });
         }
     }
-    // `meta` 必须已有 sequence 行；否则视为不完整 schema。
-    read_sequence(conn, path)?;
     let result: String = conn
         .query_row("PRAGMA quick_check", [], |row| row.get(0))
         .map_err(|error| datastore_error(path, "session library integrity check failed", error))?;
@@ -1673,11 +1833,33 @@ fn now_ms() -> u64 {
 }
 
 /// 大小写不敏感的键。文件夹与标签共用（Unicode `to_lowercase`）。
+/// Canonical user-facing label shared with `normalizeLibraryName` on the frontend:
+/// Unicode NFC, trim ends and collapse every whitespace run to one ASCII space.
+/// Folder, tag and saved-session names are stored in this canonical form.
+fn canonical_label(value: &str) -> String {
+    value
+        .nfc()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn name_key(name: &str) -> String {
-    name.trim().to_lowercase()
+    canonical_label(name).to_lowercase()
 }
 
 fn validate_name(value: &str, field: &str) -> Result<String, SessionLibraryError> {
+    let canonical = canonical_label(value);
+    if canonical.is_empty() {
+        return Err(SessionLibraryError::Invalid {
+            detail: format!("{field} must not be empty"),
+        });
+    }
+    Ok(canonical)
+}
+
+fn validate_required_text(value: &str, field: &str) -> Result<String, SessionLibraryError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(SessionLibraryError::Invalid {
@@ -1685,10 +1867,6 @@ fn validate_name(value: &str, field: &str) -> Result<String, SessionLibraryError
         });
     }
     Ok(trimmed.to_string())
-}
-
-fn validate_required_text(value: &str, field: &str) -> Result<String, SessionLibraryError> {
-    validate_name(value, field)
 }
 
 fn normalize_optional_text(value: Option<String>) -> Option<String> {
@@ -1966,7 +2144,7 @@ impl SessionLibrary {
         input: SessionInput,
     ) -> Result<LibraryCommit<SessionDetail>, SessionLibraryError> {
         self.write(|transaction, path| {
-            create_session_in_tx(transaction, path, SavedSessionId::new_random(), input)
+            create_session_in_tx(transaction, path, SavedSessionId::new_random(), input, true)
         })
     }
 
@@ -1983,12 +2161,12 @@ impl SessionLibrary {
     ) -> Result<LibraryCommit<SessionDetail>, SessionLibraryError> {
         let raw = id.into();
         let id = normalize_session_id(&raw)?;
-        self.write(|transaction, path| create_session_in_tx(transaction, path, id, input))
+        self.write(|transaction, path| create_session_in_tx(transaction, path, id, input, true))
     }
 
     /// 复制保存会话（D47）：分配新 ID，复制连接配置与工程定义（工程定义修订重置为 1），
-    /// 默认沿用标签；不复制使用历史、最近使用、收藏；`params` 中显式敏感/凭据键被移除（见
-    /// [`strip_sensitive_params`]）。
+    /// 默认沿用标签；不复制使用历史、最近使用、收藏。调用方传入插件声明的可复用投影；
+    /// 内核不自行猜测敏感字段。
     ///
     /// `options` 可省略（传 `None` 或默认 [`DuplicateOptions`]）。默认名称为 `"{源名称} (copy)"`，
     /// 默认沿用源文件夹；`to_root` 或 `folder_id` 可改变目标。副本 `revision`/`definition_revision`
@@ -2016,7 +2194,11 @@ impl SessionLibrary {
             } else {
                 source.summary.folder_id.clone()
             };
-            let params = validate_params(strip_sensitive_params(&source.params))?;
+            let params = validate_params(
+                options
+                    .params_override
+                    .unwrap_or_else(|| source.params.clone()),
+            )?;
             let definition = options
                 .definition_override
                 .unwrap_or(source_definition.definition);
@@ -2151,6 +2333,17 @@ impl SessionLibrary {
                     current_revision,
                     "definition",
                 ));
+            }
+            // Re-writing the exact captured value is not a new revision. In particular an
+            // editor or workspace view replaying its loaded definition on mount must not make
+            // every other live instance stale.
+            if load_definition(transaction, path, id)?.definition == definition {
+                let value = DefinitionRecord {
+                    revision: current_revision,
+                    definition,
+                };
+                let change = noop_change(transaction, path, "session_definition_updated")?;
+                return Ok(LibraryCommit { value, change });
             }
             let definition_json = to_json_text(&definition, "definition")?;
             let next_revision = current_revision + 1;
@@ -2383,15 +2576,16 @@ impl SessionLibrary {
         })
     }
 
-    /// 批量修改资产：先校验全部 id 与补丁（缺一即失败且不写任何行），再在同一事务内提交。
+    /// 批量修改资产：先校验全部 id、期望修订与补丁（缺一即失败且不写任何行），再在同一事务内提交。
     ///
     /// 补丁语义见 [`SessionPatch`]。任一失败整个事务回滚；成功只产生一条 `sessions_updated` 变化，
     /// `value` 为按输入首次出现顺序（去重）的更新后摘要。`ids` 为空返回 `session_library_invalid`。
     /// 未给出任何字段的补丁只做存在性校验，不增加序列、不改变任何行。
-    pub fn batch_update(
+    pub fn batch_update_checked(
         &self,
         ids: &[impl AsRef<str>],
         patch: &SessionPatch,
+        expected_revisions: &HashMap<String, u64>,
     ) -> Result<LibraryCommit<Vec<SessionSummary>>, SessionLibraryError> {
         self.write(|transaction, path| {
             let mut ordered: Vec<String> = Vec::new();
@@ -2410,7 +2604,20 @@ impl SessionLibrary {
             // 先完成全部存在性与补丁校验，之后才写第一行。
             let mut current: Vec<SessionSummary> = Vec::with_capacity(ordered.len());
             for id in &ordered {
-                current.push(load_summary(transaction, path, id)?);
+                let summary = load_summary(transaction, path, id)?;
+                if let Some(expected) = expected_revisions.get(summary.id.as_str()) {
+                    if summary.revision != *expected {
+                        return Err(SessionLibraryError::Conflict {
+                            detail: format!(
+                                "session {} config revision conflict: expected {expected}, actual {}",
+                                summary.id, summary.revision
+                            ),
+                            expected: Some(*expected),
+                            actual: Some(summary.revision),
+                        });
+                    }
+                }
+                current.push(summary);
             }
             let replacement_name = match patch.name.as_deref() {
                 Some(name) => Some(validate_name(name, "name")?),
@@ -2533,6 +2740,18 @@ impl SessionLibrary {
             })
         })
     }
+
+    /// Test/helper entry for batches without pinned revisions. Production command paths call
+    /// [`batch_update_checked`](Self::batch_update_checked) with the revisions captured by the
+    /// editor so that concurrent config edits cannot be overwritten.
+    #[cfg(test)]
+    pub fn batch_update(
+        &self,
+        ids: &[impl AsRef<str>],
+        patch: &SessionPatch,
+    ) -> Result<LibraryCommit<Vec<SessionSummary>>, SessionLibraryError> {
+        self.batch_update_checked(ids, patch, &HashMap::new())
+    }
 }
 
 fn delete_session_row(conn: &Connection, path: &Path, id: &str) -> Result<(), SessionLibraryError> {
@@ -2561,6 +2780,7 @@ fn create_session_in_tx(
     path: &Path,
     id: SavedSessionId,
     input: SessionInput,
+    advance_sequence: bool,
 ) -> Result<LibraryCommit<SessionDetail>, SessionLibraryError> {
     let duplicate: Option<String> = transaction
         .query_row(
@@ -2619,8 +2839,12 @@ fn create_session_in_tx(
     };
     insert_session(transaction, path, &summary, &params, &definition, &tag_ids)?;
     let detail = load_detail(transaction, path, summary.id.as_str())?;
-    let sequence = bump_sequence(transaction, path)?;
-    let mut change = empty_change(sequence, "session_created");
+    let mut change = if advance_sequence {
+        let sequence = bump_sequence(transaction, path)?;
+        empty_change(sequence, "session_created")
+    } else {
+        empty_change(0, "session_created")
+    };
     change.upserted_sessions.push(detail.summary.clone());
     change.upserted_tags = new_tags;
     Ok(LibraryCommit {
@@ -3199,31 +3423,40 @@ impl SessionLibrary {
 
     /// 从已保存会话创建模板（D50）：复制其连接配置、选项与工程定义。
     ///
-    /// `params` 经 [`strip_sensitive_params`] 递归移除显式敏感/凭据键后保存；`definition` 作为插件可重建
-    /// 配置原样保留。不保存会话 id、目录、标签、收藏、使用历史或运行态。模板 id 为新 UUID；`name` trim 后
+    /// `params` 与 `definition` 是由插件声明的可复用投影，凭据引用不会进入该投影；内核原样保存，不猜测
+    /// 秘密字段。不保存会话 id、目录、标签、收藏、使用历史或运行态。模板 id 为新 UUID；`name` 规范化后
     /// 不得为空。成功后序列 +1、`kind = "template_created"`。由于 [`LibraryChange`] 不含模板列表，
     /// 其 upsert/removed 列表为空，调用方使用返回的 [`TemplateRecord`] 或 [`list_templates`](Self::list_templates)
     /// 刷新模板列表（快照序列仍已推进）。
-    pub fn save_template_from_session(
+    pub fn save_template_from_projection(
         &self,
-        saved_session_id: &str,
         name: &str,
+        source: TemplateSource,
     ) -> Result<LibraryCommit<TemplateRecord>, SessionLibraryError> {
         self.write(|transaction, path| {
-            let session = load_detail(transaction, path, saved_session_id)?;
-            let definition = load_definition(transaction, path, saved_session_id)?.definition;
+            let TemplateSource {
+                plugin_id,
+                endpoint,
+                params,
+                definition,
+                transfer_enabled,
+                transfer_protocol,
+                send_bar_enabled,
+            } = source;
             let name = validate_name(name, "name")?;
-            let params = validate_params(strip_sensitive_params(&session.params))?;
+            let plugin_id = validate_required_text(&plugin_id, "pluginId")?;
+            let endpoint = validate_required_text(&endpoint, "endpoint")?;
+            let params = validate_params(params)?;
             let now = now_ms();
             let record = TemplateRecord {
                 id: Uuid::new_v4().to_string(),
                 name,
-                plugin_id: session.summary.plugin_id.clone(),
-                endpoint: session.summary.endpoint.clone(),
+                plugin_id,
+                endpoint,
                 params,
-                transfer_enabled: session.summary.transfer_enabled,
-                transfer_protocol: session.summary.transfer_protocol.clone(),
-                send_bar_enabled: session.summary.send_bar_enabled,
+                transfer_enabled,
+                transfer_protocol,
+                send_bar_enabled,
                 definition,
                 created_at: now,
                 updated_at: now,
@@ -3288,6 +3521,639 @@ impl SessionLibrary {
             Ok(LibraryCommit {
                 value: Some(existing),
                 change,
+            })
+        })
+    }
+}
+
+impl SessionLibrary {
+    /// Apply one validated exchange plan in a single `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Local revisions pinned for `Replace` and all selected session payloads are checked before
+    /// the first row is written. Folders/tags are created only when reachable from a selected
+    /// session. Any error rolls the whole import back; credentials are never written here and the
+    /// returned previous details let the caller retire old references after commit.
+    pub fn apply_import(
+        &self,
+        plan: &ImportApplyPlan,
+    ) -> Result<LibraryCommit<ImportApplyOutcome>, SessionLibraryError> {
+        let mut skipped: Vec<String> = plan
+            .sessions
+            .iter()
+            .filter(|session| matches!(session.decision, ImportSessionDecision::Skip))
+            .map(|session| session.archive_id.clone())
+            .collect();
+        let has_work = plan
+            .sessions
+            .iter()
+            .any(|session| !matches!(session.decision, ImportSessionDecision::Skip));
+        if !has_work {
+            let sequence = self.read(read_sequence)?;
+            return Ok(LibraryCommit {
+                value: ImportApplyOutcome {
+                    created: Vec::new(),
+                    replaced: Vec::new(),
+                    skipped,
+                    changed_session_ids: Vec::new(),
+                    replaced_details: Vec::new(),
+                },
+                change: empty_change(sequence, "library_imported"),
+            });
+        }
+        self.write(|transaction, path| {
+            let now = now_ms();
+            let mut local_folders = load_folders(transaction, path)?;
+            let mut folder_map: HashMap<String, String> = HashMap::new();
+            let mut upserted_folders: Vec<Folder> = Vec::new();
+            for spec in &plan.folders {
+                if spec.archive_id.trim().is_empty() {
+                    return Err(SessionLibraryError::Invalid {
+                        detail: "import folder has an empty archive id".to_string(),
+                    });
+                }
+                if let Some(existing) = local_folders
+                    .iter()
+                    .find(|folder| folder.id == spec.archive_id)
+                {
+                    folder_map.insert(spec.archive_id.clone(), existing.id.clone());
+                    continue;
+                }
+                let parent_local = match spec.parent_archive_id.as_deref() {
+                    Some(parent) => Some(folder_map.get(parent).cloned().ok_or_else(|| {
+                        SessionLibraryError::Invalid {
+                            detail: format!(
+                                "import folder {} references parent {parent} before it was mapped",
+                                spec.archive_id
+                            ),
+                        }
+                    })?),
+                    None => None,
+                };
+                let name = validate_name(&spec.name, "folder name")?;
+                let key = name_key(&name);
+                if let Some(existing) = local_folders.iter().find(|folder| {
+                    folder.parent_id == parent_local && name_key(&folder.name) == key
+                }) {
+                    folder_map.insert(spec.archive_id.clone(), existing.id.clone());
+                    continue;
+                }
+                let folder = Folder {
+                    id: Uuid::new_v4().to_string(),
+                    name,
+                    parent_id: parent_local,
+                    created_at: now,
+                    updated_at: now,
+                };
+                transaction
+                    .execute(
+                        "INSERT INTO folders (id, name, name_key, parent_id, created_at, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            folder.id,
+                            folder.name,
+                            key,
+                            folder.parent_id,
+                            folder.created_at,
+                            folder.updated_at
+                        ],
+                    )
+                    .map_err(|error| write_error(path, "cannot create import folder", error))?;
+                folder_map.insert(spec.archive_id.clone(), folder.id.clone());
+                local_folders.push(folder.clone());
+                upserted_folders.push(folder);
+            }
+
+            let mut local_tags = load_tags(transaction, path)?;
+            let mut tag_map: HashMap<String, String> = HashMap::new();
+            let mut upserted_tags: Vec<Tag> = Vec::new();
+            for spec in &plan.tags {
+                if spec.archive_id.trim().is_empty() {
+                    return Err(SessionLibraryError::Invalid {
+                        detail: "import tag has an empty archive id".to_string(),
+                    });
+                }
+                if let Some(existing) = local_tags.iter().find(|tag| tag.id == spec.archive_id) {
+                    tag_map.insert(spec.archive_id.clone(), existing.id.clone());
+                    continue;
+                }
+                let name = validate_name(&spec.name, "tag name")?;
+                let key = name_key(&name);
+                if let Some(existing) = local_tags
+                    .iter()
+                    .find(|tag| name_key(&tag.name) == key)
+                {
+                    tag_map.insert(spec.archive_id.clone(), existing.id.clone());
+                    continue;
+                }
+                let tag = Tag {
+                    id: Uuid::new_v4().to_string(),
+                    name,
+                    created_at: now,
+                };
+                transaction
+                    .execute(
+                        "INSERT INTO tags (id, name, name_key, created_at) VALUES (?1, ?2, ?3, ?4)",
+                        params![tag.id, tag.name, key, tag.created_at],
+                    )
+                    .map_err(|error| write_error(path, "cannot create import tag", error))?;
+                tag_map.insert(spec.archive_id.clone(), tag.id.clone());
+                local_tags.push(tag.clone());
+                upserted_tags.push(tag);
+            }
+
+            let mut created: Vec<String> = Vec::new();
+            let mut replaced: Vec<String> = Vec::new();
+            let mut replaced_details: Vec<SessionDetail> = Vec::new();
+            let mut upserted_sessions: Vec<SessionSummary> = Vec::new();
+            skipped.clear();
+
+            for spec in &plan.sessions {
+                match &spec.decision {
+                    ImportSessionDecision::Skip => skipped.push(spec.archive_id.clone()),
+                    ImportSessionDecision::Create => {
+                        let folder_id = match spec.folder_archive_id.as_deref() {
+                            Some(archive_id) => Some(
+                                folder_map
+                                    .get(archive_id)
+                                    .cloned()
+                                    .ok_or_else(|| SessionLibraryError::Invalid {
+                                        detail: format!(
+                                            "import session {} references unplanned folder {archive_id}",
+                                            spec.archive_id
+                                        ),
+                                    })?,
+                            ),
+                            None => None,
+                        };
+                        let mut tag_names: Vec<String> = Vec::new();
+                        for archive_id in &spec.tag_archive_ids {
+                            let local_id = tag_map.get(archive_id).ok_or_else(|| {
+                                SessionLibraryError::Invalid {
+                                    detail: format!(
+                                        "import session {} references unplanned tag {archive_id}",
+                                        spec.archive_id
+                                    ),
+                                }
+                            })?;
+                            let name = local_tags
+                                .iter()
+                                .find(|tag| &tag.id == local_id)
+                                .map(|tag| tag.name.clone())
+                                .ok_or_else(|| SessionLibraryError::Invalid {
+                                    detail: format!("import tag mapping {local_id} disappeared"),
+                                })?;
+                            if !tag_names.contains(&name) {
+                                tag_names.push(name);
+                            }
+                        }
+                        let input = SessionInput {
+                            name: spec.name.clone(),
+                            plugin_id: spec.plugin_id.clone(),
+                            endpoint: spec.endpoint.clone(),
+                            params: spec.params.clone(),
+                            options: SessionOptions {
+                                transfer_enabled: spec.transfer_enabled,
+                                transfer_protocol: spec.transfer_protocol.clone(),
+                                send_bar_enabled: spec.send_bar_enabled,
+                                favorite: spec.favorite,
+                                folder_id,
+                                tag_names,
+                                definition: Some(spec.definition.clone()),
+                            },
+                        };
+                        let commit = create_session_in_tx(
+                            transaction,
+                            path,
+                            SavedSessionId::new_random(),
+                            input,
+                            false,
+                        )?;
+                        created.push(commit.value.summary.id.as_str().to_string());
+                        upserted_sessions.push(commit.value.summary);
+                    }
+                    ImportSessionDecision::Replace {
+                        target_id,
+                        expected_revision,
+                    } => {
+                        let previous = load_detail(transaction, path, target_id)?;
+                        if previous.summary.revision != *expected_revision {
+                            return Err(SessionLibraryError::Conflict {
+                                detail: format!(
+                                    "session {target_id} config revision conflict: expected {expected_revision}, actual {}",
+                                    previous.summary.revision
+                                ),
+                                expected: Some(*expected_revision),
+                                actual: Some(previous.summary.revision),
+                            });
+                        }
+                        let name = validate_name(&spec.name, "name")?;
+                        let plugin_id = validate_required_text(&spec.plugin_id, "pluginId")?;
+                        let endpoint = validate_required_text(&spec.endpoint, "endpoint")?;
+                        let params = validate_params(spec.params.clone())?;
+                        let folder_id = match spec.folder_archive_id.as_deref() {
+                            Some(archive_id) => Some(
+                                folder_map
+                                    .get(archive_id)
+                                    .cloned()
+                                    .ok_or_else(|| SessionLibraryError::Invalid {
+                                        detail: format!(
+                                            "import session {} references unplanned folder {archive_id}",
+                                            spec.archive_id
+                                        ),
+                                    })?,
+                            ),
+                            None => None,
+                        };
+                        let mut tag_ids: Vec<String> = Vec::new();
+                        for archive_id in &spec.tag_archive_ids {
+                            let local_id = tag_map.get(archive_id).ok_or_else(|| {
+                                SessionLibraryError::Invalid {
+                                    detail: format!(
+                                        "import session {} references unplanned tag {archive_id}",
+                                        spec.archive_id
+                                    ),
+                                }
+                            })?;
+                            if !tag_ids.contains(local_id) {
+                                tag_ids.push(local_id.clone());
+                            }
+                        }
+                        let transfer_protocol =
+                            normalize_optional_text(spec.transfer_protocol.clone());
+                        let digest = target_digest(&plugin_id, &endpoint);
+                        let current_definition =
+                            load_definition(transaction, path, target_id)?.definition;
+                        let next_definition_revision = if current_definition == spec.definition {
+                            previous.summary.definition_revision
+                        } else {
+                            previous.summary.definition_revision + 1
+                        };
+                        let next_revision = previous.summary.revision + 1;
+                        let params_json = to_json_text(&params, "params")?;
+                        let definition_json = to_json_text(&spec.definition, "definition")?;
+                        transaction
+                            .execute(
+                                "UPDATE sessions SET name = ?2, plugin_id = ?3, endpoint = ?4, \
+                                 params_json = ?5, folder_id = ?6, favorite = ?7, \
+                                 transfer_enabled = ?8, transfer_protocol = ?9, \
+                                 send_bar_enabled = ?10, updated_at = ?11, revision = ?12, \
+                                 definition_revision = ?13, definition_json = ?14, \
+                                 target_digest = ?15 WHERE id = ?1",
+                                params![
+                                    target_id,
+                                    name,
+                                    plugin_id,
+                                    endpoint,
+                                    params_json,
+                                    folder_id,
+                                    spec.favorite,
+                                    spec.transfer_enabled,
+                                    transfer_protocol,
+                                    spec.send_bar_enabled,
+                                    now,
+                                    next_revision,
+                                    next_definition_revision,
+                                    definition_json,
+                                    digest,
+                                ],
+                            )
+                            .map_err(|error| {
+                                write_error(path, "cannot replace session during import", error)
+                            })?;
+                        transaction
+                            .execute(
+                                "DELETE FROM session_tags WHERE session_id = ?1",
+                                [target_id.as_str()],
+                            )
+                            .map_err(|error| {
+                                write_error(path, "cannot replace import session tags", error)
+                            })?;
+                        for tag_id in &tag_ids {
+                            transaction
+                                .execute(
+                                    "INSERT INTO session_tags (session_id, tag_id) VALUES (?1, ?2)",
+                                    params![target_id.as_str(), tag_id],
+                                )
+                                .map_err(|error| {
+                                    write_error(path, "cannot link import session tag", error)
+                                })?;
+                        }
+                        let detail = load_detail(transaction, path, target_id.as_str())?;
+                        replaced.push(target_id.clone());
+                        upserted_sessions.push(detail.summary);
+                        replaced_details.push(previous);
+                    }
+                }
+            }
+
+            let sequence = bump_sequence(transaction, path)?;
+            let mut changed_session_ids = created.clone();
+            changed_session_ids.extend(replaced.iter().cloned());
+            let mut change = empty_change(sequence, "library_imported");
+            change.upserted_sessions = upserted_sessions;
+            change.upserted_folders = upserted_folders;
+            change.upserted_tags = upserted_tags;
+            Ok(LibraryCommit {
+                value: ImportApplyOutcome {
+                    created,
+                    replaced,
+                    skipped,
+                    changed_session_ids,
+                    replaced_details,
+                },
+                change,
+            })
+        })
+    }
+}
+
+impl SessionLibrary {
+    /// Create a consistent SQLite backup under `<library dir>/backups/` and return its path.
+    ///
+    /// Used before explicit reset (and available to migration code). The backup is produced by
+    /// `VACUUM INTO` from the live connection, so a WAL database is copied as one consistent
+    /// snapshot. Credentials are never part of the database and therefore never included.
+    pub fn create_backup(&self, label: &str) -> Result<PathBuf, SessionLibraryError> {
+        self.with_connection(|open| {
+            let db_path = open.db_path.clone();
+            let parent = db_path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let backup_dir = parent.join("backups");
+            std::fs::create_dir_all(&backup_dir).map_err(|error| {
+                io_unavailable(
+                    &backup_dir,
+                    "cannot create session library backup directory",
+                    error,
+                )
+            })?;
+            let safe_label: String = label
+                .chars()
+                .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+                .collect();
+            let backup_path = backup_dir.join(format!(
+                "sessions-{}-{}.sqlite3",
+                if safe_label.is_empty() {
+                    "backup"
+                } else {
+                    &safe_label
+                },
+                Uuid::new_v4().simple()
+            ));
+            let backup_text = backup_path.to_string_lossy().into_owned();
+            if let Err(error) = open
+                .connection
+                .execute("VACUUM INTO ?1", params![backup_text])
+            {
+                let _ = std::fs::remove_file(&backup_path);
+                return Err(datastore_error(
+                    &db_path,
+                    "cannot back up session library",
+                    error,
+                ));
+            }
+            Ok(backup_path)
+        })
+    }
+
+    /// User-confirmed reset: back up the complete current database first, then atomically remove
+    /// all library rows (sessions, folders, tags, templates and associations). The global commit
+    /// sequence keeps increasing so a late stale snapshot/delta can never override the empty
+    /// state; the removed details let the application retire credentials afterwards.
+    pub fn reset_library(&self) -> Result<LibraryCommit<LibraryResetOutcome>, SessionLibraryError> {
+        self.with_connection(|open| {
+            let db_path = open.db_path.clone();
+            let backup_path = {
+                let parent = db_path
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let backup_dir = parent.join("backups");
+                std::fs::create_dir_all(&backup_dir).map_err(|error| {
+                    io_unavailable(
+                        &backup_dir,
+                        "cannot create session library backup directory",
+                        error,
+                    )
+                })?;
+                let backup_path = backup_dir.join(format!(
+                    "sessions-before-reset-{}.sqlite3",
+                    Uuid::new_v4().simple()
+                ));
+                if let Err(error) = open.connection.execute(
+                    "VACUUM INTO ?1",
+                    params![backup_path.to_string_lossy().to_string()],
+                ) {
+                    let _ = std::fs::remove_file(&backup_path);
+                    return Err(datastore_error(
+                        &db_path,
+                        "cannot back up session library before reset",
+                        error,
+                    ));
+                }
+                backup_path
+            };
+
+            let transaction = open
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| {
+                    datastore_error(
+                        &db_path,
+                        "cannot start session library reset transaction",
+                        error,
+                    )
+                })?;
+            let session_ids: Vec<String> = {
+                let mut statement = transaction
+                    .prepare("SELECT id FROM sessions ORDER BY created_at, id")
+                    .map_err(|error| {
+                        datastore_error(&db_path, "cannot list sessions for reset", error)
+                    })?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|error| {
+                        datastore_error(&db_path, "cannot list sessions for reset", error)
+                    })?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    ids.push(row.map_err(|error| {
+                        datastore_error(&db_path, "cannot read session id for reset", error)
+                    })?);
+                }
+                ids
+            };
+            let mut removed_sessions = Vec::with_capacity(session_ids.len());
+            for id in &session_ids {
+                removed_sessions.push(load_detail(&transaction, &db_path, id)?);
+            }
+            let removed_folder_ids: Vec<String> = load_folders(&transaction, &db_path)?
+                .into_iter()
+                .map(|folder| folder.id)
+                .collect();
+            let removed_tag_ids: Vec<String> = load_tags(&transaction, &db_path)?
+                .into_iter()
+                .map(|tag| tag.id)
+                .collect();
+            let removed_template_ids: Vec<String> = {
+                let mut statement = transaction
+                    .prepare("SELECT id FROM templates ORDER BY created_at, id")
+                    .map_err(|error| {
+                        datastore_error(&db_path, "cannot list templates for reset", error)
+                    })?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|error| {
+                        datastore_error(&db_path, "cannot list templates for reset", error)
+                    })?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    ids.push(row.map_err(|error| {
+                        datastore_error(&db_path, "cannot read template id for reset", error)
+                    })?);
+                }
+                ids
+            };
+            for statement in [
+                "DELETE FROM session_tags",
+                "DELETE FROM sessions",
+                "DELETE FROM templates",
+                "DELETE FROM tags",
+                "DELETE FROM folders",
+            ] {
+                transaction.execute(statement, []).map_err(|error| {
+                    write_error(&db_path, "cannot clear session library for reset", error)
+                })?;
+            }
+            let sequence = bump_sequence(&transaction, &db_path)?;
+            transaction.commit().map_err(|error| {
+                datastore_error(&db_path, "cannot commit session library reset", error)
+            })?;
+            let mut change = empty_change(sequence, "library_reset");
+            change.removed_session_ids = session_ids;
+            change.removed_folder_ids = removed_folder_ids.clone();
+            change.removed_tag_ids = removed_tag_ids.clone();
+            Ok(LibraryCommit {
+                value: LibraryResetOutcome {
+                    backup_path,
+                    removed_sessions,
+                    removed_folder_ids,
+                    removed_tag_ids,
+                    removed_template_ids,
+                },
+                change,
+            })
+        })
+    }
+}
+
+#[cfg(debug_assertions)]
+impl SessionLibrary {
+    /// Deterministic 10,000-asset dataset used only by the real-WebView benchmark harness.
+    /// Requires an empty library and commits all rows in one transaction. Never compiled into
+    /// release builds.
+    pub fn seed_e2e_benchmark_library(
+        &self,
+        count: usize,
+    ) -> Result<LibraryCommit<usize>, SessionLibraryError> {
+        if !(1..=20_000).contains(&count) {
+            return Err(SessionLibraryError::Invalid {
+                detail: "e2e seed count must be between 1 and 20000".to_string(),
+            });
+        }
+        self.write(|transaction, path| {
+            let existing: u64 = transaction
+                .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+                .map_err(|error| datastore_error(path, "cannot count sessions for e2e seed", error))?;
+            if existing == count as u64 && existing > 0 {
+                let sequence = read_sequence(transaction, path)?;
+                return Ok(LibraryCommit {
+                    value: count,
+                    change: empty_change(sequence, "session_updated"),
+                });
+            }
+            if existing != 0 {
+                return Err(SessionLibraryError::Conflict {
+                    expected: Some(0),
+                    actual: Some(existing),
+                    detail: "e2e benchmark seed requires an empty Session Library".to_string(),
+                });
+            }
+            let now = now_ms();
+            for folder in 0..100usize {
+                let id = format!("e2e-folder-{folder:03}");
+                let name = format!("Benchmark Group {folder:03}");
+                let parent = if folder < 10 {
+                    None
+                } else {
+                    Some(format!("e2e-folder-{:03}", folder % 10))
+                };
+                transaction
+                    .execute(
+                        "INSERT INTO folders (id, name, name_key, parent_id, created_at, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                        params![id, name, name_key(&name), parent, now],
+                    )
+                    .map_err(|error| write_error(path, "cannot seed benchmark folder", error))?;
+            }
+            for tag in 0..50usize {
+                let name = format!("Bench Tag {tag:02}");
+                transaction
+                    .execute(
+                        "INSERT INTO tags (id, name, name_key, created_at) VALUES (?1, ?2, ?3, ?4)",
+                        params![format!("e2e-tag-{tag:02}"), name, name_key(&name), now],
+                    )
+                    .map_err(|error| write_error(path, "cannot seed benchmark tag", error))?;
+            }
+            let params_value = serde_json::json!({
+                "baud": 115200,
+                "data_bits": 8,
+                "stop_bits": 1,
+                "parity": "none"
+            });
+            let digest = target_digest("serial", "COM3");
+            for index in 0..count {
+                let id = SavedSessionId(format!(
+                    "e2e00000-0000-4000-8000-{index:012x}"
+                ));
+                let folder = format!("e2e-folder-{:03}", index % 100);
+                let tag_ids = vec![
+                    format!("e2e-tag-{:02}", index % 50),
+                    format!("e2e-tag-{:02}", (index * 7 + 3) % 50),
+                ];
+                let summary = SessionSummary {
+                    id: id.clone(),
+                    name: format!("Bench Asset {index:05}"),
+                    plugin_id: "serial".to_string(),
+                    endpoint: "COM3".to_string(),
+                    folder_id: Some(folder),
+                    favorite: index % 10 == 0,
+                    tag_ids: tag_ids.clone(),
+                    transfer_enabled: false,
+                    transfer_protocol: None,
+                    send_bar_enabled: false,
+                    created_at: now.saturating_add(index as u64),
+                    updated_at: now.saturating_add(index as u64),
+                    last_used_at: None,
+                    use_count: 0,
+                    revision: 1,
+                    definition_revision: 1,
+                    target_digest: digest.clone(),
+                };
+                insert_session(
+                    transaction,
+                    path,
+                    &summary,
+                    &params_value,
+                    &Value::Null,
+                    &tag_ids,
+                )?;
+            }
+            let sequence = bump_sequence(transaction, path)?;
+            Ok(LibraryCommit {
+                value: count,
+                change: empty_change(sequence, "session_created"),
             })
         })
     }

@@ -165,9 +165,9 @@ const preview = {
   missingPlugins: [],
   warnings: [],
   sessions: [
-    { index: 0, name: "fresh", pluginId: "ssh", endpoint: "a", conflicts: false, existingId: null, differences: [], valid: true, reason: null },
-    { index: 1, name: "conflict", pluginId: "ssh", endpoint: "b", conflicts: true, existingId: "local-b", differences: ["endpoint"], valid: true, reason: null },
-    { index: 2, name: "invalid", pluginId: "missing", endpoint: "c", conflicts: true, existingId: "local-c", differences: [], valid: false, reason: "missing_plugin" },
+    { index: 0, name: "fresh", pluginId: "ssh", endpoint: "a", conflicts: false, existingId: null, existingRevision: null, differences: [], valid: true, reason: null },
+    { index: 1, name: "conflict", pluginId: "ssh", endpoint: "b", conflicts: true, existingId: "local-b", existingRevision: 7, differences: ["endpoint"], valid: true, reason: null },
+    { index: 2, name: "invalid", pluginId: "missing", endpoint: "c", conflicts: true, existingId: "local-c", existingRevision: 3, differences: [], valid: false, reason: "missing_plugin" },
   ],
 };
 assert.deepEqual(defaultImportActions(preview), ["create", "create", "skip"], "non-conflict defaults to create; invalid defaults to skip");
@@ -179,7 +179,7 @@ assert.deepEqual(defaultDecisions, [
 ]);
 assert.deepEqual(buildImportDecisions(preview, ["skip", "replace", "replace"]), [
   { index: 0, action: "skip" },
-  { index: 1, action: "replace" },
+  { index: 1, action: "replace", expectedRevision: 7 },
   { index: 2, action: "skip" },
 ], "invalid items always skip; replace maps to the explicit local choice");
 assert.deepEqual(buildImportDecisions(preview, ["create", "replace", "create"]).length, 3, "every index receives a decision (omitted decisions mean skip on the backend)");

@@ -36,9 +36,12 @@ import {
 import {
   projectSessionRuntime,
   queryLibraryRows,
+  sessionRuntimeProjectionKey,
   type SessionQueryFilters,
 } from "../../core/session-library-query";
 import type { LibraryRow } from "../../core/session-library-query";
+import { summarizeLibrarySelection } from "../../core/session-library-selection";
+import type { LibraryTagEditResult } from "../../core/session-library-batch";
 import {
   DEFAULT_SESSION_LIBRARY_VIEW_MODE,
   SESSION_LIBRARY_VIEW_MODES,
@@ -89,6 +92,8 @@ type LibraryDialogState =
 type ConfirmState =
   | { kind: "delete-folder"; id: string; name: string }
   | { kind: "delete-tag"; id: string; name: string }
+  | { kind: "delete-hidden"; ids: string[]; hiddenCount: number }
+  | { kind: "reset-library" }
   | null;
 
 function readStoredViewMode(): SessionLibraryViewMode {
@@ -142,6 +147,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
     selectedAssetIds,
     selectAsset,
     setSelectedAssets,
+    pruneSelectionToScope,
     clearSelection,
   } = useSessionLibrary();
   const { openAsset } = useSplitLayout();
@@ -198,10 +204,18 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   }, []);
 
   // Runtime projection for active counts and status filters (never persisted).
-  const { activeBySavedId, statusBySavedId } = useMemo(
-    () => projectSessionRuntime(sessionState.tabs),
+  // Keyed only by lifecycle-relevant tab fields so session-stats ticks do not
+  // invalidate the catalog query/projection memo.
+  const runtimeProjectionKey = useMemo(
+    () => sessionRuntimeProjectionKey(sessionState.tabs),
     [sessionState.tabs],
   );
+  const runtimeProjection = useMemo(
+    () => projectSessionRuntime(sessionState.tabs),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [runtimeProjectionKey],
+  );
+  const { activeBySavedId, statusBySavedId } = runtimeProjection;
 
   const filters = useMemo<SessionQueryFilters>(() => {
     const result: SessionQueryFilters = {};
@@ -235,6 +249,33 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   const folderPaths = useMemo(() => folderPathMap(snapshot?.folders ?? []), [snapshot]);
   const visibleSessionRows = useMemo(() => rows.filter(row => row.type === "session"), [rows]);
   const visibleSessionIds = useMemo(() => visibleSessionRows.map(row => row.summary.id), [visibleSessionRows]);
+  const scopeSessionIds = result?.visibleSessionIds ?? EMPTY_ID_LIST;
+  const selectionSummary = useMemo(
+    () => summarizeLibrarySelection(selectedAssetIds, scopeSessionIds, visibleSessionIds),
+    [selectedAssetIds, scopeSessionIds, visibleSessionIds],
+  );
+  const effectiveSelectedIds = selectionSummary.effectiveIds;
+  const effectiveSelectedSet = useMemo(() => new Set(effectiveSelectedIds), [effectiveSelectedIds]);
+  const hiddenSelectedIdSet = useMemo(() => new Set(selectionSummary.hiddenIds), [selectionSummary.hiddenIds]);
+  const selectionCount = effectiveSelectedIds.length;
+  const scopeSignature = useMemo(() => JSON.stringify(scopeSessionIds), [scopeSessionIds]);
+
+  // Prune selection only when the active query/filter result set changes. Sort,
+  // view mode, collapse and selection edits keep the same scope and retain selection.
+  useEffect(() => {
+    if (!snapshot || !result) return;
+    pruneSelectionToScope(scopeSessionIds);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scopeSignature]);
+
+  const requestDeleteSelected = useCallback((ids: string[], hiddenCount: number) => {
+    if (ids.length === 0) return;
+    if (hiddenCount > 0) {
+      setConfirm({ kind: "delete-hidden", ids, hiddenCount });
+      return;
+    }
+    onRequestDeleteAssets?.(ids);
+  }, [onRequestDeleteAssets]);
 
   const typeOptions = useMemo(() => pluginRegistry.getByCapability("connection").map(plugin => ({
     id: plugin.manifest.id,
@@ -312,7 +353,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
       const targetIndex = visibleSessionIds.indexOf(targetId);
       if (anchorIndex >= 0 && targetIndex >= 0) {
         const [from, to] = anchorIndex <= targetIndex ? [anchorIndex, targetIndex] : [targetIndex, anchorIndex];
-        const next = options.additive ? new Set(selectedAssetIds) : new Set<string>();
+        const next = options.additive ? new Set(effectiveSelectedIds) : new Set<string>();
         for (let index = from; index <= to; index += 1) next.add(visibleSessionIds[index]);
         setSelectedAssets(next);
         setSelectedFolderId(null);
@@ -320,7 +361,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
       }
     }
     if (options.additive) {
-      const next = new Set(selectedAssetIds);
+      const next = new Set(effectiveSelectedIds);
       if (next.has(targetId)) next.delete(targetId);
       else next.add(targetId);
       setSelectedAssets(next);
@@ -331,7 +372,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
     selectAsset(targetId);
     anchorAssetIdRef.current = targetId;
     setSelectedFolderId(null);
-  }, [anchorAssetIdRef, visibleSessionIds, selectedAssetIds, setSelectedAssets, selectAsset]);
+  }, [anchorAssetIdRef, visibleSessionIds, effectiveSelectedIds, setSelectedAssets, selectAsset]);
 
   const openAssetRow = useCallback((assetId: string) => {
     void openAsset(assetId);
@@ -351,13 +392,13 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
     event.preventDefault();
     event.stopPropagation();
     const id = row.summary.id;
-    if (!selectedAssetIds.has(id)) {
+    if (!effectiveSelectedSet.has(id)) {
       selectAsset(id);
       anchorAssetIdRef.current = id;
       setSelectedFolderId(null);
     }
     openMenuAt(event.clientX, event.clientY, { kind: "asset", id });
-  }, [selectedAssetIds, selectAsset, openMenuAt]);
+  }, [effectiveSelectedSet, selectAsset, openMenuAt]);
 
   const openFolderMenu = useCallback((event: ReactMouseEvent, row: Extract<LibraryRow, { type: "folder" }>) => {
     event.preventDefault();
@@ -465,9 +506,9 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
       return;
     }
     if (event.key === "Delete" || event.key === "Backspace") {
-      if (selectedAssetIds.size > 0) {
+      if (selectionCount > 0) {
         event.preventDefault();
-        onRequestDeleteAssets?.([...selectedAssetIds]);
+        requestDeleteSelected(effectiveSelectedIds, selectionSummary.hiddenCount);
       } else if (currentRow?.type === "session") {
         event.preventDefault();
         onRequestDeleteAssets?.([currentRow.summary.id]);
@@ -488,7 +529,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
       return;
     }
     if (event.key === "Escape") {
-      if (selectedAssetIds.size > 0 || selectedFolderId) {
+      if (selectionCount > 0 || selectedFolderId) {
         event.preventDefault();
         clearSelection();
         setSelectedFolderId(null);
@@ -506,7 +547,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
       else if (currentRow.type === "folder") openMenuAt(x, y, { kind: "folder", id: currentRow.folder.id, childCount: currentRow.childCount });
       else openMenuAt(x, y, { kind: "group", groupKey: currentRow.groupKey, groupKind: currentRow.groupKind, tagId: currentRow.tagId, tagName: currentRow.tagName, expanded: currentRow.expanded });
     }
-  }, [tabStopKey, rows, visibleSessionIds, selectedAssetIds, selectedFolderId, focusRow, selectSession, selectFolder, toggleFolder, toggleGroup, openAssetRow, openMenuAt, setSelectedAssets, clearSelection, onRequestDeleteAssets]);
+  }, [tabStopKey, rows, visibleSessionIds, selectionCount, effectiveSelectedIds, selectionSummary.hiddenCount, selectedFolderId, focusRow, selectSession, selectFolder, toggleFolder, toggleGroup, openAssetRow, openMenuAt, setSelectedAssets, clearSelection, onRequestDeleteAssets, requestDeleteSelected]);
 
   // Dialogs / commands below are referenced by the key handler above; declare them
   // as hoisted function declarations inside the component? Instead we use refs/callbacks
@@ -531,8 +572,8 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   }
 
   const selectedTargetIds = useCallback((targetId: string): string[] => {
-    return selectedAssetIds.has(targetId) && selectedAssetIds.size > 0 ? [...selectedAssetIds] : [targetId];
-  }, [selectedAssetIds]);
+    return effectiveSelectedSet.has(targetId) && effectiveSelectedIds.length > 0 ? effectiveSelectedIds : [targetId];
+  }, [effectiveSelectedIds, effectiveSelectedSet]);
 
   const runAssetAction = useCallback(async (action: () => Promise<void>, failureKey: string) => {
     try {
@@ -646,12 +687,12 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
         setSaveTemplateFor(asset.id);
         break;
       case "delete":
-        onRequestDeleteAssets?.(ids);
+        requestDeleteSelected(ids, ids.filter(id => hiddenSelectedIdSet.has(id)).length);
         break;
       default:
         break;
     }
-  }, [menu.target, folderById, summaryById, selectedTargetIds, openAsset, onEditAsset, service, selectAsset, runAssetAction, toggleGroup, onRequestDeleteAssets]);
+  }, [menu.target, folderById, summaryById, selectedTargetIds, openAsset, onEditAsset, service, selectAsset, runAssetAction, toggleGroup, requestDeleteSelected, hiddenSelectedIdSet]);
 
   const closeMenu = useCallback(() => setMenu(previous => ({ ...previous, visible: false })), []);
 
@@ -715,11 +756,17 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
     }
   }, [dialog, service, showToast, t]);
 
-  const handleTagsConfirm = useCallback(async (changes: Record<string, string[]>) => {
+  const handleTagsConfirm = useCallback(async (result: LibraryTagEditResult) => {
+    if (!dialog || dialog.kind !== "tags") return;
+    const ids = dialog.ids;
     setDialogBusy(true);
     try {
-      for (const [assetId, tagNames] of Object.entries(changes)) {
-        await service.setTags(assetId, tagNames);
+      if (ids.length === 1) {
+        const tagNames = result.tagNamesByAsset[ids[0]];
+        if (tagNames) await service.setTags(ids[0], tagNames);
+      } else if (result.patch.addTags || result.patch.removeTags) {
+        // Multi-asset edits are one library transaction, never N setTags calls.
+        await service.batchUpdate(ids, result.patch);
       }
       setDialog(null);
     } catch (cause) {
@@ -727,7 +774,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
     } finally {
       setDialogBusy(false);
     }
-  }, [service, showToast, t]);
+  }, [dialog, service, showToast, t]);
 
   const handleDeleteFolderConfirm = useCallback(async (recursive: boolean) => {
     if (!dialog || dialog.kind !== "delete-folder") return;
@@ -760,6 +807,21 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
     if (!confirm) return;
     const current = confirm;
     setConfirm(null);
+    if (current.kind === "delete-hidden") {
+      onRequestDeleteAssets?.(current.ids);
+      return;
+    }
+    if (current.kind === "reset-library") {
+      try {
+        const result = await service.resetLibrary();
+        clearSelection();
+        await refresh();
+        showToast("success", t("sessionLibrary.resetSuccess", { path: result.backupPath }));
+      } catch (cause) {
+        showToast("error", t("sessionLibrary.resetFailed", { error: formatAppError(cause) }));
+      }
+      return;
+    }
     try {
       if (current.kind === "delete-folder") await service.deleteFolder(current.id, false);
       else await service.deleteTag(current.id);
@@ -767,7 +829,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
       const key = current.kind === "delete-folder" ? "sessionLibrary.deleteFolderFailed" : "sessionLibrary.tagsFailed";
       showToast("error", t(key, { error: formatAppError(cause) }));
     }
-  }, [confirm, service, showToast, t]);
+  }, [confirm, onRequestDeleteAssets, service, showToast, t, clearSelection, refresh]);
 
   const handleImportClick = useCallback(async () => {
     if (importFileBusy) return;
@@ -822,7 +884,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   }, [saveTemplateFor, saveTemplateBusy, service, showToast, t]);
 
   const handleFavoriteSelected = useCallback(async () => {
-    const ids = [...selectedAssetIds];
+    const ids = effectiveSelectedIds;
     if (ids.length === 0) return;
     const allFavorite = ids.every(id => summaryById.get(id)?.favorite === true);
     try {
@@ -830,7 +892,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
     } catch (cause) {
       showToast("error", t("sessionLibrary.favoriteFailed", { error: formatAppError(cause) }));
     }
-  }, [selectedAssetIds, summaryById, service, showToast, t]);
+  }, [effectiveSelectedIds, summaryById, service, showToast, t]);
 
   const handleSelectAllVisible = useCallback(() => {
     setSelectedAssets(visibleSessionIds);
@@ -967,7 +1029,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
           initialTagNamesByAsset={initialTagNamesByAsset}
           busy={dialogBusy}
           onCancel={() => setDialog(null)}
-          onConfirm={changes => void handleTagsConfirm(changes)}
+          onConfirm={result => void handleTagsConfirm(result)}
           createTag={name => service.createTag(name)}
         />
       );
@@ -988,11 +1050,11 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   })();
 
   const handleAssetDragStart = useCallback((event: ReactDragEvent<HTMLButtonElement>, row: Extract<LibraryRow, { type: "session" }>) => {
-    const ids = selectedAssetIds.has(row.summary.id) ? [...selectedAssetIds] : [row.summary.id];
+    const ids = effectiveSelectedSet.has(row.summary.id) ? effectiveSelectedIds : [row.summary.id];
     if (ids.length === 0) return;
     event.dataTransfer.effectAllowed = "copyMove";
     writeDragPayload(event.dataTransfer, { kind: "assets", ids });
-  }, [selectedAssetIds]);
+  }, [effectiveSelectedIds, effectiveSelectedSet]);
 
   const handleFolderDragStart = useCallback((event: ReactDragEvent<HTMLButtonElement>, folderId: string) => {
     event.dataTransfer.effectAllowed = "move";
@@ -1156,7 +1218,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
         </div>
       );
     }
-    const selected = selectedAssetIds.has(row.summary.id);
+    const selected = effectiveSelectedSet.has(row.summary.id);
     const activeCount = row.activeCount;
     return (
       <div key={row.key} className={styles.row} style={{ height: ROW_HEIGHT }} data-library-row="session">
@@ -1202,7 +1264,6 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   const filtering = result?.filtering ?? false;
   const hasExplicitFilters = Boolean(filterType || filterTag || filterFolder || filterFavorite || filterStatus);
   const activeFilterCount = (filterType ? 1 : 0) + (filterTag ? 1 : 0) + (filterFolder ? 1 : 0) + (filterFavorite ? 1 : 0) + (filterStatus ? 1 : 0);
-  const selectionCount = selectedAssetIds.size;
 
   return (
     <div className={styles.panel} data-testid="session-library-panel">
@@ -1211,6 +1272,15 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
           <span>{t("sessionLibrary.loadFailed", { error: error ?? "" })}</span>
           <GlassButton type="button" size="sm" onClick={() => void refresh()}>
             {t("sessionLibrary.retry")}
+          </GlassButton>
+          <GlassButton
+            type="button"
+            size="sm"
+            variant="danger"
+            data-testid="library-reset-open"
+            onClick={() => setConfirm({ kind: "reset-library" })}
+          >
+            {t("sessionLibrary.resetAction")}
           </GlassButton>
         </div>
       )}
@@ -1426,7 +1496,14 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
       {selectionCount > 0 && (
         <div className={styles.selectionBar} data-testid="library-selection-bar" role="status">
           <div className={styles.selectionHead}>
-            <span className={styles.selectionCount}>{t("sessionLibrary.selectedCount", { count: selectionCount })}</span>
+            <span className={styles.selectionCount}>
+              {t("sessionLibrary.selectedCount", { count: selectionCount })}
+              {selectionSummary.hiddenCount > 0 && (
+                <span className={styles.selectionHidden} data-testid="selection-hidden-count">
+                  {" · "}{t("sessionLibrary.selectedHiddenCount", { count: selectionSummary.hiddenCount })}
+                </span>
+              )}
+            </span>
             <button
               type="button"
               className={styles.selectionButton}
@@ -1439,28 +1516,28 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
             </button>
           </div>
           <div className={styles.selectionActions}>
-            <button type="button" className={styles.selectionButton} data-testid="selection-select-all" onClick={handleSelectAllVisible} disabled={visibleSessionIds.length === 0 || selectionCount === visibleSessionIds.length}>
+            <button type="button" className={styles.selectionButton} data-testid="selection-select-all" onClick={handleSelectAllVisible} disabled={!selectionSummary.canSelectAllRendered || selectionSummary.allRenderedSelected}>
               {t("batch.selectAllVisible")}
             </button>
-            <button type="button" className={styles.selectionButton} data-testid="selection-connect" onClick={() => setBatchConnectIds([...selectedAssetIds])}>
+            <button type="button" className={styles.selectionButton} data-testid="selection-connect" onClick={() => setBatchConnectIds(effectiveSelectedIds)}>
               {t("batch.connectAction")}
             </button>
-            <button type="button" className={styles.selectionButton} data-testid="selection-edit" onClick={() => setBatchEditIds([...selectedAssetIds])}>
+            <button type="button" className={styles.selectionButton} data-testid="selection-edit" onClick={() => setBatchEditIds(effectiveSelectedIds)}>
               {t("batch.editAction")}
             </button>
             <button type="button" className={styles.selectionButton} data-testid="selection-favorite" onClick={() => void handleFavoriteSelected()}>
-              {[...selectedAssetIds].every(id => summaryById.get(id)?.favorite === true) ? t("sessionLibrary.unfavorite") : t("sessionLibrary.favorite")}
+              {effectiveSelectedIds.every(id => summaryById.get(id)?.favorite === true) ? t("sessionLibrary.unfavorite") : t("sessionLibrary.favorite")}
             </button>
             <button type="button" className={styles.selectionButton} data-testid="selection-move" onClick={() => {
-              const folderIds = new Set([...selectedAssetIds].map(id => summaryById.get(id)?.folderId ?? null));
-              setDialog({ kind: "move-assets", ids: [...selectedAssetIds], initial: folderIds.size === 1 ? ([...folderIds][0] ?? "") : "" });
+              const folderIds = new Set(effectiveSelectedIds.map(id => summaryById.get(id)?.folderId ?? null));
+              setDialog({ kind: "move-assets", ids: effectiveSelectedIds, initial: folderIds.size === 1 ? ([...folderIds][0] ?? "") : "" });
             }}>
               {t("sessionLibrary.moveToFolder")}
             </button>
-            <button type="button" className={styles.selectionButton} data-testid="selection-tags" onClick={() => setDialog({ kind: "tags", ids: [...selectedAssetIds] })}>
+            <button type="button" className={styles.selectionButton} data-testid="selection-tags" onClick={() => setDialog({ kind: "tags", ids: effectiveSelectedIds })}>
               {t("sessionLibrary.tags")}
             </button>
-            <button type="button" className={styles.selectionButton} data-testid="selection-delete" onClick={() => onRequestDeleteAssets?.([...selectedAssetIds])}>
+            <button type="button" className={styles.selectionButton} data-testid="selection-delete" onClick={() => requestDeleteSelected(effectiveSelectedIds, selectionSummary.hiddenCount)}>
               {t("sessionLibrary.delete")}
             </button>
           </div>
@@ -1494,7 +1571,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
       />
       <ExportDialog
         open={exportOpen}
-        selectedIds={[...selectedAssetIds]}
+        selectedIds={effectiveSelectedIds}
         selectedFolderId={selectedFolderId}
         onClose={() => setExportOpen(false)}
       />
@@ -1522,10 +1599,20 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
 
       <ConfirmDialog
         open={confirm !== null}
-        title={confirm?.kind === "delete-tag" ? t("sessionLibrary.deleteTagTitle") : t("sessionLibrary.deleteFolderTitle")}
+        title={confirm?.kind === "delete-tag"
+          ? t("sessionLibrary.deleteTagTitle")
+          : confirm?.kind === "delete-hidden"
+            ? t("sessionLibrary.deleteHiddenTitle")
+            : confirm?.kind === "reset-library"
+              ? t("sessionLibrary.resetTitle")
+              : t("sessionLibrary.deleteFolderTitle")}
         message={confirm?.kind === "delete-tag"
           ? t("sessionLibrary.deleteTagMessage", { name: confirm.name })
-          : confirm ? t("sessionLibrary.deleteFolderEmptyMessage", { name: confirm.name }) : ""}
+          : confirm?.kind === "delete-hidden"
+            ? t("sessionLibrary.deleteHiddenMessage", { count: confirm.ids.length, hidden: confirm.hiddenCount })
+            : confirm?.kind === "reset-library"
+              ? t("sessionLibrary.resetMessage")
+              : confirm ? t("sessionLibrary.deleteFolderEmptyMessage", { name: confirm.name }) : ""}
         intent="danger"
         size="compact"
         onConfirm={() => { void handleConfirm(); }}

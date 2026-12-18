@@ -9,9 +9,11 @@ import { useSplitLayout } from "../../context/SplitLayoutContext";
 import {
   projectSessionRuntime,
   queryLibraryRows,
+  sessionRuntimeProjectionKey,
   type LibraryRow,
   type SessionQueryFilters,
 } from "../../core/session-library-query";
+import { computeVirtualWindow } from "../../core/virtual-window";
 import type { SessionLibraryViewMode } from "../../core/session-library";
 import { pluginRegistry } from "../../core/plugin-registry";
 import { getConnectionTypeLabel } from "../Layout/sessionPresentation";
@@ -43,6 +45,10 @@ interface QuickFilters {
 }
 
 const EMPTY_QUICK_FILTERS: QuickFilters = { type: "", tag: "", folder: "", status: "", favorite: false };
+const QUICK_ROW_HEIGHT = 70;
+const QUICK_VIRTUAL_THRESHOLD = 80;
+const QUICK_OVERSCAN = 6;
+const QUICK_VIEWPORT_FALLBACK = 336;
 
 function folderPathMap(folders: readonly { id: string; name: string; parentId: string | null }[]): Map<string, string> {
   const byId = new Map(folders.map(folder => [folder.id, folder]));
@@ -74,6 +80,7 @@ export default function CommandPalette({ isOpen, onClose, mode = "commands", onE
   const reducedMotion = useReducedMotion();
   const inputRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const shortcuts = useShortcuts();
   const { snapshot } = useSessionLibrary();
   const { state: sessionState } = useSession();
@@ -83,6 +90,8 @@ export default function CommandPalette({ isOpen, onClose, mode = "commands", onE
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [filters, setFilters] = useState<QuickFilters>(EMPTY_QUICK_FILTERS);
+  const [quickScrollTop, setQuickScrollTop] = useState(0);
+  const [quickViewportHeight, setQuickViewportHeight] = useState(QUICK_VIEWPORT_FALLBACK);
 
   useModalFocus(dialogRef, { open: isOpen, busy: false, onDismiss: onClose, focusKey: mode });
 
@@ -125,9 +134,15 @@ export default function CommandPalette({ isOpen, onClose, mode = "commands", onE
 
   // Quick Open and the library panel consume the same derived runtime projection
   // so status filters/active counts never diverge between the two surfaces.
+  // Lifecycle-only key keeps session-stats ticks from invalidating the catalog query.
+  const runtimeProjectionKey = useMemo(
+    () => sessionRuntimeProjectionKey(sessionState.tabs),
+    [sessionState.tabs],
+  );
   const runtimeProjection = useMemo(
     () => projectSessionRuntime(sessionState.tabs),
-    [sessionState.tabs],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [runtimeProjectionKey],
   );
 
   const quickResult = useMemo(() => {
@@ -146,6 +161,19 @@ export default function CommandPalette({ isOpen, onClose, mode = "commands", onE
     [quickResult],
   );
 
+  const quickVirtual = isSessions && sessionRows.length >= QUICK_VIRTUAL_THRESHOLD;
+  const quickWindow = useMemo(
+    () => computeVirtualWindow(
+      sessionRows.length,
+      QUICK_ROW_HEIGHT,
+      quickScrollTop,
+      quickViewportHeight,
+      QUICK_OVERSCAN,
+    ),
+    [sessionRows.length, quickScrollTop, quickViewportHeight],
+  );
+  const quickSlice = quickVirtual ? sessionRows.slice(quickWindow.start, quickWindow.end) : sessionRows;
+
   const folderPaths = useMemo(() => folderPathMap(snapshot?.folders ?? []), [snapshot]);
   const typeOptions = useMemo(() => pluginRegistry.getByCapability("connection").map(plugin => ({
     id: plugin.manifest.id,
@@ -159,11 +187,43 @@ export default function CommandPalette({ isOpen, onClose, mode = "commands", onE
     setQuery("");
     setSelectedIndex(0);
     setFilters(EMPTY_QUICK_FILTERS);
+    setQuickScrollTop(0);
+    if (listRef.current) listRef.current.scrollTop = 0;
   }, [isOpen, mode]);
 
   useEffect(() => {
     setSelectedIndex(0);
+    setQuickScrollTop(0);
+    if (listRef.current) listRef.current.scrollTop = 0;
   }, [query, filters]);
+
+  useEffect(() => {
+    if (!isOpen || !isSessions) return;
+    const element = listRef.current;
+    if (!element) return;
+    const update = () => setQuickViewportHeight(element.clientHeight || QUICK_VIEWPORT_FALLBACK);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [isOpen, isSessions]);
+
+  useEffect(() => {
+    if (!isOpen || !isSessions) return;
+    const element = listRef.current;
+    if (!element) return;
+    const rowTop = selectedIndex * QUICK_ROW_HEIGHT;
+    const rowBottom = rowTop + QUICK_ROW_HEIGHT;
+    const viewportTop = element.scrollTop;
+    const viewportBottom = viewportTop + (element.clientHeight || QUICK_VIEWPORT_FALLBACK);
+    let nextScrollTop = viewportTop;
+    if (rowTop < viewportTop) nextScrollTop = rowTop;
+    else if (rowBottom > viewportBottom) nextScrollTop = rowBottom - (element.clientHeight || QUICK_VIEWPORT_FALLBACK);
+    if (nextScrollTop !== viewportTop) {
+      element.scrollTop = Math.max(0, nextScrollTop);
+      setQuickScrollTop(element.scrollTop);
+    }
+  }, [selectedIndex, isOpen, isSessions]);
 
   const handleSelectCommand = useCallback((command: CommandItem) => {
     onExecute?.(command.id);
@@ -202,6 +262,42 @@ export default function CommandPalette({ isOpen, onClose, mode = "commands", onE
   const paletteTitle = isSessions ? t("quickOpen.title") : t("palette.placeholder");
   const inputTestId = isSessions ? "quick-open-input" : "command-palette-input";
   const overlayTestId = isSessions ? "quick-open-overlay" : "command-palette-overlay";
+
+  const renderSessionRow = (row: Extract<LibraryRow, { type: "session" }>, index: number) => {
+    const summary = row.summary;
+    const path = summary.folderId ? (folderPaths.get(summary.folderId) ?? "") : "";
+    return (
+      <div
+        key={row.key}
+        data-testid="quick-open-entry"
+        data-asset-id={summary.id}
+        data-row-index={index}
+        role="option"
+        aria-selected={index === selectedIndex}
+        className={`${styles.item} ${styles.quickItem} liquid-interactive-row`}
+        data-current={index === selectedIndex}
+        style={{ height: QUICK_ROW_HEIGHT, boxSizing: "border-box" }}
+        onClick={() => openSessionAt(index)}
+        onMouseEnter={() => setSelectedIndex(index)}
+      >
+        <span className={styles.quickText}>
+          <span className={styles.quickNameLine}>
+            <span className={styles.itemLabel}>{summary.name}</span>
+            {summary.favorite && <span className={styles.quickFavorite}>★</span>}
+            {row.activeCount > 0 && (
+              <span className={styles.quickActive}>{t("sessionLibrary.activeInstances", { count: row.activeCount })}</span>
+            )}
+          </span>
+          <span className={styles.quickEndpoint}>{summary.endpoint}</span>
+          <span className={styles.quickPath}>
+            {getConnectionTypeLabel(summary.pluginId, t)}
+            {path ? ` · ${path}` : ` · ${t("sessionLibrary.moveToRoot")}`}
+            {` · ${row.activeCount > 0 ? t("sessionLibrary.statusActive") : t("sessionLibrary.statusIdle")}`}
+          </span>
+        </span>
+      </div>
+    );
+  };
 
   return (
     <AnimatePresence>
@@ -307,44 +403,28 @@ export default function CommandPalette({ isOpen, onClose, mode = "commands", onE
                 </>
               )}
 
-              <div className={styles.list} data-testid={isSessions ? "quick-open-list" : "command-palette-list"} role="listbox" aria-label={paletteTitle}>
+              <div
+                ref={listRef}
+                className={styles.list}
+                data-testid={isSessions ? "quick-open-list" : "command-palette-list"}
+                role="listbox"
+                aria-label={paletteTitle}
+                onScroll={isSessions ? event => setQuickScrollTop(event.currentTarget.scrollTop) : undefined}
+              >
                 {isSessions ? (
                   sessionRows.length === 0 ? (
                     <div className={styles.empty}>{snapshot ? t("quickOpen.noResults") : t("sessionLibrary.loading")}</div>
+                  ) : quickVirtual ? (
+                    <div
+                      data-testid="quick-open-virtual-canvas"
+                      style={{ height: sessionRows.length * QUICK_ROW_HEIGHT, position: "relative" }}
+                    >
+                      <div style={{ position: "absolute", top: quickWindow.start * QUICK_ROW_HEIGHT, left: 0, right: 0 }}>
+                        {quickSlice.map((row, offset) => renderSessionRow(row, quickWindow.start + offset))}
+                      </div>
+                    </div>
                   ) : (
-                    sessionRows.map((row, index) => {
-                      const summary = row.summary;
-                      const path = summary.folderId ? (folderPaths.get(summary.folderId) ?? "") : "";
-                      return (
-                        <div
-                          key={row.key}
-                          data-testid="quick-open-entry"
-                          data-asset-id={summary.id}
-                          role="option"
-                          aria-selected={index === selectedIndex}
-                          className={`${styles.item} ${styles.quickItem} liquid-interactive-row`}
-                          data-current={index === selectedIndex}
-                          onClick={() => openSessionAt(index)}
-                          onMouseEnter={() => setSelectedIndex(index)}
-                        >
-                          <span className={styles.quickText}>
-                            <span className={styles.quickNameLine}>
-                              <span className={styles.itemLabel}>{summary.name}</span>
-                              {summary.favorite && <span className={styles.quickFavorite}>★</span>}
-                              {row.activeCount > 0 && (
-                                <span className={styles.quickActive}>{t("sessionLibrary.activeInstances", { count: row.activeCount })}</span>
-                              )}
-                            </span>
-                            <span className={styles.quickEndpoint}>{summary.endpoint}</span>
-                            <span className={styles.quickPath}>
-                              {getConnectionTypeLabel(summary.pluginId, t)}
-                              {path ? ` · ${path}` : ` · ${t("sessionLibrary.moveToRoot")}`}
-                              {` · ${row.activeCount > 0 ? t("sessionLibrary.statusActive") : t("sessionLibrary.statusIdle")}`}
-                            </span>
-                          </span>
-                        </div>
-                      );
-                    })
+                    quickSlice.map((row, index) => renderSessionRow(row, index))
                   )
                 ) : filteredCommands.length === 0 ? (
                   <div className={styles.empty}>{t("palette.noResults")}</div>

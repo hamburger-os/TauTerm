@@ -82,7 +82,7 @@ export default function ConnectDialog({
     bindInstanceToAsset,
     reportError,
   } = useSession();
-  const { service, selectAsset, snapshot } = useSessionLibrary();
+  const { service, selectAsset } = useSessionLibrary();
   const { openAsset, openTemporarySession } = useSplitLayout();
   const dialogRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -95,9 +95,6 @@ export default function ConnectDialog({
   const isSaveAs = mode === "saveAs";
   const isQuick = mode === "quick";
   const isTemplate = mode === "template" && Boolean(template);
-  const editAsset = editAssetId
-    ? snapshot?.sessions.find(session => session.id === editAssetId)
-    : undefined;
   const linkedInstances = editAssetId
     ? state.tabs.filter(tab => !tab.restored && tab.savedSessionId === editAssetId)
     : [];
@@ -111,6 +108,7 @@ export default function ConnectDialog({
   const [resolvedDefaultSessionName, setResolvedDefaultSessionName] = useState("");
   const [savedParams, setSavedParams] = useState<Record<string, unknown> | undefined>(undefined);
   const [loadedRevision, setLoadedRevision] = useState<number | null>(null);
+  const [loadedDetailAssetId, setLoadedDetailAssetId] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [refreshingEndpoints, setRefreshingEndpoints] = useState(false);
@@ -131,12 +129,19 @@ export default function ConnectDialog({
   const pluginConnectionConfigValid = selectedPlugin?.isConnectionConfigValid?.(pluginParams, endpoint, savedParams) !== false;
   const canResolveEndpoint = Boolean(selectedPlugin?.resolveEndpoint || endpoint.trim());
   const hasFixedSource = isSaveAs && Boolean(sourceSessionId);
-  const canSubmit = !connecting && !loadingDetail && (PluginConnectForm
+  const detailReadyForEdit = !isEdit
+    || (!loadingDetail && loadedDetailAssetId === editAssetId && loadedRevision !== null);
+  const canSubmit = !connecting && !loadingDetail && detailReadyForEdit && (PluginConnectForm
     ? pluginConnectionConfigValid && (workspaceControlsConnection || canResolveEndpoint)
     : workspaceControlsConnection);
 
   const endpointRefreshRequestRef = useRef(0);
   const defaultNameRequestRef = useRef(0);
+  const detailRequestRef = useRef(0);
+  const editAssetIdRef = useRef(editAssetId);
+  editAssetIdRef.current = editAssetId;
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
 
   const availableModes = pluginRegistry.getByCapability("connection");
   const modeGroups = sessionTypeGroups.map(group => ({
@@ -178,11 +183,25 @@ export default function ConnectDialog({
 
   const loadDetail = useCallback(async () => {
     if (!editAssetId) return;
+    const targetAssetId = editAssetId;
+    const requestId = ++detailRequestRef.current;
     setLoadingDetail(true);
     setError(null);
     setSaveFailed(false);
+    setLoadedDetailAssetId(null);
     try {
-      const detail = await service.get(editAssetId);
+      const detail = await service.get(targetAssetId);
+      // Ignore responses invalidated by close/reopen/mode/edit-target changes.
+      if (!isOpenRef.current || requestId !== detailRequestRef.current || editAssetIdRef.current !== targetAssetId) return;
+      if (detail.id !== targetAssetId) {
+        setError(i18n.t("sessionLibrary.loadDetailFailed", {
+          error: "Loaded session detail does not match the requested asset",
+        }));
+        setLoadedRevision(null);
+        setDirtyBaseline(EMPTY_DRAFT_SIGNATURE);
+        setStep("config");
+        return;
+      }
       const plugin = pluginRegistry.get(detail.pluginId);
       const normalizedParams = plugin?.normalizeConnectionParams?.(detail.params) ?? detail.params;
       const options = pluginRegistry.resolveSessionOptions(detail.pluginId, {
@@ -197,14 +216,18 @@ export default function ConnectDialog({
       setSessionOptions(options);
       setSessionName(detail.name);
       setLoadedRevision(detail.revision);
+      setLoadedDetailAssetId(detail.id);
       setDirtyBaseline(connectionDraftSignature(detail.pluginId, normalizedParams, detail.endpoint, detail.name, options));
       setStep("config");
     } catch (cause) {
+      if (!isOpenRef.current || requestId !== detailRequestRef.current || editAssetIdRef.current !== targetAssetId) return;
       setError(i18n.t("sessionLibrary.loadDetailFailed", { error: formatAppError(cause) }));
+      setLoadedRevision(null);
+      setLoadedDetailAssetId(null);
       setDirtyBaseline(EMPTY_DRAFT_SIGNATURE);
       setStep("config");
     } finally {
-      setLoadingDetail(false);
+      if (requestId === detailRequestRef.current) setLoadingDetail(false);
     }
   }, [editAssetId, service]);
 
@@ -212,12 +235,14 @@ export default function ConnectDialog({
   useEffect(() => {
     ++endpointRefreshRequestRef.current;
     ++defaultNameRequestRef.current;
+    ++detailRequestRef.current;
     setRefreshingEndpoints(false);
     setError(null);
     setSaveFailed(false);
     setConnecting(false);
     setResolvedDefaultSessionName("");
     setSavedParams(undefined);
+    setLoadedDetailAssetId(null);
     setLoadedRevision(null);
     setTemplateDefinition(undefined);
     if (!isOpen) {
@@ -396,12 +421,18 @@ export default function ConnectDialog({
 
   const handleSubmit = useCallback(async (intent: SubmitIntent) => {
     if (connecting || loadingDetail) return;
+    if (isEdit && (!detailReadyForEdit || loadedDetailAssetId !== editAssetId || loadedRevision === null)) return;
+    const submitToken = detailRequestRef.current;
+    const submitEditAssetId = editAssetId;
     setError(null);
     setSaveFailed(false);
     setConnecting(true);
     try {
       const draft = await resolveDraft();
       if (!draft) return;
+      // Close/reopen/mode/edit-target changes after an async draft lookup must
+      // never commit a stale form to a different asset.
+      if (!isOpenRef.current || submitToken !== detailRequestRef.current || submitEditAssetId !== editAssetIdRef.current) return;
 
       if (isQuick) {
         const connectedId = await openTemporarySession({
@@ -422,9 +453,10 @@ export default function ConnectDialog({
       }
 
       if (isEdit && editAssetId && intent !== "saveAs") {
+        if (loadedRevision === null || loadedDetailAssetId !== editAssetIdRef.current) return;
         const updated = await service.updateConfig({
           savedSessionId: editAssetId,
-          expectedRevision: loadedRevision ?? editAsset?.revision ?? 0,
+          expectedRevision: loadedRevision,
           name: draft.name,
           pluginId: draft.pluginId,
           endpoint: draft.endpoint,
@@ -444,9 +476,11 @@ export default function ConnectDialog({
         let definition: unknown;
         try {
           const captured = await service.getDefinition(sourceSessionId);
+          if (submitToken !== detailRequestRef.current) return;
           if (captured.definition !== null && captured.definition !== undefined) definition = captured.definition;
         } catch {
           // Offline-opened workspaces may have no runtime handle/definition yet.
+          if (submitToken !== detailRequestRef.current) return;
         }
         const created = await service.create({
           name: draft.name,
@@ -483,11 +517,13 @@ export default function ConnectDialog({
         // source asset's current definition explicitly.
         try {
           const captured = await service.getDefinition(editAssetId);
+          if (submitToken !== detailRequestRef.current || submitEditAssetId !== editAssetIdRef.current) return;
           if (captured.definition !== null && captured.definition !== undefined) {
             draftDefinition = captured.definition;
           }
         } catch {
           // A missing definition is valid for protocols without engineering definitions.
+          if (submitToken !== detailRequestRef.current || submitEditAssetId !== editAssetIdRef.current) return;
         }
       }
       const created = await service.create({
@@ -521,13 +557,14 @@ export default function ConnectDialog({
   }, [
     connecting,
     loadingDetail,
+    detailReadyForEdit,
+    loadedDetailAssetId,
     isQuick,
     isEdit,
     isSaveAs,
     isTemplate,
     templateDefinition,
     editAssetId,
-    editAsset,
     loadedRevision,
     sourceSessionId,
     resolveDraft,

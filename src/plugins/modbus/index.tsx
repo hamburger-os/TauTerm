@@ -11,6 +11,7 @@ export const modbusPlugin = definePlugin({
   manifest: manifestJson as PluginManifest,
   connectForm: ModbusConnectForm,
   defaultConnectionParams: () => defaultModbusSessionParams(),
+  normalizeConnectionParams: params => normalizeModbusSessionParams(params),
   defaultSessionOptions: () => ({ transferEnabled: false, sendBarEnabled: false }),
   isConnectionConfigValid: params => {
     const config = normalizeModbusSessionParams(params);

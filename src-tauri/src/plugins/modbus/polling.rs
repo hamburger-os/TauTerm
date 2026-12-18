@@ -192,6 +192,25 @@ impl WatchScheduler {
             let _ = worker.join();
         }
     }
+
+    /// Non-blocking cancellation for the bounded drain loop. Completion is observed by
+    /// [`activity_active`](Self::activity_active), which remains true until the worker has
+    /// actually returned from a possibly blocking protocol transaction.
+    pub fn signal_stop(&self) {
+        self.running.store(false, Ordering::Release);
+    }
+
+    /// True while the desired state is running or the worker thread is still alive.
+    pub fn activity_active(&self) -> bool {
+        if self.running.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if worker.as_ref().is_some_and(|handle| handle.is_finished()) {
+            worker.take();
+        }
+        worker.is_some()
+    }
 }
 
 impl Drop for WatchScheduler {

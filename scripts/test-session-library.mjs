@@ -37,8 +37,24 @@ import {
   resolveRuntimeStatus,
   searchLibrarySessions,
   searchSessionSummaries,
+  sessionRuntimeProjectionKey,
   tokenizeSessionQuery,
 } from "../src/core/session-library-query.ts";
+import {
+  buildFolderStructure,
+  getLibrarySnapshotIndex,
+} from "../src/core/session-library-projection.ts";
+import {
+  areLibrarySelectionsEqual,
+  pruneLibrarySelection,
+  summarizeLibrarySelection,
+} from "../src/core/session-library-selection.ts";
+import {
+  buildLibraryTagEditResult,
+  computeLibraryTagPatch,
+  computeLibraryTagStates,
+} from "../src/core/session-library-batch.ts";
+import { computeVirtualWindow } from "../src/core/virtual-window.ts";
 import {
   allocateChannelIndex,
   areConnectionRefsEqual,
@@ -604,6 +620,94 @@ const projected = projectSessionRuntime([
 ]);
 assert.deepEqual(projected.activeBySavedId, { a: 2, b: 1, c: 1 }, "restored placeholders are not active instances; offline-opened workbenches are");
 assert.deepEqual(projected.statusBySavedId, { a: "active", b: "connecting", c: "active" }, "active beats connecting for the same asset");
+
+// Regression: disconnected/zombie tabs are not active instances; explicit idle
+// status stays consistent with the shared lifecycle definition.
+const zombieProjection = projectSessionRuntime([
+  { savedSessionId: "zombie", state: "disconnected" },
+  { savedSessionId: "zombie", state: "disconnected" },
+  { savedSessionId: "live", state: "connecting" },
+  { savedSessionId: "live", state: "connected" },
+  { savedSessionId: "live", state: "disconnecting" },
+  { savedSessionId: "offline", state: "disconnected", offlineOpened: true },
+  { savedSessionId: "restored", state: "connected", restored: true },
+]);
+assert.deepEqual(zombieProjection.activeBySavedId, { live: 3, offline: 1 }, "only live/offlineOpened tabs count as active instances");
+assert.equal(zombieProjection.statusBySavedId.zombie, "idle");
+assert.equal(zombieProjection.statusBySavedId.live, "active");
+assert.equal(zombieProjection.statusBySavedId.offline, "active");
+assert.equal("restored" in zombieProjection.statusBySavedId, false, "restored placeholders are not instances");
+assert.equal(resolveRuntimeStatus("zombie", zombieProjection.activeBySavedId, zombieProjection.statusBySavedId), "idle");
+assert.deepEqual(
+  searchSessionSummaries(
+    [summary("zombie"), summary("live"), summary("offline"), summary("restored")],
+    { filters: { status: "active" }, ...zombieProjection },
+  ).map(r => r.session.id),
+  ["live", "offline"],
+  "disconnected tabs never satisfy the active status filter",
+);
+// Status precedence is order-independent: connecting first then connected is active.
+assert.equal(
+  projectSessionRuntime([
+    { savedSessionId: "x", state: "connecting" },
+    { savedSessionId: "x", state: "connected" },
+  ]).statusBySavedId.x,
+  "active",
+);
+assert.equal(
+  projectSessionRuntime([
+    { savedSessionId: "x", state: "connected" },
+    { savedSessionId: "x", state: "disconnected" },
+  ]).statusBySavedId.x,
+  "active",
+);
+// Runtime projection memo key ignores non-lifecycle fields (session-stats ticks).
+const statsTab = (stats, state = "connected") => ({ savedSessionId: "a", state, stats, name: "n", id: "runtime" });
+assert.equal(
+  sessionRuntimeProjectionKey([{ savedSessionId: "a", state: "connected", stats: { rxBytes: 1 } }]),
+  sessionRuntimeProjectionKey([{ savedSessionId: "a", state: "connected", stats: { rxBytes: 999 } }]),
+  "stats-only changes must keep the runtime projection key stable",
+);
+assert.notEqual(
+  sessionRuntimeProjectionKey([statsTab({}, "disconnected")]),
+  sessionRuntimeProjectionKey([statsTab({}, "connected")]),
+  "lifecycle changes must invalidate the runtime projection key",
+);
+assert.notEqual(
+  sessionRuntimeProjectionKey([{ savedSessionId: "a", state: "connected" }]),
+  sessionRuntimeProjectionKey([{ savedSessionId: "b", state: "connected" }]),
+);
+assert.notEqual(
+  sessionRuntimeProjectionKey([{ savedSessionId: "a", state: "disconnected", offlineOpened: true }]),
+  sessionRuntimeProjectionKey([{ savedSessionId: "a", state: "disconnected" }]),
+);
+
+// Snapshot index is cached per snapshot object and shared with folder structure/query.
+const cachedIndex = getLibrarySnapshotIndex(filterLib);
+assert.strictEqual(getLibrarySnapshotIndex(filterLib), cachedIndex, "same snapshot object reuses one index");
+assert.strictEqual(buildFolderStructure(filterLib), cachedIndex.structure, "buildFolderStructure reuses the index");
+assert.deepEqual(cachedIndex.sessionIdsByTagId.get("t-blue"), ["a", "b"]);
+assert.deepEqual(cachedIndex.sessionIdsByPluginId.get("serial"), ["b", "e"]);
+assert.deepEqual(cachedIndex.untaggedSessionIds, ["c"]);
+for (const query of [
+  { query: "alpha" },
+  { filters: { tag: "red" } },
+  { query: "tag:blue folder:Ops" },
+  { filters: { status: "active" }, activeBySavedId: { a: 1 }, statusBySavedId: { a: "active" } },
+  { query: "favorite:true type:ssh" },
+]) {
+  assert.deepEqual(
+    searchLibrarySessions(filterLib, query).map(result => [result.session.id, result.score]),
+    searchSessionSummaries(filterLib.sessions, query, { tags: filterLib.tags, folders: filterLib.folders })
+      .map(result => [result.session.id, result.score]),
+    `indexed search parity for ${JSON.stringify(query)}`,
+  );
+}
+assert.deepEqual(
+  queryLibraryRows(filterLib, { query: "alpha", viewMode: "flat" }).rows.map(row => row.summary.id),
+  ["a"],
+);
+
 const activeMap = { act: 1, conn: 2 };
 const statusMap = { conn: "connecting" };
 assert.deepEqual(ids(searchSessionSummaries(statusLib.sessions, { filters: { status: "active" }, activeBySavedId: activeMap, statusBySavedId: statusMap })), ["act"]);
@@ -735,7 +839,7 @@ assert.deepEqual(favs.rows.filter(r => r.type === "session").map(r => r.summary.
   await service.importApply("C:/in.json", "digest", [{ index: 0, action: "create" }]);
   await service.getDefinition("s1");
   await service.bindInstance("s1", "s2");
-  await service.updateDefinition("s1", 4, { x: 1 });
+  await service.updateDefinition("s1", "7", 4, { x: 1 });
   await service.snapshot(); // stateless: each call invokes again
 
   const byCommand = (name) => calls.filter(call => call.command === name);
@@ -774,7 +878,7 @@ assert.deepEqual(favs.rows.filter(r => r.type === "session").map(r => r.summary.
   assert.deepEqual(byCommand("session_library_import_apply")[0].args, { path: "C:/in.json", expectedDigest: "digest", decisions: [{ index: 0, action: "create" }] });
   assert.deepEqual(byCommand("session_definition_get")[0].args, { sessionId: "s1" });
   assert.deepEqual(byCommand("session_library_bind_instance")[0].args, { sessionId: "s1", savedSessionId: "s2" });
-  assert.deepEqual(byCommand("session_definition_update")[0].args, { sessionId: "s1", expectedRevision: 4, definition: { x: 1 } });
+  assert.deepEqual(byCommand("session_definition_update")[0].args, { sessionId: "s1", runtimeId: "7", expectedRevision: 4, definition: { x: 1 } });
 
   // Every documented command is reachable through the wrapper table.
   const expectedCommands = [
@@ -787,7 +891,7 @@ assert.deepEqual(favs.rows.filter(r => r.type === "session").map(r => r.summary.
     "session_library_delete_tag", "session_library_mark_used", "session_library_batch_connect_plan",
     "session_library_templates_list", "session_library_template_get",
     "session_library_template_save_from_session", "session_library_template_delete",
-    "session_library_export", "session_library_import_preview", "session_library_import_apply",
+    "session_library_export", "session_library_reset", "session_library_import_preview", "session_library_import_apply",
     "session_definition_get", "session_definition_update", "session_library_bind_instance",
   ];
   assert.deepEqual(Object.values(SESSION_LIBRARY_COMMANDS).sort(), expectedCommands.sort());
@@ -905,4 +1009,103 @@ assert.deepEqual(favs.rows.filter(r => r.type === "session").map(r => r.summary.
   assert.deepEqual(createChannelConnectionRef(instA.ref, 4), { savedSessionId: "ssh-a", groupId: instA.ref.groupId, channelIndex: 4 });
 }
 
-console.log("session-library: reducer, query, service and view-group invariants passed");
+/* -------------------------------------------------------------------------- */
+/* 8. Scoped selection model                                                    */
+/* -------------------------------------------------------------------------- */
+{
+  const selected = new Set(["a", "b", "c"]);
+  const pruned = pruneLibrarySelection(selected, ["b", "c", "d"]);
+  assert.deepEqual([...pruned], ["b", "c"]);
+  assert.deepEqual([...selected], ["a", "b", "c"], "prune never mutates the input selection");
+  assert.strictEqual(pruneLibrarySelection(selected, ["a", "b", "c", "d"]), selected, "unchanged intersection keeps identity");
+  assert.deepEqual([...pruneLibrarySelection(selected, [])], [], "empty query result clears selection");
+
+  const full = summarizeLibrarySelection(new Set(["a", "b", "c"]), ["a", "b", "c", "d"], ["a", "d"]);
+  assert.deepEqual(full.effectiveIds, ["a", "b", "c"]);
+  assert.deepEqual(full.hiddenIds, ["b", "c"], "selected assets hidden by collapse remain in effective selection");
+  assert.equal(full.hiddenCount, 2);
+  assert.equal(full.allRenderedSelected, false);
+  assert.equal(full.canSelectAllRendered, true);
+
+  const allRendered = summarizeLibrarySelection(new Set(["a", "b", "c"]), ["a", "b", "c", "d"], ["a", "b", "c"]);
+  assert.equal(allRendered.allRenderedSelected, true);
+  assert.equal(allRendered.hiddenCount, 0);
+  // Same count, different set: select-all comparison must be by set, not size.
+  const sameCountDifferentSet = summarizeLibrarySelection(new Set(["a", "b", "x"]), ["a", "b", "x", "c"], ["a", "b", "c"]);
+  assert.equal(sameCountDifferentSet.effectiveIds.length, 3);
+  assert.equal(sameCountDifferentSet.allRenderedSelected, false, "count equality must not imply all rendered selected");
+  // Selection outside the filter result is never effective.
+  const outOfScope = summarizeLibrarySelection(new Set(["a", "x"]), ["a", "b"], ["a", "b"]);
+  assert.deepEqual(outOfScope.effectiveIds, ["a"]);
+  assert.deepEqual(outOfScope.hiddenIds, []);
+  assert.equal(outOfScope.hiddenCount, 0);
+  assert.equal(outOfScope.allRenderedSelected, false);
+  assert.deepEqual([...pruneLibrarySelection(new Set(["a", "x"]), ["a", "b"])], ["a"]);
+
+  const empty = summarizeLibrarySelection(new Set(["a"]), ["a"], []);
+  assert.equal(empty.canSelectAllRendered, false);
+  assert.equal(empty.allRenderedSelected, false);
+  assert.equal(empty.hiddenCount, 1, "selected item inside a collapsed/empty rendering is hidden");
+
+  assert.equal(areLibrarySelectionsEqual(["a", "b"], new Set(["b", "a"])), true);
+  assert.equal(areLibrarySelectionsEqual(["a", "b"], ["a", "b", "c"]), false);
+  assert.equal(areLibrarySelectionsEqual(["a", "b"], ["a", "x"]), false);
+  assert.equal(areLibrarySelectionsEqual([], []), true);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 9. Batch tag tri-state + single patch                                        */
+/* -------------------------------------------------------------------------- */
+{
+  const assets = ["a", "b", "c"];
+  const names = { a: ["red", "blue"], b: ["red"], c: [] };
+  const states = computeLibraryTagStates(assets, names);
+  assert.deepEqual(states, { red: "some", blue: "some" });
+  assert.deepEqual(computeLibraryTagStates(["a", "b"], { a: ["Red "], b: ["red"] }), { Red: "all" });
+  assert.deepEqual(computeLibraryTagStates(["a"], { a: ["x", "x", "X"] }), { x: "all" });
+  assert.deepEqual(computeLibraryTagStates([], {}), {});
+
+  const patch = computeLibraryTagPatch(assets, names, { red: "none", blue: "all", green: "none" });
+  assert.deepEqual(patch, { addTags: ["blue"], removeTags: ["red"] }, "mixed tag removal and add-to-all produce one disjoint patch");
+  assert.equal("green" in patch, false, "removing a tag nobody has is a no-op");
+  assert.deepEqual(computeLibraryTagPatch(assets, names, { red: "some", blue: "some" }), {}, "untouched mixed tags stay unchanged");
+  assert.deepEqual(computeLibraryTagPatch(assets, names, { red: "all", blue: "all" }), { addTags: ["red", "blue"] });
+  assert.deepEqual(computeLibraryTagPatch(["a", "b"], { a: ["red"], b: ["red"] }, { red: "none" }), { removeTags: ["red"] });
+  assert.deepEqual(computeLibraryTagPatch(assets, names, { "  new   tag ": "all" }), { addTags: ["new tag"] });
+  assert.deepEqual(computeLibraryTagPatch([], names, { red: "none" }), {});
+  // Adding a tag missing from one selected asset emits only addTags.
+  const conflicting = computeLibraryTagPatch(["a", "b"], { a: ["red"], b: [] }, { red: "all" });
+  assert.deepEqual(conflicting, { addTags: ["red"] });
+  assert.deepEqual(Object.keys(conflicting).sort(), ["addTags"]);
+
+  const single = buildLibraryTagEditResult(["a"], { a: ["red", "blue"] }, { red: "none", blue: "some", newTag: "all" });
+  assert.deepEqual(single.patch, { addTags: ["newTag"], removeTags: ["red"] });
+  assert.deepEqual(single.tagNamesByAsset, { a: ["blue", "newTag"] });
+  const unchanged = buildLibraryTagEditResult(["a"], { a: ["red"] }, { red: "some" });
+  assert.deepEqual(unchanged.patch, {});
+  assert.deepEqual(unchanged.tagNamesByAsset, {});
+  const multi = buildLibraryTagEditResult(assets, names, states);
+  assert.deepEqual(multi.patch, {}, "all initial states applied unchanged are a no-op");
+  assert.deepEqual(multi.tagNamesByAsset, {});
+  const mixedClear = buildLibraryTagEditResult(assets, names, { ...states, red: "none" });
+  assert.deepEqual(mixedClear.patch, { removeTags: ["red"] });
+  assert.equal(mixedClear.patch.addTags, undefined);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 10. Virtual window math                                                      */
+/* -------------------------------------------------------------------------- */
+{
+  const window = computeVirtualWindow(10_000, 70, 350_000, 350, 4);
+  assert.deepEqual(window, { start: 4996, end: 5009 });
+  assert.ok(window.end - window.start < 20, "10k results render a bounded window");
+  assert.deepEqual(computeVirtualWindow(10_000, 70, 0, 350, 4), { start: 0, end: 9 });
+  assert.deepEqual(computeVirtualWindow(10_000, 70, 999_999_999, 350, 4), { start: 9991, end: 10_000 });
+  assert.deepEqual(computeVirtualWindow(0, 70, 0, 350, 4), { start: 0, end: 0 });
+  assert.deepEqual(computeVirtualWindow(3, 70, -50, 350, 0), { start: 0, end: 3 });
+  assert.deepEqual(computeVirtualWindow(Number.NaN, 70, 0, 350, 4), { start: 0, end: 0 });
+  assert.deepEqual(computeVirtualWindow(5, 0, 0, 350, 4), { start: 0, end: 0 });
+  assert.deepEqual(computeVirtualWindow(3, 70, 50, 350, 0), { start: 0, end: 3 });
+}
+
+console.log("session-library: reducer, query, index, selection, batch-tag and view-group invariants passed");

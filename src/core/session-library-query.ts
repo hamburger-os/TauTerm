@@ -36,13 +36,17 @@ import {
 } from "./session-library.ts";
 import type { SessionLibraryViewMode } from "./session-library.ts";
 import {
-  buildFolderStructure,
   buildVisibleLibraryRows,
+  buildLibrarySnapshotIndex,
+  getLibrarySnapshotIndex,
   type LibraryFolderStructure,
   type LibraryIdCollection,
   type LibraryRow,
+  type LibrarySessionSearchText,
+  type LibrarySnapshotIndex,
   type LibrarySortMode,
 } from "./session-library-projection.ts";
+import { isLiveOrOpenedInstance } from "./session-lifecycle.ts";
 
 export const SESSION_MATCH_SCORE_EXACT = 100;
 export const SESSION_MATCH_SCORE_PREFIX = 10;
@@ -83,9 +87,10 @@ export interface SessionRuntimeProjection {
 
 /**
  * Project open runtime views onto saved assets for the library panel and Quick
- * Open. Restored placeholders are not running instances; offline-opened
- * workbenches count as active, and "connecting" never downgrades an active
- * instance of the same asset.
+ * Open. This uses the shared lifecycle definition (`isLiveOrOpenedInstance`):
+ * restored placeholders and disconnected/zombie tabs are not instances;
+ * offline-opened workbenches count as active. Status precedence is
+ * active > connecting > idle and never downgrades an active instance.
  */
 export function projectSessionRuntime(
   tabs: readonly SessionRuntimeProjectionTab[],
@@ -95,17 +100,44 @@ export function projectSessionRuntime(
   for (const tab of tabs) {
     const assetId = tab.savedSessionId;
     if (!assetId || tab.restored) continue;
+    if (!isLiveOrOpenedInstance(tab)) {
+      // A disconnected/zombie tab is not an active instance, but an explicit
+      // idle status keeps the status map consistent with active counts.
+      if (statusBySavedId[assetId] === undefined) statusBySavedId[assetId] = "idle";
+      continue;
+    }
     activeBySavedId[assetId] = (activeBySavedId[assetId] ?? 0) + 1;
-    const current = statusBySavedId[assetId] ?? "idle";
-    if (tab.state === "connected" || tab.offlineOpened) {
+    const current = statusBySavedId[assetId];
+    // Priority: active > connecting > idle, independent of tab order.
+    if (tab.state === "connected" || tab.offlineOpened === true) {
       statusBySavedId[assetId] = "active";
     } else if (tab.state === "connecting" || tab.state === "disconnecting") {
       if (current !== "active") statusBySavedId[assetId] = "connecting";
-    } else if (!(assetId in statusBySavedId)) {
+    } else if (current === undefined) {
       statusBySavedId[assetId] = "idle";
     }
   }
   return { activeBySavedId, statusBySavedId };
+}
+
+/**
+ * Stable memo key for the runtime projection: only lifecycle-relevant tab
+ * fields participate, so high-frequency session-stats ticks do not invalidate
+ * catalog query/projection memoization.
+ */
+export function sessionRuntimeProjectionKey(
+  tabs: readonly SessionRuntimeProjectionTab[],
+): string {
+  const parts: string[] = [];
+  for (const tab of tabs) {
+    parts.push(JSON.stringify([
+      tab.savedSessionId ?? null,
+      tab.restored === true,
+      tab.state ?? null,
+      tab.offlineOpened === true,
+    ]));
+  }
+  return parts.join("\u001e");
 }
 
 export interface ParsedSessionQuery {
@@ -417,21 +449,20 @@ function foldForMatch(value: string): string {
   return value.normalize("NFC").toLowerCase();
 }
 
-function matchTier(fieldValue: unknown, foldedKeyword: string): 0 | 1 | 2 | 3 {
-  if (typeof fieldValue !== "string" || fieldValue.length === 0) return 0;
-  const field = foldForMatch(fieldValue);
+function matchTier(field: string, foldedKeyword: string): 0 | 1 | 2 | 3 {
+  if (field.length === 0) return 0;
   if (field === foldedKeyword) return 3;
   if (field.startsWith(foldedKeyword)) return 2;
   if (field.includes(foldedKeyword)) return 1;
   return 0;
 }
 
-function scoreKeywordMatch(session: SessionSummary, foldedKeyword: string): number {
+function scoreKeywordMatch(text: LibrarySessionSearchText, foldedKeyword: string): number {
   const best = Math.max(
-    matchTier(session.name, foldedKeyword),
-    matchTier(session.id, foldedKeyword),
-    matchTier(session.endpoint, foldedKeyword),
-    matchTier(session.targetDigest, foldedKeyword),
+    matchTier(text.name, foldedKeyword),
+    matchTier(text.id, foldedKeyword),
+    matchTier(text.endpoint, foldedKeyword),
+    matchTier(text.targetDigest, foldedKeyword),
   );
   if (best === 3) return SESSION_MATCH_SCORE_EXACT;
   if (best === 2) return SESSION_MATCH_SCORE_PREFIX;
@@ -478,39 +509,26 @@ function compareSearchResults(
 /* Public search API                                                            */
 /* -------------------------------------------------------------------------- */
 
-/**
- * Search + filter a summary array. Pass `library` metadata (tags/folders) to
- * resolve tag names and folder names/subtrees; without it, tag/folder values are
- * matched as raw ids (and folder descendants cannot be known).
- */
-export function searchSessionSummaries(
-  sessions: readonly SessionSummary[],
-  input: SessionQueryInput = {},
-  library?: SessionSearchLibrary,
+interface SearchIndexOptions {
+  useTagMetadata: boolean;
+  useFolderMetadata: boolean;
+}
+
+function searchLibraryIndex(
+  index: LibrarySnapshotIndex,
+  input: SessionQueryInput,
+  options: SearchIndexOptions,
 ): SessionSearchResult[] {
   const parsed = parseSessionQuery(input.query ?? "", input.filters);
   if (parsed.unsatisfiable) return [];
 
   const { activeBySavedId, statusBySavedId } = input;
-
-  // Dedupe sessions by id (first wins) and evaluate constraints.
-  const uniqueSessions: SessionSummary[] = [];
-  const seenSessionIds = new Set<string>();
-  for (const session of sessions) {
-    if (!session || typeof session.id !== "string" || session.id.length === 0) continue;
-    if (seenSessionIds.has(session.id)) continue;
-    seenSessionIds.add(session.id);
-    uniqueSessions.push(session);
-  }
-
-  // Folders/tags metadata: when library.tags/folders is omitted, raw ids are used.
-  const folderStructure = library?.folders
-    ? buildFolderStructure({ folders: [...library.folders], sessions: uniqueSessions })
-    : null;
+  const folderStructure = options.useFolderMetadata ? index.structure : null;
+  const tags = options.useTagMetadata ? index.tags : undefined;
 
   const tagConstraintSets: Set<string>[] = [];
   for (const tagValue of parsed.filters.tags) {
-    const ids = resolveTagConstraintIds(library?.tags, tagValue);
+    const ids = resolveTagConstraintIds(tags, tagValue);
     if (ids.size === 0) return [];
     tagConstraintSets.push(ids);
   }
@@ -518,8 +536,8 @@ export function searchSessionSummaries(
   const folderConstraintAllowed: Set<string>[] = [];
   const rawFolderConstraintIds: Set<string>[] = [];
   for (const folderValue of parsed.filters.folders) {
-    if (folderStructure && library?.folders) {
-      const matched = resolveFolderConstraintIds(library.folders, folderValue);
+    if (folderStructure) {
+      const matched = resolveFolderConstraintIds(index.folders, folderValue);
       if (matched.size === 0) return [];
       folderConstraintAllowed.push(expandFolderConstraints(folderStructure, matched));
     } else {
@@ -535,7 +553,7 @@ export function searchSessionSummaries(
   const favoriteConstraints = parsed.filters.favorites;
 
   const results: SessionSearchResult[] = [];
-  for (const session of uniqueSessions) {
+  for (const session of index.sessions) {
     // --- type (all type constraints must equal the pluginId) ---
     if (typeConstraints.length > 0) {
       const pluginId = typeof session.pluginId === "string" ? session.pluginId.toLowerCase() : "";
@@ -567,11 +585,12 @@ export function searchSessionSummaries(
       if (!favoriteConstraints.every(required => required === favorite)) continue;
     }
 
-    // --- keywords (AND, scored) ---
+    // --- keywords (AND, scored against pre-folded index fields) ---
     let score = 0;
     let matchedAll = true;
+    const searchText = index.searchTextBySessionId.get(session.id)!;
     for (const foldedKeyword of foldedKeywords) {
-      const keywordScore = scoreKeywordMatch(session, foldedKeyword);
+      const keywordScore = scoreKeywordMatch(searchText, foldedKeyword);
       if (keywordScore === 0) {
         matchedAll = false;
         break;
@@ -587,6 +606,27 @@ export function searchSessionSummaries(
   return results;
 }
 
+/**
+ * Search + filter a summary array. Pass `library` metadata (tags/folders) to
+ * resolve tag names and folder names/subtrees; without it, tag/folder values are
+ * matched as raw ids (and folder descendants cannot be known).
+ */
+export function searchSessionSummaries(
+  sessions: readonly SessionSummary[],
+  input: SessionQueryInput = {},
+  library?: SessionSearchLibrary,
+): SessionSearchResult[] {
+  const index = buildLibrarySnapshotIndex({
+    sessions,
+    folders: library?.folders ?? [],
+    tags: library?.tags ?? [],
+  });
+  return searchLibraryIndex(index, input, {
+    useTagMetadata: Boolean(library?.tags),
+    useFolderMetadata: Boolean(library?.folders),
+  });
+}
+
 export interface LibrarySearchInput extends SessionQueryInput {
   sessions?: readonly SessionSummary[];
 }
@@ -596,9 +636,9 @@ export function searchLibrarySessions(
   snapshot: Pick<LibrarySnapshot, "sessions" | "tags" | "folders">,
   input: SessionQueryInput = {},
 ): SessionSearchResult[] {
-  return searchSessionSummaries(snapshot.sessions ?? [], input, {
-    tags: snapshot.tags ?? [],
-    folders: snapshot.folders ?? [],
+  return searchLibraryIndex(getLibrarySnapshotIndex(snapshot), input, {
+    useTagMetadata: true,
+    useFolderMetadata: true,
   });
 }
 
@@ -620,12 +660,15 @@ export function queryLibraryRows(
   snapshot: Pick<LibrarySnapshot, "sessions" | "tags" | "folders">,
   input: SessionLibraryRowsQuery = {},
 ): SessionQueryView {
+  const index = getLibrarySnapshotIndex(snapshot);
   const parsed = parseSessionQuery(input.query ?? "", input.filters);
   const filtering = isSessionQueryFiltering(parsed);
-  const results = filtering ? searchLibrarySessions(snapshot, input) : [];
+  const results = filtering
+    ? searchLibraryIndex(index, input, { useTagMetadata: true, useFolderMetadata: true })
+    : [];
   const visibleSessionIds = filtering
     ? results.map(result => result.session.id)
-    : (snapshot.sessions ?? []).map(session => session.id);
+    : index.sessions.map(session => session.id);
   const rows = buildVisibleLibraryRows(snapshot, {
     viewMode: input.viewMode ?? "folders",
     expandedFolderIds: input.expandedFolderIds,

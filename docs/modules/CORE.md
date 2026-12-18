@@ -55,7 +55,7 @@ SessionStore 为每个运行实例分配独立于 `SavedSessionId` 的 `SessionI
 
 插件发送 contribution 接收原运行身份与通用默认发送能力；默认发送返回驱动确认后的真实线上字节，插件据此维护自身 TX 展示，不复制转码规则或猜测“原始输入就是已写入字节”。
 
-显式根会话关闭使用两阶段资源清理：SessionStore 锁内提交断开状态、取消任务并移出根/子 DataPlane、脚本、传输任务及插件 service/attachment；返回的 `SessionCleanup` 是这些资源的唯一清理 owner。请求 transport 关闭、线程 join、teardown delay 和插件 shutdown/detach 在锁外 blocking worker 执行，用户断开命令等待清理后再返回。同步生命周期回调把 cleanup owner 交给后台清理任务；插件仍只提供自身能力，公共层不解释协议字段。插件 runtime 弱索引的 detach 校验实际实例身份，旧实例的迟到清理不能移除重连后的新索引。主动断开与退出前的公共任务摘要、有序停止和退出保护规则见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#操作效率)；Lua 执行控制与取消的具体合同见 [AUTOMATION.md](AUTOMATION.md)。
+显式根会话关闭使用两阶段资源清理：SessionStore 锁内提交断开状态、取消任务并移出根/子 DataPlane、脚本、传输任务及插件 service/attachment；返回的 `SessionCleanup` 是这些资源的唯一清理 owner。请求 transport 关闭、线程 join、teardown delay 和插件 shutdown/detach 在锁外 blocking worker 执行，用户断开命令等待清理后再返回。同步生命周期回调把 cleanup owner 交给后台清理任务；插件仍只提供自身能力，公共层不解释协议字段。插件 runtime 弱索引的 detach 校验实际实例身份，旧实例的迟到清理不能移除重连后的新索引。后端维护权威活动账本与关闭状态机：活动根可进入 `draining`（拒绝新传输、脚本、子通道与登记租约），任务停止并回报完成/超时后才提交 `closed`；断开与退出命令要求显式停止确认（`stopActiveWork`），不能只依赖前端 preflight。主动断开与退出前的公共任务摘要、有序停止和退出保护规则见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#操作效率)；Lua 执行控制与取消的具体合同见 [AUTOMATION.md](AUTOMATION.md)。
 
 ## 设计边界
 

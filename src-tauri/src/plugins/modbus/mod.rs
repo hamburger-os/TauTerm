@@ -10,6 +10,7 @@ pub mod response;
 pub mod server;
 pub mod value;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,9 @@ use crate::kernel::plugin_adapter::{
 };
 use crate::kernel::plugin_runtime::SessionRuntimeRegistry;
 use crate::kernel::session_store::ContainerSessionCreateOptions;
-use crate::plugin_application::{ConnectSessionRequest, SessionConnectFuture};
+use crate::plugin_application::{
+    ConnectSessionRequest, ProjectedSessionAsset, SessionConnectFuture,
+};
 use crate::session::SessionError;
 use crate::transport::runtime::DataPlaneRuntime;
 use crate::transport::serial::open_serial;
@@ -67,6 +70,7 @@ pub struct ModbusRuntime {
     pub client: Option<Arc<ModbusClient>>,
     pub server: Option<Arc<ModbusServer>>,
     pub watch: Option<Arc<WatchScheduler>>,
+    watch_generation: Arc<AtomicU64>,
 }
 
 impl SessionService for ModbusRuntime {
@@ -183,6 +187,7 @@ impl ProtocolAdapter for ModbusAdapter {
             client,
             server,
             watch,
+            watch_generation: Arc::new(AtomicU64::new(0)),
         });
         Ok(ProtocolConnection {
             data_plane: None,
@@ -271,20 +276,30 @@ fn persist_modbus_definition(
     app: &AppHandle,
     state: &AppState,
     session_id: &str,
+    runtime_id: crate::session::RuntimeId,
     definition: &ModbusDefinition,
 ) -> Result<(), AppError> {
     let value = serde_json::to_value(definition)?;
-    crate::commands::session_library::persist_instance_definition(app, state, session_id, value)?;
+    crate::commands::session_library::persist_instance_definition(
+        app, state, session_id, runtime_id, value,
+    )?;
     Ok(())
 }
 
 /// Validate Modbus connection params before a library save (same rules as adapter connect).
 fn validate_session_config(params: &Value) -> Result<(), String> {
+    if let Some(object) = params.as_object() {
+        for legacy in ["watch_rows", "server_model", "server_fault"] {
+            if object.contains_key(legacy) {
+                return Err(format!(
+                    "Modbus engineering state must use the asset definition API, not params.{legacy}"
+                ));
+            }
+        }
+    }
     let config: ModbusConfig = serde_json::from_value(params.clone())
         .map_err(|error| format!("Modbus 配置解析失败: {error}"))?;
-    let config = config.validated()?;
-    let _ = parse_watch_rows(params, config.mode())?;
-    let _ = parse_server_model(params)?;
+    let _ = config.validated()?;
     Ok(())
 }
 
@@ -292,46 +307,33 @@ fn default_session_name(_params: &Value, _endpoint: &str) -> Result<String, Stri
     Ok("Modbus 调试助手".to_string())
 }
 
-/// Move legacy initial watch/server state out of connection params into the durable engineering
-/// definition shape (`watchRows`, `serverModel`, `serverFault`). Connection params never keep a
-/// second copy of this state once saved.
-fn extract_modbus_definition(params: &mut Value) -> Result<Option<Value>, String> {
-    let Some(object) = params.as_object_mut() else {
-        return Ok(None);
-    };
-    let watch_rows = object.remove("watch_rows");
-    let server_model = object.remove("server_model");
-    let server_fault = object.remove("server_fault");
-    if watch_rows.is_none() && server_model.is_none() && server_fault.is_none() {
-        return Ok(None);
+fn validate_modbus_definition(definition: &Value) -> Result<(), String> {
+    let parsed = parse_modbus_definition(definition)?;
+    if let Some(fault) = &parsed.server_fault {
+        validate_fault(fault)?;
     }
-    let mut definition = ModbusDefinition::default();
-    if let Some(rows) = watch_rows.filter(|value| !value.is_null()) {
-        definition.watch_rows =
-            serde_json::from_value(rows).map_err(|error| format!("watch_rows 无效: {error}"))?;
-    }
-    if let Some(model) = server_model.filter(|value| !value.is_null()) {
-        definition.server_model = Some(
-            serde_json::from_value(model).map_err(|error| format!("server_model 无效: {error}"))?,
-        );
-    }
-    if let Some(fault) = server_fault.filter(|value| !value.is_null()) {
-        let parsed: ServerFaultConfig =
-            serde_json::from_value(fault).map_err(|error| format!("server_fault 无效: {error}"))?;
-        validate_fault(&parsed)?;
-        definition.server_fault = Some(parsed);
-    }
-    serde_json::to_value(&definition)
-        .map(Some)
-        .map_err(|error| error.to_string())
+    Ok(())
+}
+
+fn project_modbus_asset(
+    params: &Value,
+    definition: &Value,
+) -> Result<ProjectedSessionAsset, String> {
+    validate_session_config(params)?;
+    validate_modbus_definition(definition)?;
+    Ok(ProjectedSessionAsset {
+        params: params.clone(),
+        definition: definition.clone(),
+    })
 }
 
 pub(crate) fn session_config_handler() -> crate::plugin_application::SessionConfigHandler {
     crate::plugin_application::SessionConfigHandler {
         validate: Some(validate_session_config),
+        validate_definition: Some(validate_modbus_definition),
         prepare: crate::plugin_application::unchanged_session_config,
         default_name: Some(default_session_name),
-        extract_definition: Some(extract_modbus_definition),
+        project_asset: Some(project_modbus_asset),
         delete: None,
     }
 }
@@ -358,24 +360,21 @@ async fn connect_session(
 ) -> Result<String, AppError> {
     let ConnectSessionRequest {
         endpoint,
-        mut params,
+        params,
         name,
         session_id,
         definition,
         ..
     } = request;
-    // The engineering definition captured from the Session Library (or from a reconnecting
-    // instance) seeds the runtime's initial watch table / server model / fault. Legacy `params`
-    // fields are only a fallback for temporary requests without a definition.
+    validate_session_config(&params)
+        .map_err(|detail| AppError::new("modbus_invalid_config", detail))?;
+    // Engineering state seeds the runtime through a private constructor copy only; the published
+    // handle params and the library row never carry a second definition representation.
+    let mut runtime_params = params.clone();
     if let Some(definition) = definition.as_ref().filter(|value| !value.is_null()) {
-        let parsed: ModbusDefinition =
-            serde_json::from_value(definition.clone()).map_err(|error| {
-                AppError::new(
-                    "modbus_invalid_config",
-                    format!("Modbus definition 无效: {error}"),
-                )
-            })?;
-        let object = params.as_object_mut().ok_or_else(|| {
+        let parsed: ModbusDefinition = parse_modbus_definition(definition)
+            .map_err(|error| AppError::new("modbus_invalid_config", error))?;
+        let object = runtime_params.as_object_mut().ok_or_else(|| {
             AppError::new("modbus_invalid_config", "Modbus 会话参数必须是 JSON object")
         })?;
         if let Some(model) = &parsed.server_model {
@@ -399,7 +398,7 @@ async fn connect_session(
     }
     let conn = state
         .plugin::<ModbusAdapter>(PLUGIN_ID)
-        .connect(&endpoint, &params)
+        .connect(&endpoint, &runtime_params)
         .await
         .map_err(|error| {
             crate::plugin_application::session_error_to_app_error(error, "modbus_connect_failed")
@@ -596,6 +595,7 @@ pub fn modbus_watch_set(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
+    runtime_id: crate::session::RuntimeId,
     rows: Vec<WatchRow>,
 ) -> Result<(), AppError> {
     let (mode, watch) = with_modbus(&state, &session_id, |side| {
@@ -615,7 +615,7 @@ pub fn modbus_watch_set(
         .map_err(|detail| AppError::new("modbus_watch_invalid", detail))?;
     let mut definition = read_modbus_definition(&state, &session_id)?;
     definition.watch_rows = rows.clone();
-    persist_modbus_definition(&app, &state, &session_id, &definition)?;
+    persist_modbus_definition(&app, &state, &session_id, runtime_id, &definition)?;
     watch
         .set_rows(rows)
         .map_err(|detail| AppError::new("modbus_watch_invalid", detail))
@@ -623,18 +623,50 @@ pub fn modbus_watch_set(
 
 #[tauri::command]
 pub fn modbus_watch_start(state: State<'_, AppState>, session_id: String) -> Result<(), AppError> {
-    with_modbus(&state, &session_id, |side| {
-        side.watch
-            .as_ref()
-            .ok_or_else(|| {
-                AppError::new(
-                    "modbus_watch_unavailable",
-                    "the Modbus watch table requires a client-role session",
-                )
-            })?
-            .start();
-        Ok(())
-    })
+    let (watch, generation) = with_modbus(&state, &session_id, |side| {
+        let watch = side.watch.as_ref().cloned().ok_or_else(|| {
+            AppError::new(
+                "modbus_watch_unavailable",
+                "the Modbus watch table requires a client-role session",
+            )
+        })?;
+        Ok((watch, Arc::clone(&side.watch_generation)))
+    })?;
+    if watch.is_running() {
+        return Ok(());
+    }
+    // Each start creates a new lease generation. Older leases can never become "active" again
+    // merely because the scheduler restarted after a normal stop.
+    let current_generation = generation.fetch_add(1, Ordering::AcqRel) + 1;
+    watch.start();
+    let lease: Result<_, AppError> = {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let stop = Arc::clone(&watch);
+        let probe = Arc::clone(&watch);
+        let generation_probe = Arc::clone(&generation);
+        let expected_generation = current_generation;
+        store
+            .begin_activity(
+                &session_id,
+                "modbus_watch",
+                Some("Modbus Watch".to_string()),
+                Some(Arc::new(move || stop.signal_stop())),
+                Some(Arc::new(move || {
+                    generation_probe.load(Ordering::Acquire) != expected_generation
+                        || !probe.activity_active()
+                })),
+            )
+            .map_err(|detail| AppError::new("session_busy", detail))
+    };
+    if let Err(error) = lease {
+        // The runtime may have started draining between admission and lease registration.
+        watch.stop();
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -711,16 +743,31 @@ fn apply_server_point(server: &ModbusServer, area: ServerArea, address: u16, val
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModbusServerSetRequest {
+    pub session_id: String,
+    pub runtime_id: crate::session::RuntimeId,
+    pub area: Option<ServerArea>,
+    pub address: Option<u16>,
+    pub value: Option<u16>,
+    pub fault: Option<ServerFaultConfig>,
+}
+
 #[tauri::command]
 pub fn modbus_server_set_value(
     app: AppHandle,
     state: State<'_, AppState>,
-    session_id: String,
-    area: Option<ServerArea>,
-    address: Option<u16>,
-    value: Option<u16>,
-    fault: Option<ServerFaultConfig>,
+    request: ModbusServerSetRequest,
 ) -> Result<(), AppError> {
+    let ModbusServerSetRequest {
+        session_id,
+        runtime_id,
+        area,
+        address,
+        value,
+        fault,
+    } = request;
     if area.is_some() == fault.is_some() {
         return Err(AppError::new(
             "modbus_invalid_arguments",
@@ -757,7 +804,7 @@ pub fn modbus_server_set_value(
         set_snapshot_point(&mut snapshot, area, address, value);
         let mut definition = read_modbus_definition(&state, &session_id)?;
         definition.server_model = Some(snapshot);
-        persist_modbus_definition(&app, &state, &session_id, &definition)?;
+        persist_modbus_definition(&app, &state, &session_id, runtime_id, &definition)?;
         apply_server_point(&server, area, address, value);
         return Ok(());
     }
@@ -766,7 +813,7 @@ pub fn modbus_server_set_value(
     validate_fault(&fault).map_err(|detail| AppError::new("modbus_invalid_fault", detail))?;
     let mut definition = read_modbus_definition(&state, &session_id)?;
     definition.server_fault = Some(fault.clone());
-    persist_modbus_definition(&app, &state, &session_id, &definition)?;
+    persist_modbus_definition(&app, &state, &session_id, runtime_id, &definition)?;
     server
         .set_fault(fault)
         .map_err(|detail| AppError::new("modbus_server_update_failed", detail))

@@ -1,0 +1,90 @@
+{
+  "kind": "tauterm-session-library-10k-baseline",
+  "schemaVersion": 1,
+  "workload": {
+    "id": "session-library-10k/v1",
+    "assets": 10000,
+    "folders": 100,
+    "tags": 50,
+    "warmupRuns": 1,
+    "measuredRuns": 5,
+    "metrics": [
+      "flatViewMs",
+      "tagViewMs",
+      "searchMs",
+      "scrollToEndMs"
+    ]
+  },
+  "environment": {
+    "devicePixelRatio": 2,
+    "hardwareConcurrency": 16,
+    "platform": "Win32",
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0",
+    "webview": "Chrome/159.0.0.0"
+  },
+  "recordedAt": "2026-12-18T11:44:58.475Z",
+  "budgetsMs": {
+    "flatViewMs": 55,
+    "tagViewMs": 70,
+    "searchMs": 65,
+    "scrollToEndMs": 60
+  },
+  "measured": {
+    "renderedRowCount": 16,
+    "metrics": {
+      "flatViewMs": {
+        "n": 5,
+        "p50": 24.800000071525574,
+        "p95": 27.200000047683716,
+        "max": 34.300000071525574,
+        "samples": [
+          20.40000009536743,
+          21.600000023841858,
+          24.800000071525574,
+          27.200000047683716,
+          34.300000071525574
+        ]
+      },
+      "tagViewMs": {
+        "n": 5,
+        "p50": 24.799999952316284,
+        "p95": 33.200000047683716,
+        "max": 35.299999952316284,
+        "samples": [
+          23.5,
+          24.700000047683716,
+          24.799999952316284,
+          33.200000047683716,
+          35.299999952316284
+        ]
+      },
+      "searchMs": {
+        "n": 5,
+        "p50": 23.300000071525574,
+        "p95": 32.199999928474426,
+        "max": 34.199999928474426,
+        "samples": [
+          21,
+          23.299999952316284,
+          23.300000071525574,
+          32.199999928474426,
+          34.199999928474426
+        ]
+      },
+      "scrollToEndMs": {
+        "n": 5,
+        "p50": 26,
+        "p95": 28.699999928474426,
+        "max": 33.800000071525574,
+        "samples": [
+          23.5,
+          25.100000023841858,
+          26,
+          28.699999928474426,
+          33.800000071525574
+        ]
+      }
+    }
+  },
+  "notes": "Measured in real Microsoft Edge WebView2 159 with the isolated com.tauterm.e2e debug build. Budgets are frozen absolute p95 ceilings with roughly 2x headroom over the recorded developer-host baseline; the workload and policy live in tests/e2e/perf/session-library-policy.mjs."
+}

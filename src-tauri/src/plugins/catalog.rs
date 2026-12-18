@@ -201,6 +201,26 @@ pub fn build_runtime() -> PluginRuntime {
             local_shell::PLUGIN_ID,
             local_shell::session_config_handler(),
         ),
+        (
+            serial::PLUGIN_ID,
+            crate::plugin_application::plain_session_config_handler(None, None),
+        ),
+        (
+            telnet::PLUGIN_ID,
+            crate::plugin_application::plain_session_config_handler(None, None),
+        ),
+        (
+            network::PLUGIN_ID,
+            crate::plugin_application::plain_session_config_handler(None, None),
+        ),
+        (
+            iperf::PLUGIN_ID,
+            crate::plugin_application::plain_session_config_handler(None, None),
+        ),
+        (
+            tftp::PLUGIN_ID,
+            crate::plugin_application::plain_session_config_handler(None, None),
+        ),
     ] {
         runtime
             .register_contribution(&plugin_id(id), handler)

@@ -1,6 +1,6 @@
 # 会话库升级产品决策与验收
 
-> **设计已确认；实现已进入 Phase 6 收尾。** 本文保留 D01–D51 产品决策与阶段验收结论，不维护现行实现规格。资产/实例/视图身份、SQLite schema、修订、凭据协调、目录投影、模板与交换的唯一权威来源是 [SESSION_LIBRARY 模块设计](../modules/SESSION_LIBRARY.md)；运行资源 [CORE](../modules/CORE.md)、凭据 [PLATFORM_SECURITY](../modules/PLATFORM_SECURITY.md)、布局 [WORKSPACE](../modules/WORKSPACE.md)、侧栏/编辑器 [UI_FOUNDATION](../modules/UI_FOUNDATION.md) 各自拥有边界。已落地项不再在本文保留第二份契约。
+> **设计已确认；已按确认设计完成主要 hardening 实现并执行真实验收，发布收尾未执行。** 本文保留 D01–D51 产品决策与阶段验收结论，不维护现行实现规格。资产/实例/视图身份、SQLite schema、修订、凭据协调、目录投影、模板与交换的唯一权威来源是 [SESSION_LIBRARY 模块设计](../modules/SESSION_LIBRARY.md)；运行资源 [CORE](../modules/CORE.md)、凭据 [PLATFORM_SECURITY](../modules/PLATFORM_SECURITY.md)、布局 [WORKSPACE](../modules/WORKSPACE.md)、侧栏/编辑器 [UI_FOUNDATION](../modules/UI_FOUNDATION.md) 各自拥有边界。已落地项不再在本文保留第二份契约。
 
 ## 交付状态
 
@@ -97,15 +97,17 @@
 
 **已执行的自动化证据（2026-12-18，当前工作树，未提交）：**
 
-- Rust：`cargo test --locked --manifest-path src-tauri/Cargo.toml --lib` → **661 passed / 0 failed / 2 ignored**；`cargo clippy --locked --all-targets --no-deps -- -D warnings` 与 `cargo fmt -- --check` 通过。覆盖 SQLite 库、D14、修订冲突、定义、凭据回滚/回收、导入导出、运行任务摘要、有序退出与新增的 SSH 引用归属/类型校验、运行时句柄重新绑定等。
-- 前端与合同：`npx tsc --noEmit`、`npm run build`（含终端产物门禁）、`npm run check:product-integrity`、`check:session-library`、`check:phase5`、`check:runtime-guards`、`check:sendbar` 等通过。10,000 资产纯投影计时约：structure 11–14 ms、folders expanded 25–28 ms、flat 32–41 ms、protocol 41–42 ms、tag 47–57 ms（多次运行范围）；该数据是模型计时，不是真实 WebView 结果。
-- 文档/许可/打包：`docs:check`、`check:agents`、`license:check`、`license:cargo`（790 个 Cargo 包）通过；`check:package-verification` 26 项通过；Windows 所有权模拟自测 152 passed / 0 failed。**真机 full mode**（Windows 11 Pro `10.0.26300`、WebView2 `159.0.4402.55`、管理员、0.6.17→0.6.18）：三场景全部通过，**210 pass / 0 fail / 11 info**；首跑发现并修复验证器自身 `ListTimedOut` 属性缺陷，最终 E2E 修复后重建的安装包（SHA-256 `06D38C82…54EE9`）再次完整通过；详见 [TESTING](../community/TESTING.md#package-level-verification)。
-- 真实 WebView（Windows、WebView2 159.0.4402.55、非提权桌面，外部 tauri-driver + EdgeDriver 158）：完成后端绑定、凭据校验、递归文件夹 guard、Quick Open 运行态投影、恢复 Pane 定向、保存另存定义、ConfirmDialog 复用、Ctrl+Tab 注册表绑定等审查修复后重跑运行时 smoke 26/26 通过，覆盖保存不连接、目录单击不改活动目标、Quick Open、多实例、FTP 工作台配置采纳与显式应用最新、TCP 早到数据/UDP/TCP server、脚本运行时的断开保护、批量收藏、模板保存与从模板新建；`check-e2e-results` 证明 26 项执行且无失败/跳过。启动故障注入 2/2 通过。终端渲染基准 2/2 通过：最终运行全部硬地板与相对限制通过（auto/WebGL parse p50/p95 161/247 ms、2.67 MiB/s、echo p95 188.2 ms；CPU/DOM parse 153/195 ms、paint p95 196.5 ms、echo p95 204.8 ms；相对基线延迟 0.99–1.52×、吞吐 0.95–1.01×）；较早一次运行因桌面 DPR=1 与基线 DPR=2 不匹配被拒，最终重跑匹配环境后通过，未改写基线。
-- 尚未由本轮环境执行：**托管** Windows/Linux CI 在 26 项扩展后的复跑（本地 full-mode 真机结果不等于托管 CI）；10,000 条资产的**真实 WebView** 首屏/滚动/输入延迟基准；纯鼠标拖放、原生导入导出文件对话框、批量连接确认、Quick Open 多条件筛选、Ctrl+Tab 按住循环与编辑态另存的端到端自动化（目前由纯模型/静态合同/单元测试覆盖）；其他干净 Win10/11 主机的复核。macOS 仍只有构建/Rust 检查与手工发布验证。
+- Rust：`cargo test --locked --manifest-path src-tauri/Cargo.toml --lib` → **700 passed / 0 failed / 2 ignored**；`cargo clippy --locked --all-targets --no-deps -- -D warnings` 与 `cargo fmt -- --check` 通过。覆盖 schema 指纹约束/索引/外键、forward-only 迁移链与迁移前备份、显式备份后重置、事务内修订批量更新、全有或全无导入（含未知文件夹引用清理回归）、定义插件校验与重复写入 no-op、SSH/FTP 代次凭据协调与启动孤儿清理、后端活动账本/排空拒绝新工作/租约完成探针、统一 NFC 空白规范化及 25 份 ts-rs 导出合同测试等。
+- 前端与合同：`npx tsc --noEmit`、`npm run build`（含终端产物门禁）、`npm run check:product-integrity`、`check:session-library`、`check:session-library-types`、`check:phase5`、`check:runtime-guards`、`check:sendbar`、`check:app-error-contract`、`docs:check` 通过。`src/core/generated/` 的 25 份 Session Library 目录/定义/模板/交换/请求/响应 DTO 由 Rust 生成，新鲜度门禁通过。10,000 资产纯投影压力回归仍作为模型层快速测试保留；它不是 WebView 计时。
+- 文档/许可/打包：`docs:check`、`check:agents`、`license:check`、`license:cargo`、`check:package-verification` 与 Windows 所有权模拟自测维持通过；此前真机 full mode 的三场景打包/升级/卸载记录保留在 [TESTING](../community/TESTING.md#package-level-verification)，本轮未重新签名或重装发布包。
+- **真实 WebView 10k 门禁**（Windows 11、WebView2 `159.0.4402.55`、DPR 2、16 逻辑 CPU、隔离 `com.tauterm.e2e` 调试构建、匹配 EdgeDriver 159）：确定性数据集 10,000 资产 / 100 文件夹 / 50 标签，平铺/标签切换、搜索（精确断言末尾资产 `Bench Asset 09999`）与虚拟滚动到底部各运行 1 次预热 + 5 次测量；虚拟 DOM 行数 16，无页面错误。实测 p95 分别 **27.2 / 33.2 / 32.2 / 28.7 ms**，已冻结绝对预算 **55 / 70 / 65 / 60 ms**；门禁始终要求基线，并从原始样本重算统计，缺失/篡改统计或不完整测量均失败。基线见 [session-library-10k-baseline.json](../../tests/e2e/perf/session-library-10k-baseline.json)，方法与限制见 [TESTING](../community/TESTING.md#session-library-10k-gate-real-webview)。
+- 此前真实 WebView 运行时 smoke 26/26、启动故障注入 2/2 与终端渲染基准（recorded relative gate）结果仍保留为独立记录；本轮新增的是 Session Library 10k 交互门禁，不把它混同为终端吞吐或 GPU 绘制测量。
+- 尚未由本轮环境执行：**托管** Windows/Linux CI 复跑（本机真实 WebView 结果不等于托管 runner）；Linux/macOS 的 10k 真实 WebKit 测量与各自基线（只有具备同等真实 WebView 能力并记录基线后才纳入）；其他干净 Win10/11 主机的复核；发布版本号/安装包更新。
 
 **已知实现边界：**
 
 - 退出保护的“未保存”目前只覆盖共享会话编辑器（字段签名、模板/另存预填基线）；Remote Document、Lua 草稿和其他内联编辑未纳入；updater 重启、native app exit 或强杀依赖后端 `RunEvent::Exit` 兜底，不经过 `onCloseRequested`。
-- 任务守卫汇总传输与脚本任务；journald、TRDP 捕获、Modbus watch 等插件后台任务尚未全部登记为公共任务。已断开的句柄仍持有任务时会进入退出摘要，但主动断开预检只对 connected 根按旧语义处理。
-- 批量/导入提交非单一 SQLite 事务的跨步流程以权威快照收敛；冲突极窄窗口与“部分导入失败”按模块文档处理。
-- 允许后续发布前继续补强：模板编辑/重命名、多资产拖放到 Pane 时逐个打开、完整背景任务登记、10k WebView 测量与托管 CI 复跑。编辑态另存与定义复制、SSH 引用归属与类型校验、临时实例后端绑定、恢复 Pane 定向连接、递归删除任务保护已在本轮修复并纳入合同测试。
+- 活动账本已覆盖传输、脚本、journald 流/导出、Modbus Watch 与 TRDP 实时抓包；排空超时保留打开且排空的根实例供重试。清理阶段 `spawn_blocking` 的意外 panic/join 错误会作为失败报告并保持应用打开，但已被消费的清理闭包无法恢复重试，需要用户处理该异常后再次退出；正常服务关闭/线程 join 的失败仍由各协议清理路径记录。
+- SQLite forward-only 迁移链与迁移前备份框架已实现并测试；当前 v1 是首个基线，尚无已发布的 v1→v2 真实迁移步骤。遇到更高版本或缺少迁移步骤仍 fail closed，不解码未知 schema。
+- 数据迁移/重置不包含凭据或其他应用存储；凭据按插件自有代次前缀回收，启动孤儿清理只处理对应资产存在但未引用或资产不存在的自有前缀账户。
+- `src-tauri/gen/schemas` 等生成产物与许可/平台清单仍按原仓库门禁维护；本轮没有改发布版本或重签安装包。

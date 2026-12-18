@@ -9,13 +9,10 @@ pub(crate) mod commands;
 pub(crate) mod error;
 
 pub(crate) fn session_config_handler() -> crate::plugin_application::SessionConfigHandler {
-    crate::plugin_application::SessionConfigHandler {
-        validate: Some(LocalShellAdapter::validate_params),
-        prepare: crate::plugin_application::unchanged_session_config,
-        default_name: Some(|params, _endpoint| LocalShellAdapter::default_session_name(params)),
-        extract_definition: None,
-        delete: None,
-    }
+    crate::plugin_application::plain_session_config_handler(
+        Some(LocalShellAdapter::validate_params),
+        Some(|params, _endpoint| LocalShellAdapter::default_session_name(params)),
+    )
 }
 
 #[tauri::command]
