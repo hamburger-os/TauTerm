@@ -155,6 +155,8 @@ export const NON_CODE_LITERALS = new Set([
   "transfer_protocol",
   "trdp_capture",
   "trdp_workspace",
+  // Runtime guard activity kind token (not an error code).
+  "modbus_watch",
   // Session Library schema column and committed change-kind identifiers (data, not
   // AppError codes). User-facing failures use the session_library_* error enum.
   "target_digest",

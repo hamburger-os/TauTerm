@@ -199,14 +199,8 @@ export function planAssetSync(
   };
 }
 
-/** True for a view that represents an open/running instance (not a bare restored placeholder). */
-export function isLiveOrOpenedInstance(tab: TabInfo): boolean {
-  if (tab.restored) return false;
-  return tab.state === "connected"
-    || tab.state === "connecting"
-    || tab.offlineOpened === true
-    || tab.state === "disconnecting";
-}
+// Re-export the one shared lifecycle definition (kept here for existing imports).
+export { isLiveOrOpenedInstance } from "../core/session-lifecycle";
 
 /** True when a restored placeholder lives in the same logical connection group. */
 export function isInConnectionGroup(tab: TabInfo, groupId: string | null | undefined): boolean {

@@ -24,7 +24,7 @@ export async function getRuntimeGuardSummary(): Promise<RuntimeGuardSummary> {
 }
 
 /** Ordered shutdown of all live roots and children; idempotent on the backend. */
-export async function shutdownAllSessionsForExit(): Promise<ShutdownAllResult> {
-  const raw = await invoke<unknown>(RUNTIME_GUARD_COMMANDS.shutdown);
+export async function shutdownAllSessionsForExit(stopActiveWork = false): Promise<ShutdownAllResult> {
+  const raw = await invoke<unknown>(RUNTIME_GUARD_COMMANDS.shutdown, { stopActiveWork });
   return sanitizeShutdownResult(raw);
 }

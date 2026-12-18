@@ -70,6 +70,23 @@ assert.equal(sanitized.roots[0].runningScripts, 3, "string script counts are coe
 assert.deepEqual(sanitized.roots[0].activities.map(item => item.kind), ["transfer", "script"], "transfer activities sort before scripts and malformed kinds are dropped");
 assert.equal(sanitized.activeRootCount, 1, "missing activeRootCount is derived");
 assert.equal(sanitized.activeTaskCount, 5, "missing activeTaskCount is derived from sanitized roots");
+const pluginTasks = sanitizeRuntimeGuardSummary({
+  roots: [{
+    sessionId: "plugin-root", runtimeId: "1", state: "connected", draining: true,
+    pendingTransferCount: 0, runningScripts: 0,
+    activities: [
+      { kind: "journald", label: "journald stream", count: 1 },
+      { kind: "modbus_watch", count: 2 },
+      { kind: "trdp_capture", count: 1 },
+      { kind: "other-plugin", count: 9 },
+    ],
+  }],
+});
+assert.deepEqual(pluginTasks.roots[0].activities.map(item => item.kind), ["journald", "modbus_watch", "trdp_capture"]);
+assert.equal(pluginTasks.roots[0].draining, true);
+assert.equal(pluginTasks.activeTaskCount, 4, "registered plugin work is authoritative guard work");
+assert.equal(rootTaskCounts(pluginTasks.roots[0]).total, 4);
+assert.equal(evaluateDisconnectGuard(pluginTasks, "plugin-root").otherTasks, 4);
 const parsedShutdown = sanitizeShutdownResult({ closedRoots: "2", failed: [{ sessionId: "r1", message: "locked" }, { sessionId: "" }, null] });
 assert.deepEqual(parsedShutdown, { closedRoots: 2, failed: [{ sessionId: "r1", message: "locked" }] });
 assert.deepEqual(sanitizeShutdownResult(null), { closedRoots: 0, failed: [] });
@@ -199,7 +216,7 @@ assert.deepEqual(retryPlan.removeRootSessionIds, ["transfer-root", "script-root"
 /* ── Static contracts ────────────────────────────────────────────────────── */
 const service = await source("src/services/runtimeGuardService.ts");
 assert.match(service, /invoke<unknown>\(RUNTIME_GUARD_COMMANDS\.summary\)/);
-assert.match(service, /invoke<unknown>\(RUNTIME_GUARD_COMMANDS\.shutdown\)/);
+assert.match(service, /invoke<unknown>\(RUNTIME_GUARD_COMMANDS\.shutdown, \{ stopActiveWork \}\)/);
 assert.match(service, /sanitizeRuntimeGuardSummary/);
 assert.match(service, /sanitizeShutdownResult/);
 
@@ -231,7 +248,8 @@ assert.match(app, /\}, \[\]\);\s*\n\s*\/\/ Global actions/);
 assert.match(app, /getRuntimeGuardSummary\(\)/);
 assert.match(app, /evaluateExitGuard\(summary, unsaved\)/);
 assert.match(app, /if \(!decision\.shouldPrompt\) \{[\s\S]*?await getCurrentWindow\(\)\.destroy\(\);/, "clean exit destroys directly without a protection dialog");
-assert.match(app, /shutdownAllSessionsForExit\(\)/);
+assert.match(app, /shutdownAllSessionsForExit\(true\)/, "confirmed exit explicitly authorizes stopping active work");
+assert.match(sessionContext, /stopActiveWork: true/, "confirmed disconnects pass explicit backend stop authorization");
 assert.match(app, /if \(!cleanup\.allSucceeded\) \{[\s\S]*?setExitGuard\(\{ decision: nextDecision, busy: false, error: errorText \}\);/);
 assert.match(app, /setWorkspacePersistenceSuspended\(true\)/);
 assert.match(app, /const localTabIds = sessionTabsRef\.current\.filter\(tab => !tab\.restored\)\.map\(tab => tab\.id\)/, "cleanup includes every non-restored runtime tab, including nested children");

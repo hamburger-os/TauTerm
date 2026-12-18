@@ -5,11 +5,13 @@ import {
   TAG_GROUP_KEY_PREFIX,
   UNTAGGED_TAG_GROUP_KEY,
   buildFolderStructure,
+  buildLibrarySnapshotIndex,
   buildVisibleLibraryRows,
   compareNamesLexicographic,
   compareNatural,
   compareSessionSummaries,
   flattenFolderRows,
+  getLibrarySnapshotIndex,
   isFolderOrDescendantOf,
   summarizeLibrary,
 } from "../src/core/session-library-projection.ts";
@@ -575,6 +577,51 @@ const groupActive = { a: 2, c: 1, e: 4 };
   // Unknown mode falls back to folders (defensive for persisted UI preferences).
   const fallback = buildVisibleLibraryRows(groupSnapshot, { viewMode: "bogus-mode" });
   assert.equal(fallback.every(row => row.type !== "group"), true);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 4b. Snapshot-scoped index reused by structure/projection/query               */
+/* -------------------------------------------------------------------------- */
+{
+  const index = getLibrarySnapshotIndex(groupSnapshot);
+  assert.strictEqual(getLibrarySnapshotIndex(groupSnapshot), index, "same snapshot object reuses the cached index");
+  assert.strictEqual(buildFolderStructure(groupSnapshot), index.structure, "folder structure comes from the shared index");
+  assert.equal(index.searchTextBySessionId.get("a").name, "alpha");
+  assert.equal(index.searchTextBySessionId.get("a").endpoint, "a:22");
+  assert.equal(index.searchTextBySessionId.get("a").targetDigest, "digest-a");
+  assert.deepEqual(index.sessionIdsByTagId.get("t-blue"), ["a", "c"]);
+  assert.deepEqual(index.sessionIdsByTagId.get("t-red"), ["a", "e"]);
+  assert.deepEqual(index.sessionIdsByTagId.get("t-ghost"), ["d", "e"], "unknown tag memberships are indexed but no group is emitted");
+  assert.deepEqual(index.untaggedSessionIds, ["b", "d"], "only known tag ids count as tagged; unknown-only sessions are untagged");
+  assert.deepEqual(index.sessionIdsByPluginId.get("ssh"), ["a", "c", "d"]);
+  assert.deepEqual(index.sessionIdsByPluginId.get("serial"), ["b", "e"]);
+  assert.deepEqual(index.sortedTags.map(item => item.name), ["blue", "red", "unused"]);
+  assert.deepEqual(index.tags.map(item => item.id), ["t-red", "t-blue", "t-empty"], "snapshot order is preserved for raw tag membership");
+  assert.deepEqual(index.tagIdsBySessionId.get("a"), ["t-red", "t-blue"]);
+
+  // Tag/protocol rows built through the index are identical to the documented ordering.
+  assert.deepEqual(buildVisibleLibraryRows(groupSnapshot, { viewMode: "tag" }).map(describeRow), [
+    "G:tag:t-blue@0+", "S:a@1", "S:c@1",
+    "G:tag:t-red@0+", "S:a@1", "S:e@1",
+    "G:tag:__untagged__@0+", "S:b@1", "S:d@1",
+  ]);
+  assert.deepEqual(buildVisibleLibraryRows(groupSnapshot, { viewMode: "protocol" }).map(describeRow), [
+    "G:protocol:serial@0+", "S:b@1", "S:e@1",
+    "G:protocol:ssh@0+", "S:a@1", "S:d@1", "S:c@1",
+  ]);
+  // A fresh snapshot object gets a fresh index; the previous snapshot is untouched.
+  const before = JSON.stringify(groupSnapshot);
+  const nextSnapshot = makeSnapshot({
+    sessions: [...groupSessions, summary("f", { name: "zeta", pluginId: "ssh", tagIds: ["t-blue"] })],
+    folders: groupSnapshot.folders,
+    tags: groupSnapshot.tags,
+  });
+  const nextIndex = getLibrarySnapshotIndex(nextSnapshot);
+  assert.notStrictEqual(nextIndex, index);
+  assert.deepEqual(nextIndex.sessionIdsByTagId.get("t-blue"), ["a", "c", "f"]);
+  assert.deepEqual(index.sessionIdsByTagId.get("t-blue"), ["a", "c"], "old index is unaffected by a new snapshot");
+  assert.equal(JSON.stringify(groupSnapshot), before, "building an index never mutates the snapshot");
+  assert.deepEqual(buildLibrarySnapshotIndex(groupSnapshot).structure.folderById.size, index.structure.folderById.size);
 }
 
 /* -------------------------------------------------------------------------- */

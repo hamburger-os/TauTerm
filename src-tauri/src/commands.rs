@@ -16,7 +16,8 @@ use crate::kernel::plugin_adapter::{ChannelOpenMode, PluginId, TransferProtocolT
 use crate::kernel::script_engine::codegen::{hex_to_bytes, interpret_escape_sequences};
 use crate::kernel::script_engine::sandbox::create_sandboxed_lua;
 use crate::kernel::session_store::{
-    InstanceSource, RuntimeGuardSummary, SessionState, ShutdownAllOutcome, ShutdownFailure,
+    InstanceSource, RuntimeGuardSummary, SessionCleanup, SessionState, ShutdownAllOutcome,
+    ShutdownFailure,
 };
 use crate::plugin_application::{ConnectSessionRequest, SessionConnectHandler};
 use crate::security::credential_store::CredentialStoreError;
@@ -254,34 +255,25 @@ pub async fn disconnect_session(
     state: State<'_, AppState>,
     session_id: String,
     runtime_id: crate::session::RuntimeId,
+    stop_active_work: Option<bool>,
 ) -> Result<crate::session::RuntimeIdentity, AppError> {
-    let (session_name, plugin_id, identity, cleanup) = {
-        let mut store = state
+    let (session_name, plugin_id) = {
+        let store = state
             .session_store
             .lock()
             .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         let handle = store.get_session(&session_id).ok_or_else(|| {
             AppError::new("session_not_found", store.session_not_found(&session_id))
         })?;
-        let snapshot = (handle.name.clone(), handle.plugin_id.clone());
-        let identity = crate::session::RuntimeIdentity {
-            session_id: session_id.clone(),
-            runtime_id,
-        };
-        let cleanup = store.close_if_current(&identity).map_err(|error| {
-            if store.matches_runtime(&identity) {
-                AppError::new("session_close_failed", error)
-            } else {
-                AppError::new(
-                    "session_runtime_changed",
-                    "session runtime has changed; refusing to close a stale connection",
-                )
-            }
-        })?;
-        let identity = cleanup.identity().clone();
-        store.reset_child_counter(&session_id);
-        (snapshot.0, snapshot.1, identity, cleanup)
+        (handle.name.clone(), handle.plugin_id.clone())
     };
+    let identity = crate::session::RuntimeIdentity {
+        session_id: session_id.clone(),
+        runtime_id,
+    };
+    let cleanup =
+        drain_and_close_root(&state, &identity, stop_active_work.unwrap_or(false)).await?;
+    let identity = cleanup.identity().clone();
     let cleanup_result = cleanup.finish().await;
 
     log::info!("会话已断开: {} ({})", session_name, plugin_id);
@@ -297,6 +289,95 @@ pub async fn disconnect_session(
     );
     cleanup_result.map_err(|error| AppError::new("session_cleanup_failed", error))?;
     Ok(identity)
+}
+
+/// Backend-authoritative orderly close. Active work without an explicit stop confirmation is
+/// rejected; with confirmation the root enters draining, rejects all new work, cancels tasks and
+/// waits (bounded) for every lease/transfer/script to stop. A timeout keeps ownership of the
+/// open, draining root and reports a stable error so the caller can reconcile and retry.
+async fn drain_and_close_root(
+    state: &AppState,
+    identity: &RuntimeIdentity,
+    stop_active_work: bool,
+) -> Result<SessionCleanup, AppError> {
+    const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+    const DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+    let (active, callbacks) = {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        if !store.matches_runtime(identity) {
+            return Err(AppError::new(
+                "session_runtime_changed",
+                "session runtime has changed; refusing to close a stale connection",
+            ));
+        }
+        let active = store
+            .active_work_count(identity)
+            .map_err(|error| AppError::new("session_runtime_changed", error))?;
+        if active > 0 && !stop_active_work {
+            return Err(AppError::new(
+                "session_work_active",
+                format!("session {active} active work item(s) require explicit stop confirmation"),
+            ));
+        }
+        if active == 0 {
+            let cleanup = store
+                .close_if_current(identity)
+                .map_err(|error| AppError::new("session_close_failed", error))?;
+            store.reset_child_counter(&identity.session_id);
+            return Ok(cleanup);
+        }
+        let callbacks = store.mark_draining(identity).map_err(|error| {
+            if store.matches_runtime(identity) {
+                AppError::new("session_close_failed", error)
+            } else {
+                AppError::new("session_runtime_changed", error)
+            }
+        })?;
+        (active, callbacks)
+    };
+    // The timeout budget includes cancellation callbacks. Plugin callbacks must signal/return
+    // promptly; waiting for worker exit is done by the bounded poll below.
+    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+    if active > 0 {
+        for cancel in callbacks {
+            cancel();
+        }
+    }
+    loop {
+        let remaining = {
+            let mut store = state.session_store.lock().map_err(|error| {
+                AppError::internal(format!("session store lock poisoned: {error}"))
+            })?;
+            let remaining = store
+                .active_work_count(identity)
+                .map_err(|error| AppError::new("session_runtime_changed", error))?;
+            if remaining == 0 {
+                let cleanup = store.close_if_current(identity).map_err(|error| {
+                    if store.matches_runtime(identity) {
+                        AppError::new("session_close_failed", error)
+                    } else {
+                        AppError::new("session_runtime_changed", error)
+                    }
+                })?;
+                store.reset_child_counter(&identity.session_id);
+                return Ok(cleanup);
+            }
+            remaining
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AppError::new(
+                "session_drain_timeout",
+                format!(
+                    "session did not stop {remaining} active work item(s) before the drain timeout; \
+                     the root remains open in draining state"
+                ),
+            ));
+        }
+        tokio::time::sleep(DRAIN_POLL).await;
+    }
 }
 
 /// 切换活跃标签页
@@ -467,14 +548,82 @@ async fn finish_shutdown_cleanups(outcome: ShutdownAllOutcome) -> ShutdownAllRes
 #[tauri::command]
 pub async fn shutdown_all_sessions_for_exit(
     state: State<'_, AppState>,
+    stop_active_work: Option<bool>,
 ) -> Result<ShutdownAllResult, AppError> {
-    let outcome = {
-        let mut store = state
+    let roots = {
+        let store = state
             .session_store
             .lock()
             .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        store.shutdown_all_sessions()
+        store.live_root_identities()
     };
+    if !stop_active_work.unwrap_or(false) {
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        for identity in &roots {
+            if store.active_work_count(identity).unwrap_or(0) > 0 {
+                return Err(AppError::new(
+                    "session_work_active",
+                    format!(
+                        "exit refused without explicit confirmation: session {} has active work",
+                        identity.session_id
+                    ),
+                ));
+            }
+        }
+    }
+    let mut outcome = ShutdownAllOutcome {
+        closed_roots: 0,
+        cleanups: Vec::new(),
+        failed: Vec::new(),
+    };
+    let mut failed_sessions: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        // Re-scan after every pass: a connect that was already in flight when exit started may
+        // publish a live root after the previous snapshot. Roots that failed to drain stay open
+        // for the caller to retry and are not processed twice in this invocation.
+        let pending_roots: Vec<RuntimeIdentity> = {
+            let store = state.session_store.lock().map_err(|error| {
+                AppError::internal(format!("session store lock poisoned: {error}"))
+            })?;
+            store
+                .live_root_identities()
+                .into_iter()
+                .filter(|identity| !failed_sessions.contains(&identity.session_id))
+                .collect()
+        };
+        if pending_roots.is_empty() {
+            break;
+        }
+        let mut progressed = false;
+        for identity in pending_roots {
+            match drain_and_close_root(&state, &identity, true).await {
+                Ok(cleanup) => {
+                    progressed = true;
+                    outcome.closed_roots += 1;
+                    outcome.cleanups.push(cleanup);
+                }
+                Err(error) if error.code == "session_runtime_changed" => {
+                    // Another close path retired this generation, or a reconnect replaced it.
+                    // Re-scan so a replacement generation is drained before exit reports success.
+                    progressed = true;
+                }
+                Err(error) => {
+                    progressed = true;
+                    failed_sessions.insert(identity.session_id.clone());
+                    outcome.failed.push(ShutdownFailure {
+                        session_id: identity.session_id,
+                        message: format!("[{}] {}", error.code, error.detail),
+                    });
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
     Ok(finish_shutdown_cleanups(outcome).await)
 }
 
@@ -503,6 +652,12 @@ pub async fn open_channel(
         let handle = store.get_session(&session_id).ok_or_else(|| {
             AppError::new("session_not_found", store.session_not_found(&session_id))
         })?;
+        if store.draining_root_for(&session_id).is_some() {
+            return Err(AppError::new(
+                "session_busy",
+                "session runtime is draining; new channels are not admitted",
+            ));
+        }
         if handle.state != SessionState::Connected || handle.runtime_id != runtime_id {
             return Err(AppError::new(
                 "session_not_connected",
@@ -1421,6 +1576,7 @@ mod runtime_guard_command_tests {
                         count: 2,
                     },
                 ],
+                draining: false,
             }],
         };
         let wire = serde_json::to_value(&summary).unwrap();

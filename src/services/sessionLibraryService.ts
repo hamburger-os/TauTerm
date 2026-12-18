@@ -22,6 +22,7 @@ import type {
   ImportApplyResult,
   ImportPreview,
   LibrarySnapshot,
+  LibraryResetResult,
   SessionDefinitionState,
   SessionDetail,
   SessionDraft,
@@ -68,6 +69,8 @@ export interface SessionLibraryService {
   saveTemplateFromSession(savedSessionId: string, name: string): Promise<TemplateRecord>;
   deleteTemplate(templateId: string): Promise<{ templateId: string }>;
   exportLibrary(path: string, scope: ExportScope): Promise<ExportResult>;
+  /** Explicit, confirmed reset: the backend backs up the current database before clearing it. */
+  resetLibrary(): Promise<LibraryResetResult>;
   importPreview(path: string): Promise<ImportPreview>;
   importApply(
     path: string,
@@ -79,6 +82,7 @@ export interface SessionLibraryService {
   bindInstance(sessionId: string, savedSessionId: string): Promise<SessionDefinitionState>;
   updateDefinition(
     sessionId: string,
+    runtimeId: string,
     expectedRevision: number,
     definition: unknown,
   ): Promise<SessionDefinitionState>;
@@ -111,6 +115,7 @@ export const SESSION_LIBRARY_COMMANDS = {
   saveTemplateFromSession: "session_library_template_save_from_session",
   deleteTemplate: "session_library_template_delete",
   exportLibrary: "session_library_export",
+  resetLibrary: "session_library_reset",
   importPreview: "session_library_import_preview",
   importApply: "session_library_import_apply",
   getDefinition: "session_definition_get",
@@ -184,6 +189,7 @@ export function createSessionLibraryService(
       call<{ templateId: string }>(SESSION_LIBRARY_COMMANDS.deleteTemplate, { templateId }),
     exportLibrary: (path, scope) =>
       call<ExportResult>(SESSION_LIBRARY_COMMANDS.exportLibrary, { path, scope }),
+    resetLibrary: () => call<LibraryResetResult>(SESSION_LIBRARY_COMMANDS.resetLibrary, undefined),
     importPreview: path =>
       call<ImportPreview>(SESSION_LIBRARY_COMMANDS.importPreview, { path }),
     importApply: (path, expectedDigest, decisions) =>
@@ -199,9 +205,10 @@ export function createSessionLibraryService(
         sessionId,
         savedSessionId,
       }),
-    updateDefinition: (sessionId, expectedRevision, definition) =>
+    updateDefinition: (sessionId, runtimeId, expectedRevision, definition) =>
       call<SessionDefinitionState>(SESSION_LIBRARY_COMMANDS.updateDefinition, {
         sessionId,
+        runtimeId,
         expectedRevision,
         definition,
       }),
@@ -210,92 +217,3 @@ export function createSessionLibraryService(
 
 /** Default service bound to the real Tauri `invoke`. Stateless and safe to share. */
 export const sessionLibraryService: SessionLibraryService = createSessionLibraryService();
-
-/* Named command wrappers for call sites that prefer direct imports. */
-
-export const sessionLibrarySnapshot = (): Promise<LibrarySnapshot> => sessionLibraryService.snapshot();
-export const sessionLibraryGet = (savedSessionId: string): Promise<SessionDetail> =>
-  sessionLibraryService.get(savedSessionId);
-export const sessionLibraryCreate = (request: SessionDraft): Promise<SessionDetail> =>
-  sessionLibraryService.create(request);
-export const sessionLibraryUpdateConfig = (request: SessionUpdateDraft): Promise<SessionDetail> =>
-  sessionLibraryService.updateConfig(request);
-export const sessionLibraryRename = (savedSessionId: string, newName: string): Promise<SessionSummary> =>
-  sessionLibraryService.rename(savedSessionId, newName);
-export const sessionLibraryDelete = (savedSessionId: string): Promise<DeleteSessionResult> =>
-  sessionLibraryService.remove(savedSessionId);
-export const sessionLibrarySetFavorite = (
-  savedSessionId: string,
-  favorite: boolean,
-): Promise<SessionSummary> => sessionLibraryService.setFavorite(savedSessionId, favorite);
-export const sessionLibraryMove = (
-  savedSessionId: string,
-  folderId: string | null,
-): Promise<SessionSummary> => sessionLibraryService.move(savedSessionId, folderId);
-export const sessionLibrarySetTags = (
-  savedSessionId: string,
-  tagNames: string[],
-): Promise<SessionSummary> => sessionLibraryService.setTags(savedSessionId, tagNames);
-export const sessionLibraryDuplicate = (
-  savedSessionId: string,
-  name?: string | null,
-): Promise<SessionDetail> => sessionLibraryService.duplicate(savedSessionId, name);
-export const sessionLibraryBatchUpdate = (
-  ids: string[],
-  patch: BatchUpdatePatch,
-  expectedRevisions?: Record<string, number>,
-): Promise<SessionSummary[]> =>
-  sessionLibraryService.batchUpdate(ids, patch, expectedRevisions);
-export const sessionLibraryBatchDelete = (ids: string[]): Promise<BatchDeleteResult> =>
-  sessionLibraryService.batchDelete(ids);
-export const sessionLibraryCreateFolder = (
-  name: string,
-  parentId: string | null = null,
-): Promise<Folder> => sessionLibraryService.createFolder(name, parentId);
-export const sessionLibraryRenameFolder = (folderId: string, name: string): Promise<Folder> =>
-  sessionLibraryService.renameFolder(folderId, name);
-export const sessionLibraryMoveFolder = (folderId: string, parentId: string | null): Promise<Folder> =>
-  sessionLibraryService.moveFolder(folderId, parentId);
-export const sessionLibraryDeleteFolder = (
-  folderId: string,
-  recursive: boolean,
-): Promise<DeleteFolderResult> => sessionLibraryService.deleteFolder(folderId, recursive);
-export const sessionLibraryCreateTag = (name: string): Promise<Tag> =>
-  sessionLibraryService.createTag(name);
-export const sessionLibraryRenameTag = (tagId: string, name: string): Promise<Tag> =>
-  sessionLibraryService.renameTag(tagId, name);
-export const sessionLibraryDeleteTag = (tagId: string): Promise<DeleteTagResult> =>
-  sessionLibraryService.deleteTag(tagId);
-export const sessionLibraryMarkUsed = (savedSessionId: string): Promise<SessionSummary> =>
-  sessionLibraryService.markUsed(savedSessionId);
-export const sessionLibraryBatchConnectPlan = (ids: string[]): Promise<BatchConnectPlan> =>
-  sessionLibraryService.batchConnectPlan(ids);
-export const sessionLibraryTemplatesList = (): Promise<TemplateRecord[]> =>
-  sessionLibraryService.listTemplates();
-export const sessionLibraryTemplateGet = (templateId: string): Promise<TemplateRecord> =>
-  sessionLibraryService.getTemplate(templateId);
-export const sessionLibraryTemplateSaveFromSession = (
-  savedSessionId: string,
-  name: string,
-): Promise<TemplateRecord> => sessionLibraryService.saveTemplateFromSession(savedSessionId, name);
-export const sessionLibraryTemplateDelete = (templateId: string): Promise<{ templateId: string }> =>
-  sessionLibraryService.deleteTemplate(templateId);
-export const sessionLibraryExport = (path: string, scope: ExportScope): Promise<ExportResult> =>
-  sessionLibraryService.exportLibrary(path, scope);
-export const sessionLibraryImportPreview = (path: string): Promise<ImportPreview> =>
-  sessionLibraryService.importPreview(path);
-export const sessionLibraryImportApply = (
-  path: string,
-  expectedDigest: string,
-  decisions: ImportApplyDecision[],
-): Promise<ImportApplyResult> => sessionLibraryService.importApply(path, expectedDigest, decisions);
-export const sessionDefinitionGet = (sessionId: string): Promise<SessionDefinitionState> =>
-  sessionLibraryService.getDefinition(sessionId);
-export const sessionDefinitionUpdate = (
-  sessionId: string,
-  expectedRevision: number,
-  definition: unknown,
-): Promise<SessionDefinitionState> =>
-  sessionLibraryService.updateDefinition(sessionId, expectedRevision, definition);
-
-export type { TemplateRecord, SessionDefinitionState };

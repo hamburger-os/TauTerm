@@ -11,7 +11,6 @@ import {
   type ModbusMode,
   type ModbusOperation,
   type ModbusRequest,
-  type ServerFaultConfig,
   type TransactionResult,
 } from "./model";
 import {
@@ -86,8 +85,6 @@ export default function ModbusSessionView({ sessionId }: { sessionId: string }) 
   const pages = useMemo<[Page, string][]>(() => role === "server"
     ? [["server", t("modbus.tabServer")], ["transactions", t("modbus.tabTransactions")], ["advanced", t("modbus.tabAdvanced")]]
     : [["readwrite", t("modbus.tabReadWrite")], ["monitor", t("modbus.tabMonitor")], ["transactions", t("modbus.tabTransactions")], ["advanced", t("modbus.tabAdvanced")]], [role, t]);
-  const serverFault = params.server_fault as ServerFaultConfig;
-
   return <div className={styles.root} data-testid="tauterm-modbus-session-view">
     <nav className={styles.tabs} aria-label="Modbus workspace tabs">
       {pages.map(([id, label]) => <button key={id} type="button" className={`${styles.tabButton} liquid-glass-button ${page === id ? "liquid-theme-selected" : ""}`} aria-pressed={page === id} onClick={() => setPage(id)}>{label}</button>)}
@@ -98,7 +95,7 @@ export default function ModbusSessionView({ sessionId }: { sessionId: string }) 
         {page === "readwrite" && <ReadWritePanel execute={execute} connected={connected} targetUnit={targetUnit} maxUnitId={unitIdMax(mode)} onTargetUnitChange={setTargetUnit} />}
         {page === "monitor" && <MonitorPanel sessionId={sessionId} connected={connected} mode={mode} defaultUnitId={params.unit_id} />}
         {page === "transactions" && <TransactionsPanel sessionId={sessionId} connected={connected} />}
-        {page === "advanced" && <AdvancedPanel sessionId={sessionId} execute={execute} mode={mode} role={role} initialFault={serverFault} connected={connected} />}
+        {page === "advanced" && <AdvancedPanel sessionId={sessionId} execute={execute} mode={mode} role={role} connected={connected} />}
         {page === "server" && <ServerPanel sessionId={sessionId} connected={connected} />}
       </main>
     </div>

@@ -7,7 +7,8 @@ use serde_json::Value;
 
 use crate::kernel::session_library::SessionDetail;
 use crate::plugin_application::{
-    PreparedSessionConfig, SessionConfigHandler, SessionConfigServices,
+    reject_session_definition, PreparedSessionConfig, ProjectedSessionAsset, SessionConfigHandler,
+    SessionConfigServices,
 };
 use crate::security::credential_store::{
     CredentialStore, CredentialStoreError, CredentialType, CredentialValue,
@@ -76,13 +77,15 @@ fn credential_matches_auth(auth_method: &str, credential: &CredentialValue) -> b
     )
 }
 
-/// A saved SSH asset may only keep a credential reference it owns. The legacy
-/// exact form is accepted for the same asset id; every new reference carries a
-/// unique suffix under that id. Foreign references (for example the source
-/// asset's account sent by an edit-form Save As) must re-enter credentials.
+/// A saved SSH asset may only keep a suffixed credential reference it owns. The deleted
+/// unsuffixed form is never accepted; foreign references (for example the source asset's
+/// account sent by an edit-form Save As) must re-enter credentials.
 fn credential_account_owned_by(asset_id: &str, account: &str) -> bool {
-    account == format!("ssh-session:{asset_id}")
-        || account.starts_with(&format!("ssh-session:{asset_id}:"))
+    account
+        .strip_prefix("ssh-session:")
+        .and_then(|rest| rest.strip_prefix(asset_id))
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|suffix| !suffix.is_empty())
 }
 
 pub(crate) fn strip_secret_fields(params: &mut Value) -> Result<bool, String> {
@@ -232,27 +235,37 @@ fn prepare_persisted_config(
             let replaced = previous_account.filter(|account| {
                 account != &pending.account && account.starts_with("ssh-session:")
             });
-            PreparedSessionConfig::with_commit(move |store, session_store| {
-                commit_credential(store, pending)?;
-                // Only an account this plugin owns, that the committed configuration no longer
-                // references, and that no captured instance configuration still needs is
-                // reclaimed. A disconnected instance may retry its original target (D23), so its
-                // old reference stays valid until that instance closes or is reconfigured.
-                if let Some(account) = replaced {
-                    let in_use = session_store
-                        .lock()
-                        .map(|instances| instances.credential_reference_in_use(&account))
-                        .unwrap_or(true);
-                    if !in_use {
-                        if let Err(error) = store.delete_credential(&account) {
-                            if !matches!(error, CredentialStoreError::NotFound(_)) {
-                                log::warn!("无法回收已替换的 SSH 凭据引用 {account}: {error}");
+            let new_account = pending.account.clone();
+            PreparedSessionConfig::staged(
+                move |store| commit_credential(store, pending),
+                move |store, session_store| {
+                    // Only an account this plugin owns, that the committed configuration no
+                    // longer references, and that no captured instance configuration still
+                    // needs is reclaimed. A disconnected instance may retry its original target
+                    // (D23), so its old reference stays valid until it closes or is reconfigured.
+                    if let Some(account) = replaced {
+                        let in_use = session_store
+                            .lock()
+                            .map(|instances| instances.credential_reference_in_use(&account))
+                            .unwrap_or(true);
+                        if !in_use {
+                            if let Err(error) = store.delete_credential(&account) {
+                                if !matches!(error, CredentialStoreError::NotFound(_)) {
+                                    log::warn!("无法回收已替换的 SSH 凭据引用 {account}: {error}");
+                                }
                             }
                         }
                     }
-                }
-                Ok(())
-            })
+                    Ok(())
+                },
+                move |store| {
+                    if let Err(error) = store.delete_credential(&new_account) {
+                        if !matches!(error, CredentialStoreError::NotFound(_)) {
+                            log::warn!("无法清理未提交的 SSH 凭据引用 {new_account}: {error}");
+                        }
+                    }
+                },
+            )
         }
         None => PreparedSessionConfig::unchanged(),
     })
@@ -271,12 +284,11 @@ fn delete_session_config(
     // temporary, otherwise the detached instance could implicitly reconnect with the old secret
     // (D08). The unique account prefix is plugin-owned; unrelated credential entries stay intact.
     let prefix = format!("ssh-session:{}:", detail.summary.id.as_str());
-    let legacy = format!("ssh-session:{}", detail.summary.id.as_str());
     let mut inventory_error = None;
     match credential_store.list_credentials() {
         Ok(entries) => {
             for entry in entries {
-                if entry.account.starts_with(&prefix) || entry.account == legacy {
+                if entry.account.starts_with(&prefix) {
                     owned.insert(entry.account);
                 }
             }
@@ -303,11 +315,35 @@ fn delete_session_config(
 pub(crate) fn session_config_handler() -> SessionConfigHandler {
     SessionConfigHandler {
         validate: None,
+        validate_definition: Some(reject_session_definition),
         prepare: prepare_persisted_config,
         default_name: None,
-        extract_definition: None,
+        project_asset: Some(project_ssh_asset),
         delete: Some(delete_session_config),
     }
+}
+
+/// Explicit allowlist projection: only non-secret connection fields are reusable. The credential
+/// reference and every plaintext secret field stay private to this asset.
+fn project_ssh_asset(params: &Value, definition: &Value) -> Result<ProjectedSessionAsset, String> {
+    if !definition.is_null() {
+        return Err("SSH does not store an engineering definition".to_string());
+    }
+    let _: SshConnectionParams = serde_json::from_value(params.clone())
+        .map_err(|error| format!("SSH 配置解析失败: {error}"))?;
+    let source = params
+        .as_object()
+        .ok_or_else(|| "SSH 会话参数必须是 JSON object".to_string())?;
+    let mut projected = serde_json::Map::new();
+    for key in ["host", "port", "username", "auth_method"] {
+        if let Some(value) = source.get(key) {
+            projected.insert(key.to_string(), value.clone());
+        }
+    }
+    Ok(ProjectedSessionAsset {
+        params: Value::Object(projected),
+        definition: Value::Null,
+    })
 }
 
 fn runtime_config(params: &Value, mut credential: CredentialValue) -> Result<SshConfig, String> {

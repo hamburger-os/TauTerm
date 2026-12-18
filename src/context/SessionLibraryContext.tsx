@@ -21,6 +21,7 @@ import {
   type SessionLibraryState,
 } from "../core/session-library-state";
 import { applySessionLibraryEvent } from "./sessionLibraryEvent";
+import { pruneLibrarySelection } from "../core/session-library-selection";
 import {
   sessionLibraryService,
   type SessionLibraryService,
@@ -41,6 +42,8 @@ export interface SessionLibraryContextValue {
   selectedAssetIds: ReadonlySet<string>;
   selectAsset: (assetId: string | null) => void;
   setSelectedAssets: (assetIds: Iterable<string>) => void;
+  /** Intersect the selection with the active query/filter result ids. */
+  pruneSelectionToScope: (scopeAssetIds: Iterable<string>) => void;
   clearSelection: () => void;
 }
 
@@ -124,13 +127,8 @@ export function SessionLibraryProvider({ children }: { children: ReactNode }) {
     if (state.status !== "ready" || !state.snapshot) return;
     const existing = new Set(state.snapshot.sessions.map(session => session.id));
     setSelectedAssetIds(previous => {
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of previous) {
-        if (existing.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : previous;
+      const next = pruneLibrarySelection(previous, existing);
+      return next === previous ? previous : new Set(next);
     });
   }, [state.status, state.snapshot]);
 
@@ -150,6 +148,14 @@ export function SessionLibraryProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const pruneSelectionToScope = useCallback((scopeAssetIds: Iterable<string>) => {
+    const scope = new Set(scopeAssetIds);
+    setSelectedAssetIds(previous => {
+      const next = pruneLibrarySelection(previous, scope);
+      return next === previous ? previous : new Set(next);
+    });
+  }, []);
+
   const clearSelection = useCallback(() => {
     setSelectedAssetIds(previous => (previous.size === 0 ? previous : new Set()));
   }, []);
@@ -165,6 +171,7 @@ export function SessionLibraryProvider({ children }: { children: ReactNode }) {
     selectedAssetIds,
     selectAsset,
     setSelectedAssets,
+    pruneSelectionToScope,
     clearSelection,
   }), [
     state.status,
@@ -176,6 +183,7 @@ export function SessionLibraryProvider({ children }: { children: ReactNode }) {
     selectedAssetIds,
     selectAsset,
     setSelectedAssets,
+    pruneSelectionToScope,
     clearSelection,
   ]);
 

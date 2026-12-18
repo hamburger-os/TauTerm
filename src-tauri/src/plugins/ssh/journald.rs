@@ -113,7 +113,16 @@ impl ActiveOperations {
         }
     }
 
+    #[cfg(test)]
     fn register(self: &Arc<Self>, session_id: &str) -> Result<OperationGuard, AppError> {
+        self.register_with_completion(session_id, None)
+    }
+
+    fn register_with_completion(
+        self: &Arc<Self>,
+        session_id: &str,
+        completion: Option<Arc<AtomicBool>>,
+    ) -> Result<OperationGuard, AppError> {
         let mut operations = self.inner.lock().unwrap_or_else(|poisoned| {
             log::error!(
                 "[{}:{}] operation registry poisoned; recovering",
@@ -143,6 +152,7 @@ impl ActiveOperations {
                     session_id: session_id.to_string(),
                     registry: self.clone(),
                     state,
+                    completion,
                 })
             }
         }
@@ -162,6 +172,19 @@ impl ActiveOperations {
             state.cancel();
         }
         state
+    }
+
+    fn cancel_all(&self) {
+        let states: Vec<Arc<OperationState>> = {
+            let operations = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            operations.operations.values().cloned().collect()
+        };
+        for state in states {
+            state.cancel();
+        }
     }
 
     fn unregister(&self, session_id: &str, expected: &Arc<OperationState>) {
@@ -198,6 +221,7 @@ struct OperationGuard {
     session_id: String,
     registry: Arc<ActiveOperations>,
     state: Arc<OperationState>,
+    completion: Option<Arc<AtomicBool>>,
 }
 
 impl OperationGuard {
@@ -210,6 +234,9 @@ impl Drop for OperationGuard {
     fn drop(&mut self) {
         self.registry.unregister(&self.session_id, &self.state);
         self.state.mark_done();
+        if let Some(completion) = &self.completion {
+            completion.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -217,6 +244,36 @@ impl Drop for OperationGuard {
 pub struct JournaldRuntime {
     streams: Arc<ActiveOperations>,
     exports: Arc<ActiveOperations>,
+}
+
+/// Cloneable observation/cancellation handle for SessionStore's activity ledger.
+#[derive(Clone)]
+pub struct JournaldActivityHandle {
+    streams: Arc<ActiveOperations>,
+    exports: Arc<ActiveOperations>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    completed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl JournaldActivityHandle {
+    pub fn cancel_running(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.streams.cancel_all();
+        self.exports.cancel_all();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn completion_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.completed)
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.completed.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 impl JournaldRuntime {
@@ -230,6 +287,15 @@ impl JournaldRuntime {
     pub fn shutdown(&self) {
         self.streams.close();
         self.exports.close();
+    }
+
+    pub fn activity_handle(&self) -> JournaldActivityHandle {
+        JournaldActivityHandle {
+            streams: Arc::clone(&self.streams),
+            exports: Arc::clone(&self.exports),
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            completed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
     }
 }
 
@@ -614,8 +680,11 @@ pub async fn start_journald_stream(
     app_handle: AppHandle,
     identity: RuntimeIdentity,
     filters: &JournaldQueryFilters,
+    completion: Option<Arc<AtomicBool>>,
 ) -> Result<(), AppError> {
-    let guard = runtime.streams.register(&identity.session_id)?;
+    let guard = runtime
+        .streams
+        .register_with_completion(&identity.session_id, completion)?;
     let operation = guard.state();
 
     let command = build_command("journalctl", &build_stream_args(filters));
@@ -874,8 +943,11 @@ pub async fn start_journald_export(
     identity: RuntimeIdentity,
     filters: &JournaldQueryFilters,
     file_path: String,
+    completion: Option<Arc<AtomicBool>>,
 ) -> Result<(), AppError> {
-    let guard = runtime.exports.register(&identity.session_id)?;
+    let guard = runtime
+        .exports
+        .register_with_completion(&identity.session_id, completion)?;
     let operation = guard.state();
     let session = session.clone();
     let filters = filters.clone();

@@ -237,10 +237,11 @@ const v2Payload = (layout, assignments, selectedPaneId = layout.selectedPaneId) 
   assert.deepEqual(parsed.refs, raw.assignments);
   assert.equal(parsed.state.selectedPaneId, "p2");
   assert.deepEqual(parsed.state.root, layout.root);
-  // Transitional mirrors for the old SplitLayoutContext.
-  assert.equal(parsed.root, parsed.state.root);
-  assert.equal(parsed.assignments, parsed.state.assignments);
-  assert.equal(parsed.selectedPaneId, "p2");
+  // The parse result is strictly { state, refs }; legacy state mirrors are gone.
+  assert.deepEqual(Object.keys(parsed).sort(), ["refs", "state"]);
+  assert.equal("root" in parsed, false);
+  assert.equal("assignments" in parsed, false);
+  assert.equal("selectedPaneId" in parsed, false);
 
   const plan = planWorkspaceRestore(parsed, libraryOf("ssh-a"), makeIdGen("ind"));
   assert.deepEqual(plan.tabs.map(tab => ({
@@ -611,20 +612,25 @@ assert.deepEqual(
   assert.deepEqual(crossGroup.refs, { p1: makeRef("ssh-a", "g1", 0), p2: makeRef("ssh-a", "g2", 0) });
 }
 
-// --- J. Transitional legacy overload: v2 wire shape with null refs (never v1 format) ---
+// --- J. Serializer requires a resolver function; legacy Map overload is removed ---
 {
-  // The old SplitLayoutContext still calls serializeWorkspaceLayout(state, stableSessionIds).
-  // That call compiles and preserves geometry while writing v2 with every ref cleared.
   const legacyState = withAssignments(twoPaneRoot(), { p1: "runtime-1", p2: "runtime-2" }, "p2");
   const legacyMap = new Map([["runtime-1", "ssh-a"], ["runtime-2", "serial-b"]]);
-  const serialized = serializeWorkspaceLayout(legacyState, legacyMap);
+  assert.throws(
+    () => serializeWorkspaceLayout(legacyState, legacyMap),
+    TypeError,
+    "a Map is no longer accepted as a legacy resolver",
+  );
+  assert.throws(() => serializeWorkspaceLayout(legacyState, undefined), TypeError);
+  const serialized = serializeWorkspaceLayout(legacyState, () => null);
   const raw = JSON.parse(serialized);
-  assert.equal(raw.version, 2, "legacy caller never emits the removed v1 format");
+  assert.equal(raw.version, 2, "the serializer always emits the v2 format");
   assert.deepEqual(raw.assignments, { p1: null, p2: null });
   assert.deepEqual(raw.root, legacyState.root);
   assert.equal(raw.selectedPaneId, "p2");
   const parsed = parsePersistedWorkspaceLayout(serialized);
   assert.ok(parsed);
+  assert.deepEqual(Object.keys(parsed).sort(), ["refs", "state"]);
   assert.deepEqual(parsed.refs, { p1: null, p2: null });
   const plan = planWorkspaceRestore(parsed, libraryOf("ssh-a", "serial-b"), makeIdGen("lg"));
   assert.deepEqual(plan.tabs, []);

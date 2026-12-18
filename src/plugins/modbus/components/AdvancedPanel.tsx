@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { formatAppError } from "../../../utils/appError";
 import { invoke } from "@tauri-apps/api/core";
+import { useSession } from "../../../context/SessionContext";
+import { sessionLibraryService } from "../../../services/sessionLibraryService";
 import styles from "../Modbus.module.css";
 import {
   parseHex,
@@ -22,7 +24,6 @@ interface Props {
   execute: (request: ClientAction) => Promise<TransactionResult>;
   mode: ModbusMode;
   role: "client" | "server";
-  initialFault?: ServerFaultConfig | null;
   connected: boolean;
 }
 
@@ -43,8 +44,8 @@ const OPTIONS: { value: Operation; key: string }[] = [
   { value: "raw_adu", key: "advancedOpRawAdu" },
 ];
 
-export default function AdvancedPanel({ sessionId, execute, mode, role, initialFault, connected }: Props) {
-  if (role === "server") return <ServerFaultPanel sessionId={sessionId} initial={initialFault} connected={connected} />;
+export default function AdvancedPanel({ sessionId, execute, mode, role, connected }: Props) {
+  if (role === "server") return <ServerFaultPanel sessionId={sessionId} connected={connected} />;
   return <ClientAdvancedPanel execute={execute} mode={mode} connected={connected} />;
 }
 
@@ -132,16 +133,45 @@ function ClientAdvancedPanel({ execute, mode, connected }: { execute: Props["exe
   </div>;
 }
 
-function ServerFaultPanel({ sessionId, initial, connected }: { sessionId: string; initial?: ServerFaultConfig | null; connected: boolean }) {
+function ServerFaultPanel({ sessionId, connected }: { sessionId: string; connected: boolean }) {
   const { t } = useTranslation();
-  const [fault, setFault] = useState<ServerFaultConfig>(initial ?? { no_response: false, delay_ms: 0, exception_code: null });
+  const { state: sessionState } = useSession();
+  const runtimeId = sessionState.tabs.find(tab => tab.id === sessionId)?.runtimeId ?? null;
+  const [fault, setFault] = useState<ServerFaultConfig>({ no_response: false, delay_ms: 0, exception_code: null });
+  const [loaded, setLoaded] = useState(false);
   const [saved, setSaved] = useState("");
   const [error, setError] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    setLoaded(false);
+    void sessionLibraryService.getDefinition(sessionId)
+      .then(result => {
+        if (cancelled) return;
+        const definition = result.definition;
+        const raw = definition && typeof definition === "object"
+          ? (definition as Record<string, unknown>).serverFault
+          : null;
+        if (!raw || typeof raw !== "object") return;
+        const record = raw as Record<string, unknown>;
+        const delay = record.delay_ms;
+        const exception = record.exception_code;
+        if (typeof record.no_response !== "boolean" || typeof delay !== "number"
+          || !Number.isFinite(delay) || !(exception === null || (typeof exception === "number" && Number.isInteger(exception)))) return;
+        setFault({
+          no_response: record.no_response,
+          delay_ms: Math.min(60000, Math.max(0, Math.trunc(delay))),
+          exception_code: exception as number | null,
+        });
+      })
+      .catch(() => { /* Offline/temporary sessions without a definition keep safe defaults. */ })
+      .finally(() => { if (!cancelled) setLoaded(true); });
+    return () => { cancelled = true; };
+  }, [sessionId]);
   const apply = async () => {
     if (!connected) return;
     setSaved(""); setError("");
     try {
-      await invoke("modbus_server_set_value", { sessionId, area: null, address: null, value: null, fault });
+      await invoke("modbus_server_set_value", { sessionId, runtimeId, area: null, address: null, value: null, fault });
       setSaved(t("modbus.faultUpdated"));
     } catch (cause) { setError(formatAppError(cause)); }
   };
@@ -153,7 +183,7 @@ function ServerFaultPanel({ sessionId, initial, connected }: { sessionId: string
         <Field label={t("modbus.faultDelay")}><NumberInput value={fault.delay_ms} set={value => setFault(current => ({ ...current, delay_ms: value }))} min={0} max={60000} /></Field>
         <Field label={t("modbus.faultException")}><select className="liquid-glass-input liquid-glass-select" value={fault.exception_code ?? ""} onChange={event => setFault(current => ({ ...current, exception_code: event.target.value ? Number(event.target.value) : null }))}><option value="">{t("modbus.faultNormal")}</option>{Object.entries(STANDARD_EXCEPTIONS).map(([code, label]) => <option key={code} value={code}>{code} · {label}</option>)}</select></Field>
       </div>
-      <div className={styles.actions}><button className="liquid-glass-button" disabled={!connected} onClick={() => void apply()}>{t("modbus.faultApply")}</button>{!connected && <span className={styles.hint}>{t("modbus.faultConnectHint")}</span>}{saved && <span className={styles.success}>{saved}</span>}{error && <span className={styles.error}>{error}</span>}</div>
+      <div className={styles.actions}><button className="liquid-glass-button" disabled={!connected || !loaded} onClick={() => void apply()}>{t("modbus.faultApply")}</button>{!connected && <span className={styles.hint}>{t("modbus.faultConnectHint")}</span>}{saved && <span className={styles.success}>{saved}</span>}{error && <span className={styles.error}>{error}</span>}</div>
     </section>
   </div>;
 }

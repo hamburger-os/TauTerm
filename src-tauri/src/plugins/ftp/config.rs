@@ -15,6 +15,10 @@ pub(super) enum Security {
 pub(crate) struct Profiles {
     pub(super) client: Option<ClientConfig>,
     pub(super) server: Option<ServerConfig>,
+    /// Generation-specific credential reference owned by the saved asset. `None` for profiles
+    /// that never use credentials (for example an anonymous-only client).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) credential_account: Option<String>,
 }
 
 impl Profiles {

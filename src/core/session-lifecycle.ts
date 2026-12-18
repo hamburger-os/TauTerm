@@ -1,6 +1,27 @@
 /** Connection health is independent of task activity. */
 export type ConnectionStatus = "disconnected" | "connecting" | "connected" | "disconnecting";
 
+/** Structural subset of a view tab needed by the shared lifecycle definition. */
+export interface SessionLifecycleView {
+  restored?: boolean;
+  state?: string;
+  offlineOpened?: boolean;
+}
+
+/**
+ * Single lifecycle definition shared by Workspace restore/focus and Session
+ * Library runtime projection: a view represents a live/opened instance when it
+ * is not a restored placeholder and is connected, connecting, disconnecting or
+ * an explicitly offline-opened workbench. Disconnected/zombie tabs do not count.
+ */
+export function isLiveOrOpenedInstance(tab: SessionLifecycleView): boolean {
+  if (tab.restored === true) return false;
+  return tab.state === "connected"
+    || tab.state === "connecting"
+    || tab.state === "disconnecting"
+    || tab.offlineOpened === true;
+}
+
 /** Rust serializes its monotonic u64 runtime identity as a decimal string. */
 export function compareRuntimeIds(first: string, second: string): number {
   const left = BigInt(first);

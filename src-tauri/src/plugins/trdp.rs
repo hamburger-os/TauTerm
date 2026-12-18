@@ -15,7 +15,9 @@ use crate::app_error::AppError;
 use crate::kernel::plugin_adapter::{SessionAttach, SessionService};
 use crate::kernel::plugin_runtime::SessionRuntimeRegistry;
 use crate::kernel::session_store::ContainerSessionCreateOptions;
-use crate::plugin_application::{ConnectSessionRequest, SessionConnectFuture};
+use crate::plugin_application::{
+    ConnectSessionRequest, ProjectedSessionAsset, SessionConnectFuture,
+};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -88,6 +90,7 @@ pub struct TrdpRuntime {
     connected_announced: Arc<AtomicBool>,
     capture_id: Arc<Mutex<Option<String>>>,
     capture_running: Arc<AtomicBool>,
+    capture_gate: Arc<AtomicBool>,
     capture_control: Mutex<()>,
     object_states: Arc<Mutex<HashMap<String, String>>>,
     confirmable_md_sessions: Arc<Mutex<HashSet<String>>>,
@@ -123,28 +126,53 @@ impl SessionAttach for RuntimeAttach {
 }
 
 fn validate_session_config(params: &Value) -> Result<(), String> {
+    if params
+        .as_object()
+        .is_some_and(|object| object.contains_key("trdp_workspace"))
+    {
+        return Err(
+            "TRDP engineering workspace must use the asset definition API, not params.trdp_workspace"
+                .to_string(),
+        );
+    }
     match params.get("mode").and_then(Value::as_str).unwrap_or("node") {
         "node" | "monitor" => Ok(()),
         mode => Err(format!("未知 TRDP 会话模式: {mode}")),
     }
 }
 
-/// Move a legacy `trdp_workspace` draft field out of connection params into the asset's durable
-/// engineering definition. The command layer stores the returned value on create; connection
-/// params no longer duplicate the workspace.
-fn extract_workspace_definition(params: &mut Value) -> Result<Option<Value>, String> {
-    let Some(object) = params.as_object_mut() else {
-        return Ok(None);
-    };
-    let Some(workspace) = object.remove("trdp_workspace") else {
-        return Ok(None);
-    };
-    if workspace.is_null() {
-        return Ok(None);
+fn validate_trdp_definition(definition: &Value) -> Result<(), String> {
+    if definition.is_null() {
+        return Ok(());
     }
-    validate_workspace_value_inner(&workspace)
-        .map_err(|detail| format!("TRDP Workspace 无效: {detail}"))?;
-    Ok(Some(workspace))
+    validate_workspace_value_inner(definition)
+        .map_err(|detail| format!("TRDP Workspace 无效: {detail}"))
+}
+
+fn project_trdp_asset(params: &Value, definition: &Value) -> Result<ProjectedSessionAsset, String> {
+    validate_session_config(params)?;
+    validate_trdp_definition(definition)?;
+    let source = params
+        .as_object()
+        .ok_or_else(|| "TRDP session params must be a JSON object".to_string())?;
+    let mut projected = serde_json::Map::new();
+    for key in [
+        "mode",
+        "link_a_ip",
+        "link_b_enabled",
+        "link_b_ip",
+        "pd_port",
+        "md_udp_port",
+        "md_tcp_port",
+    ] {
+        if let Some(value) = source.get(key) {
+            projected.insert(key.to_string(), value.clone());
+        }
+    }
+    Ok(ProjectedSessionAsset {
+        params: Value::Object(projected),
+        definition: definition.clone(),
+    })
 }
 
 fn default_session_name(params: &Value, _endpoint: &str) -> Result<String, String> {
@@ -161,9 +189,10 @@ fn default_session_name(params: &Value, _endpoint: &str) -> Result<String, Strin
 pub(crate) fn session_config_handler() -> crate::plugin_application::SessionConfigHandler {
     crate::plugin_application::SessionConfigHandler {
         validate: Some(validate_session_config),
+        validate_definition: Some(validate_trdp_definition),
         prepare: crate::plugin_application::unchanged_session_config,
         default_name: Some(default_session_name),
-        extract_definition: Some(extract_workspace_definition),
+        project_asset: Some(project_trdp_asset),
         delete: None,
     }
 }
@@ -187,6 +216,7 @@ impl TrdpRuntime {
             connected_announced: Arc::new(AtomicBool::new(false)),
             capture_id: Arc::new(Mutex::new(None)),
             capture_running: Arc::new(AtomicBool::new(false)),
+            capture_gate: Arc::new(AtomicBool::new(false)),
             capture_control: Mutex::new(()),
             object_states: Arc::new(Mutex::new(HashMap::new())),
             confirmable_md_sessions: Arc::new(Mutex::new(HashSet::new())),
@@ -195,6 +225,7 @@ impl TrdpRuntime {
 
     fn release_owned_capture(&self) {
         self.capture_running.store(false, Ordering::Release);
+        self.capture_gate.store(false, Ordering::Release);
         let capture_id = self
             .capture_id
             .lock()
@@ -450,6 +481,7 @@ impl TrdpRuntime {
         let event_app = app.clone();
         let capture_id = Arc::clone(&self.capture_id);
         let capture_running = Arc::clone(&self.capture_running);
+        let capture_gate = Arc::clone(&self.capture_gate);
         let pd_ports = vec![params
             .get("pd_port")
             .and_then(Value::as_u64)
@@ -661,6 +693,7 @@ impl TrdpRuntime {
             let lifecycle_guard = lifecycle.lock().ok();
             alive.store(false, Ordering::Release);
             capture_running.store(false, Ordering::Release);
+            capture_gate.store(false, Ordering::Release);
             let released_capture = capture_id
                 .lock()
                 .ok()
@@ -789,57 +822,17 @@ async fn connect_session(
 ) -> Result<String, AppError> {
     let ConnectSessionRequest {
         endpoint,
-        mut params,
+        params,
         name,
         transfer_enabled,
         transfer_protocol,
         send_bar_enabled,
         session_id,
-        definition,
         ..
     } = request;
-    // The engineering definition captured from the Session Library (or from a reconnecting
-    // instance's own handle) is authoritative for the TRDP workspace. Legacy drafts may still
-    // carry `trdp_workspace` inside params until they are saved via the definition hook above.
-    if let Some(workspace) = definition.as_ref().filter(|value| !value.is_null()) {
-        let params_object = params.as_object_mut().ok_or_else(|| {
-            AppError::new(
-                "trdp_invalid_config",
-                "TRDP session params must be a JSON object",
-            )
-        })?;
-        params_object.insert("trdp_workspace".to_string(), workspace.clone());
-    }
-    if params.get("trdp_workspace").is_none() {
-        if let Some(reconnect_id) = session_id.as_deref() {
-            let existing_workspace = {
-                let store = state.session_store.lock().map_err(|error| {
-                    AppError::internal(format!("session store lock poisoned: {error}"))
-                })?;
-                store
-                    .get_session(reconnect_id)
-                    .and_then(|handle| handle.params.get("trdp_workspace"))
-                    .cloned()
-            };
-            if let Some(workspace) = existing_workspace {
-                let params_object = params.as_object_mut().ok_or_else(|| {
-                    AppError::new(
-                        "trdp_invalid_config",
-                        "TRDP session params must be a JSON object",
-                    )
-                })?;
-                params_object.insert("trdp_workspace".to_string(), workspace);
-            }
-        }
-    }
-
+    validate_session_config(&params)
+        .map_err(|detail| AppError::new("trdp_invalid_config", detail))?;
     let mode = params.get("mode").and_then(Value::as_str).unwrap_or("node");
-    if !matches!(mode, "node" | "monitor") {
-        return Err(AppError::new(
-            "trdp_invalid_config",
-            format!("unknown TRDP session mode: {mode}"),
-        ));
-    }
 
     let plugin = state.plugin::<TrdpPlugin>(PLUGIN_ID);
     let runtime = Arc::new(TrdpRuntime::new(params.clone()));
@@ -1247,30 +1240,55 @@ pub fn trdp_command(
             return import_workspace(path);
         }
         Some("workspace_get") => {
-            let store = state.session_store.lock().map_err(|error| {
-                AppError::internal(format!("session store lock poisoned: {error}"))
-            })?;
-            let handle = store
-                .get_session(&session_id)
-                .ok_or_else(|| trdp_session_unavailable("TRDP session does not exist"))?;
-            let definition = store
-                .instance_definition(&session_id)
-                .map(|(definition, _)| definition)
-                .unwrap_or(Value::Null);
-            if !definition.is_null() {
-                return Ok(definition);
+            let (saved_asset, instance_definition) = {
+                let store = state.session_store.lock().map_err(|error| {
+                    AppError::internal(format!("session store lock poisoned: {error}"))
+                })?;
+                (
+                    store.instance_saved_session_id(&session_id),
+                    store
+                        .instance_definition(&session_id)
+                        .map(|(definition, _)| definition)
+                        .unwrap_or(Value::Null),
+                )
+            };
+            // For a saved asset the library is the editing authority; the instance snapshot is
+            // only the fallback for temporary instances or a row deleted concurrently.
+            if let Some(asset_id) = saved_asset {
+                match state.session_library.get_definition(&asset_id) {
+                    Ok(record) => return Ok(record.definition),
+                    Err(crate::kernel::session_library::SessionLibraryError::NotFound {
+                        ..
+                    }) => {}
+                    Err(error) => {
+                        return Err(crate::commands::session_library::library_error(error))
+                    }
+                }
             }
-            return Ok(handle
-                .params
-                .get("trdp_workspace")
-                .cloned()
-                .unwrap_or(Value::Null));
+            return Ok(instance_definition);
         }
         Some("workspace_store") => {
             let workspace = command
                 .get("workspace")
                 .cloned()
                 .ok_or_else(|| trdp_invalid_command("workspace_store requires workspace"))?;
+            let runtime_id: crate::session::RuntimeId = command
+                .get("runtimeId")
+                .cloned()
+                .ok_or_else(|| {
+                    AppError::new(
+                        "session_runtime_changed",
+                        "workspace_store requires the current runtimeId",
+                    )
+                })
+                .and_then(|value| {
+                    serde_json::from_value(value).map_err(|error| {
+                        AppError::new(
+                            "session_runtime_changed",
+                            format!("invalid runtimeId for workspace_store: {error}"),
+                        )
+                    })
+                })?;
             validate_workspace_value(&workspace)?;
             // Persist through the Session Library definition (optimistic revision check against the
             // database; in-memory only for temporary instances). A deleted asset is never recreated.
@@ -1278,6 +1296,7 @@ pub fn trdp_command(
                 &app,
                 &state,
                 &session_id,
+                runtime_id,
                 workspace,
             )?;
             return Ok(json!({ "stored": true }));
@@ -1431,16 +1450,77 @@ pub fn trdp_command(
         *trdp.capture_id.lock().map_err(|error| {
             AppError::internal(format!("TRDP capture id lock poisoned: {error}"))
         })? = Some(new_capture.clone());
+        trdp.capture_running.store(true, Ordering::Release);
+        trdp.capture_gate.store(true, Ordering::Release);
+        let stop_runtime = trdp.clone();
+        let probe = trdp.clone();
+        let lease = {
+            let registered = state
+                .session_store
+                .lock()
+                .map_err(|error| {
+                    AppError::internal(format!("session store lock poisoned: {error}"))
+                })
+                .and_then(|mut store| {
+                    store
+                        .begin_activity(
+                            &session_id,
+                            "trdp_capture",
+                            Some("TRDP live capture".to_string()),
+                            Some(Arc::new(move || {
+                                if let Ok(_control) = stop_runtime.capture_control.lock() {
+                                    if stop_runtime
+                                        .request(
+                                            json!({ "command": "capture_stop" }),
+                                            TrdpRuntime::REQUEST_TIMEOUT,
+                                        )
+                                        .is_ok()
+                                    {
+                                        stop_runtime
+                                            .capture_running
+                                            .store(false, Ordering::Release);
+                                        stop_runtime.capture_gate.store(false, Ordering::Release);
+                                    }
+                                }
+                            })),
+                            Some(Arc::new(move || {
+                                !probe.capture_gate.load(Ordering::Acquire)
+                            })),
+                        )
+                        .map_err(|detail| AppError::new("session_busy", detail))
+                });
+            match registered {
+                Ok(lease) => lease,
+                Err(error) => {
+                    trdp.capture_running.store(false, Ordering::Release);
+                    trdp.capture_gate.store(false, Ordering::Release);
+                    capture::release_capture(&new_capture);
+                    match trdp.capture_id.lock() {
+                        Ok(mut capture_id) => *capture_id = previous_capture,
+                        Err(lock_error) => {
+                            log::error!(
+                                "TRDP capture id lock poisoned while rolling back capture_start: {lock_error}"
+                            );
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        };
 
         match trdp.request(command, TrdpRuntime::REQUEST_TIMEOUT) {
             Ok(_) => {
-                trdp.capture_running.store(true, Ordering::Release);
                 if let Some(previous_capture) = previous_capture {
                     capture::release_capture(&previous_capture);
                 }
                 return Ok(json!({ "capture_id": new_capture }));
             }
             Err(error) => {
+                if let Ok(mut store) = state.session_store.lock() {
+                    store.end_activity(lease);
+                }
+                trdp.capture_running.store(false, Ordering::Release);
+                trdp.capture_gate.store(false, Ordering::Release);
                 capture::release_capture(&new_capture);
                 *trdp.capture_id.lock().map_err(|lock_error| {
                     AppError::internal(format!("TRDP capture id lock poisoned: {lock_error}"))
@@ -1460,6 +1540,7 @@ pub fn trdp_command(
         let result = trdp.request(command, TrdpRuntime::REQUEST_TIMEOUT);
         if result.is_ok() {
             trdp.capture_running.store(false, Ordering::Release);
+            trdp.capture_gate.store(false, Ordering::Release);
         }
         return result.map_err(|detail| {
             AppError::new("trdp_request_failed", format!("capture_stop: {detail}"))

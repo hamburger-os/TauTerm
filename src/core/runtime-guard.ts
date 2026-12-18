@@ -10,10 +10,12 @@
  */
 
 export type RuntimeGuardRootState = "connected" | "disconnected";
-export type RuntimeGuardActivityKind = "transfer" | "script";
+export const RUNTIME_GUARD_ACTIVITY_KINDS = ["transfer", "script", "journald", "modbus_watch", "trdp_capture"] as const;
+export type RuntimeGuardActivityKind = typeof RUNTIME_GUARD_ACTIVITY_KINDS[number];
 
 export interface RuntimeGuardActivity {
   kind: RuntimeGuardActivityKind;
+  label?: string | null;
   count: number;
 }
 
@@ -29,6 +31,7 @@ export interface RuntimeGuardRoot {
   runningScripts: number;
   childCount: number;
   activities: RuntimeGuardActivity[];
+  draining?: boolean;
 }
 
 export interface RuntimeGuardSummary {
@@ -75,11 +78,15 @@ function normalizeActivities(raw: unknown): RuntimeGuardActivity[] {
   for (const entry of raw) {
     if (!entry || typeof entry !== "object") continue;
     const record = entry as Record<string, unknown>;
-    const kind = record.kind === "transfer" || record.kind === "script" ? record.kind : null;
+    const kind = typeof record.kind === "string" && (RUNTIME_GUARD_ACTIVITY_KINDS as readonly string[]).includes(record.kind)
+      ? record.kind as RuntimeGuardActivityKind
+      : null;
     const count = toCount(record.count);
-    if (kind && count > 0) result.push({ kind, count });
+    const label = typeof record.label === "string" && record.label ? record.label : null;
+    if (kind && count > 0) result.push({ kind, label, count });
   }
-  return result.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "transfer" ? -1 : 1));
+  const order = (kind: RuntimeGuardActivityKind) => RUNTIME_GUARD_ACTIVITY_KINDS.indexOf(kind);
+  return result.sort((a, b) => order(a.kind) - order(b.kind) || (a.label ?? "").localeCompare(b.label ?? ""));
 }
 
 function normalizeRoot(raw: unknown): RuntimeGuardRoot | null {
@@ -101,6 +108,7 @@ function normalizeRoot(raw: unknown): RuntimeGuardRoot | null {
     runningScripts: Math.max(toCount(record.runningScripts), activityScript),
     childCount: toCount(record.childCount),
     activities,
+    draining: record.draining === true,
   };
 }
 
@@ -111,7 +119,7 @@ export function sanitizeRuntimeGuardSummary(raw: unknown): RuntimeGuardSummary {
     .map(normalizeRoot)
     .filter((root): root is RuntimeGuardRoot => root !== null);
   const computedActiveRoots = roots.filter(root => root.state === "connected").length;
-  const computedTasks = roots.reduce((sum, root) => sum + root.pendingTransferCount + root.runningScripts, 0);
+  const computedTasks = roots.reduce((sum, root) => sum + rootTaskCounts(root).total, 0);
   return {
     activeRootCount: typeof record.activeRootCount === "number" && record.activeRootCount >= 0
       ? toCount(record.activeRootCount)
@@ -169,7 +177,9 @@ export function rootTaskCounts(root: RuntimeGuardRoot): { transfers: number; scr
     root.runningScripts,
     root.activities.filter(activity => activity.kind === "script").reduce((sum, activity) => sum + activity.count, 0),
   );
-  return { transfers, scripts, total: transfers + scripts };
+  const activityTotal = root.activities.reduce((sum, activity) => sum + activity.count, 0);
+  const total = Math.max(transfers + scripts, activityTotal);
+  return { transfers, scripts, total };
 }
 
 export function rootHasActiveTasks(root: RuntimeGuardRoot): boolean {
@@ -182,6 +192,7 @@ export interface DisconnectGuardDecision {
   root: RuntimeGuardRoot | null;
   transfers: number;
   scripts: number;
+  otherTasks: number;
   totalTasks: number;
 }
 
@@ -201,6 +212,7 @@ export function evaluateDisconnectGuard(
     root,
     transfers: counts.transfers,
     scripts: counts.scripts,
+    otherTasks: Math.max(0, counts.total - counts.transfers - counts.scripts),
     totalTasks: counts.total,
   };
 }
@@ -208,6 +220,7 @@ export function evaluateDisconnectGuard(
 export interface ExitGuardItem extends RuntimeGuardRoot {
   transfers: number;
   scripts: number;
+  otherTasks: number;
   totalTasks: number;
 }
 
@@ -236,7 +249,13 @@ export function evaluateExitGuard(
     .filter(rootHasActiveTasks)
     .map(root => {
       const counts = rootTaskCounts(root);
-      return { ...root, transfers: counts.transfers, scripts: counts.scripts, totalTasks: counts.total };
+      return {
+        ...root,
+        transfers: counts.transfers,
+        scripts: counts.scripts,
+        otherTasks: Math.max(0, counts.total - counts.transfers - counts.scripts),
+        totalTasks: counts.total,
+      };
     });
   const itemTasks = items.reduce((sum, item) => sum + item.totalTasks, 0);
   const activeTaskCount = Math.max(summary.activeTaskCount, itemTasks);

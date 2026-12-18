@@ -32,11 +32,6 @@ export interface ModbusSessionParams extends Record<string, unknown> {
   read_retries: number;
   retry_writes: boolean;
   server_max_clients: number;
-  server_fault: {
-    no_response: boolean;
-    delay_ms: number;
-    exception_code: number | null;
-  };
 }
 
 export function defaultModbusSessionParams(): ModbusSessionParams {
@@ -64,7 +59,6 @@ export function defaultModbusSessionParams(): ModbusSessionParams {
     read_retries: 1,
     retry_writes: false,
     server_max_clients: 16,
-    server_fault: { no_response: false, delay_ms: 0, exception_code: null },
   };
 }
 
@@ -75,32 +69,30 @@ const stringParam = (value: unknown, fallback = ""): string =>
 
 export function normalizeModbusSessionParams(params: Record<string, unknown>): ModbusSessionParams {
   const defaults = defaultModbusSessionParams();
-  const serial = typeof params.serial === "object" && params.serial
-    ? params.serial as Record<string, unknown>
+  const source = stripLegacyModbusParams(params);
+  const serial = typeof source.serial === "object" && source.serial
+    ? source.serial as Record<string, unknown>
     : {};
-  const tcp = typeof params.tcp === "object" && params.tcp
-    ? params.tcp as Record<string, unknown>
+  const tcp = typeof source.tcp === "object" && source.tcp
+    ? source.tcp as Record<string, unknown>
     : {};
-  const serverFault = typeof params.server_fault === "object" && params.server_fault
-    ? params.server_fault as Record<string, unknown>
-    : {};
-  const mode: ModbusMode = params.mode === "rtu" || params.mode === "ascii" || params.mode === "tcp"
-    ? params.mode
+  const mode: ModbusMode = source.mode === "rtu" || source.mode === "ascii" || source.mode === "tcp"
+    ? source.mode
     : defaults.mode;
-  const role: ModbusRole = params.role === "server" ? "server" : "client";
+  const role: ModbusRole = source.role === "server" ? "server" : "client";
   return {
     ...defaults,
-    ...params,
+    ...source,
     mode,
     role,
-    serial_port: stringParam(params.serial_port, defaults.serial_port),
-    host: stringParam(params.host, role === "server" ? "0.0.0.0" : defaults.host),
-    port: numberParam(params.port, defaults.port),
-    unit_id: numberParam(params.unit_id, defaults.unit_id),
-    response_timeout_ms: numberParam(params.response_timeout_ms, defaults.response_timeout_ms),
-    read_retries: numberParam(params.read_retries, defaults.read_retries),
-    retry_writes: params.retry_writes === true,
-    server_max_clients: numberParam(params.server_max_clients, defaults.server_max_clients),
+    serial_port: stringParam(source.serial_port, defaults.serial_port),
+    host: stringParam(source.host, role === "server" ? "0.0.0.0" : defaults.host),
+    port: numberParam(source.port, defaults.port),
+    unit_id: numberParam(source.unit_id, defaults.unit_id),
+    response_timeout_ms: numberParam(source.response_timeout_ms, defaults.response_timeout_ms),
+    read_retries: numberParam(source.read_retries, defaults.read_retries),
+    retry_writes: source.retry_writes === true,
+    server_max_clients: numberParam(source.server_max_clients, defaults.server_max_clients),
     serial: {
       ...defaults.serial,
       ...serial,
@@ -118,14 +110,20 @@ export function normalizeModbusSessionParams(params: Record<string, unknown>): M
       read_timeout_ms: numberParam(tcp.read_timeout_ms, defaults.tcp.read_timeout_ms),
       nodelay: tcp.nodelay !== false,
     },
-    server_fault: {
-      ...defaults.server_fault,
-      ...serverFault,
-      no_response: serverFault.no_response === true,
-      delay_ms: numberParam(serverFault.delay_ms, defaults.server_fault.delay_ms),
-      exception_code: typeof serverFault.exception_code === "number" ? serverFault.exception_code : null,
-    },
   };
+}
+
+/**
+ * Runtime-only fields (injected server fault, transient watch rows, server model)
+ * are never part of saved connection parameters. Strip legacy values defensively
+ * so an old saved asset is cleaned the next time its configuration is normalized.
+ */
+export function stripLegacyModbusParams(params: Record<string, unknown>): Record<string, unknown> {
+  const clean = { ...params };
+  delete clean.server_fault;
+  delete clean.watch_rows;
+  delete clean.server_model;
+  return clean;
 }
 
 export type BitReadArea = "coils" | "discrete_inputs";

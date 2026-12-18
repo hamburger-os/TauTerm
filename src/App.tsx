@@ -357,7 +357,7 @@ function AppInner() {
       try {
         summary = await getRuntimeGuardSummary();
       } catch { /* best-effort refresh before the authoritative shutdown */ }
-      const result = await shutdownAllSessionsForExit();
+      const result = await shutdownAllSessionsForExit(true);
       const localRoots = listLocalRuntimeRootIds(sessionTabsRef.current);
       const cleanup = planExitCleanup(
         summary ?? { activeRootCount: 0, activeTaskCount: 0, roots: [] },

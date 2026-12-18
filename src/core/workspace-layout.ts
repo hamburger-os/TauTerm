@@ -79,17 +79,11 @@ export interface WorkspaceLayoutSnapshot {
 }
 
 /**
- * Parse result. New code consumes `.state` (SplitLayoutState with viewIds in
- * `assignments` once restored) and `.refs` (persisted ConnectionRefs).
- *
- * Transitional compatibility: the object ALSO exposes `root`, `assignments` and
- * `selectedPaneId` mirroring `.state` so the not-yet-rewritten
- * `SplitLayoutContext` still compiles and runs when it treats the result as a
- * SplitLayoutState. Those mirror fields are viewIds/null, not persisted refs, so
- * the old Context cannot restore v2 references; it must be switched to
- * `.state`/`.refs` + `planWorkspaceRestore`. Do not use the mirrors in new code.
+ * Parse result: `.state` (SplitLayoutState with viewIds in `assignments` once
+ * restored) and `.refs` (persisted ConnectionRefs). No legacy state mirrors are
+ * exposed; callers must consume this `{ state, refs }` shape.
  */
-export interface ParsedWorkspaceLayout extends SplitLayoutState, WorkspaceLayoutSnapshot {}
+export type ParsedWorkspaceLayout = WorkspaceLayoutSnapshot;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -137,20 +131,6 @@ function parseLayoutNode(
 function countLayoutPanes(node: LayoutNode): number {
   if (node.type === "pane") return 1;
   return countLayoutPanes(node.first) + countLayoutPanes(node.second);
-}
-
-function attachLegacyStateMirrors(
-  state: SplitLayoutState,
-  refs: Record<PaneId, ConnectionRef | null>,
-): ParsedWorkspaceLayout {
-  const parsed = {
-    state,
-    refs,
-    root: state.root,
-    assignments: state.assignments,
-    selectedPaneId: state.selectedPaneId,
-  } as ParsedWorkspaceLayout;
-  return parsed;
 }
 
 /**
@@ -225,7 +205,7 @@ export function parsePersistedWorkspaceLayout(raw: string | null): ParsedWorkspa
     assignments,
     selectedPaneId: parsed.selectedPaneId,
   };
-  return attachLegacyStateMirrors(state, refs);
+  return { state, refs };
 }
 
 /**
@@ -252,27 +232,10 @@ export function classifyPersistedWorkspaceLayout(raw: string | null): "absent" |
 export function serializeWorkspaceLayout(
   state: SplitLayoutState,
   resolveRef: ViewRefResolver,
-): string;
-/**
- * @deprecated Transitional overload for the not-yet-rewritten SplitLayoutContext.
- * The legacy `(state, stableSessionIds)` call cannot identify connection groups
- * (independent instances vs child channels), so every assignment is written as
- * null (temporary-instance semantics). The v1 format is NOT emitted. Replace the
- * caller with a ViewRefResolver; do not add new uses of this overload.
- */
-export function serializeWorkspaceLayout(
-  state: SplitLayoutState,
-  legacyStableSessionIds: ReadonlyMap<string, string>,
-): string;
-export function serializeWorkspaceLayout(
-  state: SplitLayoutState,
-  resolveRefOrLegacy: ViewRefResolver | ReadonlyMap<string, string>,
 ): string {
-  // Legacy Map callers get null refs: without a ViewRefResolver there is no sound
-  // way to distinguish independent instances from child channels of one connection.
-  const resolveRef: ViewRefResolver = typeof resolveRefOrLegacy === "function"
-    ? resolveRefOrLegacy
-    : () => null;
+  if (typeof resolveRef !== "function") {
+    throw new TypeError("serializeWorkspaceLayout requires a view ref resolver function");
+  }
 
   const paneIds = collectPaneIds(state.root);
   const resolvedByPane: Record<PaneId, ConnectionRef | null> = {};

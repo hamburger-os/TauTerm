@@ -183,6 +183,7 @@ pub fn run() {
                                     runtime_health::HealthLevel::Ok,
                                     format!("session library: {}", init.db_path.display()),
                                 );
+                                commands::session_library::sweep_orphan_credentials(&state);
                             }
                             Err(error) => {
                                 log::error!("会话库初始化失败: {}", error);
@@ -749,6 +750,8 @@ pub fn run() {
             commands::session_library::session_library_export,
             commands::session_library::session_library_import_preview,
             commands::session_library::session_library_import_apply,
+            commands::session_library::session_library_reset,
+            commands::session_library::session_library_e2e_seed,
     commands::session_library::session_definition_get,
     commands::session_library::session_library_bind_instance,
     commands::session_library::session_definition_update,

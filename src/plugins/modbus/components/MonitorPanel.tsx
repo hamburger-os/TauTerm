@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { formatAppError } from "../../../utils/appError";
 import { invoke } from "@tauri-apps/api/core";
+import { useSession } from "../../../context/SessionContext";
 import Icon from "../../../components/common/Icon";
 import styles from "../Modbus.module.css";
 import { unitIdMax, type ModbusMode, type ModbusRequest, type ModbusStatus, type TransactionStatus, type ValueFormat, type WatchRow, type WatchValue } from "../model";
@@ -98,6 +99,8 @@ export default function MonitorPanel({
   defaultUnitId: number;
 }) {
   const { t } = useTranslation();
+  const { state: sessionState } = useSession();
+  const runtimeId = sessionState.tabs.find(tab => tab.id === sessionId)?.runtimeId ?? null;
   const [rows, setRows] = useState<WatchRow[]>(() => [defaultWatchRow(defaultUnitId)]);
   const [values, setValues] = useState<Record<string, WatchValue>>({});
   const [running, setRunning] = useState(false);
@@ -197,7 +200,7 @@ export default function MonitorPanel({
     if (!connected) return;
     setError("");
     try {
-      await invoke("modbus_watch_set", { sessionId, rows });
+      await invoke("modbus_watch_set", { sessionId, runtimeId, rows });
       await invoke(start ? "modbus_watch_start" : "modbus_watch_stop", { sessionId });
       setRunning(start);
       if (!start) setValues({});

@@ -524,7 +524,7 @@ fn incomplete_schema_is_corrupt_and_untouched() {
     let err = SessionLibrary::open(&missing_tables, &legacy).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     let detail = err.detail().to_string();
-    assert!(detail.contains("missing table"), "detail: {detail}");
+    assert!(detail.contains("schema differs"), "detail: {detail}");
     assert_eq!(fs::read(&missing_tables).unwrap(), before);
 
     // 表齐全但 tags 缺 name_key 列。
@@ -541,7 +541,7 @@ fn incomplete_schema_is_corrupt_and_untouched() {
     let err = SessionLibrary::open(&missing_column, &legacy).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     assert!(
-        err.detail().contains("missing column"),
+        err.detail().contains("schema differs"),
         "detail: {}",
         err.detail()
     );
@@ -2315,7 +2315,7 @@ fn tags_are_deduplicated_renamed_and_deleted_without_touching_sessions() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn duplicate_session_gets_new_identity_strips_sensitive_params_and_keeps_definition_and_tags() {
+fn duplicate_session_gets_new_identity_and_copies_the_declared_projection() {
     let (_dir, _db, _legacy, library) = new_library();
     let folder = library.create_folder("Work", None).unwrap().value;
     let mut input = base_input("Source");
@@ -2351,7 +2351,22 @@ fn duplicate_session_gets_new_identity_strips_sensitive_params_and_keeps_definit
     let source_before = library.get_session(&source_id).unwrap();
 
     let before = library.snapshot().unwrap();
-    let commit = library.duplicate_session(&source_id, None).unwrap();
+    // The application layer passes the plugin-declared reusable projection. The kernel copies
+    // that projection verbatim and never guesses which raw fields are secret.
+    let projected_params = json!({
+        "host": "example",
+        "nested": { "keep": "ok", "items": [{"x": 1}, {"y": 2}] },
+        "normal": "value"
+    });
+    let commit = library
+        .duplicate_session(
+            &source_id,
+            Some(DuplicateOptions {
+                params_override: Some(projected_params.clone()),
+                ..DuplicateOptions::default()
+            }),
+        )
+        .unwrap();
     let copy = &commit.value;
     assert_eq!(commit.change.kind, "session_duplicated");
     assert_eq!(commit.change.sequence, before.sequence + 1);
@@ -2458,6 +2473,7 @@ fn duplicate_session_gets_new_identity_strips_sensitive_params_and_keeps_definit
                 to_root: true,
                 inherit_tags: false,
                 definition_override: Some(json!({"override": true})),
+                params_override: Some(projected_params.clone()),
                 ..DuplicateOptions::default()
             },
         )
@@ -2533,24 +2549,7 @@ fn duplicate_session_gets_new_identity_strips_sensitive_params_and_keeps_definit
 }
 
 #[test]
-fn strip_sensitive_params_and_target_digest_are_pure_helpers() {
-    let params = json!({
-        "password": "a", "private_key": "b", "passphrase": "c", "credential_account": "d",
-        "token": "e", "secret": "f", "api_key": "g", "normal": {"keep": "yes", "token": "drop"},
-        "list": [{"refresh_token": "drop", "keep": 1}]
-    });
-    let sanitized = strip_sensitive_params(&params);
-    assert_eq!(
-        sanitized,
-        json!({"normal": {"keep": "yes"}, "list": [{"keep": 1}]})
-    );
-    // 原值不被修改，非对象原样返回。
-    assert_eq!(params["password"], "a");
-    assert_eq!(
-        strip_sensitive_params(&json!([1, "two", null])),
-        json!([1, "two", null])
-    );
-
+fn target_digest_is_a_pure_helper() {
     let digest = target_digest("serial", "COM3");
     assert_eq!(digest, target_digest(" serial ", " COM3 "));
     assert_eq!(digest.len(), 64);
@@ -2954,26 +2953,34 @@ fn templates_are_saved_from_sessions_with_sensitive_params_stripped_and_can_be_d
     let source_before = library.get_session(&source_id).unwrap();
     let before = library.snapshot().unwrap();
     assert!(library.list_templates().unwrap().is_empty());
+    let projected_params = json!({
+        "host": "example",
+        "nested": { "keep": "ok" },
+        "normal": "value"
+    });
+    let projected_definition = json!({"watch": [{"addr": 1}]});
+    let save_template = |name: &str| {
+        library.save_template_from_projection(
+            name,
+            "serial",
+            "ssh://example",
+            projected_params.clone(),
+            projected_definition.clone(),
+            true,
+            Some("sftp".to_string()),
+            true,
+        )
+    };
 
     // 空名称 / 缺失会话都不创建模板、不推进序列。
     assert_code(
-        &library
-            .save_template_from_session(&source_id, "   ")
-            .unwrap_err(),
+        &save_template("   ").unwrap_err(),
         "session_library_invalid",
-    );
-    assert_code(
-        &library
-            .save_template_from_session("missing-session", "Name")
-            .unwrap_err(),
-        "session_library_not_found",
     );
     assert_eq!(library.snapshot().unwrap(), before);
     assert!(library.list_templates().unwrap().is_empty());
 
-    let saved = library
-        .save_template_from_session(&source_id, "  SSH template  ")
-        .unwrap();
+    let saved = save_template("  SSH template  ").unwrap();
     let template = &saved.value;
     assert_eq!(template.name, "SSH template");
     assert_eq!(template.plugin_id, "serial");
@@ -3059,9 +3066,7 @@ fn templates_are_saved_from_sessions_with_sensitive_params_stripped_and_can_be_d
     );
 
     // 允许同名模板；两个模板 id 不同，各自独立读取。
-    let second = library
-        .save_template_from_session(&source_id, "Second template")
-        .unwrap();
+    let second = save_template("Second template").unwrap();
     assert_ne!(template.id, second.value.id);
     assert_eq!(second.change.sequence, after.sequence + 1);
     let templates = library.list_templates().unwrap();
@@ -3120,4 +3125,340 @@ fn templates_are_saved_from_sessions_with_sensitive_params_stripped_and_can_be_d
     let (reopened, _) = SessionLibrary::open(&db, &legacy).unwrap();
     assert!(reopened.list_templates().unwrap().is_empty());
     assert_eq!(reopened.get_session(&source_id).unwrap(), source_before);
+}
+
+#[test]
+fn rewriting_the_same_definition_is_a_sequence_preserving_noop() {
+    let (_dir, _db, _legacy, library) = new_library();
+    let created = create_named(&library, "Noop def");
+    let id = created.summary.id.as_str().to_string();
+    let first = library
+        .update_definition(&id, 1, json!({"watch": [{"addr": 1}]}))
+        .unwrap();
+    assert_eq!(first.value.revision, 2);
+    let before = library.snapshot().unwrap();
+    let again = library
+        .update_definition(&id, 2, json!({"watch": [{"addr": 1}]}))
+        .unwrap();
+    assert_eq!(again.value.revision, 2);
+    assert_eq!(again.change.sequence, before.sequence);
+    assert!(again.change.upserted_sessions.is_empty());
+    assert_eq!(library.snapshot().unwrap(), before);
+    // A different value still advances the independent revision and sequence.
+    let changed = library
+        .update_definition(&id, 2, json!({"watch": [{"addr": 2}]}))
+        .unwrap();
+    assert_eq!(changed.value.revision, 3);
+    assert_eq!(changed.change.sequence, before.sequence + 1);
+}
+
+#[test]
+fn batch_update_checked_pins_revisions_inside_the_write_transaction() {
+    let (_dir, _db, _legacy, library) = new_library();
+    let first = create_named(&library, "One");
+    let second = create_named(&library, "Two");
+    let first_id = first.summary.id.as_str().to_string();
+    let second_id = second.summary.id.as_str().to_string();
+    let before = library.snapshot().unwrap();
+    let mut expected = HashMap::new();
+    expected.insert(first_id.clone(), 1);
+    expected.insert(second_id.clone(), 1);
+    let patch = SessionPatch {
+        favorite: Some(true),
+        transfer_enabled: Some(true),
+        ..SessionPatch::default()
+    };
+    let first_commit = library
+        .batch_update_checked(&[first_id.clone(), second_id.clone()], &patch, &expected)
+        .unwrap();
+    assert_eq!(first_commit.value.len(), 2);
+    let after_first = library.snapshot().unwrap();
+    assert_eq!(after_first.sequence, before.sequence + 1);
+    // Second batch pinned to the same revisions: conflict, no row mutated (favorite toggle back).
+    let revert = SessionPatch {
+        favorite: Some(false),
+        transfer_enabled: Some(false),
+        ..SessionPatch::default()
+    };
+    let err = library
+        .batch_update_checked(&[second_id.clone(), first_id.clone()], &revert, &expected)
+        .unwrap_err();
+    assert_code(&err, "session_library_conflict");
+    assert_eq!(library.snapshot().unwrap(), after_first);
+}
+
+#[test]
+fn schema_fingerprint_rejects_dropped_indexes_and_foreign_key_orphans() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = legacy_file(dir.path());
+    let dropped_index = dir.path().join("dropped-index.sqlite3");
+    write_raw_database(&dropped_index, |conn| {
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        stamp_library_identity(conn);
+        conn.execute_batch("DROP INDEX sessions_folder_id_idx;")
+            .unwrap();
+    });
+    let before = fs::read(&dropped_index).unwrap();
+    let err = SessionLibrary::open(&dropped_index, &legacy).unwrap_err();
+    assert_code(&err, "session_library_corrupt");
+    assert!(err.detail().contains("schema differs"), "{}", err.detail());
+    assert_eq!(fs::read(&dropped_index).unwrap(), before);
+
+    let orphan = dir.path().join("orphan.sqlite3");
+    write_raw_database(&orphan, |conn| {
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        stamp_library_identity(conn);
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF; \
+             INSERT INTO session_tags (session_id, tag_id) VALUES ('missing-session', 'missing-tag');",
+        )
+        .unwrap();
+    });
+    let before = fs::read(&orphan).unwrap();
+    let err = SessionLibrary::open(&orphan, &legacy).unwrap_err();
+    assert_code(&err, "session_library_corrupt");
+    assert!(err.detail().contains("foreign key"), "{}", err.detail());
+    assert_eq!(fs::read(&orphan).unwrap(), before);
+}
+
+#[test]
+fn atomic_import_rolls_back_everything_on_revision_conflict() {
+    let (_dir, _db, _legacy, library) = new_library();
+    let existing = create_named(&library, "Existing");
+    let target_id = existing.summary.id.as_str().to_string();
+    let before = library.snapshot().unwrap();
+    let plan = ImportApplyPlan {
+        folders: vec![ImportFolderSpec {
+            archive_id: "f-new".into(),
+            parent_archive_id: None,
+            name: "Should not exist".into(),
+        }],
+        tags: vec![ImportTagSpec {
+            archive_id: "t-new".into(),
+            name: "should-not-exist".into(),
+        }],
+        sessions: vec![
+            ImportSessionSpec {
+                archive_id: "s-new".into(),
+                decision: ImportSessionDecision::Create,
+                name: "New".into(),
+                plugin_id: "serial".into(),
+                endpoint: "COM9".into(),
+                params: json!({"baud": 9600}),
+                transfer_enabled: false,
+                transfer_protocol: None,
+                send_bar_enabled: false,
+                favorite: true,
+                definition: Value::Null,
+                folder_archive_id: Some("f-new".into()),
+                tag_archive_ids: vec!["t-new".into()],
+            },
+            ImportSessionSpec {
+                archive_id: target_id.clone(),
+                decision: ImportSessionDecision::Replace {
+                    target_id: target_id.clone(),
+                    expected_revision: 99,
+                },
+                name: "Conflict".into(),
+                plugin_id: "serial".into(),
+                endpoint: "COM1".into(),
+                params: json!({"baud": 19200}),
+                transfer_enabled: false,
+                transfer_protocol: None,
+                send_bar_enabled: false,
+                favorite: false,
+                definition: Value::Null,
+                folder_archive_id: None,
+                tag_archive_ids: Vec::new(),
+            },
+        ],
+    };
+    let err = library.apply_import(&plan).unwrap_err();
+    assert_code(&err, "session_library_conflict");
+    assert_eq!(
+        library.snapshot().unwrap(),
+        before,
+        "folder, tag and created session must all roll back"
+    );
+
+    // With the pinned revision corrected, the entire plan commits once and reports the previous
+    // detail so the application can retire old credentials after commit.
+    let mut fixed = plan;
+    if let ImportSessionDecision::Replace {
+        expected_revision, ..
+    } = &mut fixed.sessions[1].decision
+    {
+        *expected_revision = 1;
+    }
+    let commit = library.apply_import(&fixed).unwrap();
+    assert_eq!(commit.change.sequence, before.sequence + 1);
+    assert_eq!(commit.value.created.len(), 1);
+    assert_eq!(commit.value.replaced, vec![target_id.clone()]);
+    assert_eq!(commit.value.replaced_details.len(), 1);
+    assert_eq!(
+        commit.value.replaced_details[0].summary.id.as_str(),
+        target_id
+    );
+    let after = library.snapshot().unwrap();
+    assert_eq!(after.sessions.len(), 2);
+    assert_eq!(after.folders.len(), 1);
+    assert_eq!(after.tags.len(), 1);
+    assert_eq!(
+        library.get_session(&target_id).unwrap().summary.name,
+        "Conflict"
+    );
+
+    // A plan containing only skips is a pure no-op (no sequence advance).
+    let noop = ImportApplyPlan {
+        folders: Vec::new(),
+        tags: Vec::new(),
+        sessions: vec![ImportSessionSpec {
+            archive_id: "skip".into(),
+            decision: ImportSessionDecision::Skip,
+            name: String::new(),
+            plugin_id: String::new(),
+            endpoint: String::new(),
+            params: Value::Null,
+            transfer_enabled: false,
+            transfer_protocol: None,
+            send_bar_enabled: false,
+            favorite: false,
+            definition: Value::Null,
+            folder_archive_id: None,
+            tag_archive_ids: Vec::new(),
+        }],
+    };
+    let skipped = library.apply_import(&noop).unwrap();
+    assert_eq!(skipped.change.sequence, after.sequence);
+    assert_eq!(skipped.value.skipped, vec!["skip".to_string()]);
+    assert_eq!(library.snapshot().unwrap(), after);
+}
+
+#[test]
+fn reset_library_backs_up_first_then_clears_everything_atomically() {
+    let (dir, _db, legacy, library) = new_library();
+    let folder = library.create_folder("Keep in backup", None).unwrap().value;
+    let mut input = base_input("Backed up asset");
+    input.options.folder_id = Some(folder.id);
+    input.options.tag_names = vec!["lab".into()];
+    input.plugin_id = "serial".into();
+    let created = library.create_session(input).unwrap().value;
+    library
+        .save_template_from_projection(
+            "Template",
+            "serial",
+            "COM3",
+            json!({"baud": 9600}),
+            Value::Null,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    let before = library.snapshot().unwrap();
+    let reset = library.reset_library().unwrap();
+    assert!(reset.value.backup_path.exists());
+    assert!(reset
+        .value
+        .backup_path
+        .starts_with(dir.path().join("backups")));
+    assert_eq!(reset.change.sequence, before.sequence + 1);
+    assert_eq!(reset.change.kind, "library_reset");
+    assert_eq!(reset.value.removed_sessions.len(), 1);
+    assert_eq!(
+        reset.value.removed_sessions[0].summary.id,
+        created.summary.id
+    );
+    let after = library.snapshot().unwrap();
+    assert_eq!(after.sequence, reset.change.sequence);
+    assert!(after.sessions.is_empty());
+    assert!(after.folders.is_empty());
+    assert!(after.tags.is_empty());
+    assert!(library.list_templates().unwrap().is_empty());
+
+    // The backup is a complete, independently openable library snapshot with the old rows.
+    let legacy_unused = dir.path().join("no-legacy.json");
+    let (backup, _) = SessionLibrary::open(&reset.value.backup_path, &legacy_unused).unwrap();
+    assert_eq!(backup.snapshot().unwrap().sessions.len(), 1);
+    assert_eq!(backup.snapshot().unwrap().folders.len(), 1);
+    assert_eq!(backup.snapshot().unwrap().tags.len(), 1);
+    assert_eq!(backup.list_templates().unwrap().len(), 1);
+    assert_eq!(legacy, dir.path().join("sessions.json"));
+}
+
+#[test]
+fn forward_only_migration_chain_runs_steps_transactionally() {
+    fn step_two(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+        tx.execute_batch(
+            "CREATE TABLE migration_probe (value TEXT); INSERT INTO migration_probe VALUES ('v2');",
+        )
+    }
+    fn step_three(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+        tx.execute_batch("INSERT INTO migration_probe VALUES ('v3');")
+    }
+    let steps: &[(u32, LibraryMigration)] = &[(2, step_two), (3, step_three)];
+    assert_eq!(migration_target(1, steps), Some(3));
+    assert_eq!(migration_target(1, &[(3, step_three)]), None);
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE probe_source (x INTEGER);")
+        .unwrap();
+    let version = run_migrations(&mut conn, Path::new("<memory>"), 1, steps).unwrap();
+    assert_eq!(version, 3);
+    let stored: u32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, 3);
+    let values: Vec<String> = conn
+        .prepare("SELECT value FROM migration_probe ORDER BY rowid")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(values, vec!["v2".to_string(), "v3".to_string()]);
+}
+
+#[test]
+fn labels_are_stored_in_the_shared_nfc_collapsed_space_canonical_form() {
+    let (_dir, _db, _legacy, library) = new_library();
+    // Decomposed e + combining acute, leading/trailing and repeated whitespace.
+    let decomposed = "  Cafe\u{301}   Ops\tLab  ";
+    let created = create_named(&library, decomposed);
+    assert_eq!(created.summary.name, "Caf\u{e9} Ops Lab");
+    let folder = library.create_folder(decomposed, None).unwrap().value;
+    assert_eq!(folder.name, "Caf\u{e9} Ops Lab");
+    let tag = library.create_tag(decomposed).unwrap().value;
+    assert_eq!(tag.name, "Caf\u{e9} Ops Lab");
+    // Case/whitespace/Unicode-equivalent duplicates are the same identity key.
+    assert_code(
+        &library
+            .create_folder("CAF\u{c9}\u{a0}\u{2003}ops lab", None)
+            .unwrap_err(),
+        "session_library_folder_conflict",
+    );
+    assert_code(
+        &library.create_tag("  cafe\u{301} ops   lab ").unwrap_err(),
+        "session_library_tag_conflict",
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn e2e_seed_is_deterministic_idempotent_and_requires_an_empty_or_matching_library() {
+    let (_dir, _db, _legacy, library) = new_library();
+    let first = library.seed_e2e_benchmark_library(25).unwrap();
+    assert_eq!(first.value, 25);
+    let snapshot = library.snapshot().unwrap();
+    assert_eq!(snapshot.sessions.len(), 25);
+    assert_eq!(snapshot.folders.len(), 100);
+    assert_eq!(snapshot.tags.len(), 50);
+    assert_eq!(snapshot.sessions[0].name, "Bench Asset 00000");
+    assert_eq!(snapshot.sessions[24].name, "Bench Asset 00024");
+    let second = library.seed_e2e_benchmark_library(25).unwrap();
+    assert_eq!(second.change.sequence, snapshot.sequence);
+    assert_eq!(library.snapshot().unwrap(), snapshot);
+    // A non-empty library with a different asset count is never overwritten by the fixture.
+    let err = library.seed_e2e_benchmark_library(26).unwrap_err();
+    assert_code(&err, "session_library_conflict");
+    assert_eq!(library.snapshot().unwrap(), snapshot);
 }

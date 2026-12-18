@@ -89,3 +89,139 @@ export function buildBatchExpectedRevisions(
   }
   return result;
 }
+
+/* -------------------------------------------------------------------------- */
+/* Batch tag editing: tri-state membership + one patch for one transaction     */
+/* -------------------------------------------------------------------------- */
+
+/** Membership of one tag across the selected assets. */
+export type LibraryTagTriState = "all" | "some" | "none";
+
+export interface LibraryTagEditResult {
+  /** Name-based tag patch for `service.batchUpdate(ids, patch)`. */
+  readonly patch: BatchUpdatePatch;
+  /** Final tag names for assets whose set changed (used by the single-asset editor). */
+  readonly tagNamesByAsset: Record<string, string[]>;
+}
+
+function normalizeTagDisplayName(raw: string): string {
+  return raw.trim().replace(/\s+/g, " ");
+}
+
+function tagNameKey(raw: string): string {
+  return normalizeTagDisplayName(raw).toLocaleLowerCase();
+}
+
+function tagKeySet(tagNames: readonly string[] | undefined): Set<string> {
+  const keys = new Set<string>();
+  for (const raw of tagNames ?? []) {
+    const name = normalizeTagDisplayName(raw);
+    if (name) keys.add(tagNameKey(name));
+  }
+  return keys;
+}
+
+/**
+ * Compute the tri-state of every tag that appears on at least one selected
+ * asset: "all" when every selected asset has it, "some" when only a subset has
+ * it, "none" for tags not present on any selected asset (absent from the map).
+ */
+export function computeLibraryTagStates(
+  assetIds: readonly string[],
+  tagNamesByAsset: Readonly<Record<string, readonly string[]>>,
+): Record<string, LibraryTagTriState> {
+  const totals = new Map<string, { name: string; count: number }>();
+  for (const assetId of assetIds) {
+    const seen = new Set<string>();
+    for (const raw of tagNamesByAsset[assetId] ?? []) {
+      const name = normalizeTagDisplayName(raw);
+      if (!name) continue;
+      const key = tagNameKey(name);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const existing = totals.get(key);
+      if (existing) existing.count += 1;
+      else totals.set(key, { name, count: 1 });
+    }
+  }
+  const states: Record<string, LibraryTagTriState> = {};
+  for (const { name, count } of totals.values()) {
+    states[name] = count === assetIds.length ? "all" : "some";
+  }
+  return states;
+}
+
+/**
+ * Turn per-tag desired states into additive/removal tag names. "all" adds a tag
+ * to every selected asset missing it; "none" removes it from every selected
+ * asset having it; "some" leaves a mixed tag untouched. Adds and removes are
+ * disjoint and normalized/deduped by tag-name key.
+ */
+export function computeLibraryTagPatch(
+  assetIds: readonly string[],
+  tagNamesByAsset: Readonly<Record<string, readonly string[]>>,
+  desiredStates: Readonly<Record<string, LibraryTagTriState>>,
+): BatchUpdatePatch {
+  if (assetIds.length === 0) return {};
+  const membership = assetIds.map(assetId => tagKeySet(tagNamesByAsset[assetId]));
+  const additions = new Map<string, string>();
+  const removals = new Map<string, string>();
+  for (const [rawName, state] of Object.entries(desiredStates)) {
+    const name = normalizeTagDisplayName(rawName);
+    if (!name) continue;
+    const key = tagNameKey(name);
+    if (state === "all") {
+      if (membership.some(keys => !keys.has(key))) additions.set(key, name);
+    } else if (state === "none") {
+      if (membership.some(keys => keys.has(key))) removals.set(key, name);
+    }
+  }
+  const addTags: string[] = [];
+  for (const [key, name] of additions) {
+    if (!removals.has(key)) addTags.push(name);
+  }
+  const removeTags = [...removals.values()];
+  const patch: BatchUpdatePatch = {};
+  if (addTags.length > 0) patch.addTags = addTags;
+  if (removeTags.length > 0) patch.removeTags = removeTags;
+  return patch;
+}
+
+/**
+ * Build both the batch patch and the final per-asset tag names from one set of
+ * desired states. The UI uses the patch for multi-asset edits (one library
+ * transaction) and the name lists for the single-asset `setTags` command.
+ */
+export function buildLibraryTagEditResult(
+  assetIds: readonly string[],
+  tagNamesByAsset: Readonly<Record<string, readonly string[]>>,
+  desiredStates: Readonly<Record<string, LibraryTagTriState>>,
+): LibraryTagEditResult {
+  const patch = computeLibraryTagPatch(assetIds, tagNamesByAsset, desiredStates);
+  const addKeys = new Map((patch.addTags ?? []).map(name => [tagNameKey(name), name]));
+  const removeKeys = new Set((patch.removeTags ?? []).map(tagNameKey));
+  const tagNamesByAssetResult: Record<string, string[]> = {};
+  for (const assetId of assetIds) {
+    const current = tagNamesByAsset[assetId] ?? [];
+    const next: string[] = [];
+    const nextKeys = new Set<string>();
+    for (const rawName of current) {
+      const name = normalizeTagDisplayName(rawName);
+      if (!name) continue;
+      const key = tagNameKey(name);
+      if (removeKeys.has(key) || nextKeys.has(key)) continue;
+      nextKeys.add(key);
+      next.push(name);
+    }
+    for (const [key, name] of addKeys) {
+      if (nextKeys.has(key)) continue;
+      nextKeys.add(key);
+      next.push(name);
+    }
+    const currentKeys = tagKeySet(current);
+    const changed = currentKeys.size !== nextKeys.size
+      || [...nextKeys].some(key => !currentKeys.has(key));
+    if (changed) tagNamesByAssetResult[assetId] = next;
+  }
+  return { patch, tagNamesByAsset: tagNamesByAssetResult };
+}

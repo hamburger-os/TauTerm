@@ -84,13 +84,6 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
       ? params.xml_path
       : null
   );
-  const configuredWorkspace = (
-    params?.trdp_workspace
-    && typeof params.trdp_workspace === "object"
-    && !Array.isArray(params.trdp_workspace)
-  )
-    ? params.trdp_workspace as Workspace
-    : undefined;
   const [page, setPage] = useState<Page>(mode === "monitor" ? "analysis" : "overview");
   const [events, setEvents] = useState<TrdpEvent[]>([]);
   const [captureId, setCaptureId] = useState<string | null>(null);
@@ -121,9 +114,10 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
   const batchTimerRef = useRef<number | null>(null);
   const summaryTimerRef = useRef<number | null>(null);
   const [workspaceDraft, setWorkspaceDraft] = useState<WorkspaceDraft>(
-    () => workspaceDraftFromWorkspace(configuredWorkspace),
+    () => workspaceDraftFromWorkspace(null),
   );
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
+  const workspaceBaselineRef = useRef<string | null>(null);
   const objects = workspaceDraft.objects;
   const redundancyGroups = workspaceDraft.redundancyGroups;
 
@@ -134,10 +128,8 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
     }));
   }
   const [xmlImport, setXmlImport] = useState<XmlImport | null>(null);
-  const [workspaceName, setWorkspaceName] = useState<string | null>(configuredWorkspace?.name ?? null);
-  const [workspaceXmlPath, setWorkspaceXmlPath] = useState<string | null>(
-    configuredWorkspace?.xml ?? null,
-  );
+  const [workspaceName, setWorkspaceName] = useState<string | null>(null);
+  const [workspaceXmlPath, setWorkspaceXmlPath] = useState<string | null>(null);
   const [decoded, setDecoded] = useState<DecodedDataset | null>(null);
   const [selectedPacket, setSelectedPacket] = useState<TrdpEvent | null>(null);
   const mdRequestStartedUs = useRef(new Map<string, number>());
@@ -172,6 +164,7 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
   useEffect(() => {
     let cancelled = false;
     setWorkspaceLoaded(false);
+    workspaceBaselineRef.current = null;
     void invoke<Workspace | null>("trdp_command", {
       sessionId,
       command: { command: "workspace_get" },
@@ -245,22 +238,37 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
 
   useEffect(() => {
     if (!workspaceLoaded) return;
+    const workspace = workspaceFromDraft(
+      workspaceDraft,
+      workspaceName ?? undefined,
+      xmlImport?.path ?? workspaceXmlPath ?? undefined,
+    );
+    const serialized = JSON.stringify(workspace);
+    if (workspaceBaselineRef.current === null) {
+      // The first settled render after loading adopts the authoritative workspace as baseline.
+      // Mounting or switching views must not persist a synthetic new revision.
+      workspaceBaselineRef.current = serialized;
+      return;
+    }
+    if (serialized === workspaceBaselineRef.current) return;
     const timer = window.setTimeout(() => {
-      const workspace = workspaceFromDraft(
-        workspaceDraft,
-        workspaceName ?? undefined,
-        xmlImport?.path ?? workspaceXmlPath ?? undefined,
-      );
       void invoke("trdp_command", {
         sessionId,
-        command: { command: "workspace_store", workspace },
+        command: {
+          command: "workspace_store",
+          workspace,
+          runtimeId: tab?.runtimeId ?? null,
+        },
+      }).then(() => {
+        workspaceBaselineRef.current = serialized;
       }).catch(cause => {
-        console.warn("TRDP Workspace 持久化失败:", cause);
+        setError(formatAppError(cause));
       });
     }, 250);
     return () => window.clearTimeout(timer);
   }, [
     sessionId,
+    tab?.runtimeId,
     workspaceLoaded,
     workspaceDraft,
     workspaceName,

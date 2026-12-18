@@ -61,14 +61,43 @@ impl Drop for ServerSecret {
     }
 }
 
-fn account(id: &str) -> String {
-    format!("ftp-session:{id}")
+pub(super) fn new_account(asset_id: &str) -> String {
+    format!("ftp-session:{asset_id}:{}", uuid::Uuid::new_v4())
 }
 
-pub(super) fn delete(store: &CredentialStore, id: &str) -> Result<(), String> {
-    store
-        .delete_credential(&account(id))
-        .map_err(|error| error.to_string())
+pub(super) fn account_owned_by(asset_id: &str, account: &str) -> bool {
+    account
+        .strip_prefix("ftp-session:")
+        .and_then(|rest| rest.strip_prefix(asset_id))
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|suffix| !suffix.is_empty())
+}
+
+/// Delete every generation-specific credential owned by an asset. Only the exact plugin-owned
+/// prefix is touched; legacy fixed accounts and unrelated credentials are never removed.
+pub(super) fn delete_asset(store: &CredentialStore, asset_id: &str) -> Result<(), String> {
+    let prefix = format!("ftp-session:{asset_id}:");
+    let entries = store
+        .list_credentials()
+        .map_err(|error| format!("Could not enumerate FTP credentials: {error}"))?;
+    let mut first_error = None;
+    for entry in entries {
+        if !entry.account.starts_with(&prefix) {
+            continue;
+        }
+        match store.delete_credential(&entry.account) {
+            Ok(()) | Err(CredentialStoreError::NotFound(_)) => {}
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(format!("Could not delete FTP credentials: {error}"));
+                }
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 pub(super) fn server_verifier(password: &str) -> Result<String, String> {
@@ -90,8 +119,11 @@ pub(super) fn validate_password(password: &str) -> Result<(), String> {
 }
 
 impl Secrets {
-    pub(super) fn load(store: &CredentialStore, id: &str) -> Result<Self, String> {
-        match store.get_credential(&account(id)) {
+    pub(super) fn load(store: &CredentialStore, account: Option<&str>) -> Result<Self, String> {
+        let Some(account) = account.filter(|value| !value.trim().is_empty()) else {
+            return Ok(Self::default());
+        };
+        match store.get_credential(account) {
             Ok(CredentialValue::Token(ref value)) => {
                 serde_json::from_str(value).map_err(|_| "Stored FTP credentials are invalid".into())
             }
@@ -101,15 +133,12 @@ impl Secrets {
         }
     }
 
-    pub(super) fn save(&self, store: &CredentialStore, id: &str) -> Result<(), String> {
-        if self.client.is_none() && self.server.is_none() {
-            return delete(store, id);
-        }
+    pub(super) fn save(&self, store: &CredentialStore, account: &str) -> Result<(), String> {
         let packed =
             Zeroizing::new(serde_json::to_string(self).map_err(|error| error.to_string())?);
         store
             .store_credential(
-                &account(id),
+                account,
                 CredentialType::Token,
                 CredentialValue::Token(packed.to_string()),
                 "FTP workspace",

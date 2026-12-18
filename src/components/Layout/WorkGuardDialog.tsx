@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import ConfirmDialog from "../common/ConfirmDialog";
-import type { DisconnectGuardDecision, ExitGuardDecision } from "../../core/runtime-guard";
+import type { DisconnectGuardDecision, ExitGuardDecision, RuntimeGuardActivity } from "../../core/runtime-guard";
 import styles from "./WorkGuardDialog.module.css";
 
 export type WorkGuardRequest =
@@ -35,6 +35,15 @@ export default function WorkGuardDialog({
 }: WorkGuardDialogProps) {
   const { t } = useTranslation();
   if (!open || !request) return null;
+  const activityLabel = (activity: RuntimeGuardActivity) => {
+    switch (activity.kind) {
+      case "transfer": return t("workGuard.transferCount", { count: activity.count });
+      case "script": return t("workGuard.scriptCount", { count: activity.count });
+      case "journald": return t("workGuard.journaldCount", { count: activity.count });
+      case "modbus_watch": return t("workGuard.modbusWatchCount", { count: activity.count });
+      case "trdp_capture": return t("workGuard.trdpCaptureCount", { count: activity.count });
+    }
+  };
 
   const isDisconnect = request.kind === "disconnect";
   const disconnectDecision = request.kind === "disconnect" ? request.decision : null;
@@ -84,6 +93,11 @@ export default function WorkGuardDialog({
                 {t("workGuard.scriptCount", { count: disconnectDecision.scripts })}
               </span>
             )}
+            {disconnectDecision.otherTasks > 0 && (
+              <span className={styles.taskChip} data-task-kind="other">
+                {t("workGuard.otherCount", { count: disconnectDecision.otherTasks })}
+              </span>
+            )}
           </div>
           <p className={styles.note}>{t("workGuard.disconnectNote")}</p>
         </div>
@@ -104,17 +118,17 @@ export default function WorkGuardDialog({
                       <span className={styles.itemCounts}>
                         {item.transfers > 0 && <span className={styles.taskChip}>{t("workGuard.transferCount", { count: item.transfers })}</span>}
                         {item.scripts > 0 && <span className={styles.taskChip}>{t("workGuard.scriptCount", { count: item.scripts })}</span>}
+                        {item.otherTasks > 0 && <span className={styles.taskChip}>{t("workGuard.otherCount", { count: item.otherTasks })}</span>}
                       </span>
                     </summary>
                     <div className={styles.itemDetails}>
                       <div>{t("workGuard.itemState", { state: t(`session.${item.state}`) })}</div>
                       {item.childCount > 0 && <div>{t("workGuard.childCount", { count: item.childCount })}</div>}
                       {item.transferActive && <div>{t("workGuard.transferActive")}</div>}
-                      {item.activities.map(activity => (
-                        <div key={activity.kind}>
-                          {activity.kind === "transfer"
-                            ? t("workGuard.transferCount", { count: activity.count })
-                            : t("workGuard.scriptCount", { count: activity.count })}
+                      {item.activities.map((activity, index) => (
+                        <div key={`${activity.kind}:${activity.label ?? index}`}>
+                          {activityLabel(activity)}
+                          {activity.label ? ` — ${activity.label}` : ""}
                         </div>
                       ))}
                     </div>

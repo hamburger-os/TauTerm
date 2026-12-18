@@ -53,11 +53,13 @@ export default function TrdpConnectForm({ params, onChange }: ConnectFormProps) 
       capture_interface: _obsoleteCaptureInterface,
       capture_interface_b_enabled: _obsoleteCaptureInterfaceBEnabled,
       capture_interface_b: _obsoleteCaptureInterfaceB,
+      trdp_workspace: _obsoleteTrdpWorkspace,
       ...currentParams
     } = params;
     void _obsoleteCaptureInterface;
     void _obsoleteCaptureInterfaceBEnabled;
     void _obsoleteCaptureInterfaceB;
+    void _obsoleteTrdpWorkspace;
     onChange({
       mode: "node",
       link_a_ip: "0.0.0.0",

@@ -3,6 +3,12 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import type { Folder, Tag } from "../../core/session-library";
 import { normalizeLibraryName } from "../../core/session-library";
+import {
+  buildLibraryTagEditResult,
+  computeLibraryTagStates,
+  type LibraryTagEditResult,
+  type LibraryTagTriState,
+} from "../../core/session-library-batch";
 import { formatAppError } from "../../utils/appError";
 import GlassButton from "../common/GlassButton";
 import { useModalFocus } from "../common/useModalFocus";
@@ -238,9 +244,34 @@ interface LibraryTagsDialogProps {
   initialTagNamesByAsset: Record<string, string[]>;
   busy?: boolean;
   onCancel: () => void;
-  /** Final tag names for each selected asset (only assets whose set changed are included). */
-  onConfirm: (tagNamesByAsset: Record<string, string[]>) => void;
+  /** Batch patch for one transaction plus final names for the single-asset editor. */
+  onConfirm: (result: LibraryTagEditResult) => void;
   createTag: (name: string) => Promise<Tag>;
+}
+
+function TriStateTagCheckbox({
+  state,
+  disabled,
+  onChange,
+}: {
+  state: LibraryTagTriState;
+  disabled: boolean;
+  onChange: () => void;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = state === "some";
+  }, [state]);
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      checked={state === "all"}
+      aria-checked={state === "some" ? "mixed" : state === "all"}
+      disabled={disabled}
+      onChange={onChange}
+    />
+  );
 }
 
 export function LibraryTagsDialog({
@@ -256,7 +287,8 @@ export function LibraryTagsDialog({
   const { t } = useTranslation();
   const titleId = useId();
   const inputId = useId();
-  const [checked, setChecked] = useState<Set<string>>(() => new Set());
+  const [desiredByTag, setDesiredByTag] = useState<Record<string, LibraryTagTriState>>({});
+  const [createdTagNames, setCreatedTagNames] = useState<string[]>([]);
   const [newTagName, setNewTagName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -264,32 +296,52 @@ export function LibraryTagsDialog({
 
   const assetIds = useMemo(() => Object.keys(initialTagNamesByAsset), [initialTagNamesByAsset]);
   const initialSignature = JSON.stringify(initialTagNamesByAsset);
-
-  const computeCommon = useCallback((source: Record<string, string[]>): Set<string> => {
-    const lists = Object.keys(source).map(id => source[id] ?? []);
-    if (lists.length === 0) return new Set<string>();
-    return new Set(lists[0].filter(name => lists.every(list => list.includes(name))));
-  }, []);
+  const initialStates = useMemo(
+    () => computeLibraryTagStates(assetIds, initialTagNamesByAsset),
+    [assetIds, initialTagNamesByAsset],
+  );
 
   useEffect(() => {
     if (!open) return;
-    setChecked(computeCommon(initialTagNamesByAsset));
+    const states = computeLibraryTagStates(assetIds, initialTagNamesByAsset);
+    const next: Record<string, LibraryTagTriState> = {};
+    for (const tag of tags) next[tag.name] = states[tag.name] ?? "none";
+    for (const [name, state] of Object.entries(states)) {
+      if (next[name] === undefined) next[name] = state;
+    }
+    setDesiredByTag(next);
+    setCreatedTagNames([]);
     setNewTagName("");
     setError(null);
     setCreating(false);
     // Reset only when the dialog opens or the target asset set changes; parent
     // re-renders while typing must not clear the user's toggles.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialSignature, computeCommon]);
+  }, [open, initialSignature]);
 
-  const toggle = useCallback((name: string) => {
-    setChecked(previous => {
-      const next = new Set(previous);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
-      return next;
+  const tagNames = useMemo(() => {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    const add = (raw: string) => {
+      const name = raw.trim().replace(/\s+/g, " ");
+      if (!name) return;
+      const key = name.toLocaleLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      names.push(name);
+    };
+    for (const tag of tags) add(tag.name);
+    for (const name of Object.keys(initialStates)) add(name);
+    for (const name of createdTagNames) add(name);
+    return names;
+  }, [tags, initialStates, createdTagNames]);
+
+  const toggleTag = useCallback((name: string) => {
+    setDesiredByTag(previous => {
+      const current = previous[name] ?? initialStates[name] ?? "none";
+      return { ...previous, [name]: current === "all" ? "none" : "all" };
     });
-  }, []);
+  }, [initialStates]);
 
   const handleAddTag = useCallback(async () => {
     const name = newTagName.trim();
@@ -299,7 +351,11 @@ export function LibraryTagsDialog({
     try {
       let existing = tags.find(tag => normalizeLibraryName(tag.name).toLowerCase() === normalizeLibraryName(name).toLowerCase());
       if (!existing) existing = await createTag(name);
-      setChecked(previous => new Set(previous).add(existing!.name));
+      const displayName = existing.name;
+      setCreatedTagNames(previous => previous.some(
+        item => item.toLocaleLowerCase() === displayName.toLocaleLowerCase(),
+      ) ? previous : [...previous, displayName]);
+      setDesiredByTag(previous => ({ ...previous, [displayName]: "all" }));
       setNewTagName("");
     } catch (cause) {
       setError(formatAppError(cause));
@@ -310,19 +366,8 @@ export function LibraryTagsDialog({
 
   const submit = useCallback(() => {
     if (busy) return;
-    const initialCommon = computeCommon(initialTagNamesByAsset);
-    const added = [...checked].filter(name => !initialCommon.has(name));
-    const removed = [...initialCommon].filter(name => !checked.has(name));
-    const changes: Record<string, string[]> = {};
-    for (const assetId of assetIds) {
-      const current = initialTagNamesByAsset[assetId] ?? [];
-      const next = current.filter(name => !removed.includes(name));
-      for (const name of added) if (!next.includes(name)) next.push(name);
-      const same = next.length === current.length && next.every(name => current.includes(name));
-      if (!same) changes[assetId] = next;
-    }
-    onConfirm(changes);
-  }, [busy, checked, computeCommon, initialTagNamesByAsset, assetIds, onConfirm]);
+    onConfirm(buildLibraryTagEditResult(assetIds, initialTagNamesByAsset, desiredByTag));
+  }, [busy, initialTagNamesByAsset, desiredByTag, assetIds, onConfirm]);
 
   if (!open) return null;
   return createPortal(
@@ -341,19 +386,23 @@ export function LibraryTagsDialog({
       >
         <h3 id={titleId} className={styles.dialogTitle}>{t("sessionLibrary.tagsTitle")}</h3>
         <p className={styles.dialogText}>{t("sessionLibrary.tagsDescription", { count })}</p>
+        <p className={styles.dialogHint}>{t("sessionLibrary.tagsMixedHint")}</p>
         <div className={styles.tagList}>
-          {tags.length === 0 && <div className={styles.dialogHint}>{t("sessionLibrary.noTags")}</div>}
-          {tags.map(tag => (
-            <label key={tag.id} className={styles.tagOption}>
-              <input
-                type="checkbox"
-                checked={checked.has(tag.name)}
-                onChange={() => toggle(tag.name)}
-                disabled={busy}
-              />
-              <span>{tag.name}</span>
+          {tagNames.length === 0 && <div className={styles.dialogHint}>{t("sessionLibrary.noTags")}</div>}
+          {tagNames.map(name => {
+            const state = desiredByTag[name] ?? initialStates[name] ?? "none";
+            return (
+            <label
+              key={name}
+              className={`${styles.tagOption} ${state === "some" ? styles.tagOptionMixed : ""}`}
+              data-tag-state={state}
+            >
+              <TriStateTagCheckbox state={state} disabled={busy} onChange={() => toggleTag(name)} />
+              <span>{name}</span>
+              {state === "some" && <span className={styles.tagMixedBadge}>{t("sessionLibrary.tagsMixed")}</span>}
             </label>
-          ))}
+            );
+          })}
         </div>
         <div className={styles.dialogField}>
           <label className={styles.dialogLabel} htmlFor={inputId}>{t("sessionLibrary.addTag")}</label>

@@ -4,7 +4,7 @@ import i18n from "../../i18n";
 import manifestJson from "../../plugin-manifests/trdp.json";
 import TrdpConnectForm from "./TrdpConnectForm";
 import TrdpSessionRouter from "./TrdpSessionRouter";
-import { monitorCaptureInterfaces } from "./model";
+import { monitorCaptureInterfaces, stripLegacyTrdpParams } from "./model";
 
 function trdpSubtitle(params: Record<string, unknown>): string {
   const unconfigured = String(i18n.t("trdpSidebar.unconfigured"));
@@ -31,6 +31,7 @@ function trdpSubtitle(params: Record<string, unknown>): string {
 export const trdpPlugin = definePlugin({
   manifest: manifestJson as PluginManifest,
   connectForm: TrdpConnectForm,
+  normalizeConnectionParams: params => stripLegacyTrdpParams(params),
   defaultSessionOptions: () => ({ transferEnabled: false, sendBarEnabled: false }),
   resolveEndpoint: () => "trdp",
   sessionPresentation: {

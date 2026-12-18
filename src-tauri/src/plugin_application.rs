@@ -26,30 +26,50 @@ pub(crate) struct SessionConfigServices<'a> {
     pub credential_store: &'a CredentialStore,
 }
 
-/// Post-commit credential step. It receives both stores because a replaced credential reference
-/// may still be captured by a disconnected instance that is allowed to retry its original target
-/// (D23/D46); only an unreferenced, plugin-owned reference may be reclaimed.
-pub(crate) type SessionConfigCommit =
+/// Credential side of an asset write: stage new material before the database commit, retire old
+/// references only after commit, and remove staged material if the database write fails.
+type StageCredential = Box<dyn FnOnce(&CredentialStore) -> Result<(), String> + Send>;
+type CommitCredential =
     Box<dyn FnOnce(&CredentialStore, &Mutex<SessionStore>) -> Result<(), String> + Send>;
+type AbortCredential = Box<dyn FnOnce(&CredentialStore) + Send>;
 
+/// Plugin-prepared credential work for one library write.
+#[derive(Default)]
 pub(crate) struct PreparedSessionConfig {
-    commit: Option<SessionConfigCommit>,
+    stage: Option<StageCredential>,
+    commit: Option<CommitCredential>,
+    abort: Option<AbortCredential>,
 }
 
 impl PreparedSessionConfig {
     pub(crate) fn unchanged() -> Self {
-        Self { commit: None }
+        Self::default()
     }
 
-    pub(crate) fn with_commit<F>(commit: F) -> Self
+    pub(crate) fn staged<S, C, A>(stage: S, commit: C, abort: A) -> Self
     where
-        F: FnOnce(&CredentialStore, &Mutex<SessionStore>) -> Result<(), String> + Send + 'static,
+        S: FnOnce(&CredentialStore) -> Result<(), String> + Send + 'static,
+        C: FnOnce(&CredentialStore, &Mutex<SessionStore>) -> Result<(), String> + Send + 'static,
+        A: FnOnce(&CredentialStore) + Send + 'static,
     {
         Self {
+            stage: Some(Box::new(stage)),
             commit: Some(Box::new(commit)),
+            abort: Some(Box::new(abort)),
         }
     }
 
+    /// Write staged credentials before the library transaction. On error the caller must still
+    /// invoke [`abort`](Self::abort) to remove any partially written material.
+    pub(crate) fn stage(&mut self, credential_store: &CredentialStore) -> Result<(), String> {
+        match self.stage.take() {
+            Some(stage) => stage(credential_store),
+            None => Ok(()),
+        }
+    }
+
+    /// Retire old credential references after the library transaction committed. Failures are
+    /// cleanup warnings (orphans are swept later); they must never roll back or fail the write.
     pub(crate) fn commit(
         self,
         credential_store: &CredentialStore,
@@ -60,9 +80,18 @@ impl PreparedSessionConfig {
             None => Ok(()),
         }
     }
+
+    /// Remove staged new material after a failed library write. Best effort: leftovers are
+    /// discovered by the startup orphan sweep.
+    pub(crate) fn abort(self, credential_store: &CredentialStore) {
+        if let Some(abort) = self.abort {
+            abort(credential_store);
+        }
+    }
 }
 
 pub(crate) type ValidateSessionConfig = fn(&Value) -> Result<(), String>;
+pub(crate) type ValidateSessionDefinition = fn(&Value) -> Result<(), String>;
 pub(crate) type PrepareSessionConfig = fn(
     services: &SessionConfigServices<'_>,
     session_id: &str,
@@ -70,18 +99,23 @@ pub(crate) type PrepareSessionConfig = fn(
 ) -> Result<PreparedSessionConfig, String>;
 pub(crate) type DefaultSessionName = fn(&Value, &str) -> Result<String, String>;
 pub(crate) type DeleteSessionConfig = fn(&CredentialStore, &SessionDetail) -> Result<(), String>;
-/// Optional plugin-owned extraction of a durable engineering definition from prepared connection
-/// parameters (for example the TRDP workspace that older drafts carried inside `params`). The
-/// hook may remove the definition-owned fields from `params`; the command layer stores the
-/// returned value as the asset's initial definition on create.
-pub(crate) type ExtractSessionDefinition = fn(&mut Value) -> Result<Option<Value>, String>;
+pub(crate) type ProjectSessionAsset = fn(&Value, &Value) -> Result<ProjectedSessionAsset, String>;
+
+/// The explicitly declared reusable projection of an asset for copy, template and exchange.
+/// Credential references/secrets must never appear here; the host never copies raw fields.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ProjectedSessionAsset {
+    pub params: Value,
+    pub definition: Value,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct SessionConfigHandler {
     pub validate: Option<ValidateSessionConfig>,
+    pub validate_definition: Option<ValidateSessionDefinition>,
     pub prepare: PrepareSessionConfig,
     pub default_name: Option<DefaultSessionName>,
-    pub extract_definition: Option<ExtractSessionDefinition>,
+    pub project_asset: Option<ProjectSessionAsset>,
     pub delete: Option<DeleteSessionConfig>,
 }
 
@@ -91,6 +125,48 @@ pub(crate) fn unchanged_session_config(
     _params: &mut Value,
 ) -> Result<PreparedSessionConfig, String> {
     Ok(PreparedSessionConfig::unchanged())
+}
+
+/// Definition guard for plugins that do not own an engineering definition.
+pub(crate) fn reject_session_definition(definition: &Value) -> Result<(), String> {
+    if definition.is_null() {
+        Ok(())
+    } else {
+        Err("this plugin does not store an engineering definition".to_string())
+    }
+}
+
+/// Reusable projection for plugins whose persisted params contain only non-secret connection
+/// configuration and no engineering definition. Such plugins still declare this hook explicitly.
+pub(crate) fn project_plain_session_asset(
+    params: &Value,
+    definition: &Value,
+) -> Result<ProjectedSessionAsset, String> {
+    if !params.is_object() {
+        return Err("session params must be a JSON object".to_string());
+    }
+    if !definition.is_null() {
+        return Err("this plugin does not store an engineering definition".to_string());
+    }
+    Ok(ProjectedSessionAsset {
+        params: params.clone(),
+        definition: Value::Null,
+    })
+}
+
+/// Handler for plugins with only non-secret connection params and no engineering definition.
+pub(crate) fn plain_session_config_handler(
+    validate: Option<ValidateSessionConfig>,
+    default_name: Option<DefaultSessionName>,
+) -> SessionConfigHandler {
+    SessionConfigHandler {
+        validate,
+        validate_definition: Some(reject_session_definition),
+        prepare: unchanged_session_config,
+        default_name,
+        project_asset: Some(project_plain_session_asset),
+        delete: None,
+    }
 }
 
 // ── Session connection application contract ─────────────────────

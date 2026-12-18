@@ -17,7 +17,11 @@ export function buildImportDecisions(
     let action: ImportConflictDecision = actions[index] ?? (session.valid ? "create" : "skip");
     if (!session.valid) action = "skip";
     if (action === "replace" && (!session.valid || !session.existingId)) action = "skip";
-    return { index, action };
+    const decision: ImportApplyDecision = { index, action };
+    if (action === "replace") {
+      decision.expectedRevision = session.existingRevision ?? null;
+    }
+    return decision;
   });
 }
 

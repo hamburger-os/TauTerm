@@ -168,7 +168,7 @@ Modbus 插件专属中英文文案由 `src/plugins/modbus/locales.ts` 所有，�
 
 ## 持久化边界
 
-保存资产把可重建配置拆成两层：连接配置保存 mode/role/endpoint、Client default Unit 或 Server Unit、timeout/retry 与 Server 限制；工程定义 `{ watchRows, serverModel, serverFault }` 保存 Watch definitions/value formats、Server model initial points 与初始故障配置。定义拥有独立 `definitionRevision`，运行实例连接时捕获快照并在各实例中独立编辑；自动保存先校验捕获修订，冲突保留草稿与错误，成功才同时推进库和实例。临时实例或已删除资产的编辑只留在实例内存，不创建资产。定义形状与修订规则由 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#持久化) 拥有。
+保存资产把可重建配置拆成两层：连接配置 params 只保存 mode/role/endpoint、Client default Unit 或 Server Unit、timeout/retry 与 Server 限制，不再携带 `watch_rows` / `server_model` / `server_fault` 或接受这些旧字段；工程定义 `{ watchRows, serverModel, serverFault }` 只通过定义 API 保存 Watch definitions/value formats、Server model initial points 与初始故障配置，每次写入由 Modbus 插件校验形状和故障配置。定义拥有独立 `definitionRevision`，编辑读取以 Session Library 为准，运行实例只保留用于连接与重试的只读捕获快照。自动保存只在草稿确实变化时提交，携带 runtimeId 与期望修订；成功只对齐提交实例，其他实例保留各自工作副本并收到库更新，冲突保留草稿并停止自动保存直到重新加载/另存。临时实例或已删除资产的编辑只留在实例内存，不创建资产。通用规则由 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#持久化) 拥有。
 
 不能持久化 DataPlane、subscription、TID counter、running/watch-running、poll timer、transaction history/sequence cursor、当前 request、socket/serial handle 等 runtime state。
 
