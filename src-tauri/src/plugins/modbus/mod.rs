@@ -743,18 +743,31 @@ fn apply_server_point(server: &ModbusServer, area: ServerArea, address: u16, val
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModbusServerSetRequest {
+    pub session_id: String,
+    pub runtime_id: crate::session::RuntimeId,
+    pub area: Option<ServerArea>,
+    pub address: Option<u16>,
+    pub value: Option<u16>,
+    pub fault: Option<ServerFaultConfig>,
+}
+
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 pub fn modbus_server_set_value(
     app: AppHandle,
     state: State<'_, AppState>,
-    session_id: String,
-    runtime_id: crate::session::RuntimeId,
-    area: Option<ServerArea>,
-    address: Option<u16>,
-    value: Option<u16>,
-    fault: Option<ServerFaultConfig>,
+    request: ModbusServerSetRequest,
 ) -> Result<(), AppError> {
+    let ModbusServerSetRequest {
+        session_id,
+        runtime_id,
+        area,
+        address,
+        value,
+        fault,
+    } = request;
     if area.is_some() == fault.is_some() {
         return Err(AppError::new(
             "modbus_invalid_arguments",

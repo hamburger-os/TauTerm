@@ -2962,13 +2962,15 @@ fn templates_are_saved_from_sessions_with_sensitive_params_stripped_and_can_be_d
     let save_template = |name: &str| {
         library.save_template_from_projection(
             name,
-            "serial",
-            "ssh://example",
-            projected_params.clone(),
-            projected_definition.clone(),
-            true,
-            Some("sftp".to_string()),
-            true,
+            TemplateSource {
+                plugin_id: "serial".to_string(),
+                endpoint: "ssh://example".to_string(),
+                params: projected_params.clone(),
+                definition: projected_definition.clone(),
+                transfer_enabled: true,
+                transfer_protocol: Some("sftp".to_string()),
+                send_bar_enabled: true,
+            },
         )
     };
 
@@ -3346,13 +3348,15 @@ fn reset_library_backs_up_first_then_clears_everything_atomically() {
     library
         .save_template_from_projection(
             "Template",
-            "serial",
-            "COM3",
-            json!({"baud": 9600}),
-            Value::Null,
-            false,
-            None,
-            false,
+            TemplateSource {
+                plugin_id: "serial".to_string(),
+                endpoint: "COM3".to_string(),
+                params: json!({"baud": 9600}),
+                definition: Value::Null,
+                transfer_enabled: false,
+                transfer_protocol: None,
+                send_bar_enabled: false,
+            },
         )
         .unwrap();
     let before = library.snapshot().unwrap();

@@ -171,7 +171,9 @@ function ServerFaultPanel({ sessionId, connected }: { sessionId: string; connect
     if (!connected) return;
     setSaved(""); setError("");
     try {
-      await invoke("modbus_server_set_value", { sessionId, runtimeId, area: null, address: null, value: null, fault });
+      await invoke("modbus_server_set_value", {
+        request: { sessionId, runtimeId, area: null, address: null, value: null, fault },
+      });
       setSaved(t("modbus.faultUpdated"));
     } catch (cause) { setError(formatAppError(cause)); }
   };

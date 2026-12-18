@@ -205,7 +205,6 @@ fn project_ftp_asset(params: &Value, definition: &Value) -> Result<ProjectedSess
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepared_ftp_config(
     asset_id: &str,
     secrets: Secrets,

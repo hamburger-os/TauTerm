@@ -68,7 +68,9 @@ export default function ServerPanel({ sessionId, connected }: { sessionId: strin
     if (!connected) return;
     setError("");
     try {
-      await invoke("modbus_server_set_value", { sessionId, runtimeId, area, address, value, fault: null });
+      await invoke("modbus_server_set_value", {
+        request: { sessionId, runtimeId, area, address, value, fault: null },
+      });
       refreshSnapshot();
     } catch (cause) {
       setError(formatAppError(cause));

@@ -493,6 +493,19 @@ pub struct TemplateRecord {
     pub updated_at: u64,
 }
 
+/// Plugin-declared reusable projection and display metadata for a template; credentials never
+/// enter this payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateSource {
+    pub plugin_id: String,
+    pub endpoint: String,
+    pub params: Value,
+    pub definition: Value,
+    pub transfer_enabled: bool,
+    pub transfer_protocol: Option<String>,
+    pub send_bar_enabled: bool,
+}
+
 /// 复制保存会话的选项（[`SessionLibrary::duplicate_session`]）。默认值即“无 options 参数”的语义。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -3415,22 +3428,24 @@ impl SessionLibrary {
     /// 不得为空。成功后序列 +1、`kind = "template_created"`。由于 [`LibraryChange`] 不含模板列表，
     /// 其 upsert/removed 列表为空，调用方使用返回的 [`TemplateRecord`] 或 [`list_templates`](Self::list_templates)
     /// 刷新模板列表（快照序列仍已推进）。
-    #[allow(clippy::too_many_arguments)]
     pub fn save_template_from_projection(
         &self,
         name: &str,
-        plugin_id: &str,
-        endpoint: &str,
-        params: Value,
-        definition: Value,
-        transfer_enabled: bool,
-        transfer_protocol: Option<String>,
-        send_bar_enabled: bool,
+        source: TemplateSource,
     ) -> Result<LibraryCommit<TemplateRecord>, SessionLibraryError> {
         self.write(|transaction, path| {
+            let TemplateSource {
+                plugin_id,
+                endpoint,
+                params,
+                definition,
+                transfer_enabled,
+                transfer_protocol,
+                send_bar_enabled,
+            } = source;
             let name = validate_name(name, "name")?;
-            let plugin_id = validate_required_text(plugin_id, "pluginId")?;
-            let endpoint = validate_required_text(endpoint, "endpoint")?;
+            let plugin_id = validate_required_text(&plugin_id, "pluginId")?;
+            let endpoint = validate_required_text(&endpoint, "endpoint")?;
             let params = validate_params(params)?;
             let now = now_ms();
             let record = TemplateRecord {

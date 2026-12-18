@@ -1476,13 +1476,15 @@ pub async fn session_library_template_save_from_session(
         .session_library
         .save_template_from_projection(
             &name,
-            &detail.summary.plugin_id,
-            &detail.summary.endpoint,
-            projected.params,
-            projected.definition,
-            detail.summary.transfer_enabled,
-            detail.summary.transfer_protocol,
-            detail.summary.send_bar_enabled,
+            crate::kernel::session_library::TemplateSource {
+                plugin_id: detail.summary.plugin_id.clone(),
+                endpoint: detail.summary.endpoint.clone(),
+                params: projected.params,
+                definition: projected.definition,
+                transfer_enabled: detail.summary.transfer_enabled,
+                transfer_protocol: detail.summary.transfer_protocol.clone(),
+                send_bar_enabled: detail.summary.send_bar_enabled,
+            },
         )
         .map_err(library_error)?;
     // The library sequence advances even though `LibraryChange` carries no template list; emit so
