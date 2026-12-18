@@ -16,7 +16,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const valueOf = name => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
 const measurementPath = valueOf("--measurement") || path.join(root, ".cache/e2e/artifacts/session-library-perf-measurement.json");
-const baselinePath = valueOf("--baseline") || path.join(root, "tests/e2e/perf/baselines/session-library-10k.json");
+const baselinePath = valueOf("--baseline") || path.join(root, "tests/e2e/perf/session-library-10k-baseline.json");
 const problems = [];
 if (!existsSync(measurementPath)) {
   console.error(`session-library perf gate FAIL: measurement missing: ${measurementPath}`);
