@@ -3,16 +3,28 @@
  *
  * The reducer is the single owner of snapshot/sequence ordering:
  *
- * - `snapshotLoaded`: accepts a valid snapshot whose sequence is >= the applied
- *   sequence and atomically replaces the catalog, clearing `needsResync` and any
- *   load error. An older snapshot result is ignored so a slow initial load can
- *   never overwrite newer incremental state.
- * - `changeReceived`: consumes one committed transaction event. Duplicate and
- *   stale events (`sequence <= appliedSequence`) are ignored. Only the exact
+ * - `highestObservedSequence` is a monotonic high-water mark of every
+ *   structurally valid event sequence observed from the backend (including a
+ *   gap or explicit resync request while `needsResync` is already true) plus
+ *   every accepted snapshot. `snapshotLoaded` accepts a snapshot only when
+ *   `snapshot.sequence >= highestObservedSequence` (and `>= appliedSequence`),
+ *   so a refresh result read before a newer commit can never silently drop that
+ *   commit or clear `needsResync`. The mark never moves backwards.
+ * - `snapshotLoaded`: accepts a valid authoritative snapshot covering the
+ *   watermark and atomically replaces the catalog, clearing `needsResync` and any
+ *   load error. A lagging snapshot result is ignored (identity-preserving), so a
+ *   slow initial load or an in-flight refresh can never overwrite newer
+ *   incremental state.
+ * - `changeReceived`: consumes one committed transaction event. Every
+ *   structurally valid event advances `highestObservedSequence` first. Duplicate
+ *   and stale events (`sequence <= appliedSequence`) are ignored. Only the exact
  *   next sequence (`appliedSequence + 1`) is applied as a delta; a gap or an
  *   explicit `resyncRequired` leaves all data untouched and marks
  *   `needsResync = true` while keeping `appliedSequence` (the caller then
- *   requests a fresh snapshot). Tag deletion is mirrored into every session's
+ *   requests a fresh snapshot). A delta clears `needsResync` only when no higher
+ *   sequence has already been observed; a newer observed event while a resync is
+ *   pending returns a new state carrying the raised watermark so the owner can
+ *   schedule a follow-up fetch. Tag deletion is mirrored into every session's
  *   `tagIds` so the catalog never keeps a dangling association.
  * - `loadFailed`: records an error but NEVER clears the last good snapshot, so
  *   the UI can keep rendering it and layout persistence stays blocked.
@@ -39,6 +51,12 @@ export interface SessionLibraryState {
   error: string | null;
   /** Sequence of the catalog currently represented by `snapshot` (0 before first snapshot). */
   appliedSequence: number;
+  /**
+   * Monotonic high-water mark of every observed committed sequence (events and
+   * accepted snapshots). A snapshot/embedded snapshot below this mark is stale:
+   * accepting it would drop an already-observed commit.
+   */
+  highestObservedSequence: number;
   /** A sequence gap or explicit resync was observed; the owner must fetch a snapshot. */
   needsResync: boolean;
 }
@@ -48,6 +66,7 @@ export const initialSessionLibraryState: SessionLibraryState = Object.freeze({
   snapshot: null,
   error: null,
   appliedSequence: 0,
+  highestObservedSequence: 0,
   needsResync: false,
 });
 
@@ -119,6 +138,20 @@ export function isLibraryChange(value: unknown): value is LibraryChange {
 /* Transitions                                                                  */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Advance only the observation watermark for one structurally valid observed
+ * sequence; returns the same state when the sequence is invalid or not newer.
+ * Used by event ingress before deciding whether an embedded snapshot covers the
+ * event, and by `changeReceived` for every event.
+ */
+export function observeLibrarySequence(
+  state: SessionLibraryState,
+  sequence: number,
+): SessionLibraryState {
+  if (!isSequence(sequence) || sequence <= state.highestObservedSequence) return state;
+  return { ...state, highestObservedSequence: sequence };
+}
+
 /** Apply a freshly fetched authoritative snapshot. */
 export function snapshotLoaded(
   state: SessionLibraryState,
@@ -126,11 +159,13 @@ export function snapshotLoaded(
 ): SessionLibraryState {
   if (!isLibrarySnapshot(snapshot)) return state;
   if (snapshot.sequence < state.appliedSequence) return state;
+  if (snapshot.sequence < state.highestObservedSequence) return state;
   if (
     state.snapshot === snapshot
     && state.status === "ready"
     && state.error === null
     && state.appliedSequence === snapshot.sequence
+    && state.highestObservedSequence === snapshot.sequence
     && !state.needsResync
   ) {
     return state;
@@ -140,6 +175,7 @@ export function snapshotLoaded(
     snapshot,
     error: null,
     appliedSequence: snapshot.sequence,
+    highestObservedSequence: snapshot.sequence,
     needsResync: false,
   };
 }
@@ -243,51 +279,62 @@ export function changeReceived(
 ): SessionLibraryState {
   if (!isLibraryChange(change)) return state;
 
+  // Every structurally valid event is observed for ordering purposes, including
+  // a gap or resync request while needsResync is already true. Returning the
+  // advanced state (rather than the previous object) lets the owner detect a
+  // newer observation and queue a follow-up fetch for an in-flight refresh.
+  const observed = observeLibrarySequence(state, change.sequence);
+
   // Duplicate or stale event: the sequence was already folded into the catalog.
-  if (change.sequence <= state.appliedSequence) return state;
+  if (change.sequence <= observed.appliedSequence) return observed;
 
   // Explicit resync request: never apply the delta, keep the sequence so the
   // authoritative snapshot fetch is not raced by later events.
   if (change.resyncRequired === true) {
-    return state.needsResync ? state : { ...state, needsResync: true };
+    return observed.needsResync ? observed : { ...observed, needsResync: true };
   }
 
   // Gap: cannot prove the delta is complete relative to our snapshot.
-  if (change.sequence > state.appliedSequence + 1) {
-    return state.needsResync ? state : { ...state, needsResync: true };
+  if (change.sequence > observed.appliedSequence + 1) {
+    return observed.needsResync ? observed : { ...observed, needsResync: true };
   }
 
   // Exact next sequence. An embedded snapshot is authoritative only when it is
-  // valid and covers this event without moving backwards.
+  // valid and covers this event and every previously observed sequence.
   if (change.snapshot !== undefined) {
     const embedded = change.snapshot;
     if (
       !isLibrarySnapshot(embedded)
       || embedded.sequence < change.sequence
-      || embedded.sequence < state.appliedSequence
+      || embedded.sequence < observed.highestObservedSequence
+      || embedded.sequence < observed.appliedSequence
     ) {
-      return state.needsResync ? state : { ...state, needsResync: true };
+      return observed.needsResync ? observed : { ...observed, needsResync: true };
     }
     return {
       status: "ready",
       snapshot: embedded,
       error: null,
       appliedSequence: embedded.sequence,
+      highestObservedSequence: embedded.sequence,
       needsResync: false,
     };
   }
 
-  if (state.snapshot === null) {
+  if (observed.snapshot === null) {
     // Nothing to apply the delta to yet; request the authoritative snapshot.
-    return state.needsResync ? state : { ...state, needsResync: true };
+    return observed.needsResync ? observed : { ...observed, needsResync: true };
   }
 
-  const snapshot = applyLibraryChangeToSnapshot(state.snapshot, change);
+  const snapshot = applyLibraryChangeToSnapshot(observed.snapshot, change);
   return {
-    ...state,
+    ...observed,
     snapshot,
     appliedSequence: change.sequence,
-    needsResync: false,
+    // A higher sequence may already have been observed (e.g. a gap event arrived
+    // before a late, contiguous delta). Only clear the flag when the catalog now
+    // covers the full observation watermark.
+    needsResync: observed.highestObservedSequence > change.sequence,
   };
 }
 

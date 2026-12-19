@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { useSession } from "../../context/SessionContext";
 import Icon from "../../components/common/Icon";
 import { formatAppError } from "../../utils/appError";
+import { isSessionLibraryConflict } from "../../services/sessionLibraryService";
 import styles from "./TrdpSessionView.module.css";
 import { TrdpAnalysisTables, TrdpPacketInspector } from "./TrdpPanels";
 
@@ -44,6 +45,14 @@ import {
 } from "./model";
 
 const PACKET_PAGE_SIZE = 250;
+
+/** `workspace_get`/`workspace_store` return the definition state for the current instance. */
+type TrdpWorkspaceState = {
+  savedSessionId: string | null;
+  definition: Workspace | null;
+  revision: number;
+  persisted: boolean;
+};
 
 function flowRowFromSummary(flow: CaptureFlowSummary): FlowRow {
   return {
@@ -118,6 +127,16 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
   );
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const workspaceBaselineRef = useRef<string | null>(null);
+  const workspaceRevisionRef = useRef(0);
+  const workspaceLoadTokenRef = useRef(0);
+  const workspaceSavingRef = useRef(false);
+  const [workspaceConflict, setWorkspaceConflict] = useState(false);
+  const [workspaceReloading, setWorkspaceReloading] = useState(false);
+  const [workspaceSaveTick, setWorkspaceSaveTick] = useState(0);
+  const workspaceBindingRef = useRef<{
+    runtimeId: string | null;
+    definitionRevision: number | null;
+  } | null>(null);
   const objects = workspaceDraft.objects;
   const redundancyGroups = workspaceDraft.redundancyGroups;
 
@@ -161,15 +180,28 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
   );
   const [captureFilter, setCaptureFilter] = useState(initialCaptureFilter);
 
-  useEffect(() => {
-    let cancelled = false;
+  /**
+   * Load the editing authority for this instance: the Session Library definition row for a saved
+   * asset (the backend aligns the handle snapshot/revision to it), or the handle snapshot for a
+   * temporary/deleted asset. Resets the autosave baseline so loading never writes a new revision.
+   */
+  async function loadWorkspace(options: { reloading?: boolean } = {}) {
+    const token = ++workspaceLoadTokenRef.current;
+    const reloading = options.reloading === true;
+    if (reloading) setWorkspaceReloading(true);
     setWorkspaceLoaded(false);
     workspaceBaselineRef.current = null;
-    void invoke<Workspace | null>("trdp_command", {
-      sessionId,
-      command: { command: "workspace_get" },
-    }).then(workspace => {
-      if (cancelled) return;
+    workspaceSavingRef.current = false;
+    setWorkspaceConflict(false);
+    setError(null);
+    try {
+      const state = await invoke<TrdpWorkspaceState>("trdp_command", {
+        sessionId,
+        command: { command: "workspace_get" },
+      });
+      if (token !== workspaceLoadTokenRef.current) return;
+      workspaceRevisionRef.current = typeof state?.revision === "number" ? state.revision : 0;
+      const workspace = state?.definition ?? null;
       if (workspace?.format === "tauterm-trdp-workspace/v2") {
         setWorkspaceDraft(workspaceDraftFromWorkspace(workspace));
         setWorkspaceName(workspace.name ?? null);
@@ -178,7 +210,7 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
             sessionId,
             command: { command: "runtime_state" },
           }).then(runtime => {
-            if (cancelled) return;
+            if (token !== workspaceLoadTokenRef.current) return;
             setWorkspaceDraft(previous => ({
               ...previous,
               objects: previous.objects.map(object => ({
@@ -198,12 +230,11 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
             sessionId,
             command: { command: "xml_import", path: workspace.xml },
           }).then(imported => {
-            if (!cancelled) {
-              setXmlImport(imported);
-              setWorkspaceXmlPath(imported.path);
-            }
+            if (token !== workspaceLoadTokenRef.current) return;
+            setXmlImport(imported);
+            setWorkspaceXmlPath(imported.path);
           }).catch(cause => {
-            if (!cancelled) console.warn("TRDP Workspace XML 恢复失败:", cause);
+            if (token === workspaceLoadTokenRef.current) console.warn("TRDP Workspace XML 恢复失败:", cause);
           });
         }
       } else {
@@ -217,27 +248,64 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
             sessionId,
             command: { command: "xml_import", path: configuredXmlPath },
           }).then(imported => {
-            if (!cancelled) {
-              setXmlImport(imported);
-              setWorkspaceXmlPath(imported.path);
-            }
+            if (token !== workspaceLoadTokenRef.current) return;
+            setXmlImport(imported);
+            setWorkspaceXmlPath(imported.path);
           }).catch(cause => {
-            if (!cancelled) console.warn("TRDP 配置 XML 自动导入失败:", cause);
+            if (token === workspaceLoadTokenRef.current) console.warn("TRDP 配置 XML 自动导入失败:", cause);
           });
         }
       }
-      setWorkspaceLoaded(true);
-    }).catch(cause => {
-      if (!cancelled) {
-        console.warn("TRDP Workspace 恢复失败:", cause);
-        setWorkspaceLoaded(true);
+    } catch (cause) {
+      if (token !== workspaceLoadTokenRef.current) return;
+      console.warn("TRDP Workspace 恢复失败:", cause);
+      if (reloading) {
+        // A failed reload must keep autosave stopped: the draft is still based on the stale
+        // revision and must not overwrite the library commit that caused the conflict.
+        setWorkspaceConflict(true);
+        setError(formatAppError(cause));
       }
-    });
-    return () => { cancelled = true; };
-  }, [sessionId, mode, configuredXmlPath]);
+    } finally {
+      if (token === workspaceLoadTokenRef.current) {
+        setWorkspaceLoaded(true);
+        if (reloading) setWorkspaceReloading(false);
+      }
+    }
+  }
 
   useEffect(() => {
-    if (!workspaceLoaded) return;
+    void loadWorkspace();
+    return () => {
+      // Invalidate in-flight reads/saves from the previous view/session generation.
+      workspaceLoadTokenRef.current += 1;
+      workspaceSavingRef.current = false;
+    };
+    // `loadWorkspace` closes over the same session scope; rerun when the editing target changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, mode, configuredXmlPath]);
+
+  async function reloadWorkspaceFromLibrary() {
+    if (workspaceReloading) return;
+    await loadWorkspace({ reloading: true });
+  }
+
+  // A temporary instance that was just bound to a newly created asset (Save As without
+  // reconnect) now tracks that asset's definition revision. A reconnect deliberately does not
+  // adopt a newer revision here: the draft stays based on its old baseline, so a changed
+  // library surfaces as a conflict with an explicit reload instead of a silent overwrite.
+  useEffect(() => {
+    const runtimeId = tab?.runtimeId ?? null;
+    const definitionRevision = tab?.definitionRevision ?? null;
+    const previous = workspaceBindingRef.current;
+    workspaceBindingRef.current = { runtimeId, definitionRevision };
+    if (!previous || previous.runtimeId !== runtimeId) return;
+    if (definitionRevision === null || previous.definitionRevision === definitionRevision) return;
+    workspaceRevisionRef.current = definitionRevision;
+    setWorkspaceConflict(false);
+  }, [tab?.runtimeId, tab?.definitionRevision]);
+
+  useEffect(() => {
+    if (!workspaceLoaded || workspaceConflict) return;
     const workspace = workspaceFromDraft(
       workspaceDraft,
       workspaceName ?? undefined,
@@ -251,18 +319,35 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
       return;
     }
     if (serialized === workspaceBaselineRef.current) return;
+    if (workspaceSavingRef.current) return;
     const timer = window.setTimeout(() => {
-      void invoke("trdp_command", {
+      const loadToken = workspaceLoadTokenRef.current;
+      workspaceSavingRef.current = true;
+      void invoke<TrdpWorkspaceState>("trdp_command", {
         sessionId,
         command: {
           command: "workspace_store",
           workspace,
           runtimeId: tab?.runtimeId ?? null,
+          expectedRevision: workspaceRevisionRef.current,
         },
-      }).then(() => {
+      }).then(saved => {
+        if (loadToken !== workspaceLoadTokenRef.current) return;
+        workspaceSavingRef.current = false;
         workspaceBaselineRef.current = serialized;
+        if (typeof saved?.revision === "number") workspaceRevisionRef.current = saved.revision;
+        setError(null);
+        // Re-run this effect for edits made while the write was in flight.
+        setWorkspaceSaveTick(tick => tick + 1);
       }).catch(cause => {
-        setError(formatAppError(cause));
+        if (loadToken !== workspaceLoadTokenRef.current) return;
+        workspaceSavingRef.current = false;
+        if (isSessionLibraryConflict(cause)) {
+          // Stop autosave, keep the local draft visible and let the user reload from the library.
+          setWorkspaceConflict(true);
+        } else {
+          setError(formatAppError(cause));
+        }
       });
     }, 250);
     return () => window.clearTimeout(timer);
@@ -270,6 +355,8 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
     sessionId,
     tab?.runtimeId,
     workspaceLoaded,
+    workspaceConflict,
+    workspaceSaveTick,
     workspaceDraft,
     workspaceName,
     workspaceXmlPath,
@@ -1172,6 +1259,19 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
 
       <div className={styles.content}>
         {error && <div className={styles.error}>{error}</div>}
+        {workspaceConflict && (
+          <div className={styles.conflict} role="alert" data-testid="trdp-definition-conflict">
+            <span>{t("appErrors.session_library_conflict")}</span>
+            <button
+              type="button"
+              className={`${styles.actionButton} liquid-primary-button`}
+              onClick={() => void reloadWorkspaceFromLibrary()}
+              disabled={workspaceReloading}
+            >
+              {t("sessionLibrary.reloadFromServer")}
+            </button>
+          </div>
+        )}
 
         {structuredEditor && structuredObject && structuredDataset && (
           <div className={styles.structuredEditor + " liquid-glass-card"}>

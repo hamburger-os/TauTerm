@@ -33,6 +33,8 @@ export interface SessionLibraryContextValue {
   snapshot: LibrarySnapshot | null;
   error: string | null;
   appliedSequence: number;
+  /** Monotonic high-water mark of observed committed sequences (events and snapshots). */
+  highestObservedSequence: number;
   needsResync: boolean;
   /** Fetch the authoritative snapshot; used on startup, retry and sequence gaps. */
   refresh: () => Promise<void>;
@@ -78,7 +80,12 @@ export function SessionLibraryProvider({ children }: { children: ReactNode }) {
         inFlightRef.current = false;
         if (pendingResyncRef.current) {
           pendingResyncRef.current = false;
-          void refreshRef.current();
+          // A newer event was observed while this refresh was in flight. Only
+          // follow up when the completed snapshot did not bring the catalog up to
+          // the observation watermark (it was read before that commit, so the
+          // reducer rejected it and kept needsResync set). A snapshot that
+          // already covered every observed sequence cleared the flag.
+          if (stateRef.current.needsResync) void refreshRef.current();
         }
       }
     }
@@ -91,10 +98,15 @@ export function SessionLibraryProvider({ children }: { children: ReactNode }) {
     const next = applySessionLibraryEvent(current, change);
     if (next === current) return;
     applyState(next);
-    if (next.needsResync) {
-      if (inFlightRef.current) pendingResyncRef.current = true;
-      else void refreshRef.current();
-    }
+    // Every structurally valid newer event advances the observation watermark.
+    // If a refresh is in flight it may have read its snapshot before this commit,
+    // so remember the newer observation and let the refresh completion decide
+    // whether a follow-up fetch is still required (even when needsResync was
+    // already true before this event arrived).
+    const observedNewerSequence = next.highestObservedSequence > current.highestObservedSequence;
+    if (!observedNewerSequence && !next.needsResync) return;
+    if (inFlightRef.current) pendingResyncRef.current = true;
+    else if (next.needsResync) void refreshRef.current();
   }, [applyState]);
 
   useEffect(() => {
@@ -165,6 +177,7 @@ export function SessionLibraryProvider({ children }: { children: ReactNode }) {
     snapshot: state.snapshot,
     error: state.error,
     appliedSequence: state.appliedSequence,
+    highestObservedSequence: state.highestObservedSequence,
     needsResync: state.needsResync,
     refresh,
     service: sessionLibraryService,
@@ -178,6 +191,7 @@ export function SessionLibraryProvider({ children }: { children: ReactNode }) {
     state.snapshot,
     state.error,
     state.appliedSequence,
+    state.highestObservedSequence,
     state.needsResync,
     refresh,
     selectedAssetIds,

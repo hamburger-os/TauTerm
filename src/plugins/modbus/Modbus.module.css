@@ -369,6 +369,21 @@
   color: var(--color-error);
 }
 
+.conflict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 10px;
+  border: 1px solid color-mix(in srgb, var(--color-warning) 30%, transparent);
+  border-radius: var(--radius-md);
+  color: var(--color-warning);
+  background: color-mix(in srgb, var(--color-warning) 10%, transparent);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
 .warning {
   color: var(--color-warning);
 }

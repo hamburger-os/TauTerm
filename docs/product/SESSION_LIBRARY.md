@@ -1,18 +1,18 @@
 # 会话库升级产品决策与验收
 
-> **设计已确认；已按确认设计完成主要 hardening 实现并执行真实验收，发布收尾未执行。** 本文保留 D01–D51 产品决策与阶段验收结论，不维护现行实现规格。资产/实例/视图身份、SQLite schema、修订、凭据协调、目录投影、模板与交换的唯一权威来源是 [SESSION_LIBRARY 模块设计](../modules/SESSION_LIBRARY.md)；运行资源 [CORE](../modules/CORE.md)、凭据 [PLATFORM_SECURITY](../modules/PLATFORM_SECURITY.md)、布局 [WORKSPACE](../modules/WORKSPACE.md)、侧栏/编辑器 [UI_FOUNDATION](../modules/UI_FOUNDATION.md) 各自拥有边界。已落地项不再在本文保留第二份契约。
+> **设计已确认；D01–D60 构成当前产品决策。** 本文只保留产品决策、阶段结论与已知边界，不维护现行实现规格，也不重复测试命令、计数和性能数据；可执行验证记录由 [TESTING](../community/TESTING.md) 单独拥有。资产/实例/视图身份、SQLite schema、修订、凭据协调、目录投影、模板与交换的唯一权威来源是 [SESSION_LIBRARY 模块设计](../modules/SESSION_LIBRARY.md)；运行资源 [CORE](../modules/CORE.md)、凭据 [PLATFORM_SECURITY](../modules/PLATFORM_SECURITY.md)、布局 [WORKSPACE](../modules/WORKSPACE.md)、侧栏/编辑器 [UI_FOUNDATION](../modules/UI_FOUNDATION.md) 各自拥有边界。
 
 ## 交付状态
 
 | 阶段 | 状态 | 实现归属与已执行证据 |
 |---|---|---|
-| 0 Windows 安装验证器 | 已落地并真机通过 | 纯所有权状态机与隔离模拟自测；改动见 `scripts/lib/windows-verify-ownership.ps1`、`scripts/verify-installed-package.ps1`。2026-12-18 在本机 Windows 11 真机以 **full mode** 完成三场景（第三方 com0com 保留、自有驱动+端口对保留、0.6.17→0.6.18 升级并卸载清理）：210 pass / 0 fail / 11 info；首跑发现并修复验证器的 `ListTimedOut` 属性缺陷。证据见 [TESTING](../community/TESTING.md#package-level-verification)。 |
+| 0 Windows 安装验证器 | 已落地并真机通过 | 纯所有权状态机与隔离模拟自测见 `scripts/lib/windows-verify-ownership.ps1` 与 `scripts/verify-installed-package.ps1`；真机 full-mode 三场景（0.6.17→0.6.18 升级及卸载清理）记录归 [TESTING](../community/TESTING.md#package-level-verification)，该记录不是 v0.7.0 安装包验证。 |
 | 1 资产与身份 | 已落地 | SQLite 唯一存储、D14 状态机、修订/目录/标签/定义/模板/交换与凭据协调；见 [SESSION_LIBRARY](../modules/SESSION_LIBRARY.md)。 |
 | 2 运行生命周期 | 已落地（有边界） | 多实例/临时/重连、定义快照、任务摘要、断开预检与退出保护；见 [CORE](../modules/CORE.md) 与 [SESSION_LIBRARY](../modules/SESSION_LIBRARY.md)。插件后台任务尚未全部登记为公共任务，见下方残余风险。 |
 | 3 前端与布局 | 已落地 | 双上下文、v2 布局、恢复占位不连接、连接分组、发送目标隔离；见 [WORKSPACE](../modules/WORKSPACE.md) 与 [UI_FOUNDATION](../modules/UI_FOUNDATION.md)。 |
 | 4 会话库交互 | 已落地 | 双区侧栏、目录/筛选/选择/虚拟列表/键盘/菜单、共享编辑器、删除业务；真实 WebView E2E 与性能数据以 [TESTING](../community/TESTING.md) 为准。 |
 | 5 工程效率 | 已落地（有边界） | Quick Open、MRU Ctrl+Tab、拖放、批量编辑/连接、模板、导入导出；见 [SESSION_LIBRARY](../modules/SESSION_LIBRARY.md)。 |
-| 6 综合验收 | 本机验收通过；托管 CI 待复跑 | 已执行 Rust/TS/构建/文档/许可/合同检查、WebDriver E2E 与真机安装/升级/卸载 full mode；真实环境与残余项在[本文验收记录](#验收记录与未覆盖边界)和 [TESTING](../community/TESTING.md) 维护。 |
+| 6 综合验收 | v0.7.0 发布收尾未执行 | 本机检查、真实 WebView 结果与未覆盖环境统一见 [TESTING](../community/TESTING.md)；本轮只保留[已知边界](#验收记录与未覆盖边界)，不重复测试计数或结果。 |
 
 阶段编号表示交付顺序。已被替代的旧 JSON 会话持久化、旧 save/load IPC 与旧布局 v1 已删除，不保留内部兼容层。
 ## 已确认的产品决策
@@ -39,7 +39,7 @@
 |---|---|
 | D12 | SQLite 为会话库唯一正式存储，协议参数保留插件语义。移除旧 JSON 整库读改写、清理回写和文件锁路径。 |
 | D13 | 数据库只管理会话库相关资产。设置、布局、凭据、主机信任及日志保留各自拥有者。 |
-| D14 | **已识别的旧版内部会话库直接删除并初始化，不备份、不迁移、不兼容。** 当前库损坏、未知格式、访问失败或占用时报告错误并保留现场，不按空库覆盖。不得扩大到无关数据或整个凭据库。 |
+| D14 | **已识别的旧版内部会话库不读取、不迁移、不删除，原样保留并提示；当前库不存在时初始化空 SQLite 会话库。** 当前库损坏、未知格式、访问失败或占用时报告错误并保留现场，不按空库覆盖。不得扩大到无关数据或整个凭据库。 |
 | D15 | 凭据默认归单份资产私有，通过明确引用访问。首期不建设共享凭据中心。 |
 | D16 | 乐观并发检查失败时保留草稿，提供重新加载或另存入口，禁止静默覆盖。 |
 | D17 | 批量修改资产先校验后事务提交。连接、断开、传输和设备操作独立执行，可取消并汇总逐项结果。 |
@@ -84,30 +84,39 @@
 
 | 编号 | 决策 |
 |---|---|
-| D44 | Modbus Watch、Server 初始定义和 TRDP 工作台等由各实例独立编辑。保留合理的自动保存，提交时校验资产及定义修订，冲突或失败持续可见并保留草稿。临时实例仅在内存编辑。 |
+| D44 | Modbus Watch、Server 初始定义和 TRDP 工作台等以资产的工程定义行为唯一持久权威；各实例持有独立工作副本与执行快照。保留合理的自动保存，提交时校验定义修订，冲突或失败持续可见、保留草稿并提供重新加载，禁止静默覆盖。临时实例仅在内存编辑。 |
 | D45 | 临时实例另存时保存可重建的配置与工程定义，排除实时观测、计数、正在执行的动作和句柄。成功后原实例关联新资产。 |
 | D46 | SSH 插件判断主机、用户、认证方式和路径变化对认证上下文的影响。适用范围变化须重新确认，旧目标重试不得误用新目标凭据。主机信任独立校验。 |
 | D47 | 复制分配新 ID，复制可复用配置及定义，可沿用标签关联。默认不复制凭据、使用历史和运行状态。 |
-| D48 | 导入先预览缺失依赖和冲突，默认创建独立本地资产，可跳过或显式选择替换并查看差异。禁止按同名自动覆盖、自动连接或执行命令。 |
+| D48 | 导入先预览缺失依赖和冲突，默认创建独立本地资产，可跳过或显式选择替换并查看差异。替换仅允许同插件，只替换可移植内容（名称、连接配置、选项与工程定义），保留本地文件夹、收藏与标签；同时校验连接配置与定义修订。禁止按同名自动覆盖、自动连接或执行命令。 |
 | D49 | 重命名不破坏稳定 ID 引用。删除时清理目录关联和使用记录，保留失联草稿，依赖失效的自动化不得执行或按同名重绑。 |
 | D50 | 模板按插件允许范围包含可复用参数和工程定义，排除秘密、运行态及不适用的本机身份。 |
 | D51 | 普通连接正常退出。未保存内容、重要任务、保存失败或冲突由应用统一提示，允许取消、查看详情或有序停止并退出，避免插件逐个弹窗。 |
 
+### v0.7.0 设计审查决策（2026-12-19）
+
+| 编号 | 决策 |
+|---|---|
+| D52 | v0.7.0 先修复已经验证的正确性/安全阻断项，再进行发布收尾；发布只在最终提交的托管 CI 全绿、v0.7.0 包验证完成且验收证据归属正确后打 tag。10k 真实 WebView 结果在纳入托管流水线前只能作为明确标注的本地证据。 |
+| D53 | 不兼容旧格式不等于删除用户数据：已识别旧 `sessions.json` 只保留并提示，不读取、不迁移、不自动删除。 |
+| D54 | Workspace 拥有逻辑通道槽位。显式连接一个恢复分组时，按已保存槽位显式物化通道并按槽位绑定；不得用可重置的后端分配序号冒充持久通道身份，也不得让自动创建的 channel 0 抢占别的 Pane。 |
+| D55 | 关闭/退出授权由后端持有：确认绑定到 guard 修订快照，快照后新出现的工作不得被静默停止；最后一个终端关闭不能越过真实使用者检查；失败清理保留为可重试对象，超时算失败，清理成功后才报告成功；普通退出也走同一后端关闭路径。 |
+| D56 | 保存资产的插件身份不可原地改变；跨插件只能新建资产。Import Replace 只允许同插件、只替换可移植内容，保留本地目录/收藏/标签，并用连接修订与定义修订双 CAS 在同一次事务中校验。 |
+| D57 | 工程定义行是唯一编辑权威；所有读取从库加载并同步实例执行快照，所有写入经唯一的修订 CAS 路径并校验资产仍属于同一插件。冲突停止自动保存、保留本地草稿并提供重新加载入口。 |
+| D58 | 会话凭据引用由宿主类型化拥有并统一生成、解析、回收；旧代次从已提交旧行推导，in-flight 连接保留引用租约；目标、用户或认证方式等适用范围变化时必须重新输入对应秘密，未重新提供时不沿用旧引用。临时 FTP 的一次性密码只在运行内存中存在，不进入参数、事件或凭据库。 |
+| D59 | SQLite 提交是唯一成功边界；目录事件是 best-effort 提示，客户端以最高已见序号拒绝陈旧快照并保证补偿取数。提交后的发布或附带清理失败只记录警告/返回已提交结果，不把已提交写报告为失败。 |
+| D60 | 持久化规范化的唯一权威是 Rust 后端；前端的规范化 helper 只服务即时预览与查询折叠。测试命令/计数/结果由 TESTING 拥有，CHANGELOG 已发布段落由机械检查保护，不再原地改写。 |
+
 ## 验收记录与未覆盖边界
 
-**已执行的自动化证据（2026-12-18，当前工作树，未提交）：**
-
-- Rust：`cargo test --locked --manifest-path src-tauri/Cargo.toml --lib` → **700 passed / 0 failed / 2 ignored**；`cargo clippy --locked --all-targets --no-deps -- -D warnings` 与 `cargo fmt -- --check` 通过。覆盖 schema 指纹约束/索引/外键、forward-only 迁移链与迁移前备份、显式备份后重置、事务内修订批量更新、全有或全无导入（含未知文件夹引用清理回归）、定义插件校验与重复写入 no-op、SSH/FTP 代次凭据协调与启动孤儿清理、后端活动账本/排空拒绝新工作/租约完成探针、统一 NFC 空白规范化及 25 份 ts-rs 导出合同测试等。
-- 前端与合同：`npx tsc --noEmit`、`npm run build`（含终端产物门禁）、`npm run check:product-integrity`、`check:session-library`、`check:session-library-types`、`check:phase5`、`check:runtime-guards`、`check:sendbar`、`check:app-error-contract`、`docs:check` 通过。`src/core/generated/` 的 25 份 Session Library 目录/定义/模板/交换/请求/响应 DTO 由 Rust 生成，新鲜度门禁通过。10,000 资产纯投影压力回归仍作为模型层快速测试保留；它不是 WebView 计时。
-- 文档/许可/打包：`docs:check`、`check:agents`、`license:check`、`license:cargo`、`check:package-verification` 与 Windows 所有权模拟自测维持通过；此前真机 full mode 的三场景打包/升级/卸载记录保留在 [TESTING](../community/TESTING.md#package-level-verification)，本轮未重新签名或重装发布包。
-- **真实 WebView 10k 门禁**（Windows 11、WebView2 `159.0.4402.55`、DPR 2、16 逻辑 CPU、隔离 `com.tauterm.e2e` 调试构建、匹配 EdgeDriver 159）：确定性数据集 10,000 资产 / 100 文件夹 / 50 标签，平铺/标签切换、搜索（精确断言末尾资产 `Bench Asset 09999`）与虚拟滚动到底部各运行 1 次预热 + 5 次测量；虚拟 DOM 行数 16，无页面错误。实测 p95 分别 **27.2 / 33.2 / 32.2 / 28.7 ms**，已冻结绝对预算 **55 / 70 / 65 / 60 ms**；门禁始终要求基线，并从原始样本重算统计，缺失/篡改统计或不完整测量均失败。基线见 [session-library-10k-baseline.json](../../tests/e2e/perf/session-library-10k-baseline.json)，方法与限制见 [TESTING](../community/TESTING.md#session-library-10k-gate-real-webview)。
-- 此前真实 WebView 运行时 smoke 26/26、启动故障注入 2/2 与终端渲染基准（recorded relative gate）结果仍保留为独立记录；本轮新增的是 Session Library 10k 交互门禁，不把它混同为终端吞吐或 GPU 绘制测量。
-- 尚未由本轮环境执行：**托管** Windows/Linux CI 复跑（本机真实 WebView 结果不等于托管 runner）；Linux/macOS 的 10k 真实 WebKit 测量与各自基线（只有具备同等真实 WebView 能力并记录基线后才纳入）；其他干净 Win10/11 主机的复核；发布版本号/安装包更新。
+**验证记录归属：** 已执行的命令、计数、真实 WebView 数据、包验证及其环境限制全部由 [TESTING](../community/TESTING.md) 维护；本文件不再复制，以免同一条证据出现多个会漂移的版本。`v0.7.0` 的版本元数据与 `CHANGELOG` 版本/日期段已准备；最终提交托管 CI 结果以该提交的 GitHub 检查记录为准，v0.7.0 包验证、tag 与发布说明尚未完成，不能把此前 0.6.18 的安装包记录当作 v0.7.0 包证据。
 
 **已知实现边界：**
 
 - 退出保护的“未保存”目前只覆盖共享会话编辑器（字段签名、模板/另存预填基线）；Remote Document、Lua 草稿和其他内联编辑未纳入；updater 重启、native app exit 或强杀依赖后端 `RunEvent::Exit` 兜底，不经过 `onCloseRequested`。
-- 活动账本已覆盖传输、脚本、journald 流/导出、Modbus Watch 与 TRDP 实时抓包；排空超时保留打开且排空的根实例供重试。清理阶段 `spawn_blocking` 的意外 panic/join 错误会作为失败报告并保持应用打开，但已被消费的清理闭包无法恢复重试，需要用户处理该异常后再次退出；正常服务关闭/线程 join 的失败仍由各协议清理路径记录。
-- SQLite forward-only 迁移链与迁移前备份框架已实现并测试；当前 v1 是首个基线，尚无已发布的 v1→v2 真实迁移步骤。遇到更高版本或缺少迁移步骤仍 fail closed，不解码未知 schema。
-- 数据迁移/重置不包含凭据或其他应用存储；凭据按插件自有代次前缀回收，启动孤儿清理只处理对应资产存在但未引用或资产不存在的自有前缀账户。
-- `src-tauri/gen/schemas` 等生成产物与许可/平台清单仍按原仓库门禁维护；本轮没有改发布版本或重签安装包。
+- D22 的活动检查覆盖活动账本（传输、脚本、journald 流/导出、Modbus Watch、TRDP 实时抓包）与 live 子通道；SFTP 目录浏览视图与会话数据日志尚未登记为租约，因此不是该检查的“真实使用者”。这是 v0.7.0 的已知边界。
+- 批量编辑的逐字段差异/冲突预检与跨协议能力过滤、以及已启动批量连接的中途取消尚未实现；当前批量编辑在提交时校验修订并返回冲突，批量连接只在确认前预览已有实例/重复目标/容量。D17/D40 的其余产品意图保留为后续改进项。
+- Modbus/TRDP 工作台当前在读取时采用库定义，并在下一次写冲突时提示重新加载；尚未订阅库变更事件主动提示“有更新”。
+- SQLite 使用结构化 schema 指纹校验与 forward-only 迁移链；当前 v1 是首个基线。迁移链与备份恢复由迁移测试覆盖，但尚无已发布的 v1→v2 生产迁移。更高版本或缺少迁移步骤仍 fail closed。
+- 数据重置不包含凭据或其他应用存储；凭据引用由宿主生成/解析/回收，只处理对应资产的所有者引用，不删除无关凭据。
+- `src-tauri/gen/schemas` 等生成产物与许可/平台清单仍按原仓库门禁维护；本轮未打 tag、未签名、未发布 v0.7.0 包。

@@ -42,6 +42,7 @@ import {
   computeRestoredChannelRebind,
   isLiveOrOpenedInstance,
   planAssetSync,
+  planGroupChannelMaterialization,
   pruneUnknownViews,
 } from "./workspaceRestore";
 
@@ -534,6 +535,13 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     const groupTabs = tabs.filter(tab => tab.instanceGroupId === groupId);
     const rootTab = groupTabs.find(tab => !tab.parentId);
     if (!rootTab) return false;
+    // Saved channel placeholders own the logical slots for this group. The lowest slot is
+    // created as the connector's first channel; the remaining slots are opened explicitly by
+    // connectInstance after the root runtime exists (no auto-created channel 0 stealing Panes).
+    const channelPlan = planGroupChannelMaterialization(groupTabs, rootTab.id);
+    const savedChannelIndexes = channelPlan.initialChannelIndex === null
+      ? []
+      : [channelPlan.initialChannelIndex, ...channelPlan.remainingChannelIndexes];
 
     let detail;
     try {
@@ -578,6 +586,8 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
       transferProtocol: instanceOptions.transferProtocol,
       sendBarEnabled: instanceOptions.sendBarEnabled,
       instanceGroupId: groupId,
+      initialChannelIndex: channelPlan.initialChannelIndex,
+      channelIndexes: savedChannelIndexes,
       configRevision: detail.revision,
       definitionRevision: detail.definitionRevision,
     });

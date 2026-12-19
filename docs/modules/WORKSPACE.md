@@ -8,7 +8,7 @@ Workspace 是 TauTerm 的工程上下文容器。长期它不仅回答“在哪�
 
 ## 当前方案
 
-当前 Workspace Layout 使用 1–4 个 Pane 组成的分割树。每个 Pane 在进程内引用一个工作视图（运行实例或其恢复占位）；持久化时只保存该视图对应的连接引用 `ConnectionRef = { savedSessionId, groupId, channelIndex }`，不保存 `RuntimeId`、凭据、配置副本或进程内身份。同一实例的子通道共享 `groupId`，同一保存资产的两个独立实例使用不同 `groupId`。选中的 Pane 决定右侧上下文、发送区等辅助 UI 的当前对象。Pane 数量上限由 `src/core/split-layout.ts` 的 `MAX_WORKSPACE_PANES` 统一定义，UI、布局运算和持久化校验不得各自维护副本。
+当前 Workspace Layout 使用 1–4 个 Pane 组成的分割树。每个 Pane 在进程内引用一个工作视图（运行实例或其恢复占位）；持久化时只保存该视图对应的连接引用 `ConnectionRef = { savedSessionId, groupId, channelIndex }`，不保存 `RuntimeId`、凭据、配置副本或进程内身份。同一实例的子通道共享 `groupId`，同一保存资产的两个独立实例使用不同 `groupId`。`channelIndex` 是 Workspace 拥有的**逻辑通道槽位**：只接受非负安全整数，保持保存时的槽位号与空洞（例如 `[2, 5]` 不会重编号成 `[0, 1]`），也不把可重置的后端分配序号当作持久身份。选中的 Pane 决定右侧上下文、发送区等辅助 UI 的当前对象。Pane 数量上限由 `src/core/split-layout.ts` 的 `MAX_WORKSPACE_PANES` 统一定义，UI、布局运算和持久化校验不得各自维护副本。
 
 Workspace 根节点拥有工作区材质，Pane 内容共享这层基底，标题栏表达选中态。分屏拖拽负责逐帧提交布局比例，并由 [UI Foundation](UI_FOUNDATION.md) 的共享拖拽状态协调视觉效果。
 
@@ -18,7 +18,9 @@ Workspace 根节点拥有工作区材质，Pane 内容共享这层基底，标�
 
 进程内的 Session 视图连续性也与持久化严格分离。非终端 Session 一旦在本次应用运行期间真正打开，Workspace 以稳定 Session ID 保留该视图实例；切换左侧会话、把 Session 从一个 Pane 移到另一个 Pane、清空 Pane 或关闭 Pane，只改变视图的投放位置/可见性，不把“暂时不可见”解释成 Session 结束。这样页面导航、筛选、选中项、临时输入等 React 运行态可以自然保留，运行中的插件任务也不会因为 Pane assignment 改变而收到组件卸载清理。该实例池不是持久化机制：应用重启后不会恢复这些临时 UI 状态，也不会因此自动恢复连接或任务。
 
-为避免把全部保存资产在启动时都挂载，非终端实例池采用按需保留：只有实际打开过的运行实例才进入实例池。默认 `workspace.availability = "connected"` 的工作区在 Session 真正断开后释放运行态视图实例；声明 `always` 的离线工作台在断连后仍保留，因为其客户端/离线功能本身就是有效工作区。删除保存资产时，当前发生活实例与 Pane 位置保持不变并转为临时；只有尚未连接的恢复占位与持久引用被清除，重启后该位置为空。恢复的子通道在真实 child 事件到达时按父占位和 channel 索引重绑，不复制发送目标。
+为避免把全部保存资产在启动时都挂载，非终端实例池采用按需保留：只有实际打开过的运行实例才进入实例池。默认 `workspace.availability = "connected"` 的工作区在 Session 真正断开后释放运行态视图实例；声明 `always` 的离线工作台在断连后仍保留，因为其客户端/离线功能本身就是有效工作区。删除保存资产时，当前发生活实例与 Pane 位置保持不变并转为临时；只有尚未连接的恢复占位与持久引用被清除，重启后该位置为空。
+
+恢复分组中的子通道槽位由 Workspace 显式物化，而不是交给后端从 0 自动分配：一个分组的保存槽位按升序组成物化计划，最低槽位作为连接器首个子通道的 `initialChannelIndex`；根运行时建立后，其余保存槽位逐个经 `open_channel` 的显式 `channelIndex` 打开。后端拒绝与此代已占用槽位（包括已断开但尚未释放的保留通道视图）重复的槽位；自动分配的新通道始终落在所有已用槽位之上。连接尚未落到保存槽位时，前端 reducer 不允许自动创建的低槽位子通道抢走仍待恢复的 Pane 的激活/绑定。真实 child 连接事件到达后，恢复占位和已处理/保留的子通道视图都按父实例 + 保存槽位 + 分组重绑到新的运行时子通道 ID；运行时里位于其它槽位的子通道永远不会接管该 Pane，也不复制或替换发送目标。
 
 非终端插件的“断连后是否仍展示工作台”属于插件能力，而不是 Workspace 对具体协议的硬编码。`PluginRegistration.workspace.availability` 默认语义为 `connected`；像 TFTP、iPerf 这类客户端任务可独立于常驻服务端运行的工具显式声明 `always`。这类 Session 在未连接时仍渲染完整 custom view，“连接/断开”只管理插件常驻运行时或服务端，不决定工作台本身是否存在。
 
@@ -106,7 +108,7 @@ CI 的 `check:split-layout` 与 `check:product-integrity` 共同守住结构级�
 - 进程内视图保活只保证 UI 连续性，不是持久化；应用重启不恢复临时页面、筛选、选中项或正在运行的任务。
 - 后台任务的权威生命周期属于 Session runtime / 插件会话 store；不得依赖 Pane 是否可见，也不得把通用 Workspace 保活当成协议资源所有权。
 - 进程内 `PaneId -> ViewId | null` 是 Layout 的正式状态模型（`ViewId` 可为运行 `SessionId` 或恢复占位 UUID）；空 Pane 不使用空字符串或其它伪 ID 表示。持久层 `PaneId -> ConnectionRef | null` 与进程视图严格分离，同一完整连接引用最多占一个 Pane。
-- 只有保存资产引用可以持久化；临时实例、已删除资产或无资产归属的视图在序列化时写 `null` 保留 Pane 槽位；缺失资产的引用在恢复时被丢弃，不把目录加载失败当作删除。
+- 只有保存资产引用可以持久化；临时实例、已删除资产或无资产归属的视图在序列化时写 `null` 保留 Pane 槽位；缺失资产的引用在恢复时被丢弃，不把目录加载失败当作删除。`channelIndex` 是 Workspace 的稳定逻辑槽位，不从运行时分配值推断，也不在加载时重排；后端通道分配只消费显式槽位或产生高于全部已用槽位的新值。
 - 断连内容可见性由 `PluginRegistration.workspace` 声明；`SplitView` 只消费通用策略，不允许增加 TFTP、iPerf 或其它 built-in plugin ID 分支。
 - 分屏尺寸不足时，内容必须按 Pane 的真实宽度与高度响应式重排或进入明确的内部滚动，不能让控制项变得不可达；custom Session 自己拥有滚动边界，Pane surface 不再叠加第二层同轴滚动。
 - Pane 级菜单只作用于 Pane chrome；内容区交互不得误触清空或关闭 Pane。

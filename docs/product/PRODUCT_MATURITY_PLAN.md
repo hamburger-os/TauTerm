@@ -97,7 +97,7 @@ I/O → batching → terminal UI         I/O → recorder/event store
 
 ### Phase 0 · Windows 安装验证器收尾
 
-代码已落地；目标版本仍按发布计划为 0.6.19，尚未交付。实现与验证分层统一由 [测试指南](../community/TESTING.md#package-level-verification) 维护。
+代码已落地；目标版本调整为本轮发布的 v0.7.0，发布收尾（最终提交托管 CI、v0.7.0 包验证、tag 与发布说明）尚未完成。实现与验证分层统一由 [测试指南](../community/TESTING.md#package-level-verification) 维护。
 
 - [Windows 安装验证器](../../scripts/verify-installed-package.ps1) 的启动预检只读，发现已有安装、用户数据、驱动或无法判定状态即停止并保留现场；本次独立诊断目录是唯一预检允许写入的位置。
 - 托管和完整模式共用同一套所有权账本与清理规则：每个待清理资源都必须有“启动前缺失 + 本次动作结果 + 动作后资源身份”的证据；预检失败不进入安装资源清理，清理失败保留原始失败与诊断证据，重复清理幂等。
@@ -109,7 +109,7 @@ Product Integrity 完成且 0.6.x 收敛达到预期后，下一阶段优先提�
 
 ### Session Library
 
-本阶段已按[会话库升级设计](SESSION_LIBRARY.md)落地 Phase 1–5，并处于 Phase 6 收尾：大量保存资产、少量独立运行实例和多个工作视图现各自拥有清晰的生命周期。D01–D51 产品决策与验收状态保留在产品文档，当前实现契约由 [会话库模块设计](../modules/SESSION_LIBRARY.md) 拥有，已执行证据与未覆盖边界见[产品验收记录](SESSION_LIBRARY.md#验收记录与未覆盖边界)及[测试指南](../community/TESTING.md)。建议的 0.7.0/0.7.x 版本节奏仍按发布计划与实际验收结果确定，本工作树不代表已发布或已创建版本。
+本阶段已按[会话库升级设计](SESSION_LIBRARY.md)落地 Phase 1–5，并在 v0.7.0 完成 D52–D60 设计审查后的 hardening 实现；发布收尾（最终提交托管 CI、v0.7.0 包验证、tag 与发布说明）尚未完成。大量保存资产、少量独立运行实例和多个工作视图现各自拥有清晰的生命周期。D01–D60 产品决策与验收状态保留在产品文档（[会话库产品决策](SESSION_LIBRARY.md)），当前实现契约由 [会话库模块设计](../modules/SESSION_LIBRARY.md) 拥有，已执行测试计数、证据与未覆盖边界统一见[测试指南](../community/TESTING.md)，不在本文或产品文档中重复。建议的版本节奏仍按发布计划与实际验收结果确定，本工作树不代表已发布或已创建 tag。
 
 ### Serial Maturity
 

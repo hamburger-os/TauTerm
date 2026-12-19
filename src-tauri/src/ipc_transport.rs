@@ -5,13 +5,16 @@
 //! as async commands. SessionStore locks are released before awaiting transport acknowledgements.
 
 use crate::app_error::AppError;
+use crate::commands::close_root_after_last_terminal;
 use crate::kernel::log_engine::{
     session_log_is_active, try_send_session_log, DataDirection, DataLogEntry,
 };
+use crate::kernel::session_store::PendingExitCleanup;
 use crate::session::{DisconnectInfo, RuntimeId, RuntimeIdentity, SessionIoError};
 use crate::AppState;
 use base64::Engine as _;
 use chrono::Local;
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 fn send_error(error: SessionIoError) -> AppError {
@@ -171,8 +174,30 @@ pub async fn resize_pty(
         .map_err(resize_error)
 }
 
+/// Outcome of closing one terminal child channel.
+///
+/// `rootClosed` means the owning root generation was closed as well (it was the last terminal and
+/// no other user or active work remained). `rootKeptActive` means the root was kept open because
+/// active work or another live child channel still uses it (D22); the frontend must keep the root
+/// runtime projection in that case and must not treat the terminal close as a root disconnect.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseChannelResult {
+    pub channel_id: String,
+    pub parent_id: String,
+    pub root_closed: bool,
+    pub root_kept_active: bool,
+    pub active_work_count: usize,
+    pub live_child_count: usize,
+}
+
 /// Close one terminal child. Blocking thread joins are explicitly offloaded after the SessionStore
 /// lock is released so teardown cannot occupy a Tauri async-runtime worker.
+///
+/// Closing the last terminal goes through the same backend guard/drain primitive as an
+/// interactive root disconnect: the root is only closed when no live child channel and no active
+/// work (transfer, script, registered plugin activity) remains. Otherwise the root stays connected
+/// and the result reports the remaining users so the frontend does not remove the root projection.
 #[tauri::command]
 pub async fn close_channel(
     app: AppHandle,
@@ -181,8 +206,8 @@ pub async fn close_channel(
     runtime_id: crate::session::RuntimeId,
     parent_id: Option<String>,
     reset_counter: Option<bool>,
-) -> Result<(), AppError> {
-    let (parent_id, identity, is_last, retain_history, cleanup, parent_cleanup) = {
+) -> Result<CloseChannelResult, AppError> {
+    let (parent_id, identity, is_last, retain_history, cleanup) = {
         let mut store = state
             .session_store
             .lock()
@@ -215,7 +240,16 @@ pub async fn close_channel(
                 if reset_counter.unwrap_or(false) {
                     store.reset_child_counter(&pid);
                 }
-                return Ok(());
+                let live_child_count = store.live_child_count(&identity).unwrap_or(0);
+                drop(store);
+                return Ok(CloseChannelResult {
+                    channel_id: session_id,
+                    parent_id: pid,
+                    root_closed: false,
+                    root_kept_active: false,
+                    active_work_count: 0,
+                    live_child_count,
+                });
             }
         };
         let retain_history = store
@@ -227,18 +261,7 @@ pub async fn close_channel(
                 })
             })
             .unwrap_or(false);
-        let parent_cleanup = if last {
-            let cleanup = store
-                .close_session(&pid)
-                .map_err(|error| AppError::new("session_close_failed", error))?;
-            if reset_counter.unwrap_or(false) {
-                store.reset_child_counter(&pid);
-            }
-            Some(cleanup)
-        } else {
-            None
-        };
-        (pid, identity, last, retain_history, cleanup, parent_cleanup)
+        (pid, identity, last, retain_history, cleanup)
     };
 
     tauri::async_runtime::spawn_blocking(move || cleanup.join())
@@ -249,32 +272,67 @@ pub async fn close_channel(
                 format!("terminal child channel cleanup worker failed: {error}"),
             )
         })?;
-    if let Some(cleanup) = parent_cleanup {
-        cleanup
-            .finish()
-            .await
-            .map_err(|error| AppError::new("session_cleanup_failed", error))?;
-    }
 
+    let mut root_closed = false;
+    let mut active_work_count = 0;
+    let mut live_child_count = 0;
     if is_last {
-        let info = if retain_history {
-            DisconnectInfo::remote_eof("所有活动终端已关闭")
+        let outcome = close_root_after_last_terminal(&state, &identity).await?;
+        active_work_count = outcome.active_work_count;
+        live_child_count = outcome.live_child_count;
+        if let Some(cleanup) = outcome.cleanup {
+            root_closed = true;
+            let mut cleanup = cleanup;
+            let cleanup_result = cleanup.finish_retryable().await;
+            let info = if retain_history {
+                DisconnectInfo::remote_eof("所有活动终端已关闭")
+            } else {
+                DisconnectInfo::user_requested()
+            };
+            let _ = app.emit(
+                "session-disconnected",
+                serde_json::json!({
+                    "session_id": parent_id,
+                    "runtime_id": identity.runtime_id,
+                    "reason": "所有终端已关闭",
+                    "disconnect_info": info,
+                }),
+            );
+            if let Err(error) = cleanup_result {
+                // The root is closed, but its detached resources are unfinished. Keep the cleanup
+                // owned so a later exit shutdown retries it instead of reporting success early.
+                let parked = if let Ok(mut store) = state.session_store.lock() {
+                    store.park_pending_exit_cleanup(PendingExitCleanup::new(cleanup));
+                    true
+                } else {
+                    false
+                };
+                if !parked {
+                    log::error!("终端根会话清理失败且无法保留待重试句柄: {error}");
+                }
+                return Err(AppError::new("session_cleanup_failed", error));
+            }
         } else {
-            DisconnectInfo::user_requested()
-        };
-        let _ = app.emit(
-            "session-disconnected",
-            serde_json::json!({
-                "session_id": parent_id,
-                "runtime_id": identity.runtime_id,
-                "reason": "所有终端已关闭",
-                "disconnect_info": info,
-            }),
-        );
+            log::info!(
+                "最后一个终端已关闭，但会话仍有使用者，保持根连接: {} (active work: {}, live children: {})",
+                parent_id,
+                active_work_count,
+                live_child_count
+            );
+        }
+    } else if let Ok(store) = state.session_store.lock() {
+        live_child_count = store.live_child_count(&identity).unwrap_or(0);
     }
 
     log::info!("终端子连接已关闭: {}", session_id);
-    Ok(())
+    Ok(CloseChannelResult {
+        channel_id: session_id,
+        parent_id,
+        root_closed,
+        root_kept_active: is_last && !root_closed,
+        active_work_count,
+        live_child_count,
+    })
 }
 
 #[cfg(test)]

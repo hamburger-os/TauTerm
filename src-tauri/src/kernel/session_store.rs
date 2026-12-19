@@ -13,9 +13,10 @@ use crate::session::{
 };
 use crate::transfer::scheduler::TransferScheduler;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::Emitter;
 
@@ -31,6 +32,9 @@ pub enum SessionState {
 
 /// Deferred child cleanup. The DataPlane owner is moved out while SessionStore is locked and
 /// joined only after the caller releases that lock.
+///
+/// Cleanup is re-entrant: a step that panics leaves its resource owned here so a later retry can
+/// try again instead of silently detaching it.
 pub struct SubConnectionCleanup {
     channel_id: String,
     data_plane: Option<SessionDataPlane>,
@@ -39,80 +43,292 @@ pub struct SubConnectionCleanup {
 
 impl SubConnectionCleanup {
     pub fn join(mut self) {
-        if let Some(mut data_plane) = self.data_plane.take() {
-            data_plane.shutdown();
-            log::debug!("子连接 DataPlane 已清理: {}", self.channel_id);
+        if let Err(error) = self.run() {
+            log::error!("{error}");
+        }
+    }
+
+    /// Run (or retry) the blocking child cleanup. A panicking data-plane shutdown keeps the owner
+    /// for another attempt; a panicking script worker is consumed by its join and reported.
+    fn run(&mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Some(data_plane) = self.data_plane.as_mut() {
+            match catch_unwind(AssertUnwindSafe(|| data_plane.shutdown())) {
+                Ok(()) => {
+                    self.data_plane = None;
+                    log::debug!("子连接 DataPlane 已清理: {}", self.channel_id);
+                }
+                Err(payload) => errors.push(format!(
+                    "子连接 {} DataPlane 清理 panic: {}",
+                    self.channel_id,
+                    panic_payload_message(payload)
+                )),
+            }
         }
         if let Some(script) = self.script.take() {
-            script.join();
+            let channel_id = self.channel_id.clone();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(move || script.join())) {
+                errors.push(format!(
+                    "子连接 {channel_id} 脚本清理 panic: {}",
+                    panic_payload_message(payload)
+                ));
+            }
         }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.data_plane.is_none() && self.script.is_none()
+    }
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+/// Blocking portion of a session cleanup, shared between the async `finish` path and synchronous
+/// test/lifecycle paths. Every step is idempotent or retains its resource on panic, so `run` can
+/// be called again after a failure until it reports success.
+struct BlockingCleanup {
+    children: Vec<SubConnectionCleanup>,
+    data_plane: Option<SessionDataPlane>,
+    script: Option<ScriptCleanup>,
+    service: Option<Arc<dyn SessionService>>,
+    attachment: Option<Arc<dyn SessionAttach>>,
+    teardown_delay: Duration,
+    teardown_delay_done: bool,
+}
+
+impl BlockingCleanup {
+    fn run(&mut self, identity: &RuntimeIdentity) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for child in self.children.iter_mut() {
+            if let Err(error) = child.run() {
+                errors.push(error);
+            }
+        }
+        self.children.retain(|child| !child.is_complete());
+        if let Some(data_plane) = self.data_plane.as_mut() {
+            match catch_unwind(AssertUnwindSafe(|| data_plane.shutdown())) {
+                Ok(()) => self.data_plane = None,
+                Err(payload) => errors.push(format!(
+                    "会话 {} DataPlane 清理 panic: {}",
+                    identity.session_id,
+                    panic_payload_message(payload)
+                )),
+            }
+        }
+        if let Some(script) = self.script.take() {
+            let session_id = identity.session_id.clone();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(move || script.join())) {
+                errors.push(format!(
+                    "会话 {session_id} 脚本清理 panic: {}",
+                    panic_payload_message(payload)
+                ));
+            }
+        }
+        if !self.teardown_delay.is_zero() && !self.teardown_delay_done {
+            std::thread::sleep(self.teardown_delay);
+            self.teardown_delay_done = true;
+        }
+        if let Some(service) = self.service.as_ref() {
+            match catch_unwind(AssertUnwindSafe(|| service.shutdown())) {
+                Ok(()) => self.service = None,
+                Err(payload) => errors.push(format!(
+                    "会话 {} 服务关闭 panic: {}",
+                    identity.session_id,
+                    panic_payload_message(payload)
+                )),
+            }
+        }
+        if let Some(attachment) = self.attachment.as_ref() {
+            match catch_unwind(AssertUnwindSafe(|| {
+                attachment.on_detached(&identity.session_id)
+            })) {
+                Ok(()) => self.attachment = None,
+                Err(payload) => errors.push(format!(
+                    "会话 {} detach 清理 panic: {}",
+                    identity.session_id,
+                    panic_payload_message(payload)
+                )),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
+/// How long the exit/disconnect cleanup waits for one detached transfer task before reporting an
+/// incomplete cleanup. The task handle is retained for a retry, never silently detached.
+const DEFAULT_TRANSFER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A cleanup that was detached from SessionStore but has not completed yet. Failed cleanup
+/// attempts remain owned by the store so the next exit call can retry them before reporting
+/// success.
+pub struct PendingExitCleanup {
+    cleanup: SessionCleanup,
+    attempts: u32,
+    last_error: Option<String>,
+}
+
+impl PendingExitCleanup {
+    pub fn new(cleanup: SessionCleanup) -> Self {
+        Self {
+            cleanup,
+            attempts: 0,
+            last_error: None,
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.cleanup.identity.session_id
+    }
+
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Attempt the pending cleanup again. Success is reported only when every detached resource
+    /// has actually finished; otherwise the remaining handles stay in `self` for the next call.
+    pub async fn attempt(&mut self) -> Result<(), String> {
+        self.attempts = self.attempts.saturating_add(1);
+        let result = self.cleanup.finish_retryable().await;
+        match &result {
+            Ok(()) => self.last_error = None,
+            Err(error) => self.last_error = Some(error.clone()),
+        }
+        result
     }
 }
 
 /// Runtime resources detached atomically from the SessionStore. Shutdown and joins must run
 /// after releasing its lock; protocol-owned resources remain opaque capabilities here.
+///
+/// `finish`/`finish_retryable` are re-entrant: a failed attempt (a transfer join timeout or a
+/// panicking service/data-plane shutdown) keeps the unfinished resources inside this owner so a
+/// later call can retry them instead of reporting success early.
 #[must_use = "Session cleanup must be awaited or scheduled outside the SessionStore lock"]
 pub struct SessionCleanup {
     identity: RuntimeIdentity,
-    children: Vec<SubConnectionCleanup>,
-    data_plane: Option<SessionDataPlane>,
-    script: Option<ScriptCleanup>,
+    blocking: Option<Arc<Mutex<BlockingCleanup>>>,
     transfers: Vec<tokio::task::JoinHandle<()>>,
-    service: Option<Arc<dyn SessionService>>,
-    attachment: Option<Arc<dyn SessionAttach>>,
-    teardown_delay: Duration,
+    transfer_join_timeout: Duration,
 }
 
 impl SessionCleanup {
     pub fn identity(&self) -> &RuntimeIdentity {
         &self.identity
     }
-    /// Run detached teardown synchronously; used by tests and the scheduled/async cleanup paths.
+
+    /// Run detached teardown synchronously. Only tests drive the cleanup owner this way; production
+    /// paths use the retryable async `finish_retryable`/`schedule` contract.
+    #[cfg(test)]
     pub(crate) fn join_resources(mut self) {
-        for child in self.children.drain(..) {
-            child.join();
-        }
-        if let Some(mut data_plane) = self.data_plane.take() {
-            data_plane.shutdown();
-        }
-        if let Some(script) = self.script.take() {
-            script.join();
-        }
-        if !self.teardown_delay.is_zero() {
-            std::thread::sleep(self.teardown_delay);
-        }
-        if let Some(service) = self.service.take() {
-            service.shutdown();
-        }
-        if let Some(attachment) = self.attachment.take() {
-            attachment.on_detached(&self.identity.session_id);
+        if let Some(blocking) = self.blocking.take() {
+            let mut guard = blocking
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Err(error) = guard.run(&self.identity) {
+                log::error!("{error}");
+            }
         }
     }
 
-    pub async fn finish(mut self) -> Result<(), String> {
-        let transfers = std::mem::take(&mut self.transfers);
-        let session_id = self.identity.session_id.clone();
-        tauri::async_runtime::spawn_blocking(move || self.join_resources())
-            .await
-            .map_err(|error| format!("等待会话资源清理失败: {error}"))?;
-        for task in transfers {
-            if tokio::time::timeout(Duration::from_secs(5), task)
-                .await
-                .is_err()
-            {
-                log::warn!("传输 task join 超时 (session: {session_id})");
+    /// Attempt the whole cleanup, retaining any unfinished resource for a later retry.
+    pub async fn finish_retryable(&mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Some(blocking) = self.blocking.clone() {
+            let identity = self.identity.clone();
+            let joined = tauri::async_runtime::spawn_blocking(move || {
+                let mut guard = blocking
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.run(&identity)
+            })
+            .await;
+            match joined {
+                Ok(Ok(())) => self.blocking = None,
+                Ok(Err(error)) => errors.push(error),
+                // The blocking worker itself was cancelled or panicked. The shared state is still
+                // owned here, so a retry keeps working through whatever remains.
+                Err(error) => errors.push(format!("等待会话资源清理失败: {error}")),
             }
         }
-        Ok(())
+        let handles = std::mem::take(&mut self.transfers);
+        let mut remaining = Vec::new();
+        for mut task in handles {
+            match tokio::time::timeout(self.transfer_join_timeout, &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    log::error!(
+                        "传输 task 异常结束 (session: {}): {error}",
+                        self.identity.session_id
+                    );
+                }
+                Err(_) => {
+                    errors.push(format!(
+                        "传输 task join 超时 (session: {}); 清理保持待重试",
+                        self.identity.session_id
+                    ));
+                    // Keep the handle so the task is never silently detached. A retry awaits the
+                    // same handle again instead of reporting a cleanup that has not completed.
+                    remaining.push(task);
+                }
+            }
+        }
+        self.transfers = remaining;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// Consume this cleanup and finish it. Prefer `finish_retryable` when the caller must keep
+    /// unfinished resources (for example a failed disconnect/exit) for a later retry.
+    pub async fn finish(mut self) -> Result<(), String> {
+        self.finish_retryable().await
     }
 
     /// For synchronous lifecycle callbacks; the scheduled task owns all detached resources.
-    pub fn schedule(self) {
+    pub fn schedule(mut self) {
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = self.finish().await {
-                log::error!("{error}");
+            // Background lifecycle callbacks have no caller to retry them. Try a few times so a
+            // transient transfer join timeout is not detached on the first miss; a permanently
+            // stuck resource is still reported as an error instead of being ignored.
+            for attempt in 1..=3 {
+                match self.finish_retryable().await {
+                    Ok(()) => return,
+                    Err(error) if attempt == 3 => log::error!("{error}"),
+                    Err(error) => {
+                        log::warn!("后台会话清理未完成（第 {attempt} 次），将重试: {error}");
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
             }
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_transfer_join_timeout(&mut self, timeout: Duration) {
+        self.transfer_join_timeout = timeout;
     }
 }
 
@@ -173,6 +389,11 @@ pub struct RuntimeGuardSummary {
     pub active_root_count: usize,
     /// Sum of pending transfers and running scripts across the listed roots.
     pub active_task_count: usize,
+    /// Monotonic revision of guard-visible runtime state (live roots, child channels, active work
+    /// and pending cleanup state). Confirmation commands return this revision as the guard token;
+    /// any guard-visible change after the summary makes the token stale so new work is never
+    /// silently stopped by a confirmation of the previous snapshot.
+    pub guard_revision: u64,
     pub roots: Vec<RuntimeGuardRoot>,
 }
 
@@ -401,6 +622,11 @@ pub struct SessionStore {
     /// consumes the entry for the resulting runtime instance. Entries are removed by `create_*`
     /// or explicitly with `clear_pending_instance_source` when a connect attempt fails.
     pending_instance_sources: PendingInstanceSource,
+    /// Credential generations captured by an in-flight connect resolution. They are protected
+    /// from rotation/retirement until the resulting handle owns the same params or the attempt
+    /// fails and is cleared; otherwise an edit racing a connect could delete a secret that the
+    /// connector has not hydrated yet.
+    pending_credential_accounts: HashMap<String, BTreeSet<String>>,
     active_id: Option<TabId>,
     tab_order: Vec<TabId>,
     /// 只限制运行中的根 Session；Saved Session Library 不受这个运行时资源预算约束。
@@ -416,6 +642,13 @@ pub struct SessionStore {
     next_activity_id: u64,
     /// Roots currently refusing new work while waiting for active work to stop.
     draining_roots: HashSet<TabId>,
+    /// Monotonic revision of guard-visible runtime state. Bumped whenever a root, child channel,
+    /// active work item, drain state or pending cleanup changes; exposed through
+    /// `RuntimeGuardSummary::guard_revision` and checked by disconnect/exit confirmations.
+    guard_revision: u64,
+    /// Cleanups detached by an earlier exit shutdown that have not completed yet. They stay owned
+    /// by the store so a later call can retry them before reporting success.
+    pending_exit_cleanups: Vec<PendingExitCleanup>,
 }
 
 const DEFAULT_MAX_ACTIVE_ROOT_SESSIONS: usize = 64;
@@ -489,6 +722,7 @@ impl SessionStore {
             next_runtime_id: 1,
             sessions: HashMap::new(),
             pending_instance_sources: HashMap::new(),
+            pending_credential_accounts: HashMap::new(),
             active_id: None,
             tab_order: Vec::new(),
             max_active_root_sessions: DEFAULT_MAX_ACTIVE_ROOT_SESSIONS,
@@ -497,6 +731,88 @@ impl SessionStore {
             registered_activities: HashMap::new(),
             next_activity_id: 1,
             draining_roots: HashSet::new(),
+            guard_revision: 0,
+            pending_exit_cleanups: Vec::new(),
+        }
+    }
+
+    /// Current guard revision. Confirmation commands compare this against the caller's snapshot
+    /// revision while holding the store lock.
+    pub fn guard_revision(&self) -> u64 {
+        self.guard_revision
+    }
+
+    fn bump_guard_revision(&mut self) {
+        self.guard_revision = self
+            .guard_revision
+            .checked_add(1)
+            .expect("runtime guard revision exhausted");
+    }
+
+    /// Exit cleanups detached by an earlier call that are still pending. Taking them transfers
+    /// ownership to the caller, which must return unfinished entries with
+    /// [`SessionStore::restore_pending_exit_cleanups`].
+    pub fn take_pending_exit_cleanups(&mut self) -> Vec<PendingExitCleanup> {
+        std::mem::take(&mut self.pending_exit_cleanups)
+    }
+
+    /// Return pending exit cleanups after a retry pass. Entries that completed are omitted; the
+    /// remaining entries stay owned by the store for the next call. Any pending transition bumps
+    /// the guard revision so confirmations bound to the previous cleanup state become stale.
+    pub fn restore_pending_exit_cleanups(&mut self, pending: Vec<PendingExitCleanup>) {
+        let changed = !self.pending_exit_cleanups.is_empty() || !pending.is_empty();
+        self.pending_exit_cleanups = pending;
+        if changed {
+            self.bump_guard_revision();
+        }
+    }
+
+    /// Keep one cleanup that could not finish (for example after a failed disconnect) so the next
+    /// exit shutdown retries it instead of forgetting an already-closed root.
+    pub fn park_pending_exit_cleanup(&mut self, pending: PendingExitCleanup) {
+        self.pending_exit_cleanups.push(pending);
+        self.bump_guard_revision();
+    }
+
+    /// Number of detached exit cleanups still waiting for completion (tests/diagnostics).
+    pub fn pending_exit_cleanup_count(&self) -> usize {
+        self.pending_exit_cleanups.len()
+    }
+
+    /// Number of live (`Connected`/`Connecting`) child channels currently attached to a root
+    /// generation. Used by the last-terminal close path so a root with another live user is kept.
+    pub fn live_child_count(&self, identity: &RuntimeIdentity) -> Result<usize, String> {
+        if !self.matches_runtime(identity) {
+            return Err("会话运行时已变化".into());
+        }
+        let handle = self
+            .sessions
+            .get(&identity.session_id)
+            .ok_or_else(|| self.session_not_found(&identity.session_id))?;
+        Ok(handle
+            .sub_connections
+            .iter()
+            .filter(|child| child.state != SessionState::Disconnected)
+            .count())
+    }
+
+    /// D22 admission for closing a root after its last terminal channel closed.
+    ///
+    /// Returns `Ok(Some((active_work, live_children)))` when the root must stay open because
+    /// active work (transfers, scripts, registered plugin activities) or another live child
+    /// channel still uses it, and `Ok(None)` only when it is safe to close. Keeping this decision
+    /// inside SessionStore means the last-terminal path and any future close caller share the
+    /// same authoritative definition of a real user.
+    pub fn last_terminal_close_blockers(
+        &self,
+        identity: &RuntimeIdentity,
+    ) -> Result<Option<(usize, usize)>, String> {
+        let active_work = self.active_work_count(identity)?;
+        let live_children = self.live_child_count(identity)?;
+        if active_work == 0 && live_children == 0 {
+            Ok(None)
+        } else {
+            Ok(Some((active_work, live_children)))
         }
     }
 
@@ -546,6 +862,23 @@ impl SessionStore {
     /// Drop a prepared source that will not be consumed (for example after a failed connect).
     pub fn clear_pending_instance_source(&mut self, session_id: &str) {
         self.pending_instance_sources.remove(session_id);
+        self.pending_credential_accounts.remove(session_id);
+    }
+
+    /// Record the host-owned credential references captured by an in-flight connect attempt.
+    /// `clear_pending_instance_source` (or the next `create_*`/connect completion) releases them.
+    pub fn pin_pending_credential_accounts(
+        &mut self,
+        session_id: &str,
+        accounts: impl IntoIterator<Item = String>,
+    ) -> bool {
+        let accounts: BTreeSet<String> = accounts.into_iter().collect();
+        if accounts.is_empty() {
+            return false;
+        }
+        self.pending_credential_accounts
+            .insert(session_id.to_string(), accounts);
+        true
     }
 
     /// Inspect a prepared source without consuming it (diagnostics and tests).
@@ -638,9 +971,15 @@ impl SessionStore {
                 _ => false,
             }
         }
-        self.sessions
+        let in_handle = self
+            .sessions
             .values()
-            .any(|handle| contains_reference(&handle.params, account))
+            .any(|handle| contains_reference(&handle.params, account));
+        in_handle
+            || self
+                .pending_credential_accounts
+                .values()
+                .any(|accounts| accounts.contains(account))
     }
 
     /// Replace the in-memory definition snapshot owned by the instance (children resolve to root).
@@ -910,6 +1249,7 @@ impl SessionStore {
         self.tab_order.push(id.clone());
         self.session_names.insert(id.clone(), tab_name);
         self.active_id = Some(id.clone());
+        self.bump_guard_revision();
         Ok(identity)
     }
 
@@ -1034,6 +1374,7 @@ impl SessionStore {
         self.tab_order.push(id.clone());
         self.session_names.insert(id.clone(), session_name);
         self.active_id = Some(id.clone());
+        self.bump_guard_revision();
         Ok(identity)
     }
 
@@ -1073,13 +1414,17 @@ impl SessionStore {
                 session_id: session_id.to_string(),
                 runtime_id: handle.runtime_id,
             },
-            children,
-            data_plane: handle.data_plane.take(),
-            script: handle.script.take().map(ScriptRuntime::into_cleanup),
+            blocking: Some(Arc::new(Mutex::new(BlockingCleanup {
+                children,
+                data_plane: handle.data_plane.take(),
+                script: handle.script.take().map(ScriptRuntime::into_cleanup),
+                service: handle.service.take(),
+                attachment: handle.attachment.take(),
+                teardown_delay: handle.teardown_delay,
+                teardown_delay_done: false,
+            }))),
             transfers: std::mem::take(&mut handle.transfer_tasks),
-            service: handle.service.take(),
-            attachment: handle.attachment.take(),
-            teardown_delay: handle.teardown_delay,
+            transfer_join_timeout: DEFAULT_TRANSFER_JOIN_TIMEOUT,
         };
         self.tab_order.retain(|id| id != session_id);
         if self.active_id.as_deref() == Some(session_id) {
@@ -1091,6 +1436,7 @@ impl SessionStore {
         handle.automation_io = None;
         handle.state = SessionState::Disconnected;
         self.sessions.insert(session_id.to_string(), handle);
+        self.bump_guard_revision();
         Ok(cleanup)
     }
 
@@ -1167,6 +1513,7 @@ impl SessionStore {
             return Err(not_found);
         }
         handle.sub_connections.push(sub);
+        self.bump_guard_revision();
         Ok(())
     }
 
@@ -1268,6 +1615,7 @@ impl SessionStore {
             .sub_connections
             .iter()
             .all(|child| child.state == SessionState::Disconnected);
+        self.bump_guard_revision();
         Ok((
             is_last,
             SubConnectionCleanup {
@@ -1341,6 +1689,7 @@ impl SessionStore {
         *script = Some(ScriptRuntime::start(
             automation, app_handle, session_id, run_id, code,
         )?);
+        self.bump_guard_revision();
         Ok(())
     }
 
@@ -1517,6 +1866,7 @@ impl SessionStore {
         RuntimeGuardSummary {
             active_root_count,
             active_task_count,
+            guard_revision: self.guard_revision,
             roots,
         }
     }
@@ -1567,6 +1917,7 @@ impl SessionStore {
                 done,
             },
         );
+        self.bump_guard_revision();
         Ok(ActivityLease(id))
     }
 
@@ -1575,13 +1926,22 @@ impl SessionStore {
             if self.draining_roots.contains(&root) {
                 return Err("session runtime is draining; new work is not admitted".into());
             }
+            if self
+                .sessions
+                .get(&root)
+                .is_some_and(|handle| handle.state == SessionState::Disconnected)
+            {
+                return Err("session runtime is closed; new work is not admitted".into());
+            }
         }
         Ok(())
     }
 
     /// Release one activity lease; idempotent.
     pub fn end_activity(&mut self, lease: ActivityLease) {
-        self.registered_activities.remove(&lease.0);
+        if self.registered_activities.remove(&lease.0).is_some() {
+            self.bump_guard_revision();
+        }
     }
 
     /// Root id whose drain currently rejects new work, if any.
@@ -1650,6 +2010,7 @@ impl SessionStore {
             })
             .filter_map(|activity| activity.cancel.clone())
             .collect();
+        self.bump_guard_revision();
         Ok(callbacks)
     }
 
@@ -1726,7 +2087,9 @@ impl SessionStore {
         self.ensure_work_admitted(session_id)?;
         let not_found = self.session_not_found(session_id);
         let handle = self.sessions.get_mut(session_id).ok_or(not_found)?;
-        handle.transfer_scheduler.reserve_inline(transfer_id)
+        let cancel = handle.transfer_scheduler.reserve_inline(transfer_id)?;
+        self.bump_guard_revision();
+        Ok(cancel)
     }
 
     /// 为 Auxiliary 传输预留活动槽，并返回协议循环使用的取消标志。
@@ -1738,7 +2101,9 @@ impl SessionStore {
         self.ensure_work_admitted(session_id)?;
         let not_found = self.session_not_found(session_id);
         let handle = self.sessions.get_mut(session_id).ok_or(not_found)?;
-        handle.transfer_scheduler.reserve_auxiliary(transfer_id)
+        let cancel = handle.transfer_scheduler.reserve_auxiliary(transfer_id)?;
+        self.bump_guard_revision();
+        Ok(cancel)
     }
 
     /// 精确取消当前 Session 的活动传输，调度器内部区分 Inline / Auxiliary。
@@ -1759,7 +2124,9 @@ impl SessionStore {
         }
         let session_id = identity.session_id.as_str();
         if let Some(handle) = self.sessions.get_mut(session_id) {
-            let _ = handle.transfer_scheduler.finish(transfer_id);
+            if handle.transfer_scheduler.finish(transfer_id) {
+                self.bump_guard_revision();
+            }
         }
     }
 
@@ -1777,6 +2144,7 @@ impl SessionStore {
         let h = self.sessions.get_mut(session_id).ok_or(not_found)?;
         h.transfer_tasks.retain(|h| !h.is_finished());
         h.transfer_tasks.push(handle);
+        self.bump_guard_revision();
         Ok(())
     }
 
@@ -1824,6 +2192,7 @@ impl SessionStore {
         if let Some(flag) = &sub.stats_cancel_flag {
             flag.store(true, Ordering::Release);
         }
+        self.bump_guard_revision();
         true
     }
 
@@ -1939,6 +2308,9 @@ impl SessionStore {
 
 impl Drop for SessionStore {
     fn drop(&mut self) {
+        for pending in self.pending_exit_cleanups.drain(..) {
+            pending.cleanup.schedule();
+        }
         let ids: Vec<String> = self.sessions.keys().cloned().collect();
         for id in ids {
             let _ = self.close_session(&id).map(SessionCleanup::schedule);
@@ -2189,6 +2561,16 @@ mod persistence_tests {
         assert!(store.credential_reference_in_use("ssh-session:asset:old"));
         store.sessions.clear();
         assert!(!store.credential_reference_in_use("ssh-session:asset:old"));
+
+        // A connect that resolved the same generation before its handle exists pins it too.
+        let pending_id = uuid::Uuid::new_v4().to_string();
+        assert!(store.pin_pending_credential_accounts(
+            &pending_id,
+            ["ssh-session:asset:pending".to_string()],
+        ));
+        assert!(store.credential_reference_in_use("ssh-session:asset:pending"));
+        store.clear_pending_instance_source(&pending_id);
+        assert!(!store.credential_reference_in_use("ssh-session:asset:pending"));
     }
 
     #[test]
@@ -3471,5 +3853,169 @@ mod persistence_tests {
         store.end_activity(lease);
         drop(store.close_session(id).unwrap());
         assert!(store.draining_root_for(id).is_none());
+    }
+
+    #[test]
+    fn guard_revision_tracks_work_and_children_and_closed_roots_reject_new_work() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let identity = create_test_container(&mut store, &id);
+        let r0 = store.guard_revision();
+
+        let (child, _input, _delivery) = test_child(&identity.for_session("child-rev".into()));
+        store.add_sub_connection(&id, child).unwrap();
+        let r1 = store.guard_revision();
+        assert!(r1 > r0, "a new child channel/user bumps the guard revision");
+        assert_eq!(store.live_child_count(&identity).unwrap(), 1);
+
+        let child_cleanup = store.close_sub_connection(&id, "child-rev").unwrap().1;
+        let r2 = store.guard_revision();
+        assert!(r2 > r1, "closing a child channel bumps the guard revision");
+        assert_eq!(store.live_child_count(&identity).unwrap(), 0);
+        child_cleanup.join();
+
+        let lease = store
+            .begin_activity(&id, "journald", Some("stream".into()), None, None)
+            .unwrap();
+        let r3 = store.guard_revision();
+        assert!(r3 > r2, "registering work bumps the guard revision");
+        assert_eq!(store.runtime_guard_summary().guard_revision, r3);
+
+        store.end_activity(lease);
+        let r4 = store.guard_revision();
+        assert!(r4 > r3, "releasing work bumps the guard revision");
+
+        let cleanup = store.close_if_current(&identity).unwrap();
+        let r5 = store.guard_revision();
+        assert!(r5 > r4, "closing a root bumps the guard revision");
+        assert_eq!(store.runtime_guard_summary().guard_revision, r5);
+        assert_eq!(store.live_root_identities().len(), 0);
+
+        // A closed handle keeps its identity for D23 retry, but it must not accept new work that
+        // could be silently stopped or orphaned after the close decision was made.
+        assert!(store.reserve_inline_transfer(&id, "late-transfer").is_err());
+        assert!(store
+            .begin_activity(&id, "journald", None, None, None)
+            .is_err());
+        assert_eq!(
+            store.guard_revision(),
+            r5,
+            "rejected work does not bump the revision"
+        );
+        cleanup.join_resources();
+    }
+
+    #[test]
+    fn last_terminal_close_is_blocked_by_active_work_or_another_live_child() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let identity = create_test_container(&mut store, &id);
+        assert_eq!(
+            store.last_terminal_close_blockers(&identity).unwrap(),
+            None,
+            "a root with no live child and no active work may close normally"
+        );
+
+        // Another live child channel is a real user: the last-terminal path must keep the root.
+        let (child, _input, _delivery) = test_child(&identity.for_session("last-child".into()));
+        store.add_sub_connection(&id, child).unwrap();
+        assert_eq!(
+            store.last_terminal_close_blockers(&identity).unwrap(),
+            Some((0, 1)),
+            "a live child channel blocks the root close"
+        );
+        let child_cleanup = store.close_sub_connection(&id, "last-child").unwrap().1;
+        child_cleanup.join();
+        assert_eq!(
+            store.last_terminal_close_blockers(&identity).unwrap(),
+            None,
+            "the last child gone with no work means normal close"
+        );
+
+        // Active work (transfers, scripts, registered plugin activity) is also a real user (D22).
+        let lease = store
+            .begin_activity(&id, "modbus_watch", Some("Holdings".into()), None, None)
+            .unwrap();
+        assert_eq!(
+            store.last_terminal_close_blockers(&identity).unwrap(),
+            Some((1, 0)),
+            "active work blocks the root close"
+        );
+        let transfer_cleanup = {
+            store
+                .reserve_inline_transfer(&id, "last-terminal-transfer")
+                .unwrap();
+            assert_eq!(
+                store.last_terminal_close_blockers(&identity).unwrap(),
+                Some((2, 0))
+            );
+            store.transfer_done(&identity, Some("last-terminal-transfer"));
+            store.end_activity(lease);
+            store.last_terminal_close_blockers(&identity).unwrap()
+        };
+        assert_eq!(
+            transfer_cleanup, None,
+            "once work stops the root becomes closable again"
+        );
+        // The root stayed connected throughout the blocked checks; only the caller's explicit
+        // close commits it.
+        assert_eq!(store.session_state(&id), Some(SessionState::Connected));
+        drop(store.close_if_current(&identity).unwrap());
+    }
+
+    #[test]
+    fn panicking_service_shutdown_is_retryable_not_reported_successful() {
+        struct FlakyService {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl SessionService for FlakyService {
+            fn shutdown(&self) {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    panic!("intentional first service shutdown panic");
+                }
+            }
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let (_input, rx) = std::sync::mpsc::channel();
+        let runtime = crate::transport::DataPlaneRuntime::spawn(Box::new(TestStream(rx)));
+        let conn = ProtocolConnection {
+            data_plane: Some(runtime),
+            service: Some(Arc::new(FlakyService {
+                calls: calls.clone(),
+            })),
+            file_transfer: None,
+            channel_factory: None,
+            on_attached: None,
+            teardown_delay: Duration::ZERO,
+        };
+        let identity =
+            try_create_test_stream_with_connection(&mut store, &id, serde_json::json!({}), conn)
+                .unwrap();
+        let mut cleanup = store.close_if_current(&identity).unwrap();
+        cleanup.set_transfer_join_timeout(Duration::from_millis(10));
+
+        let first = tauri::async_runtime::block_on(cleanup.finish_retryable());
+        let error = first.expect_err("a panicking service shutdown is a cleanup failure, not Ok");
+        assert!(error.contains("服务关闭 panic"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let second = tauri::async_runtime::block_on(cleanup.finish_retryable());
+        assert!(
+            second.is_ok(),
+            "retry completes the pending cleanup: {second:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the service was retried");
+
+        let third = tauri::async_runtime::block_on(cleanup.finish_retryable());
+        assert!(third.is_ok(), "a completed cleanup is idempotent");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "no extra shutdown after completion"
+        );
     }
 }

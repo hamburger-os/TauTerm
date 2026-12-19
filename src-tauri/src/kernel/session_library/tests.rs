@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ fn new_library() -> (TempDir, PathBuf, PathBuf, SessionLibrary) {
     let legacy = legacy_file(dir.path());
     let (library, init) = SessionLibrary::open(&db, &legacy).unwrap();
     assert_eq!(init.status, LibraryInitStatus::FirstRun);
-    assert!(!init.legacy_removed);
+    assert!(!init.legacy_present);
     (dir, db, legacy, library)
 }
 
@@ -126,6 +127,32 @@ fn sorted_names(tags: &[Tag]) -> Vec<String> {
     names
 }
 
+fn import_spec(
+    archive_id: &str,
+    decision: ImportSessionDecision,
+    name: &str,
+    plugin_id: &str,
+    endpoint: &str,
+    params: Value,
+    definition: Value,
+) -> ImportSessionSpec {
+    ImportSessionSpec {
+        archive_id: archive_id.to_string(),
+        decision,
+        name: name.to_string(),
+        plugin_id: plugin_id.to_string(),
+        endpoint: endpoint.to_string(),
+        params,
+        transfer_enabled: false,
+        transfer_protocol: None,
+        send_bar_enabled: false,
+        favorite: false,
+        definition,
+        folder_archive_id: None,
+        tag_archive_ids: Vec::new(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 初始化、PRAGMA 与 D14
 // ---------------------------------------------------------------------------
@@ -137,7 +164,7 @@ fn first_run_initializes_empty_library_and_reopens_as_opened() {
     let legacy = legacy_file(dir.path());
     let (library, init) = SessionLibrary::open(&db, &legacy).unwrap();
     assert_eq!(init.status, LibraryInitStatus::FirstRun);
-    assert!(!init.legacy_removed);
+    assert!(!init.legacy_present);
     assert_eq!(init.db_path, db);
     assert!(db.is_file());
     assert_eq!(library.db_path().as_deref(), Some(db.as_path()));
@@ -204,11 +231,11 @@ fn first_run_initializes_empty_library_and_reopens_as_opened() {
     // 重开为 Opened；同路径重复 configure 幂等；其它路径冲突。
     let (library, init) = SessionLibrary::open(&db, &legacy).unwrap();
     assert_eq!(init.status, LibraryInitStatus::Opened);
-    assert!(!init.legacy_removed);
+    assert!(!init.legacy_present);
     assert_eq!(library.snapshot().unwrap().sequence, 0);
     let again = library.configure(&db, &legacy).unwrap();
     assert_eq!(again.status, LibraryInitStatus::Opened);
-    assert!(!again.legacy_removed);
+    assert!(!again.legacy_present);
     let other = dir.path().join("other.sqlite3");
     let err = library.configure(&other, &legacy).unwrap_err();
     assert_code(&err, "session_library_conflict");
@@ -229,29 +256,38 @@ fn first_run_initializes_empty_library_and_reopens_as_opened() {
 }
 
 #[test]
-fn recognized_v2_legacy_library_is_deleted_without_backup_and_not_migrated() {
+fn recognized_v2_legacy_library_is_preserved_without_backup_or_migration() {
     let dir = tempfile::tempdir().unwrap();
     let db = db_file(dir.path());
     let legacy = legacy_file(dir.path());
-    fs::write(&legacy, legacy_v2_bytes()).unwrap();
+    let legacy_bytes = legacy_v2_bytes();
+    fs::write(&legacy, &legacy_bytes).unwrap();
     fs::write(dir.path().join("credentials.json"), b"{\"keep\":true}").unwrap();
     fs::write(dir.path().join("known_hosts"), b"host key keep").unwrap();
     let unrelated_before = fs::read(dir.path().join("credentials.json")).unwrap();
 
     let (library, init) = SessionLibrary::open(&db, &legacy).unwrap();
     assert_eq!(init.status, LibraryInitStatus::InitializedFromLegacy);
-    assert!(init.legacy_removed);
-    assert!(!legacy.exists(), "recognized legacy file must be deleted");
+    assert!(init.legacy_present);
+    assert_eq!(
+        fs::read(&legacy).unwrap(),
+        legacy_bytes,
+        "recognized legacy file must be preserved byte for byte"
+    );
     assert!(db.is_file());
 
-    // D14: 不迁移旧数据；只建立空库。
+    // D14: 不迁移旧数据；只建立空库，旧库原样留住。
     let snapshot = library.snapshot().unwrap();
     assert_eq!(snapshot.sequence, 0);
     assert!(snapshot.sessions.is_empty());
     assert!(snapshot.folders.is_empty());
     assert!(snapshot.tags.is_empty());
 
-    // 不备份、不碰无关文件。
+    // 新库正常可用，不因旧库存在而阻塞写入。
+    create_named(&library, "New library asset");
+    assert_eq!(library.snapshot().unwrap().sessions.len(), 1);
+
+    // 不生成旧库备份、不碰无关文件。
     let names: Vec<String> = fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
@@ -262,6 +298,7 @@ fn recognized_v2_legacy_library_is_deleted_without_backup_and_not_migrated() {
             .any(|name| name.contains("bak") || name.contains("backup")),
         "D14 requires no backup; directory: {names:?}"
     );
+    assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes);
     assert_eq!(
         fs::read(dir.path().join("credentials.json")).unwrap(),
         unrelated_before
@@ -274,11 +311,12 @@ fn recognized_v2_legacy_library_is_deleted_without_backup_and_not_migrated() {
     drop(library);
     let (_, init) = SessionLibrary::open(&db, &legacy).unwrap();
     assert_eq!(init.status, LibraryInitStatus::Opened);
-    assert!(!init.legacy_removed);
+    assert!(init.legacy_present);
+    assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes);
 }
 
 #[test]
-fn recognized_v1_object_and_bare_array_legacy_libraries_are_deleted() {
+fn recognized_v1_object_and_bare_array_legacy_libraries_are_preserved() {
     let payloads = [
         (
             "v1 object",
@@ -299,7 +337,8 @@ fn recognized_v1_object_and_bare_array_legacy_libraries_are_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let db = db_file(dir.path());
         let legacy = legacy_file(dir.path());
-        fs::write(&legacy, serde_json::to_vec(&payload).unwrap()).unwrap();
+        let legacy_bytes = serde_json::to_vec(&payload).unwrap();
+        fs::write(&legacy, &legacy_bytes).unwrap();
         let (library, init) =
             SessionLibrary::open(&db, &legacy).unwrap_or_else(|error| panic!("{label}: {error}"));
         assert_eq!(
@@ -307,8 +346,8 @@ fn recognized_v1_object_and_bare_array_legacy_libraries_are_deleted() {
             LibraryInitStatus::InitializedFromLegacy,
             "{label}"
         );
-        assert!(init.legacy_removed, "{label}");
-        assert!(!legacy.exists(), "{label}");
+        assert!(init.legacy_present, "{label}");
+        assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes, "{label}");
         assert!(db.is_file(), "{label}");
         assert_eq!(library.snapshot().unwrap().sessions.len(), 0, "{label}");
     }
@@ -561,7 +600,7 @@ fn incomplete_schema_is_corrupt_and_untouched() {
 }
 
 #[test]
-fn valid_library_cleans_recognized_legacy_and_rejects_unknown_legacy() {
+fn valid_library_preserves_recognized_legacy_and_rejects_unknown_legacy() {
     let dir = tempfile::tempdir().unwrap();
     let db = db_file(dir.path());
     let legacy = legacy_file(dir.path());
@@ -572,12 +611,17 @@ fn valid_library_cleans_recognized_legacy_and_rejects_unknown_legacy() {
     let folder = library.create_folder("Work", None).unwrap().value;
     drop(library);
 
-    // 当前库有效 + 残留已识别旧库 -> 清理旧库，数据完整。
-    fs::write(&legacy, legacy_v2_bytes()).unwrap();
+    // 当前库有效 + 残留已识别旧库 -> 旧库原样保留，当前库照常打开且数据完整。
+    let legacy_bytes = legacy_v2_bytes();
+    fs::write(&legacy, &legacy_bytes).unwrap();
     let (reopened, init) = SessionLibrary::open(&db, &legacy).unwrap();
     assert_eq!(init.status, LibraryInitStatus::Opened);
-    assert!(init.legacy_removed);
-    assert!(!legacy.exists());
+    assert!(init.legacy_present);
+    assert_eq!(
+        fs::read(&legacy).unwrap(),
+        legacy_bytes,
+        "recognized legacy file must survive opening a valid current library"
+    );
     let snapshot = reopened.snapshot().unwrap();
     assert_eq!(snapshot.sessions.len(), 1);
     assert_eq!(snapshot.sessions[0].id, created.summary.id);
@@ -605,12 +649,12 @@ fn valid_library_cleans_recognized_legacy_and_rejects_unknown_legacy() {
     assert_eq!(after.sessions.len(), 1);
     drop(reopened);
 
-    // 已识别的旧库再次出现时，重开仍会清理它并保留当前库数据。
-    fs::write(&legacy, legacy_v2_bytes()).unwrap();
+    // 已识别的旧库仍在时重开：继续报告 legacy_present 且当前库数据不变。
+    fs::write(&legacy, &legacy_bytes).unwrap();
     let (library, init) = SessionLibrary::open(&db, &legacy).unwrap();
     assert_eq!(init.status, LibraryInitStatus::Opened);
-    assert!(init.legacy_removed);
-    assert!(!legacy.exists());
+    assert!(init.legacy_present);
+    assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes);
     assert_eq!(library.snapshot().unwrap().sessions.len(), 1);
 }
 
@@ -1054,7 +1098,7 @@ fn config_update_requires_matching_revision_and_preserves_other_fields() {
         id: id.clone(),
         expected_revision: 1,
         name: "  Renamed  ".to_string(),
-        plugin_id: "tcp".to_string(),
+        plugin_id: "serial".to_string(),
         endpoint: "  127.0.0.1:9000  ".to_string(),
         params: json!({"host": "127.0.0.1", "port": 9000}),
         transfer_enabled: true,
@@ -1064,7 +1108,7 @@ fn config_update_requires_matching_revision_and_preserves_other_fields() {
     let commit = library.update_session_config(update).unwrap();
     let updated = &commit.value;
     assert_eq!(updated.summary.name, "Renamed");
-    assert_eq!(updated.summary.plugin_id, "tcp");
+    assert_eq!(updated.summary.plugin_id, "serial");
     assert_eq!(updated.summary.endpoint, "127.0.0.1:9000");
     assert_eq!(updated.params, json!({"host": "127.0.0.1", "port": 9000}));
     assert_eq!(updated.summary.revision, 2);
@@ -1074,7 +1118,7 @@ fn config_update_requires_matching_revision_and_preserves_other_fields() {
     assert!(updated.summary.send_bar_enabled);
     assert_eq!(
         updated.summary.target_digest,
-        target_digest("tcp", "127.0.0.1:9000")
+        target_digest("serial", "127.0.0.1:9000")
     );
     // 目录、收藏、标签、最近使用、使用次数与创建时间不受配置更新影响。
     assert_eq!(
@@ -1093,6 +1137,17 @@ fn config_update_requires_matching_revision_and_preserves_other_fields() {
         commit.change.upserted_sessions,
         vec![updated.summary.clone()]
     );
+
+    // 插件身份不可原地改变；跨插件必须新建资产。
+    let mut change_plugin = config_update(&id, 2, "Cross Plugin");
+    change_plugin.plugin_id = "tcp".to_string();
+    assert_code(
+        &library.update_session_config(change_plugin).unwrap_err(),
+        "session_library_invalid",
+    );
+    let after_rejected_plugin = library.get_session(&id).unwrap();
+    assert_eq!(after_rejected_plugin.summary.plugin_id, "serial");
+    assert_eq!(after_rejected_plugin.summary.revision, 2);
 
     // 再次用 revision 1 提交 -> conflict，已保存的 revision 2 不被覆盖。
     let stale_again = config_update(&id, 1, "Overwrite");
@@ -3224,6 +3279,240 @@ fn schema_fingerprint_rejects_dropped_indexes_and_foreign_key_orphans() {
 }
 
 #[test]
+fn structural_schema_fingerprint_accepts_equivalent_ddl_and_rejects_constraint_tampering() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = legacy_file(dir.path());
+
+    // Same tables/columns/constraints/indexes/FKs, rewritten with different keyword case,
+    // whitespace and no space before CHECK parentheses. Raw DDL text differs; the structural
+    // fingerprint must still accept the database.
+    let equivalent_sql = SCHEMA_SQL
+        .replace("CREATE TABLE", "create   table")
+        .replace("CREATE UNIQUE INDEX", "create unique index")
+        .replace("CREATE INDEX", "create index")
+        .replace("TEXT NOT NULL", "text    not null")
+        .replace("INTEGER NOT NULL", "integer   not null")
+        .replace("CHECK (", "check(")
+        .replace("WHERE parent_id IS NULL", "where parent_id is null")
+        .replace("WHERE parent_id IS NOT NULL", "where parent_id is not null");
+    assert_ne!(equivalent_sql, SCHEMA_SQL);
+    let equivalent = dir.path().join("equivalent.sqlite3");
+    write_raw_database(&equivalent, |conn| {
+        conn.execute_batch(&equivalent_sql).unwrap();
+        stamp_library_identity(conn);
+    });
+    let (library, init) = SessionLibrary::open(&equivalent, &legacy).unwrap();
+    assert_eq!(init.status, LibraryInitStatus::Opened);
+    assert_eq!(library.snapshot().unwrap().sequence, 0);
+    drop(library);
+
+    // Same explicit index name/columns/unique+partial flags but a different partial predicate:
+    // PRAGMA index_list alone cannot see this, so the predicate must be fingerprinted.
+    let changed_predicate = dir.path().join("changed-predicate.sqlite3");
+    write_raw_database(&changed_predicate, |conn| {
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        stamp_library_identity(conn);
+        conn.execute_batch(
+            "DROP INDEX folders_root_name_unique; \
+             CREATE UNIQUE INDEX folders_root_name_unique ON folders(name_key) WHERE parent_id IS NOT NULL;",
+        )
+        .unwrap();
+    });
+    let before = fs::read(&changed_predicate).unwrap();
+    let err = SessionLibrary::open(&changed_predicate, &legacy).unwrap_err();
+    assert_code(&err, "session_library_corrupt");
+    assert!(err.detail().contains("schema differs"), "{}", err.detail());
+    assert!(
+        err.detail()
+            .contains("index folders_root_name_unique on folders differs"),
+        "{}",
+        err.detail()
+    );
+    assert_eq!(fs::read(&changed_predicate).unwrap(), before);
+
+    // A rebuilt table that keeps every column and index but drops a CHECK constraint is reject.
+    let dropped_check = dir.path().join("dropped-check.sqlite3");
+    write_raw_database(&dropped_check, |conn| {
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        stamp_library_identity(conn);
+        conn.execute_batch(
+            "DROP TABLE tags; \
+             CREATE TABLE tags (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, \
+             name_key TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL CHECK (created_at >= 0));",
+        )
+        .unwrap();
+    });
+    let before = fs::read(&dropped_check).unwrap();
+    let err = SessionLibrary::open(&dropped_check, &legacy).unwrap_err();
+    assert_code(&err, "session_library_corrupt");
+    assert!(err.detail().contains("schema differs"), "{}", err.detail());
+    assert!(
+        err.detail()
+            .contains("check constraints differ on table tags"),
+        "{}",
+        err.detail()
+    );
+    assert_eq!(fs::read(&dropped_check).unwrap(), before);
+
+    // `_` is a LIKE wildcard: an unexpected table named `sqlite` + one character + suffix is
+    // valid SQLite (only the exact `sqlite_` prefix is reserved) and must not escape validation.
+    let lookalike = dir.path().join("sqlite-lookalike.sqlite3");
+    write_raw_database(&lookalike, |conn| {
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        stamp_library_identity(conn);
+        conn.execute_batch("CREATE TABLE sqliteXevil (value TEXT NOT NULL);")
+            .unwrap();
+    });
+    let before = fs::read(&lookalike).unwrap();
+    let err = SessionLibrary::open(&lookalike, &legacy).unwrap_err();
+    assert_code(&err, "session_library_corrupt");
+    assert!(
+        err.detail().contains("unexpected table sqliteXevil"),
+        "{}",
+        err.detail()
+    );
+    assert_eq!(fs::read(&lookalike).unwrap(), before);
+}
+
+#[test]
+fn v1_database_migrates_to_v2_validates_and_reopens() {
+    fn migrate_to_v2(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+        transaction.execute_batch(
+            "CREATE TABLE migration_probe (value TEXT NOT NULL); \
+             INSERT INTO migration_probe (value) VALUES ('v2');",
+        )
+    }
+
+    let (_dir, db, legacy, library) = new_library();
+    let folder = library.create_folder("Work", None).unwrap().value;
+    let mut input = base_input("Survivor");
+    input.options.folder_id = Some(folder.id.clone());
+    input.options.tag_names = vec!["keep".to_string()];
+    input.options.definition = Some(json!({"format": "probe", "rows": [1]}));
+    let created = library.create_session(input).unwrap().value;
+    let created_id = created.summary.id.as_str().to_string();
+    let before = library.snapshot().unwrap();
+    let before_session = library.get_session(&created_id).unwrap();
+    let before_definition = library.get_definition(&created_id).unwrap();
+    drop(library);
+    let raw = Connection::open(&db).unwrap();
+    let v1_version: u32 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(v1_version, 1);
+    drop(raw);
+
+    // Test-only v2 target: the production schema version stays untouched; the migration chain,
+    // structural validation and reopen path run exactly as a future v2 bump would.
+    let v2_schema_sql =
+        format!("{SCHEMA_SQL}\nCREATE TABLE migration_probe (value TEXT NOT NULL);");
+    let steps: &[(u32, LibraryMigration)] = &[(2, migrate_to_v2)];
+    let target = SchemaTarget {
+        version: 2,
+        schema_sql: &v2_schema_sql,
+        migrations: steps,
+    };
+    let (migrated_open, init) = open_library_with_schema(&db, &legacy, &target).unwrap();
+    let migrated = SessionLibrary {
+        inner: Mutex::new(Some(migrated_open)),
+    };
+    assert_eq!(init.status, LibraryInitStatus::Opened);
+    assert!(!init.legacy_present);
+    let migrated_snapshot = migrated.snapshot().unwrap();
+    assert_eq!(migrated_snapshot.sessions, before.sessions);
+    assert_eq!(migrated_snapshot.folders, before.folders);
+    assert_eq!(migrated_snapshot.tags, before.tags);
+    assert_eq!(migrated.get_session(&created_id).unwrap(), before_session);
+    assert_eq!(
+        migrated.get_definition(&created_id).unwrap(),
+        before_definition
+    );
+    let (user_version, probe, probe_count): (u32, String, i64) = {
+        let guard = migrated.lock_inner().unwrap();
+        let connection = &guard.as_ref().unwrap().connection;
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let probe: String = connection
+            .query_row("SELECT value FROM migration_probe", [], |row| row.get(0))
+            .unwrap();
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM migration_probe", [], |row| row.get(0))
+            .unwrap();
+        (version, probe, count)
+    };
+    assert_eq!(user_version, 2);
+    assert_eq!(probe, "v2");
+    assert_eq!(probe_count, 1);
+
+    // The pre-migration backup is a complete v1 snapshot and the only retained pre-migration file.
+    let backups: Vec<PathBuf> = fs::read_dir(db.parent().unwrap().join("backups"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(backups.len(), 1, "one pre-migration backup: {backups:?}");
+    assert!(backups[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("sessions-pre-v1-"));
+    {
+        let backup = Connection::open(&backups[0]).unwrap();
+        let backup_version: u32 = backup
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(backup_version, 1);
+        let backup_probe: i64 = backup
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'migration_probe'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(backup_probe, 0);
+        let backup_sessions: i64 = backup
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(backup_sessions, 1);
+    }
+    drop(migrated);
+
+    // Reopen the migrated database through the same v2 target: validation passes, no migration
+    // is replayed and data plus the single v2 probe row are intact.
+    let (reopened_open, init) = open_library_with_schema(&db, &legacy, &target).unwrap();
+    let reopened = SessionLibrary {
+        inner: Mutex::new(Some(reopened_open)),
+    };
+    assert_eq!(init.status, LibraryInitStatus::Opened);
+    assert_eq!(reopened.snapshot().unwrap(), migrated_snapshot);
+    assert_eq!(
+        reopened.get_session(&created_id).unwrap().summary.name,
+        "Survivor"
+    );
+    assert_eq!(
+        reopened.get_definition(&created_id).unwrap(),
+        before_definition
+    );
+    let probe_count: i64 = {
+        let guard = reopened.lock_inner().unwrap();
+        guard
+            .as_ref()
+            .unwrap()
+            .connection
+            .query_row("SELECT COUNT(*) FROM migration_probe", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(probe_count, 1, "reopen must not replay the v2 migration");
+    let backups_after: usize = fs::read_dir(db.parent().unwrap().join("backups"))
+        .unwrap()
+        .count();
+    assert_eq!(
+        backups_after, 1,
+        "reopen at the latest version must not create another backup"
+    );
+}
+
+#[test]
 fn atomic_import_rolls_back_everything_on_revision_conflict() {
     let (_dir, _db, _legacy, library) = new_library();
     let existing = create_named(&library, "Existing");
@@ -3260,6 +3549,7 @@ fn atomic_import_rolls_back_everything_on_revision_conflict() {
                 decision: ImportSessionDecision::Replace {
                     target_id: target_id.clone(),
                     expected_revision: 99,
+                    expected_definition_revision: 1,
                 },
                 name: "Conflict".into(),
                 plugin_id: "serial".into(),
@@ -3334,6 +3624,261 @@ fn atomic_import_rolls_back_everything_on_revision_conflict() {
     assert_eq!(skipped.change.sequence, after.sequence);
     assert_eq!(skipped.value.skipped, vec!["skip".to_string()]);
     assert_eq!(library.snapshot().unwrap(), after);
+}
+
+#[test]
+fn import_replace_is_same_plugin_content_only_and_pins_both_revisions() {
+    let (_dir, _db, _legacy, library) = new_library();
+    let folder = library.create_folder("Local folder", None).unwrap().value;
+    let mut input = base_input("Local name");
+    input.endpoint = "COM1".into();
+    input.params = json!({"baud": 9600, "local": true});
+    input.options.folder_id = Some(folder.id.clone());
+    input.options.favorite = true;
+    input.options.tag_names = vec!["local-tag".to_string()];
+    input.options.definition = Some(json!({"local": 1}));
+    let local = library.create_session(input).unwrap().value;
+    let target_id = local.summary.id.as_str().to_string();
+    // Bump only the definition revision: the config revision stays 1 while the definition is 2.
+    library
+        .update_definition(&target_id, 1, json!({"local": 2}))
+        .unwrap();
+    library.mark_session_used(&target_id).unwrap();
+    let local_before = library.get_session(&target_id).unwrap();
+    let local_tag_id = local_before.summary.tag_ids[0].clone();
+    let before = library.snapshot().unwrap();
+    assert_eq!(local_before.summary.revision, 1);
+    assert_eq!(local_before.summary.definition_revision, 2);
+
+    let mut create_spec = import_spec(
+        "created-during-conflict",
+        ImportSessionDecision::Create,
+        "Created",
+        "serial",
+        "COM7",
+        json!({"baud": 9600}),
+        Value::Null,
+    );
+    create_spec.folder_archive_id = Some("archive-folder".into());
+    create_spec.tag_archive_ids = vec!["archive-tag".into()];
+    let mut stale_definition_plan = ImportApplyPlan {
+        folders: vec![ImportFolderSpec {
+            archive_id: "archive-folder".into(),
+            parent_archive_id: None,
+            name: "Archive folder".into(),
+        }],
+        tags: vec![ImportTagSpec {
+            archive_id: "archive-tag".into(),
+            name: "archive-tag".into(),
+        }],
+        sessions: vec![
+            create_spec,
+            ImportSessionSpec {
+                archive_id: "archive-target".into(),
+                decision: ImportSessionDecision::Replace {
+                    target_id: target_id.clone(),
+                    // Matches the current config revision, but the definition moved to 2.
+                    expected_revision: 1,
+                    expected_definition_revision: 1,
+                },
+                name: "Archive name".into(),
+                plugin_id: "serial".into(),
+                endpoint: "COM2".into(),
+                params: json!({"baud": 19200}),
+                transfer_enabled: true,
+                transfer_protocol: Some("xmodem".into()),
+                send_bar_enabled: true,
+                favorite: false,
+                definition: json!({"archive": 2}),
+                folder_archive_id: Some("archive-folder".into()),
+                tag_archive_ids: vec!["archive-tag".into()],
+            },
+        ],
+    };
+    let error = library.apply_import(&stale_definition_plan).unwrap_err();
+    assert_code(&error, "session_library_conflict");
+    assert!(
+        error.detail().contains("definition revision conflict"),
+        "{}",
+        error.detail()
+    );
+    assert_eq!(
+        library.snapshot().unwrap(),
+        before,
+        "a stale definition revision must roll back folders, tags, create and replace"
+    );
+
+    // Pin the previewed definition revision too: replace now changes only portable content.
+    if let ImportSessionDecision::Replace {
+        expected_definition_revision,
+        ..
+    } = &mut stale_definition_plan.sessions[1].decision
+    {
+        *expected_definition_revision = 2;
+    }
+    let valid_plan = stale_definition_plan;
+    let commit = library.apply_import(&valid_plan).unwrap();
+    assert_eq!(commit.change.sequence, before.sequence + 1);
+    assert_eq!(commit.value.created.len(), 1);
+    assert_eq!(commit.value.replaced, vec![target_id.clone()]);
+    assert_eq!(commit.value.replaced_details.len(), 1);
+    assert_eq!(commit.value.replaced_details[0], local_before);
+    let replaced = library.get_session(&target_id).unwrap();
+    assert_eq!(replaced.summary.name, "Archive name");
+    assert_eq!(replaced.summary.plugin_id, "serial");
+    assert_eq!(replaced.summary.endpoint, "COM2");
+    assert_eq!(replaced.params, json!({"baud": 19200}));
+    assert_eq!(
+        replaced.summary.target_digest,
+        target_digest("serial", "COM2")
+    );
+    assert!(replaced.summary.transfer_enabled);
+    assert_eq!(
+        replaced.summary.transfer_protocol.as_deref(),
+        Some("xmodem")
+    );
+    assert!(replaced.summary.send_bar_enabled);
+    // Local-only state survives even though the archive carried different values.
+    assert!(replaced.summary.favorite);
+    assert_eq!(
+        replaced.summary.folder_id.as_deref(),
+        Some(folder.id.as_str())
+    );
+    assert_eq!(replaced.summary.tag_ids, vec![local_tag_id.clone()]);
+    assert_eq!(replaced.summary.created_at, local_before.summary.created_at);
+    assert_eq!(
+        replaced.summary.last_used_at,
+        local_before.summary.last_used_at
+    );
+    assert_eq!(replaced.summary.use_count, local_before.summary.use_count);
+    assert_eq!(replaced.summary.revision, 2);
+    assert_eq!(replaced.summary.definition_revision, 3);
+    let definition = library.get_definition(&target_id).unwrap();
+    assert_eq!(definition.revision, 3);
+    assert_eq!(definition.definition, json!({"archive": 2}));
+    let after_valid = library.snapshot().unwrap();
+    assert_eq!(after_valid.sessions.len(), 2);
+    assert_eq!(after_valid.folders.len(), 2);
+    assert_eq!(after_valid.tags.len(), 2);
+
+    // A stale config revision is rejected even when the definition revision matches.
+    let mut stale_config_plan = valid_plan.clone();
+    if let ImportSessionDecision::Replace {
+        expected_revision,
+        expected_definition_revision,
+        ..
+    } = &mut stale_config_plan.sessions[1].decision
+    {
+        *expected_revision = 1;
+        *expected_definition_revision = 3;
+    }
+    let error = library.apply_import(&stale_config_plan).unwrap_err();
+    assert_code(&error, "session_library_conflict");
+    assert!(
+        error.detail().contains("config revision conflict"),
+        "{}",
+        error.detail()
+    );
+    assert_eq!(library.snapshot().unwrap(), after_valid);
+
+    // Cross-plugin replace is refused; the local asset keeps its plugin and nothing is written.
+    let mut wrong_plugin_plan = valid_plan.clone();
+    if let ImportSessionDecision::Replace {
+        expected_revision,
+        expected_definition_revision,
+        ..
+    } = &mut wrong_plugin_plan.sessions[1].decision
+    {
+        *expected_revision = 2;
+        *expected_definition_revision = 3;
+    }
+    wrong_plugin_plan.sessions[1].plugin_id = "ssh".into();
+    let error = library.apply_import(&wrong_plugin_plan).unwrap_err();
+    assert_code(&error, "session_library_invalid");
+    assert!(
+        error.detail().contains("cannot change plugin"),
+        "{}",
+        error.detail()
+    );
+    assert_eq!(library.snapshot().unwrap(), after_valid);
+    assert_eq!(
+        library.get_session(&target_id).unwrap().summary.plugin_id,
+        "serial"
+    );
+
+    // Replacing the same target twice in one plan is refused before any write.
+    let mut duplicate_plan = valid_plan.clone();
+    if let ImportSessionDecision::Replace {
+        expected_revision,
+        expected_definition_revision,
+        ..
+    } = &mut duplicate_plan.sessions[1].decision
+    {
+        *expected_revision = 2;
+        *expected_definition_revision = 3;
+    }
+    duplicate_plan
+        .sessions
+        .push(duplicate_plan.sessions[1].clone());
+    let error = library.apply_import(&duplicate_plan).unwrap_err();
+    assert_code(&error, "session_library_invalid");
+    assert!(
+        error.detail().contains("more than once"),
+        "{}",
+        error.detail()
+    );
+    assert_eq!(library.snapshot().unwrap(), after_valid);
+}
+
+#[test]
+fn import_replace_ignores_archive_folder_and_tag_references() {
+    let (_dir, _db, _legacy, library) = new_library();
+    let folder = library.create_folder("Local folder", None).unwrap().value;
+    let mut input = base_input("Local");
+    input.options.folder_id = Some(folder.id.clone());
+    input.options.tag_names = vec!["local-tag".to_string()];
+    input.options.favorite = true;
+    let local = library.create_session(input).unwrap().value;
+    let target_id = local.summary.id.as_str().to_string();
+    let local_tag_id = local.summary.tag_ids[0].clone();
+    let before = library.snapshot().unwrap();
+    let plan = ImportApplyPlan {
+        folders: Vec::new(),
+        tags: Vec::new(),
+        sessions: vec![ImportSessionSpec {
+            archive_id: "archive".into(),
+            decision: ImportSessionDecision::Replace {
+                target_id: target_id.clone(),
+                expected_revision: 1,
+                expected_definition_revision: 1,
+            },
+            name: "Renamed".into(),
+            plugin_id: "serial".into(),
+            endpoint: "COM3".into(),
+            params: json!({"baud": 19200}),
+            transfer_enabled: false,
+            transfer_protocol: None,
+            send_bar_enabled: false,
+            favorite: false,
+            definition: Value::Null,
+            folder_archive_id: Some("archive-folder-not-planned".into()),
+            tag_archive_ids: vec!["archive-tag-not-planned".into()],
+        }],
+    };
+    let commit = library.apply_import(&plan).unwrap();
+    assert_eq!(commit.value.replaced, vec![target_id.clone()]);
+    assert!(commit.value.created.is_empty());
+    let after = library.snapshot().unwrap();
+    assert_eq!(after.folders, before.folders);
+    assert_eq!(after.tags, before.tags);
+    let replaced = library.get_session(&target_id).unwrap();
+    assert_eq!(replaced.summary.name, "Renamed");
+    assert_eq!(
+        replaced.summary.folder_id.as_deref(),
+        Some(folder.id.as_str())
+    );
+    assert_eq!(replaced.summary.tag_ids, vec![local_tag_id]);
+    assert!(replaced.summary.favorite);
 }
 
 #[test]
@@ -3444,6 +3989,221 @@ fn labels_are_stored_in_the_shared_nfc_collapsed_space_canonical_form() {
         &library.create_tag("  cafe\u{301} ops   lab ").unwrap_err(),
         "session_library_tag_conflict",
     );
+}
+
+#[test]
+fn tag_names_through_session_flows_are_stored_as_canonical_display_labels() {
+    let (_dir, _db, _legacy, library) = new_library();
+    let first = create_named(&library, "One");
+    let second = create_named(&library, "Two");
+    let decomposed = "  Cafe\u{301}   Ops\tLab  ";
+    let canonical = "Caf\u{e9} Ops Lab";
+
+    let mut input = base_input("Tagged on create");
+    input.options.tag_names = vec![decomposed.to_string(), "cafe\u{301} ops lab".to_string()];
+    let created = library.create_session(input).unwrap();
+    assert_eq!(
+        created.change.upserted_tags.len(),
+        1,
+        "Unicode/case/whitespace-equivalent tag names are one tag"
+    );
+    assert_eq!(created.change.upserted_tags[0].name, canonical);
+    let created_tag_id = created.change.upserted_tags[0].id.clone();
+
+    let attached = library
+        .set_session_tags(
+            first.summary.id.as_str(),
+            &["  Field\u{a0}Ops  ".to_string(), "field ops".to_string()],
+        )
+        .unwrap();
+    assert_eq!(attached.change.upserted_tags.len(), 1);
+    assert_eq!(attached.change.upserted_tags[0].name, "Field Ops");
+    assert_eq!(attached.value.tag_ids.len(), 1);
+
+    let batch = library
+        .batch_update(
+            &[second.summary.id.as_str()],
+            &SessionPatch {
+                add_tags: vec![
+                    "  Batch\t Cafe\u{301}  ".to_string(),
+                    "batch cafe\u{301}".to_string(),
+                ],
+                ..SessionPatch::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(batch.change.upserted_tags.len(), 1);
+    assert_eq!(batch.change.upserted_tags[0].name, "Batch Caf\u{e9}");
+    assert_eq!(batch.value[0].tag_ids.len(), 1);
+
+    // Existing tags are matched by canonical key; no decomposed duplicate is created.
+    let relinked = library
+        .set_session_tags(
+            first.summary.id.as_str(),
+            &["  cafe\u{301}   OPS\tlab ".to_string()],
+        )
+        .unwrap();
+    assert!(relinked.change.upserted_tags.is_empty());
+    assert_eq!(relinked.value.tag_ids, vec![created_tag_id]);
+
+    let snapshot = library.snapshot().unwrap();
+    assert_eq!(
+        sorted_names(&snapshot.tags),
+        vec![
+            "Batch Caf\u{e9}".to_string(),
+            "Caf\u{e9} Ops Lab".to_string(),
+            "Field Ops".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn upsert_tag_stores_canonical_display_name_even_for_direct_raw_names() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(SCHEMA_SQL).unwrap();
+    let path = Path::new("<memory>");
+    let raw = "  Cafe\u{301}   Tag  ";
+    let canonical = "Caf\u{e9} Tag";
+    let (tag_id, created) = upsert_tag(&conn, path, &name_key(raw), raw, 77).unwrap();
+    let created = created.expect("new tag");
+    assert_eq!(created.name, canonical);
+    assert_eq!(created.created_at, 77);
+    let stored: (String, String) = conn
+        .query_row(
+            "SELECT name, name_key FROM tags WHERE id = ?1",
+            [tag_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored.0, canonical);
+    assert_eq!(stored.1, name_key(canonical));
+
+    let (same_id, created_again) = upsert_tag(
+        &conn,
+        path,
+        &name_key("CAF\u{c9} TAG"),
+        "  caf\u{c9}   tag ",
+        99,
+    )
+    .unwrap();
+    assert_eq!(same_id, tag_id);
+    assert!(created_again.is_none());
+    let count: u64 = conn
+        .query_row("SELECT COUNT(*) FROM tags", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn export_snapshot_reads_catalog_details_and_definitions_from_one_transaction() {
+    let (_dir, _db, _legacy, library) = new_library();
+    let library = Arc::new(library);
+    let mut input = base_input("v0");
+    input.params = json!({"n": 0});
+    input.options.definition = Some(json!({"n": 0}));
+    let target_id = library.create_session(input).unwrap().value.summary.id;
+    let target_id = target_id.as_str().to_string();
+
+    let writer_library = Arc::clone(&library);
+    let writer_target = target_id.clone();
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let writer_done_flag = Arc::clone(&writer_done);
+    let writer = thread::spawn(move || {
+        for n in 1..=160u64 {
+            let commit = writer_library
+                .apply_import(&ImportApplyPlan {
+                    folders: Vec::new(),
+                    tags: Vec::new(),
+                    sessions: vec![ImportSessionSpec {
+                        archive_id: "writer".into(),
+                        decision: ImportSessionDecision::Replace {
+                            target_id: writer_target.clone(),
+                            expected_revision: n,
+                            expected_definition_revision: n,
+                        },
+                        name: format!("v{n}"),
+                        plugin_id: "serial".into(),
+                        endpoint: "COM3".into(),
+                        params: json!({"n": n}),
+                        transfer_enabled: false,
+                        transfer_protocol: None,
+                        send_bar_enabled: false,
+                        favorite: false,
+                        definition: json!({"n": n}),
+                        folder_archive_id: None,
+                        tag_archive_ids: Vec::new(),
+                    }],
+                })
+                .unwrap();
+            assert_eq!(commit.value.replaced, vec![writer_target.clone()]);
+        }
+        writer_done_flag.store(true, Ordering::Release);
+    });
+
+    let mut observations = 0usize;
+    loop {
+        let export = library.export_snapshot().unwrap();
+        let record = export
+            .sessions
+            .iter()
+            .find(|record| record.detail.summary.id.as_str() == target_id)
+            .expect("exported session record");
+        let name_n: u64 = record
+            .detail
+            .summary
+            .name
+            .strip_prefix('v')
+            .expect("name carries generation")
+            .parse()
+            .unwrap();
+        let params_n = record.detail.params["n"].as_u64().unwrap();
+        let definition_n = record.definition.definition["n"].as_u64().unwrap();
+        assert_eq!(
+            name_n, params_n,
+            "summary name and detail params from one commit"
+        );
+        assert_eq!(
+            name_n, definition_n,
+            "detail and definition must come from one commit"
+        );
+        assert_eq!(
+            record.detail.summary.revision,
+            name_n + 1,
+            "catalog sequence and row revisions agree"
+        );
+        assert_eq!(
+            record.detail.summary.definition_revision,
+            name_n + 1,
+            "definition revision advances with the replaced definition"
+        );
+        let catalog = export
+            .snapshot
+            .sessions
+            .iter()
+            .find(|summary| summary.id.as_str() == target_id)
+            .expect("catalog summary");
+        assert_eq!(catalog, &record.detail.summary);
+        observations += 1;
+        if writer_done.load(Ordering::Acquire) {
+            break;
+        }
+        assert!(
+            observations < 100_000,
+            "writer failed to finish while export reader kept observing"
+        );
+    }
+    writer.join().unwrap();
+    assert!(observations > 0);
+    let final_export = library.export_snapshot().unwrap();
+    let final_record = final_export
+        .sessions
+        .iter()
+        .find(|record| record.detail.summary.id.as_str() == target_id)
+        .unwrap();
+    assert_eq!(final_record.detail.summary.name, "v160");
+    assert_eq!(final_record.detail.params, json!({"n": 160}));
+    assert_eq!(final_record.definition.definition, json!({"n": 160}));
+    assert_eq!(final_export.snapshot.sessions.len(), 1);
 }
 
 #[cfg(debug_assertions)]

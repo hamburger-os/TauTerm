@@ -34,7 +34,7 @@ TRDP custom view 同时按 Pane 宽度和高度适配：2×2 分屏中的短 Pan
 
 ### 配置与安全语义
 
-Node 工程定义使用严格的 `tauterm-trdp-workspace/v2` schema，只属于 Node 主动对象工作流。Link A/B 表示网络路径，冗余组是独立业务概念，不把 A/B 隐式等同于主/备；Monitor 的 Capture A/B 同样只表示两条观察链路。Workspace 只通过资产定义 API 保存于 Session Library，连接 params 不再携带或回退 `trdp_workspace`，每次定义写入由 TRDP 插件校验。运行实例只保留连接/重试用的只读捕获快照；编辑读取以库为准。`workspace_store` 必须携带当前 runtimeId 与期望修订，自动保存只在草稿相对加载基线变化时执行，成功只推进库与提交实例，其他实例保留工作副本并看到库更新。冲突保留草稿并停止自动保存直到重新加载/另存，临时实例只改内存。资产配置（mode、链路地址/端口等）与定义分开保存；通用持久化/修订/导入交换规则由 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#持久化) 拥有。
+Node 工程定义使用严格的 `tauterm-trdp-workspace/v2` schema，只属于 Node 主动对象工作流。Link A/B 表示网络路径，冗余组是独立业务概念，不把 A/B 隐式等同于主/备；Monitor 的 Capture A/B 同样只表示两条观察链路。Workspace 只通过资产定义 API 保存于 Session Library，连接 params 不再携带或回退 `trdp_workspace`，每次定义写入由 TRDP 插件校验。**Session Library 的定义行是唯一编辑权威**：`workspace_get` 返回当前实例应对齐的 `{ savedSessionId, definition, revision, persisted }`，保存资产从库读取并同步句柄的执行/重试快照与修订，临时实例或并发删除的资产只读/写实例内存。`workspace_store` 必须携带当前 `runtimeId` 与显式 `expectedRevision`，经宿主唯一定义写入路径校验生成、资产插件归属与修订 CAS；写同一值是无操作，成功只推进库并对齐提交实例，不向其他实例写入或覆盖其工作副本。自动保存只在草稿相对加载基线变化时执行；遇到 `session_library_conflict` 时保留本地草稿、停止自动保存并显示重新加载入口，重载会重新读取库定义并重置基线，重连本身不静默采用新修订。临时实例只改内存，已删除资产不得被写入复活。资产配置（mode、链路地址/端口等）与定义分开保存；通用持久化/修订/导入交换规则由 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#持久化) 拥有。
 
 SDT 相关信息可以被识别和保留，但 TauTerm 不声明 SDTv2/SDTv4 安全验证或安全认证能力。
 

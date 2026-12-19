@@ -24,6 +24,10 @@ use crate::AppState;
 
 pub(crate) struct SessionConfigServices<'a> {
     pub credential_store: &'a CredentialStore,
+    /// Committed asset row when editing an existing asset. Plugins derive old credential
+    /// references and compare the target/auth scope against this authoritative snapshot, never
+    /// against caller-supplied draft fields.
+    pub previous: Option<&'a SessionDetail>,
 }
 
 /// Credential side of an asset write: stage new material before the database commit, retire old
@@ -184,6 +188,11 @@ pub(crate) struct ConnectSessionRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub initial_elevated: bool,
+    /// Lowest restored Workspace channel slot to create as this connection's first terminal
+    /// channel. `None` keeps the historical auto-allocation starting at 0; SSH and Local Shell
+    /// use an explicit slot when materializing a restored connection group.
+    #[serde(default)]
+    pub initial_channel_index: Option<u32>,
     /// Saved Session Library asset this connect originates from. Filled by the command layer from
     /// the persisted asset; it is never the runtime SessionId. `None` means a temporary instance
     /// (or an old caller that does not use the Session Library).
@@ -517,11 +526,75 @@ pub(crate) fn connect_simple_terminal_session(
     Ok(session_id)
 }
 
+/// 每个父会话允许同时存活的终端子通道上限。
+const MAX_ACTIVE_TERMINAL_CHANNELS: usize = 32;
+
+fn used_channel_slots(handle: &crate::kernel::session_store::ActiveSessionHandle) -> Vec<u32> {
+    handle
+        .sub_connections
+        .iter()
+        .map(|child| child.channel_index)
+        .collect()
+}
+
+/// Resolve the logical channel slot of a new terminal child.
+///
+/// - `Some(slot)` is a Workspace-owned saved slot: it is rejected when another child (including
+///   a disconnected retained channel that has not been removed yet) already occupies it.
+/// - `None` allocates monotonically from `next_child_index`.
+///
+/// In both cases the returned `next_child_index` is strictly above every used slot so a later
+/// auto-allocated channel can never collide with a restored gap such as `[2, 5]`.
+pub(crate) fn resolve_terminal_channel_slot(
+    requested_channel_index: Option<u32>,
+    next_child_index: u32,
+    used_slots: &[u32],
+) -> Result<(u32, u32), AppError> {
+    let next_after_used = used_slots
+        .iter()
+        .filter_map(|slot| slot.checked_add(1))
+        .max()
+        .unwrap_or(0);
+    let slot_exhausted = || {
+        AppError::new(
+            "session_channel_open_failed",
+            "terminal channel slot space is exhausted",
+        )
+    };
+    match requested_channel_index {
+        Some(slot) => {
+            if used_slots.contains(&slot) {
+                return Err(AppError::new(
+                    "session_channel_open_failed",
+                    format!("terminal channel slot {slot} is already in use"),
+                )
+                .param("channel_index", slot.to_string()));
+            }
+            let next = slot.checked_add(1).ok_or_else(slot_exhausted)?;
+            Ok((slot, next_child_index.max(next).max(next_after_used)))
+        }
+        None => {
+            let mut slot = next_child_index.max(next_after_used);
+            while used_slots.contains(&slot) {
+                slot = slot.checked_add(1).ok_or_else(slot_exhausted)?;
+            }
+            let next = slot.checked_add(1).ok_or_else(slot_exhausted)?;
+            Ok((slot, next))
+        }
+    }
+}
+
 /// 在父配置上注册一个协议无关的终端子会话。
 ///
 /// 供 [`connect_session_ssh`]（channel-0）和 [`open_channel`]（channel-1+）共用。
 /// 所有配置均从父 [`ActiveSessionHandle`] 统一读取，确保所有通道行为完全一致。
-/// 通道名称按 `channel_index + 1` 自动生成为 `"Channel N"`。
+/// 通道名称按 `channel_index + 1` 生成为 `"Channel N"`。
+///
+/// `channel_index` 是 Workspace 拥有的逻辑槽位：恢复连接组时按保存的
+/// channelIndex 显式创建；`None` 才从父会话的 `next_child_index` 顺序分配。
+/// 显式槽位不得与现有子通道冲突，且分配后 `next_child_index` 必须高于所有已用槽位，
+/// 使之后新建的通道落在恢复出的空洞之上。重复槽位由第一次 Store 锁校验快速拒绝，
+/// 提交时再次校验以覆盖并发创建。
 pub(crate) async fn create_terminal_sub_channel(
     app: &tauri::AppHandle,
     app_state: &AppState,
@@ -529,6 +602,7 @@ pub(crate) async fn create_terminal_sub_channel(
     runtime: DataPlaneRuntime,
     elevated: bool,
     announce_connected: bool,
+    channel_index: Option<u32>,
 ) -> Result<String, AppError> {
     let parent_id = parent_identity.session_id.as_str();
     let (endpoint, params, data_mode, encoding, send_bar_enabled_val) = {
@@ -555,12 +629,16 @@ pub(crate) async fn create_terminal_sub_channel(
             .iter()
             .filter(|child| child.state != SessionState::Disconnected)
             .count();
-        if active_children >= 32 {
+        if active_children >= MAX_ACTIVE_TERMINAL_CHANNELS {
             return Err(AppError::new(
                 "session_channel_limit_reached",
                 "parent session already has the maximum of 32 active terminal channels",
             )
             .param("max_channels", "32"));
+        }
+        if let Some(requested) = channel_index {
+            let used_slots = used_channel_slots(handle);
+            resolve_terminal_channel_slot(Some(requested), handle.next_child_index, &used_slots)?;
         }
         (
             handle.endpoint.clone(),
@@ -622,7 +700,15 @@ pub(crate) async fn create_terminal_sub_channel(
                         })
                         .unwrap_or((false, false));
                     let retain = info.retain_terminal || has_other_history;
-                    if no_live_children {
+                    // D22: the last terminal closing is not the same as every real user leaving.
+                    // Keep the root connected while registered active work (or another live child)
+                    // still needs it; the explicit disconnect/exit path remains the only way to
+                    // stop that work through confirmation.
+                    let can_close_root = no_live_children
+                        && store
+                            .last_terminal_close_blockers(&parent_for_disconnect)
+                            .is_ok_and(|blockers| blockers.is_none());
+                    if can_close_root {
                         let _ = store
                             .close_if_current(&parent_for_disconnect)
                             .map(|cleanup| cleanup.schedule());
@@ -630,7 +716,7 @@ pub(crate) async fn create_terminal_sub_channel(
                             store.reset_child_counter(&pid);
                         }
                     }
-                    (no_live_children, retain)
+                    (can_close_root, retain)
                 } else {
                     (false, info.retain_terminal)
                 }
@@ -707,7 +793,7 @@ pub(crate) async fn create_terminal_sub_channel(
             .iter()
             .filter(|child| child.state != SessionState::Disconnected)
             .count();
-        if active_children >= 32 {
+        if active_children >= MAX_ACTIVE_TERMINAL_CHANNELS {
             stats_cancel_flag.store(true, Ordering::SeqCst);
             data_plane.request_shutdown();
             return Err(AppError::new(
@@ -716,14 +802,26 @@ pub(crate) async fn create_terminal_sub_channel(
             )
             .param("max_channels", "32"));
         }
-        let actual_idx = handle.next_child_index;
-        handle.next_child_index = handle.next_child_index.saturating_add(1);
+        let used_slots = used_channel_slots(handle);
+        let (actual_idx, next_child_index) = match resolve_terminal_channel_slot(
+            channel_index,
+            handle.next_child_index,
+            &used_slots,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                stats_cancel_flag.store(true, Ordering::SeqCst);
+                data_plane.request_shutdown();
+                return Err(error);
+            }
+        };
+        handle.next_child_index = next_child_index;
         let prefix = handle
             .channel_factory
             .as_ref()
             .map(|factory| factory.child_name_prefix())
             .unwrap_or("Channel");
-        let actual_name = format!("{} {}", prefix, actual_idx + 1);
+        let actual_name = format!("{} {}", prefix, actual_idx.saturating_add(1));
         let mut sub = crate::kernel::session_store::SubConnection::new(
             channel_id.clone(),
             actual_name.clone(),
@@ -888,11 +986,13 @@ mod tests {
         assert!(!request.preserve_captured);
         assert!(request.definition.is_none());
         assert!(request.definition_revision.is_none());
+        assert!(request.initial_channel_index.is_none());
 
         let bound: ConnectSessionRequest = serde_json::from_value(serde_json::json!({
             "endpoint": "127.0.0.1:22",
             "params": {},
             "pluginId": "ssh",
+            "initialChannelIndex": 2,
             "savedSessionId": "saved-asset-a",
             "preserveCaptured": true,
             "definition": { "format": "tauterm-trdp-workspace/v2" },
@@ -909,5 +1009,65 @@ mod tests {
             Some(&serde_json::json!("tauterm-trdp-workspace/v2"))
         );
         assert_eq!(bound.definition_revision, Some(9));
+        assert_eq!(
+            bound.initial_channel_index,
+            Some(2),
+            "restored group connects carry the lowest saved Workspace channel slot"
+        );
+    }
+
+    #[test]
+    fn channel_slot_allocation_is_monotonic_and_honors_explicit_slots() {
+        // Fresh/auto allocation keeps the historical sequence from next_child_index.
+        assert_eq!(resolve_terminal_channel_slot(None, 0, &[]).unwrap(), (0, 1));
+        assert_eq!(
+            resolve_terminal_channel_slot(None, 3, &[2, 0, 1]).unwrap(),
+            (3, 4)
+        );
+
+        // Workspace-owned slots may be restored with gaps; the counter advances past every
+        // used slot so the next auto channel never reuses 3 or 5.
+        assert_eq!(
+            resolve_terminal_channel_slot(Some(2), 0, &[]).unwrap(),
+            (2, 3)
+        );
+        assert_eq!(
+            resolve_terminal_channel_slot(Some(5), 3, &[2]).unwrap(),
+            (5, 6)
+        );
+        assert_eq!(
+            resolve_terminal_channel_slot(Some(2), 6, &[5]).unwrap(),
+            (2, 6),
+            "an explicit lower saved slot keeps a higher high-water counter"
+        );
+        assert_eq!(
+            resolve_terminal_channel_slot(None, 1, &[5, 2]).unwrap(),
+            (6, 7),
+            "auto allocation never collides with an out-of-order existing slot"
+        );
+        assert_eq!(
+            resolve_terminal_channel_slot(None, 0, &[0, 2]).unwrap(),
+            (3, 4),
+            "a lagging counter advances above every used slot instead of filling a gap"
+        );
+    }
+
+    #[test]
+    fn explicit_channel_slot_conflicts_are_rejected() {
+        let duplicate = resolve_terminal_channel_slot(Some(2), 3, &[0, 2]).unwrap_err();
+        assert_eq!(duplicate.code, "session_channel_open_failed");
+        assert!(duplicate.detail.contains("slot 2"));
+        assert_eq!(
+            duplicate.params.get("channel_index").map(String::as_str),
+            Some("2")
+        );
+
+        let exhausted = resolve_terminal_channel_slot(Some(u32::MAX), 0, &[]).unwrap_err();
+        assert_eq!(exhausted.code, "session_channel_open_failed");
+        assert!(exhausted.detail.contains("exhausted"));
+
+        let auto_exhausted =
+            resolve_terminal_channel_slot(None, u32::MAX, &[u32::MAX - 1]).unwrap_err();
+        assert_eq!(auto_exhausted.code, "session_channel_open_failed");
     }
 }

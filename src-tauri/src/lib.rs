@@ -161,10 +161,11 @@ pub fn run() {
                 return Ok(());
             }
             // Session Library initialization happens after identity validation and before any
-            // config/plugin persistence: D14 resets only the application's own legacy JSON file at
-            // `<app data>/sessions.json`, never anything derived from an untrusted identifier. A
-            // failure is reported as a Degraded startup item and leaves the database untouched;
-            // the UI can still open and every library command returns a concrete error code.
+            // config/plugin persistence: D14 preserves the application's own legacy JSON file at
+            // `<app data>/sessions.json` without migrating or deleting it, and reports its
+            // presence as a Degraded startup item. A failure is reported as a Degraded startup
+            // item and leaves the database untouched; the UI can still open and every library
+            // command returns a concrete error code.
             if let Some(state) = app.try_state::<AppState>() {
                 match app.path().app_data_dir() {
                     Ok(data_dir) => {
@@ -173,16 +174,30 @@ pub fn run() {
                         match state.session_library.configure(&db_path, &legacy_path) {
                             Ok(init) => {
                                 log::info!(
-                                    "会话库已就绪: {} (status={:?}, legacy_removed={})",
+                                    "会话库已就绪: {} (status={:?}, legacy_present={})",
                                     init.db_path.display(),
                                     init.status,
-                                    init.legacy_removed
+                                    init.legacy_present
                                 );
                                 startup_health.record(
                                     "library_storage",
                                     runtime_health::HealthLevel::Ok,
                                     format!("session library: {}", init.db_path.display()),
                                 );
+                                if init.legacy_present {
+                                    log::warn!(
+                                        "已识别旧 JSON 会话库并按 D14 原样保留（不迁移、不删除）: {}",
+                                        legacy_path.display()
+                                    );
+                                    startup_health.record(
+                                        "legacy_library_preserved",
+                                        runtime_health::HealthLevel::Degraded,
+                                        format!(
+                                            "legacy session library was preserved without migration: {}",
+                                            legacy_path.display()
+                                        ),
+                                    );
+                                }
                                 commands::session_library::sweep_orphan_credentials(&state);
                             }
                             Err(error) => {
@@ -754,7 +769,6 @@ pub fn run() {
             commands::session_library::session_library_e2e_seed,
     commands::session_library::session_definition_get,
     commands::session_library::session_library_bind_instance,
-    commands::session_library::session_definition_update,
             commands::file_transfer_send,
             commands::file_transfer_receive,
             commands::file_transfer_cancel,

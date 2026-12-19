@@ -69,6 +69,10 @@ struct Runtime {
     roles: Mutex<Roles>,
     client_operation: tokio::sync::Mutex<()>,
     server_operation: tokio::sync::Mutex<()>,
+    /// Plaintext password for a temporary (unsaved) connection. It exists only while this
+    /// runtime is alive and is never written to the Session handle, credential store, or
+    /// `session-connected` payload. Saved assets use their generation credential reference.
+    ephemeral_password: Mutex<Option<Zeroizing<String>>>,
     closed: CancellationToken,
 }
 
@@ -82,6 +86,28 @@ impl Runtime {
             Role::Client => &self.client_operation,
             Role::Server => &self.server_operation,
         }
+    }
+
+    fn set_ephemeral_password(&self, password: Zeroizing<String>) {
+        *self
+            .ephemeral_password
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(password);
+    }
+
+    fn ephemeral_password(&self) -> Option<Zeroizing<String>> {
+        self.ephemeral_password
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_deref()
+            .map(|password| Zeroizing::new(password.clone()))
+    }
+
+    fn clear_ephemeral_password(&self) {
+        *self
+            .ephemeral_password
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     fn client(&self, id: &str) -> Result<Arc<Client>, AppError> {
@@ -110,6 +136,9 @@ impl Runtime {
 impl SessionService for Runtime {
     fn shutdown(&self) {
         self.closed.cancel();
+        // Temporary credentials are bound to one runtime generation. A preserved retry after a
+        // disconnect must re-enter them instead of reusing a surviving in-memory secret.
+        self.clear_ephemeral_password();
         let client = self.roles().client.take();
         if let Some(client) = client {
             client.stop();
@@ -190,6 +219,49 @@ fn validate_ftp_config(params: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn take_plaintext_password(params: &mut Value) -> Result<Option<Zeroizing<String>>, String> {
+    let Some(object) = params.as_object_mut() else {
+        return Err("FTP session params must be a JSON object".to_string());
+    };
+    let password = object.remove("password").and_then(|value| match value {
+        Value::String(value) if !value.is_empty() => Some(Zeroizing::new(value)),
+        _ => None,
+    });
+    if let Some(password) = &password {
+        credentials::validate_password(password)?;
+    }
+    Ok(password)
+}
+
+/// Prepare connect params before they are stored in the Session handle or published.
+///
+/// FTP owns its parameter schema: the only plaintext secret it accepts is the top-level
+/// `password` field (the one produced by the connection and save forms). A temporary connection
+/// (`saved_session_id == None`) lifts that password into the runtime's zeroizing ephemeral
+/// secret and removes it plus any caller-supplied `credential_account` from `params`. A saved
+/// asset never accepts a plaintext secret at connect time: only its generation credential
+/// reference in the store is used, so a stray top-level `password` is removed and no ephemeral
+/// secret is created. Unrelated fields are left untouched rather than guessed at by key name.
+fn prepare_connect_params(
+    params: &mut Value,
+    saved_session_id: Option<&str>,
+    runtime: &Runtime,
+) -> Result<(), String> {
+    if saved_session_id.is_none() {
+        if let Some(password) = take_plaintext_password(params)? {
+            runtime.set_ephemeral_password(password);
+        }
+        if let Some(object) = params.as_object_mut() {
+            // A temporary instance has no saved asset identity; a caller-supplied reference must
+            // not be published or mistaken for a stored credential.
+            object.remove("credential_account");
+        }
+    } else if let Some(object) = params.as_object_mut() {
+        object.remove("password");
+    }
+    Ok(())
+}
+
 fn project_ftp_asset(params: &Value, definition: &Value) -> Result<ProjectedSessionAsset, String> {
     if !definition.is_null() {
         return Err("FTP does not store an engineering definition".to_string());
@@ -210,10 +282,14 @@ fn prepared_ftp_config(
     secrets: Secrets,
     new_account: Option<String>,
     previous_account: Option<String>,
+    current_account: Option<String>,
     adopt_runtime: Option<(String, Value)>,
 ) -> PreparedSessionConfig {
+    // `previous_account` is only the old generation to retire. When the committed row keeps
+    // that same reference (no new password, credentials still in use), it must not be deleted.
     let old_account = previous_account.filter(|old| {
-        credentials::account_owned_by(asset_id, old) && new_account.as_deref() != Some(old.as_str())
+        credentials::account_owned_by(asset_id, old)
+            && current_account.as_deref() != Some(old.as_str())
     });
     if new_account.is_none() && old_account.is_none() && adopt_runtime.is_none() {
         return PreparedSessionConfig::unchanged();
@@ -266,8 +342,11 @@ fn prepare_ftp_config(
     asset_id: &str,
     params: &mut Value,
 ) -> Result<PreparedSessionConfig, String> {
-    let previous_account = params
-        .get("credential_account")
+    // Old generations are derived from the committed previous row, not from caller-supplied
+    // draft fields. A create has no previous row and therefore never adopts an existing account.
+    let previous_account = services
+        .previous
+        .and_then(|detail| detail.params.get("credential_account"))
         .and_then(Value::as_str)
         .filter(|account| credentials::account_owned_by(asset_id, account))
         .map(str::to_string);
@@ -310,6 +389,7 @@ fn prepare_ftp_config(
         secrets,
         new_account,
         previous_account,
+        profiles.credential_account.clone(),
         None,
     ))
 }
@@ -421,6 +501,7 @@ pub(crate) async fn ftp_save_client(
             secrets,
             new_account,
             previous_account,
+            profiles.credential_account.clone(),
             Some((runtime_session_id, committed_params)),
         );
         let updated = crate::commands::session_library::commit_config_update(
@@ -535,7 +616,14 @@ pub(crate) async fn ftp_save_server_config(
         let params = serde_json::to_value(&profiles)
             .map_err(|error| AppError::new("ftp_save_failed", error.to_string()))?;
         let update = ftp_config_update(&detail, params, name);
-        let prepared = prepared_ftp_config(&asset_id, secrets, new_account, previous_account, None);
+        let prepared = prepared_ftp_config(
+            &asset_id,
+            secrets,
+            new_account,
+            previous_account,
+            profiles.credential_account.clone(),
+            None,
+        );
         let updated = crate::commands::session_library::commit_config_update(
             &app, &state, update, &detail, prepared,
         )?;
@@ -555,9 +643,10 @@ pub(super) fn session_connector(
         // SessionId. A missing name is allowed for temporary instances.
         let ConnectSessionRequest {
             endpoint,
-            params,
+            mut params,
             name,
             session_id,
+            saved_session_id,
             ..
         } = request;
         let state = app.state::<AppState>();
@@ -565,11 +654,17 @@ pub(super) fn session_connector(
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "FTP".to_string());
         // Validate the captured profiles here so a broken request fails before a runtime handle
-        // exists. Unknown top-level fields (for example a future credential reference) are kept
-        // in `params` and are not lost by serializing `Profiles` back.
+        // exists. Unknown top-level fields are kept in `params` and are not lost by serializing
+        // `Profiles` back; `prepare_connect_params` removes only FTP's explicit secret fields.
         let _: Profiles = serde_json::from_value(params.clone())
             .map_err(|error| AppError::new("ftp_connect_failed", error.to_string()))?;
+        // A temporary Quick Connect password is consumed into the runtime's in-memory secret
+        // before the handle exists, so neither the captured handle params nor the published
+        // `session-connected` payload carry it. Saved assets only use their credential store
+        // reference; a stray top-level password is dropped rather than kept or promoted.
         let runtime = Arc::new(Runtime::default());
+        prepare_connect_params(&mut params, saved_session_id.as_deref(), &runtime)
+            .map_err(|error| AppError::new("ftp_connect_failed", error))?;
         let registry = state.plugin::<FtpPlugin>(PLUGIN_ID).runtimes.clone();
         let identity = state
             .session_store
@@ -632,8 +727,87 @@ enum StartProfile {
     Server(ServerConfig, String, Option<ServerIdentity>),
 }
 
+/// Resolve one role's startup profile from the captured params.
+///
+/// A temporary instance reads only the runtime's ephemeral password (which becomes the client
+/// login password or, for a server, the verifier and generated FTPS identity), never the
+/// credential store. A saved instance keeps using its asset-owned generation credential account.
+fn resolve_start_profile(
+    profiles: Profiles,
+    saved_session_id: Option<&str>,
+    credential_store: &crate::security::credential_store::CredentialStore,
+    ephemeral_password: Option<&str>,
+    role: Role,
+) -> Result<StartProfile, AppError> {
+    let Profiles {
+        client,
+        server,
+        credential_account,
+    } = profiles;
+    let temporary = saved_session_id.is_none();
+    let saved_credential_account = || {
+        credential_account.as_deref().filter(|account| {
+            saved_session_id
+                .is_some_and(|asset_id| credentials::account_owned_by(asset_id, account))
+        })
+    };
+    match role {
+        Role::Client => {
+            let config = client.ok_or_else(|| {
+                AppError::new("ftp_not_configured", "Configure the FTP client first")
+            })?;
+            config
+                .validate()
+                .map_err(|error| AppError::new("ftp_invalid_config", error))?;
+            let password = if config.anonymous {
+                Zeroizing::default()
+            } else if temporary {
+                let mut secrets = Secrets::default();
+                if let Some(password) = ephemeral_password {
+                    secrets
+                        .configure_client(&config, Some(password))
+                        .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?;
+                }
+                secrets
+                    .client_password(&config)
+                    .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?
+            } else {
+                Secrets::load(credential_store, saved_credential_account())
+                    .and_then(|secrets| secrets.client_password(&config))
+                    .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?
+            };
+            Ok(StartProfile::Client(config, password))
+        }
+        Role::Server => {
+            let config = server.ok_or_else(|| {
+                AppError::new("ftp_not_configured", "Configure the FTP server first")
+            })?;
+            config
+                .validate()
+                .map_err(|error| AppError::new("ftp_invalid_config", error))?;
+            let secrets = if temporary {
+                let mut secrets = Secrets::default();
+                if let Some(password) = ephemeral_password {
+                    secrets
+                        .configure_server(&config, Some(password))
+                        .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?;
+                }
+                secrets
+            } else {
+                Secrets::load(credential_store, saved_credential_account())
+                    .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?
+            };
+            let (verifier, certificate) = secrets
+                .server_material(&config)
+                .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?;
+            Ok(StartProfile::Server(config, verifier, certificate))
+        }
+    }
+}
+
 async fn start_profile(
     app: AppHandle,
+    runtime: Arc<Runtime>,
     session_id: String,
     role: Role,
 ) -> Result<StartProfile, AppError> {
@@ -642,7 +816,8 @@ async fn start_profile(
         // Use the captured runtime params, not the current Session Library row: retrying the
         // original target must keep the target it was connected with even if the saved asset was
         // edited/deleted in the meantime. Credentials are generation-specific references inside
-        // those captured params.
+        // those captured params for saved instances; temporary instances instead use the
+        // runtime's ephemeral in-memory secret (which a new runtime after disconnect lacks).
         let (params, saved_session_id) = {
             let store = state
                 .session_store
@@ -655,42 +830,18 @@ async fn start_profile(
         };
         let profiles: Profiles = serde_json::from_value(params)
             .map_err(|error| AppError::new("ftp_profile_invalid", error.to_string()))?;
-        let credential_account = profiles.credential_account.as_deref().filter(|account| {
-            saved_session_id
-                .as_deref()
-                .is_some_and(|asset_id| credentials::account_owned_by(asset_id, account))
-        });
-        match role {
-            Role::Client => {
-                let config = profiles.client.ok_or_else(|| {
-                    AppError::new("ftp_not_configured", "Configure the FTP client first")
-                })?;
-                config
-                    .validate()
-                    .map_err(|error| AppError::new("ftp_invalid_config", error))?;
-                let password = if config.anonymous {
-                    Zeroizing::default()
-                } else {
-                    Secrets::load(&state.credential_store, credential_account)
-                        .and_then(|secrets| secrets.client_password(&config))
-                        .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?
-                };
-                Ok(StartProfile::Client(config, password))
-            }
-            Role::Server => {
-                let config = profiles.server.ok_or_else(|| {
-                    AppError::new("ftp_not_configured", "Configure the FTP server first")
-                })?;
-                config
-                    .validate()
-                    .map_err(|error| AppError::new("ftp_invalid_config", error))?;
-                let (verifier, certificate) =
-                    Secrets::load(&state.credential_store, credential_account)
-                        .and_then(|secrets| secrets.server_material(&config))
-                        .map_err(|error| AppError::new("ftp_credentials_unavailable", error))?;
-                Ok(StartProfile::Server(config, verifier, certificate))
-            }
-        }
+        let ephemeral = if saved_session_id.is_none() {
+            runtime.ephemeral_password()
+        } else {
+            None
+        };
+        resolve_start_profile(
+            profiles,
+            saved_session_id.as_deref(),
+            &state.credential_store,
+            ephemeral.as_deref().map(String::as_str),
+            role,
+        )
     })
     .await
     .map_err(|error| ftp_lock_error("FTP profile load task failed", error))?
@@ -732,7 +883,8 @@ pub(crate) async fn ftp_set_running(
             }
         };
         if !already_running {
-            let profile = start_profile(app, identity.session_id.clone(), role).await?;
+            let profile =
+                start_profile(app, runtime.clone(), identity.session_id.clone(), role).await?;
             if runtime.closed.is_cancelled() {
                 return Err(workspace_closed());
             }

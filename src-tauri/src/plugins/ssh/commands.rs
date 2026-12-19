@@ -39,6 +39,7 @@ async fn connect_session(
         send_bar_enabled,
         session_id,
         saved_session_id,
+        initial_channel_index,
         ..
     } = request;
 
@@ -165,6 +166,7 @@ async fn connect_session(
             channel_for_ch0,
             false,
             false,
+            initial_channel_index,
         )
         .await?;
 

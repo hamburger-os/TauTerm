@@ -16,10 +16,20 @@ export function buildImportDecisions(
   return preview.sessions.map((session, index) => {
     let action: ImportConflictDecision = actions[index] ?? (session.valid ? "create" : "skip");
     if (!session.valid) action = "skip";
-    if (action === "replace" && (!session.valid || !session.existingId)) action = "skip";
+    // Replace is content-only and never changes the asset plugin: an archive entry for a
+    // different plugin can only create a new asset (or be skipped).
+    if (
+      action === "replace"
+      && (!session.valid
+        || !session.existingId
+        || session.existingPluginId !== session.pluginId)
+    ) {
+      action = "skip";
+    }
     const decision: ImportApplyDecision = { index, action };
     if (action === "replace") {
       decision.expectedRevision = session.existingRevision ?? null;
+      decision.expectedDefinitionRevision = session.existingDefinitionRevision ?? null;
     }
     return decision;
   });
@@ -32,7 +42,12 @@ export function setAllConflictActions(
 ): ImportConflictDecision[] {
   return preview.sessions.map((session, index) => {
     if (!session.conflicts || !session.valid) return actions[index] ?? (session.valid ? "create" : "skip");
-    if (action === "replace" && !session.existingId) return "skip";
+    if (
+      action === "replace"
+      && (!session.existingId || session.existingPluginId !== session.pluginId)
+    ) {
+      return "skip";
+    }
     return action;
   });
 }

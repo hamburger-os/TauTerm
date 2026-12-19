@@ -1211,6 +1211,50 @@ fn trdp_session_unavailable(detail: impl Into<String>) -> AppError {
     AppError::new("trdp_session_unavailable", detail)
 }
 
+/// Parsed `workspace_store` payload. Every definition write must carry the current runtime
+/// generation and the revision the editor loaded its draft from so the host can run the CAS.
+#[derive(Debug)]
+struct WorkspaceStoreRequest {
+    workspace: Value,
+    runtime_id: crate::session::RuntimeId,
+    expected_revision: u64,
+}
+
+fn parse_workspace_store_command(command: &Value) -> Result<WorkspaceStoreRequest, AppError> {
+    let workspace = command
+        .get("workspace")
+        .cloned()
+        .ok_or_else(|| trdp_invalid_command("workspace_store requires workspace"))?;
+    let runtime_id: crate::session::RuntimeId = command
+        .get("runtimeId")
+        .cloned()
+        .ok_or_else(|| {
+            AppError::new(
+                "session_runtime_changed",
+                "workspace_store requires the current runtimeId",
+            )
+        })
+        .and_then(|value| {
+            serde_json::from_value(value).map_err(|error| {
+                AppError::new(
+                    "session_runtime_changed",
+                    format!("invalid runtimeId for workspace_store: {error}"),
+                )
+            })
+        })?;
+    let expected_revision = command
+        .get("expectedRevision")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            trdp_invalid_command("workspace_store requires expectedRevision as a revision number")
+        })?;
+    Ok(WorkspaceStoreRequest {
+        workspace,
+        runtime_id,
+        expected_revision,
+    })
+}
+
 /// Plugin-scoped command gateway. File-only operations are handled in Rust and
 /// return structured results directly. Active protocol operations are forwarded
 /// to the TCNOpen helper. Keeping this as one Tauri command avoids expanding the
@@ -1240,66 +1284,38 @@ pub fn trdp_command(
             return import_workspace(path);
         }
         Some("workspace_get") => {
-            let (saved_asset, instance_definition) = {
-                let store = state.session_store.lock().map_err(|error| {
-                    AppError::internal(format!("session store lock poisoned: {error}"))
-                })?;
-                (
-                    store.instance_saved_session_id(&session_id),
-                    store
-                        .instance_definition(&session_id)
-                        .map(|(definition, _)| definition)
-                        .unwrap_or(Value::Null),
-                )
-            };
-            // For a saved asset the library is the editing authority; the instance snapshot is
-            // only the fallback for temporary instances or a row deleted concurrently.
-            if let Some(asset_id) = saved_asset {
-                match state.session_library.get_definition(&asset_id) {
-                    Ok(record) => return Ok(record.definition),
-                    Err(crate::kernel::session_library::SessionLibraryError::NotFound {
-                        ..
-                    }) => {}
-                    Err(error) => {
-                        return Err(crate::commands::session_library::library_error(error))
-                    }
-                }
-            }
-            return Ok(instance_definition);
+            // The Session Library row is the editing authority for a saved asset; the shared read
+            // helper aligns the instance handle snapshot/revision to it. Temporary instances and
+            // assets deleted concurrently keep (only) the in-memory snapshot.
+            let definition =
+                crate::commands::session_library::sync_instance_definition(&state, &session_id)?
+                    .unwrap_or(crate::commands::session_library::SessionDefinitionState {
+                        saved_session_id: None,
+                        definition: Value::Null,
+                        revision: 0,
+                        persisted: false,
+                    });
+            return serde_json::to_value(definition).map_err(Into::into);
         }
         Some("workspace_store") => {
-            let workspace = command
-                .get("workspace")
-                .cloned()
-                .ok_or_else(|| trdp_invalid_command("workspace_store requires workspace"))?;
-            let runtime_id: crate::session::RuntimeId = command
-                .get("runtimeId")
-                .cloned()
-                .ok_or_else(|| {
-                    AppError::new(
-                        "session_runtime_changed",
-                        "workspace_store requires the current runtimeId",
-                    )
-                })
-                .and_then(|value| {
-                    serde_json::from_value(value).map_err(|error| {
-                        AppError::new(
-                            "session_runtime_changed",
-                            format!("invalid runtimeId for workspace_store: {error}"),
-                        )
-                    })
-                })?;
+            let WorkspaceStoreRequest {
+                workspace,
+                runtime_id,
+                expected_revision,
+            } = parse_workspace_store_command(&command)?;
             validate_workspace_value(&workspace)?;
-            // Persist through the Session Library definition (optimistic revision check against the
-            // database; in-memory only for temporary instances). A deleted asset is never recreated.
-            crate::commands::session_library::persist_instance_definition(
+            // Persist through the single host definition write path (explicit expected-revision
+            // CAS against the library row; in-memory only for temporary/deleted assets). Only the
+            // committing instance's snapshot is aligned and a deleted asset is never recreated.
+            let saved = crate::commands::session_library::persist_instance_definition(
                 &app,
                 &state,
                 &session_id,
                 runtime_id,
+                expected_revision,
                 workspace,
             )?;
-            return Ok(json!({ "stored": true }));
+            return serde_json::to_value(saved).map_err(Into::into);
         }
         Some("dataset_decode") => {
             let path = command
@@ -1846,6 +1862,55 @@ mod tests {
         let error = validate_workspace_value(&value).expect_err("unknown field must fail");
         assert_eq!(error.code, "trdp_workspace_invalid");
         assert!(error.detail.contains("legacy_flag"));
+    }
+
+    #[test]
+    fn workspace_store_requires_current_runtime_and_expected_revision() {
+        let mut command = json!({
+            "command": "workspace_store",
+            "workspace": { "format": "tauterm-trdp-workspace/v2", "objects": [] },
+            "runtimeId": "7",
+            "expectedRevision": 4
+        });
+        let request = parse_workspace_store_command(&command).expect("valid store request");
+        assert_eq!(request.runtime_id.0, 7);
+        assert_eq!(request.expected_revision, 4);
+        assert_eq!(request.workspace["format"], "tauterm-trdp-workspace/v2");
+
+        // A missing or non-numeric expected revision is an invalid command and never falls back
+        // to the handle revision.
+        command.as_object_mut().unwrap().remove("expectedRevision");
+        assert_eq!(
+            parse_workspace_store_command(&command).unwrap_err().code,
+            "trdp_invalid_command"
+        );
+        command
+            .as_object_mut()
+            .unwrap()
+            .insert("expectedRevision".into(), json!("4"));
+        assert_eq!(
+            parse_workspace_store_command(&command).unwrap_err().code,
+            "trdp_invalid_command"
+        );
+
+        // The runtime generation is mandatory and must parse as a positive RuntimeId.
+        command
+            .as_object_mut()
+            .unwrap()
+            .insert("expectedRevision".into(), json!(4));
+        command.as_object_mut().unwrap().remove("runtimeId");
+        assert_eq!(
+            parse_workspace_store_command(&command).unwrap_err().code,
+            "session_runtime_changed"
+        );
+        command
+            .as_object_mut()
+            .unwrap()
+            .insert("runtimeId".into(), json!("not-a-runtime"));
+        assert_eq!(
+            parse_workspace_store_command(&command).unwrap_err().code,
+            "session_runtime_changed"
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import type { BatchUpdatePatch } from "./session-library.ts";
+import { libraryNameKey, normalizeTagName } from "./session-library.ts";
 
 /** Draft for the Batch Edit dialog; every field is explicitly enabled/disabled. */
 export interface BatchEditDraft {
@@ -35,9 +36,9 @@ export function normalizeTagInput(tags: readonly string[]): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const raw of tags) {
-    const name = raw.trim().replace(/\s+/g, " ");
+    const name = normalizeTagName(raw);
     if (!name) continue;
-    const key = name.toLocaleLowerCase();
+    const key = libraryNameKey(name);
     if (seen.has(key)) continue;
     seen.add(key);
     result.push(name);
@@ -53,8 +54,8 @@ export function buildBatchUpdatePatch(draft: BatchEditDraft): BatchUpdatePatch {
   if (draft.addTagsEnabled || draft.removeTagsEnabled) {
     const add = draft.addTagsEnabled ? normalizeTagInput(draft.addTags) : [];
     const remove = draft.removeTagsEnabled ? normalizeTagInput(draft.removeTags) : [];
-    const removeKeys = new Set(remove.map(name => name.toLocaleLowerCase()));
-    const effectiveAdd = add.filter(name => !removeKeys.has(name.toLocaleLowerCase()));
+    const removeKeys = new Set(remove.map(name => libraryNameKey(name)));
+    const effectiveAdd = add.filter(name => !removeKeys.has(libraryNameKey(name)));
     if (effectiveAdd.length > 0) patch.addTags = effectiveAdd;
     if (remove.length > 0) patch.removeTags = remove;
   }
@@ -105,11 +106,11 @@ export interface LibraryTagEditResult {
 }
 
 function normalizeTagDisplayName(raw: string): string {
-  return raw.trim().replace(/\s+/g, " ");
+  return normalizeTagName(raw);
 }
 
 function tagNameKey(raw: string): string {
-  return normalizeTagDisplayName(raw).toLocaleLowerCase();
+  return libraryNameKey(raw);
 }
 
 function tagKeySet(tagNames: readonly string[] | undefined): Set<string> {

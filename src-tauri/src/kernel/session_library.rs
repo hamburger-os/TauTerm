@@ -18,10 +18,11 @@
 //! # D14 旧库处理
 //!
 //! 应用自己的旧 JSON 会话库（`{version: 1|2, sessions: [...]}` 或由会话对象组成的旧裸数组）会被
-//! **直接删除并初始化**，不备份、不迁移。无法识别、损坏或非普通文件的旧库会返回
-//! [`SessionLibraryError::LegacyUnrecognized`] 并保留现场；当前库损坏、非 SQLite、不属于本模块或
-//! schema 不完整时返回明确错误并保持文件字节不变；被占用或不可访问时 fail closed。模块只删除调用方
-//! 传入的 legacy 路径本身，不触碰凭据或其它文件。
+//! **保留**：不删除、不备份、不迁移，也绝不读取旧配置。当前 SQLite 库照常创建或打开，并通过
+//! [`LibraryInit::legacy_present`] 报告旧库仍在；调用方据此记录 Degraded 启动健康项。无法识别、损坏
+//! 或非普通文件的旧库会返回 [`SessionLibraryError::LegacyUnrecognized`] 并保留现场；当前库损坏、非
+//! SQLite、不属于本模块或 schema 不完整时返回明确错误并保持文件字节不变；被占用或不可访问时 fail
+//! closed。模块不删除调用方传入的 legacy 路径，也不触碰凭据或其它文件。
 //!
 //! # 并发与修订
 //!
@@ -57,7 +58,7 @@ type LibraryMigration = fn(&Transaction<'_>) -> Result<(), rusqlite::Error>;
 const LIBRARY_MIGRATIONS: &[(u32, LibraryMigration)] = &[];
 /// 调用方可使用的正式库文件名；模块本身不硬编码应用数据目录。
 pub const SESSION_LIBRARY_DB_FILE_NAME: &str = "sessions.sqlite3";
-/// 调用方可传入 `configure` 的旧 JSON 会话库文件名（D14 删除对象）。
+/// 调用方可传入 `configure` 的旧 JSON 会话库文件名（D14 保留对象，不迁移、不删除）。
 pub const LEGACY_SESSION_LIBRARY_FILE_NAME: &str = "sessions.json";
 /// 连接上的 SQLite `busy_timeout`。
 pub const SESSION_LIBRARY_BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -428,7 +429,8 @@ pub struct SessionOptions {
     pub favorite: bool,
     /// 初始所在文件夹；`None` 表示根目录。必须已存在。
     pub folder_id: Option<String>,
-    /// 初始标签名称；trim、忽略空项、大小写不敏感去重，不存在的标签自动创建。
+    /// 初始标签名称；规范化为 [`canonical_label`] 后忽略空项、大小写不敏感去重，不存在的标签
+    /// 以规范显示名自动创建。
     pub tag_names: Vec<String>,
     /// 初始工程定义；`None` 等价于 JSON `null`，`definition_revision` 仍从 1 开始。
     pub definition: Option<Value>,
@@ -547,8 +549,8 @@ impl Default for DuplicateOptions {
 /// - `folder_set == false` 时目录不变；为 `true` 时 `folder_id: None` 表示移到根目录。
 /// - `favorite` 不改连接配置修订；`transfer_enabled` / `send_bar_enabled` / `name` 是配置字段，
 ///   只要给出（`Some`）就使受影响资产的 `revision` +1。
-/// - `add_tags` / `remove_tags` 是标签**名称**，大小写不敏感、自动创建（add）或仅解除关联（remove）；
-///   同名同时出现时 remove 优先。标签与收藏不改变配置修订。
+/// - `add_tags` / `remove_tags` 是标签**名称**，按 [`canonical_label`] 规范化后大小写不敏感匹配、
+///   自动创建（add）或仅解除关联（remove）；同名同时出现时 remove 优先。标签与收藏不改变配置修订。
 /// - `add_tags`/`remove_tags` 旧标签不会自动删除。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -583,8 +585,8 @@ pub struct FolderDeletion {
 pub struct LibraryInit {
     pub status: LibraryInitStatus,
     pub db_path: PathBuf,
-    /// 本次调用是否删除了已识别的旧 JSON 会话库。
-    pub legacy_removed: bool,
+    /// 已识别的旧 JSON 会话库是否存在。识别出的旧库始终原样保留，不迁移、不删除。
+    pub legacy_present: bool,
 }
 
 /// 初次运行、从已识别旧库初始化，或打开已有当前库。
@@ -593,9 +595,9 @@ pub struct LibraryInit {
 pub enum LibraryInitStatus {
     /// 当前库不存在且没有旧库：已创建空库。
     FirstRun,
-    /// 当前库不存在、已识别旧库并被删除：已创建空库（不迁移旧数据）。
+    /// 当前库不存在、已识别旧库被原样保留：已创建空库（不迁移旧数据）。
     InitializedFromLegacy,
-    /// 当前库已存在并通过校验；若残留已识别旧库也已在本次清理。
+    /// 当前库已存在并通过校验；已识别的旧库（如有）原样保留。
     Opened,
 }
 
@@ -664,15 +666,21 @@ pub struct ImportTagSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportSessionDecision {
     Create,
+    /// Replace only the portable content of an existing local asset. The target must have the
+    /// same plugin; its local folder, favorite flag, tags and usage history are preserved. Both
+    /// the config revision and the definition revision must still match the preview values.
     Replace {
         target_id: String,
         expected_revision: u64,
+        expected_definition_revision: u64,
     },
     Skip,
 }
 
 /// One normalized exchange session. Plugin-owned validation/sanitization happened before this
 /// point; the kernel transaction still pins local revisions and validates all names/uploads.
+/// `folder_archive_id` and `tag_archive_ids` only apply to `Create`; `Replace` ignores them
+/// together with `favorite` so local placement, favorite and tags stay untouched.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportSessionSpec {
     pub archive_id: String,
@@ -707,6 +715,22 @@ pub struct ImportApplyOutcome {
     pub skipped: Vec<String>,
     pub changed_session_ids: Vec<String>,
     pub replaced_details: Vec<SessionDetail>,
+}
+
+/// One session's full detail and engineering definition from the same export read transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportSessionRecord {
+    pub detail: SessionDetail,
+    pub definition: DefinitionRecord,
+}
+
+/// Transactionally consistent full read for export: catalog snapshot plus every session's full
+/// detail and definition, all read under one SQLite read transaction so a concurrent commit can
+/// never mix rows from two revisions of the library.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LibraryExportSnapshot {
+    pub snapshot: LibrarySnapshot,
+    pub sessions: Vec<ExportSessionRecord>,
 }
 
 /// Result of an explicit, user-confirmed library reset.
@@ -794,7 +818,7 @@ impl SessionLibrary {
 
     /// 绑定数据库路径与旧 JSON 库路径，执行 D14 初始化/校验并打开连接。
     ///
-    /// 应用数据目录由调用方决定。同一路径的重复调用是幂等的（返回 `Opened`、`legacy_removed: false`）；
+    /// 应用数据目录由调用方决定。同一路径的重复调用是幂等的（返回 `Opened`、当前旧库存在状态）；
     /// 已成功配置为其它路径时返回 `session_library_conflict`。失败的调用不会留下半初始化状态。
     pub fn configure(
         &self,
@@ -806,10 +830,11 @@ impl SessionLibrary {
         let mut guard = self.lock_inner()?;
         if let Some(open) = guard.as_ref() {
             if open.db_path == db_path {
+                let legacy_present = inspect_recognized_legacy(&legacy_path)?;
                 return Ok(LibraryInit {
                     status: LibraryInitStatus::Opened,
                     db_path: open.db_path.clone(),
-                    legacy_removed: false,
+                    legacy_present,
                 });
             }
             return Err(SessionLibraryError::Conflict {
@@ -909,9 +934,34 @@ impl SessionLibrary {
     }
 }
 
+/// The schema version, canonical DDL and forward-only migration chain an open targets.
+///
+/// Production always uses [`CURRENT_SCHEMA`]; owning the three pieces in one value lets tests
+/// exercise a real v1 → v2 migration + validation + reopen path without mutating the shipped
+/// schema version.
+struct SchemaTarget<'a> {
+    version: u32,
+    schema_sql: &'a str,
+    migrations: &'a [(u32, LibraryMigration)],
+}
+
+const CURRENT_SCHEMA: SchemaTarget<'static> = SchemaTarget {
+    version: LIBRARY_SCHEMA_VERSION,
+    schema_sql: SCHEMA_SQL,
+    migrations: LIBRARY_MIGRATIONS,
+};
+
 fn open_library(
     db_path: &Path,
     legacy_path: &Path,
+) -> Result<(OpenLibrary, LibraryInit), SessionLibraryError> {
+    open_library_with_schema(db_path, legacy_path, &CURRENT_SCHEMA)
+}
+
+fn open_library_with_schema(
+    db_path: &Path,
+    legacy_path: &Path,
+    schema: &SchemaTarget<'_>,
 ) -> Result<(OpenLibrary, LibraryInit), SessionLibraryError> {
     let db_exists = match std::fs::metadata(db_path) {
         Ok(metadata) => {
@@ -934,12 +984,9 @@ fn open_library(
     };
 
     if db_exists {
-        let connection = validate_existing_database(db_path)?;
-        // D14: 只有当前库通过校验后才清理残留的已识别旧库；未知旧库会报错并保留两者。
+        let connection = validate_existing_database(db_path, schema)?;
+        // D14: 已识别的旧库原样保留（不删除、不迁移）；未知/损坏旧库仍报错并保留两者。
         let legacy_present = inspect_recognized_legacy(legacy_path)?;
-        if legacy_present {
-            remove_recognized_legacy(legacy_path)?;
-        }
         finalize_connection(&connection, db_path)?;
         let open = OpenLibrary {
             connection,
@@ -948,23 +995,15 @@ fn open_library(
         let init = LibraryInit {
             status: LibraryInitStatus::Opened,
             db_path: db_path.to_path_buf(),
-            legacy_removed: legacy_present,
+            legacy_present,
         };
         return Ok((open, init));
     }
 
-    // D14: 当前库不存在时先识别旧库（只读）。未知/损坏/不可读的旧库必须阻止创建数据库，
-    // 且此时不删除旧库、不创建任何文件；数据库创建失败时旧库也保持原样。
+    // D14: 当前库不存在时先识别旧库（只读）。已识别旧库保持原样；未知/损坏/不可读的旧库
+    // 必须阻止创建数据库，且此时不删除旧库、不创建任何文件。
     let legacy_present = inspect_recognized_legacy(legacy_path)?;
-    let connection = create_fresh_database(db_path)?;
-    if legacy_present {
-        if let Err(error) = remove_recognized_legacy(legacy_path) {
-            // 旧库删不掉时回滚刚创建的空库，恢复到“旧库仍在、无当前库”的现场。
-            drop(connection);
-            remove_fresh_database_files(db_path);
-            return Err(error);
-        }
-    }
+    let connection = create_fresh_database(db_path, schema)?;
     let status = if legacy_present {
         LibraryInitStatus::InitializedFromLegacy
     } else {
@@ -977,13 +1016,16 @@ fn open_library(
     let init = LibraryInit {
         status,
         db_path: db_path.to_path_buf(),
-        legacy_removed: legacy_present,
+        legacy_present,
     };
     Ok((open, init))
 }
 
 /// 校验已有数据库且不改写其字节。失败时连接被丢弃，文件保持原样。
-fn validate_existing_database(db_path: &Path) -> Result<Connection, SessionLibraryError> {
+fn validate_existing_database(
+    db_path: &Path,
+    schema: &SchemaTarget<'_>,
+) -> Result<Connection, SessionLibraryError> {
     let metadata = std::fs::metadata(db_path)
         .map_err(|error| io_unavailable(db_path, "cannot inspect session library", error))?;
     if metadata.len() == 0 {
@@ -1051,8 +1093,8 @@ fn validate_existing_database(db_path: &Path) -> Result<Connection, SessionLibra
             .map_err(|error| {
                 datastore_error(db_path, "cannot read session library schema version", error)
             })?;
-        if user_version == LIBRARY_SCHEMA_VERSION {
-            validate_schema(&transaction, db_path)?;
+        if user_version == schema.version {
+            validate_schema(&transaction, db_path, schema)?;
             transaction.commit().map_err(|error| {
                 datastore_error(db_path, "cannot finish session library validation", error)
             })?;
@@ -1064,34 +1106,36 @@ fn validate_existing_database(db_path: &Path) -> Result<Connection, SessionLibra
         user_version
     };
 
-    if user_version > LIBRARY_SCHEMA_VERSION {
+    if user_version > schema.version {
         return Err(SessionLibraryError::Unsupported {
             path: db_path.to_path_buf(),
             detail: format!(
                 "session library schema version {user_version} is newer than supported version \
-                 {LIBRARY_SCHEMA_VERSION}"
+                 {}",
+                schema.version
             ),
         });
     }
-    if user_version < LIBRARY_SCHEMA_VERSION {
-        if migration_target(user_version, LIBRARY_MIGRATIONS) != Some(LIBRARY_SCHEMA_VERSION) {
+    if user_version < schema.version {
+        if migration_target(user_version, schema.migrations) != Some(schema.version) {
             return Err(SessionLibraryError::Unsupported {
                 path: db_path.to_path_buf(),
                 detail: format!(
                     "session library schema version {user_version} has no forward migration path \
-                     to {LIBRARY_SCHEMA_VERSION}"
+                     to {}",
+                    schema.version
                 ),
             });
         }
         backup_before_migration(&connection, db_path, user_version)?;
-        let migrated = run_migrations(&mut connection, db_path, user_version, LIBRARY_MIGRATIONS)?;
-        debug_assert_eq!(migrated, LIBRARY_SCHEMA_VERSION);
+        let migrated = run_migrations(&mut connection, db_path, user_version, schema.migrations)?;
+        debug_assert_eq!(migrated, schema.version);
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| {
                 datastore_error(db_path, "cannot validate migrated session library", error)
             })?;
-        validate_schema(&transaction, db_path)?;
+        validate_schema(&transaction, db_path, schema)?;
         transaction.commit().map_err(|error| {
             datastore_error(db_path, "cannot finish migrated library validation", error)
         })?;
@@ -1202,34 +1246,396 @@ fn normalize_schema_sql(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn schema_objects(
-    conn: &Connection,
-    path: &Path,
-) -> Result<Vec<(String, String, String)>, SessionLibraryError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT type, name, sql FROM sqlite_schema \
-             WHERE sql IS NOT NULL ORDER BY type, name",
-        )
-        .map_err(|error| datastore_error(path, "cannot list session library schema", error))?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                normalize_schema_sql(&row.get::<_, String>(2)?),
-            ))
-        })
-        .map_err(|error| datastore_error(path, "cannot list session library schema", error))?;
-    let mut objects = Vec::new();
-    for row in rows {
-        objects
-            .push(row.map_err(|error| datastore_error(path, "cannot read schema object", error))?);
+/// Normalize a SQL fragment (default value, check expression, partial-index predicate or type
+/// name) for comparison: collapse whitespace and lowercase unquoted text. Quoted identifiers and
+/// string literals keep their exact bytes; SQL keywords, function names and identifiers are
+/// case-insensitive in SQLite.
+fn normalize_sql_fragment(sql: &str) -> String {
+    let collapsed = normalize_schema_sql(sql);
+    let mut normalized = String::with_capacity(collapsed.len());
+    let mut quote: Option<char> = None;
+    let mut chars = collapsed.chars().peekable();
+    while let Some(character) = chars.next() {
+        match quote {
+            Some(closing) => {
+                normalized.push(character);
+                if character == closing {
+                    if closing != ']' && chars.peek() == Some(&closing) {
+                        normalized.push(chars.next().expect("peeked quote character"));
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            None => {
+                if character == '\'' || character == '"' || character == '`' {
+                    quote = Some(character);
+                    normalized.push(character);
+                } else if character == '[' {
+                    quote = Some(']');
+                    normalized.push(character);
+                } else {
+                    normalized.push(character.to_ascii_lowercase());
+                }
+            }
+        }
     }
-    Ok(objects)
+    normalized
 }
 
-fn expected_schema_objects() -> Result<Vec<(String, String, String)>, SessionLibraryError> {
+/// If `bytes[index]` opens a SQL quote (`'`, `"`, `` ` `` or `[`), return the index just past its
+/// closing delimiter; otherwise `None`. Doubled quote characters escape themselves.
+fn skip_sql_quoted(bytes: &[u8], index: usize) -> Option<usize> {
+    let opening = *bytes.get(index)?;
+    let closing = match opening {
+        b'\'' => b'\'',
+        b'"' => b'"',
+        b'`' => b'`',
+        b'[' => b']',
+        _ => return None,
+    };
+    let mut cursor = index + 1;
+    while cursor < bytes.len() {
+        if bytes[cursor] == closing {
+            if closing != b']' && cursor + 1 < bytes.len() && bytes[cursor + 1] == closing {
+                cursor += 2;
+                continue;
+            }
+            return Some(cursor + 1);
+        }
+        cursor += 1;
+    }
+    Some(bytes.len())
+}
+
+fn is_sql_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+fn is_sql_keyword_at(bytes: &[u8], index: usize, keyword: &[u8]) -> bool {
+    let Some(candidate) = bytes.get(index..index + keyword.len()) else {
+        return false;
+    };
+    if !candidate.eq_ignore_ascii_case(keyword) {
+        return false;
+    }
+    let before_ok = index == 0 || !is_sql_identifier_byte(bytes[index - 1]);
+    let after = index + keyword.len();
+    let after_ok = after >= bytes.len() || !is_sql_identifier_byte(bytes[after]);
+    before_ok && after_ok
+}
+
+/// Extract every `CHECK (...)` constraint expression from a `CREATE TABLE` statement, keeping
+/// only whitespace/case-normalized content so a semantically identical rebuild passes.
+fn extract_check_constraints(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut checks = Vec::new();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if let Some(after_quote) = skip_sql_quoted(bytes, cursor) {
+            cursor = after_quote;
+            continue;
+        }
+        if is_sql_keyword_at(bytes, cursor, b"CHECK") {
+            let mut open = cursor + b"CHECK".len();
+            while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+                open += 1;
+            }
+            if open < bytes.len() && bytes[open] == b'(' {
+                let mut depth = 0usize;
+                let mut end = open;
+                while end < bytes.len() {
+                    if let Some(after_quote) = skip_sql_quoted(bytes, end) {
+                        end = after_quote;
+                        continue;
+                    }
+                    match bytes[end] {
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            end += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                if depth == 0 {
+                    // Normalize the keyword/parenthesis spacing too: `CHECK (...)` and
+                    // `check(...)` are the same constraint.
+                    checks.push(format!("check{}", normalize_sql_fragment(&sql[open..end])));
+                    cursor = end;
+                    continue;
+                }
+            }
+        }
+        cursor += 1;
+    }
+    checks
+}
+
+/// Extract the partial-index `WHERE` predicate (normalized), if the statement has one.
+fn extract_index_where(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut depth = 0i32;
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if let Some(after_quote) = skip_sql_quoted(bytes, cursor) {
+            cursor = after_quote;
+            continue;
+        }
+        match bytes[cursor] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {
+                if depth == 0 && is_sql_keyword_at(bytes, cursor, b"WHERE") {
+                    let predicate = normalize_sql_fragment(&sql[cursor + b"WHERE".len()..]);
+                    return (!predicate.is_empty()).then_some(predicate);
+                }
+            }
+        }
+        cursor += 1;
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ColumnFingerprint {
+    name: String,
+    declared_type: String,
+    not_null: bool,
+    default_value: Option<String>,
+    primary_key: u32,
+    hidden: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TableFingerprint {
+    name: String,
+    columns: Vec<ColumnFingerprint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexColumnFingerprint {
+    name: Option<String>,
+    descending: bool,
+    collation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexFingerprint {
+    name: String,
+    table: String,
+    unique: bool,
+    origin: String,
+    partial: bool,
+    columns: Vec<IndexColumnFingerprint>,
+    predicate: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ForeignKeyFingerprint {
+    table: String,
+    id: i64,
+    seq: i64,
+    referenced_table: String,
+    from: String,
+    to: Option<String>,
+    on_update: String,
+    on_delete: String,
+    match_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SchemaFingerprint {
+    tables: Vec<TableFingerprint>,
+    indexes: Vec<IndexFingerprint>,
+    foreign_keys: Vec<ForeignKeyFingerprint>,
+    checks: Vec<(String, String)>,
+    other_objects: Vec<(String, String)>,
+}
+
+/// Build a structural fingerprint of the actual SQLite schema from PRAGMAs: tables, ordered columns
+/// (declared type, NOT NULL, default, primary-key ordinal, hidden flag), indexes (unique/origin/
+/// partial/ordered key columns/collation/partial predicate), foreign keys and their actions.
+/// CHECK constraints and partial-index predicates have no PRAGMA surface, so only those
+/// expressions are read from DDL and compared structurally; formatting and keyword case are
+/// ignored.
+fn schema_fingerprint(
+    conn: &Connection,
+    path: &Path,
+) -> Result<SchemaFingerprint, SessionLibraryError> {
+    let mut table_statement = conn
+        .prepare(
+            "SELECT name, sql FROM sqlite_schema \
+             WHERE type = 'table' AND lower(substr(name, 1, 7)) <> 'sqlite_' ORDER BY name",
+        )
+        .map_err(|error| datastore_error(path, "cannot list session library tables", error))?;
+    let table_rows = table_statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|error| datastore_error(path, "cannot list session library tables", error))?;
+    let tables: Vec<(String, Option<String>)> =
+        collect_rows(table_rows, path, "cannot read session library tables")?;
+
+    let mut table_fingerprints = Vec::with_capacity(tables.len());
+    let mut index_fingerprints = Vec::new();
+    let mut foreign_keys = Vec::new();
+    let mut checks = Vec::new();
+    for (table_name, table_sql) in &tables {
+        let mut column_statement = conn
+            .prepare(
+                "SELECT cid, name, type, \"notnull\", dflt_value, pk, hidden \
+                 FROM pragma_table_xinfo(?1) ORDER BY cid",
+            )
+            .map_err(|error| datastore_error(path, "cannot read table columns", error))?;
+        let column_rows = column_statement
+            .query_map([table_name.as_str()], |row| {
+                Ok(ColumnFingerprint {
+                    name: row.get(1)?,
+                    declared_type: normalize_sql_fragment(&row.get::<_, String>(2)?),
+                    not_null: row.get::<_, i64>(3)? != 0,
+                    default_value: row
+                        .get::<_, Option<String>>(4)?
+                        .map(|value| normalize_sql_fragment(&value)),
+                    primary_key: row.get::<_, i64>(5)? as u32,
+                    hidden: row.get::<_, i64>(6)?,
+                })
+            })
+            .map_err(|error| datastore_error(path, "cannot read table columns", error))?;
+        let columns: Vec<ColumnFingerprint> =
+            collect_rows(column_rows, path, "cannot read table columns")?;
+        if let Some(sql) = table_sql {
+            for expression in extract_check_constraints(sql) {
+                checks.push((table_name.clone(), expression));
+            }
+        }
+        table_fingerprints.push(TableFingerprint {
+            name: table_name.clone(),
+            columns,
+        });
+
+        let mut index_statement = conn
+            .prepare(
+                "SELECT seq, name, \"unique\", origin, partial \
+                 FROM pragma_index_list(?1) ORDER BY name",
+            )
+            .map_err(|error| datastore_error(path, "cannot list table indexes", error))?;
+        let index_rows = index_statement
+            .query_map([table_name.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                ))
+            })
+            .map_err(|error| datastore_error(path, "cannot list table indexes", error))?;
+        let indexes: Vec<(String, bool, String, bool)> =
+            collect_rows(index_rows, path, "cannot list table indexes")?;
+        for (index_name, unique, origin, partial) in indexes {
+            let mut index_column_statement = conn
+                .prepare(
+                    "SELECT seqno, cid, name, \"desc\", coll, key \
+                     FROM pragma_index_xinfo(?1) ORDER BY seqno",
+                )
+                .map_err(|error| datastore_error(path, "cannot read index columns", error))?;
+            let index_column_rows = index_column_statement
+                .query_map([index_name.as_str()], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)? != 0,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)? != 0,
+                    ))
+                })
+                .map_err(|error| datastore_error(path, "cannot read index columns", error))?;
+            let key_columns: Vec<(Option<String>, bool, Option<String>, bool)> =
+                collect_rows(index_column_rows, path, "cannot read index columns")?;
+            let columns = key_columns
+                .into_iter()
+                .filter(|(_, _, _, key)| *key)
+                .map(|(name, descending, collation, _)| IndexColumnFingerprint {
+                    name,
+                    descending,
+                    collation: collation.unwrap_or_default().trim().to_ascii_lowercase(),
+                })
+                .collect();
+            let definition: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?1 AND tbl_name = ?2",
+                    params![index_name.as_str(), table_name.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| datastore_error(path, "cannot read index definition", error))?
+                .flatten();
+            let predicate = definition.as_deref().and_then(extract_index_where);
+            index_fingerprints.push(IndexFingerprint {
+                name: index_name,
+                table: table_name.clone(),
+                unique,
+                origin: origin.trim().to_ascii_lowercase(),
+                partial,
+                columns,
+                predicate,
+            });
+        }
+
+        let mut foreign_key_statement = conn
+            .prepare(
+                "SELECT id, seq, \"table\", \"from\", \"to\", on_update, on_delete, \"match\" \
+                 FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
+            )
+            .map_err(|error| datastore_error(path, "cannot read foreign keys", error))?;
+        let foreign_key_rows = foreign_key_statement
+            .query_map([table_name.as_str()], |row| {
+                Ok(ForeignKeyFingerprint {
+                    table: table_name.clone(),
+                    id: row.get(0)?,
+                    seq: row.get(1)?,
+                    referenced_table: row.get(2)?,
+                    from: row.get(3)?,
+                    to: row.get(4)?,
+                    on_update: row.get::<_, String>(5)?.trim().to_ascii_uppercase(),
+                    on_delete: row.get::<_, String>(6)?.trim().to_ascii_uppercase(),
+                    match_kind: row.get::<_, String>(7)?.trim().to_ascii_uppercase(),
+                })
+            })
+            .map_err(|error| datastore_error(path, "cannot read foreign keys", error))?;
+        foreign_keys.extend(collect_rows(
+            foreign_key_rows,
+            path,
+            "cannot read foreign keys",
+        )?);
+    }
+    let mut other_statement = conn
+        .prepare(
+            "SELECT type, name FROM sqlite_schema \
+             WHERE type NOT IN ('table', 'index') AND lower(substr(name, 1, 7)) <> 'sqlite_' \
+             ORDER BY type, name",
+        )
+        .map_err(|error| datastore_error(path, "cannot list schema objects", error))?;
+    let other_rows = other_statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| datastore_error(path, "cannot list schema objects", error))?;
+    let other_objects = collect_rows(other_rows, path, "cannot list schema objects")?;
+    Ok(SchemaFingerprint {
+        tables: table_fingerprints,
+        indexes: index_fingerprints,
+        foreign_keys,
+        checks,
+        other_objects,
+    })
+}
+
+fn expected_schema_fingerprint(schema_sql: &str) -> Result<SchemaFingerprint, SessionLibraryError> {
     let memory = Connection::open_in_memory().map_err(|error| {
         datastore_error(
             Path::new("<memory>"),
@@ -1237,40 +1643,126 @@ fn expected_schema_objects() -> Result<Vec<(String, String, String)>, SessionLib
             error,
         )
     })?;
-    memory.execute_batch(SCHEMA_SQL).map_err(|error| {
+    memory.execute_batch(schema_sql).map_err(|error| {
         datastore_error(Path::new("<memory>"), "cannot build expected schema", error)
     })?;
-    schema_objects(&memory, Path::new("<memory>"))
+    schema_fingerprint(&memory, Path::new("<memory>"))
 }
 
-fn validate_schema(conn: &Connection, path: &Path) -> Result<(), SessionLibraryError> {
-    // Compare the canonical schema SQL, not only table/column names. This covers declared
-    // constraints, unique indexes, foreign-key actions and triggers, so a restored database
-    // missing them cannot silently accept orphan rows or duplicate names.
-    let actual = schema_objects(conn, path)?;
-    let expected = expected_schema_objects()?;
+fn describe_schema_difference(actual: &SchemaFingerprint, expected: &SchemaFingerprint) -> String {
+    let mut differences = Vec::new();
+    for table in &expected.tables {
+        match actual
+            .tables
+            .iter()
+            .find(|candidate| candidate.name == table.name)
+        {
+            None => differences.push(format!("missing table {}", table.name)),
+            Some(found) if found != table => {
+                differences.push(format!("table {} differs", table.name))
+            }
+            Some(_) => {}
+        }
+    }
+    for table in &actual.tables {
+        if !expected
+            .tables
+            .iter()
+            .any(|candidate| candidate.name == table.name)
+        {
+            differences.push(format!("unexpected table {}", table.name));
+        }
+    }
+    for index in &expected.indexes {
+        match actual
+            .indexes
+            .iter()
+            .find(|candidate| candidate.name == index.name && candidate.table == index.table)
+        {
+            None => differences.push(format!("missing index {} on {}", index.name, index.table)),
+            Some(found) if found != index => {
+                differences.push(format!("index {} on {} differs", index.name, index.table))
+            }
+            Some(_) => {}
+        }
+    }
+    for index in &actual.indexes {
+        if !expected
+            .indexes
+            .iter()
+            .any(|candidate| candidate.name == index.name && candidate.table == index.table)
+        {
+            differences.push(format!(
+                "unexpected index {} on {}",
+                index.name, index.table
+            ));
+        }
+    }
+    let foreign_keys_differ = |table: &str| {
+        let expected_keys: Vec<&ForeignKeyFingerprint> = expected
+            .foreign_keys
+            .iter()
+            .filter(|key| key.table == table)
+            .collect();
+        let actual_keys: Vec<&ForeignKeyFingerprint> = actual
+            .foreign_keys
+            .iter()
+            .filter(|key| key.table == table)
+            .collect();
+        expected_keys != actual_keys
+    };
+    for table in &expected.tables {
+        if foreign_keys_differ(&table.name) {
+            differences.push(format!("foreign keys differ on table {}", table.name));
+        }
+    }
+    for table in &expected.tables {
+        let expected_checks: Vec<&String> = expected
+            .checks
+            .iter()
+            .filter(|(name, _)| name == &table.name)
+            .map(|(_, expression)| expression)
+            .collect();
+        let actual_checks: Vec<&String> = actual
+            .checks
+            .iter()
+            .filter(|(name, _)| name == &table.name)
+            .map(|(_, expression)| expression)
+            .collect();
+        if expected_checks != actual_checks {
+            differences.push(format!("check constraints differ on table {}", table.name));
+        }
+    }
+    if actual.other_objects != expected.other_objects {
+        differences.push(format!(
+            "unexpected schema objects {:?}",
+            actual.other_objects
+        ));
+    }
+    if differences.is_empty() {
+        differences.push("structural fingerprint mismatch".to_string());
+    }
+    differences.join("; ")
+}
+
+fn validate_schema(
+    conn: &Connection,
+    path: &Path,
+    schema: &SchemaTarget<'_>,
+) -> Result<(), SessionLibraryError> {
+    // Structural fingerprint from PRAGMAs (plus CHECK/partial-index expressions) instead of raw
+    // DDL text: a restored database missing tables/columns, NOT NULL/default/PK constraints,
+    // unique or partial indexes, foreign keys/actions, CHECK constraints or carrying unexpected
+    // objects is rejected, while formatting-equivalent DDL and migrations are accepted.
+    let actual = schema_fingerprint(conn, path)?;
+    let expected = expected_schema_fingerprint(schema.schema_sql)?;
     if actual != expected {
-        let describe = |objects: &[(String, String, String)]| {
-            objects
-                .iter()
-                .map(|(kind, name, sql)| format!("{kind}:{name}:{sql}"))
-                .collect::<Vec<_>>()
-        };
-        let actual_lines = describe(&actual);
-        let expected_lines = describe(&expected);
-        let missing: Vec<&String> = expected_lines
-            .iter()
-            .filter(|line| !actual_lines.contains(line))
-            .collect();
-        let unexpected: Vec<&String> = actual_lines
-            .iter()
-            .filter(|line| !expected_lines.contains(line))
-            .collect();
         return Err(SessionLibraryError::Corrupt {
             path: path.to_path_buf(),
             detail: format!(
-                "session library schema differs from version {}: missing or changed {missing:?}; unexpected {unexpected:?}",
-                LIBRARY_SCHEMA_VERSION
+                "session library schema differs from version {}: {}",
+                schema.version,
+                describe_schema_difference(&actual, &expected)
             ),
         });
     }
@@ -1306,8 +1798,11 @@ fn validate_schema(conn: &Connection, path: &Path) -> Result<(), SessionLibraryE
     Ok(())
 }
 
-fn create_fresh_database(db_path: &Path) -> Result<Connection, SessionLibraryError> {
-    let result = create_fresh_database_inner(db_path);
+fn create_fresh_database(
+    db_path: &Path,
+    schema: &SchemaTarget<'_>,
+) -> Result<Connection, SessionLibraryError> {
+    let result = create_fresh_database_inner(db_path, schema);
     if result.is_err() {
         // 失败时不留下半初始化的新库。
         remove_fresh_database_files(db_path);
@@ -1323,7 +1818,10 @@ fn remove_fresh_database_files(db_path: &Path) {
     }
 }
 
-fn create_fresh_database_inner(db_path: &Path) -> Result<Connection, SessionLibraryError> {
+fn create_fresh_database_inner(
+    db_path: &Path,
+    schema: &SchemaTarget<'_>,
+) -> Result<Connection, SessionLibraryError> {
     if let Some(parent) = db_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|error| {
@@ -1361,16 +1859,21 @@ fn create_fresh_database_inner(db_path: &Path) -> Result<Connection, SessionLibr
                     error,
                 )
             })?;
-        transaction.execute_batch(SCHEMA_SQL).map_err(|error| {
-            datastore_error(db_path, "cannot create session library schema", error)
-        })?;
+        transaction
+            .execute_batch(schema.schema_sql)
+            .map_err(|error| {
+                datastore_error(db_path, "cannot create session library schema", error)
+            })?;
         // application_id / user_version 在回滚日志模式下与 schema 同事务提交，随后再切 WAL；
         // 这样即使初始化后立刻崩溃，WAL 尚未 checkpoint 时主库头也已是可识别的值。
         transaction
             .execute_batch(&format!(
-                "PRAGMA application_id = {LIBRARY_APPLICATION_ID}; PRAGMA user_version = {LIBRARY_SCHEMA_VERSION};"
+                "PRAGMA application_id = {LIBRARY_APPLICATION_ID}; PRAGMA user_version = {};",
+                schema.version
             ))
-            .map_err(|error| datastore_error(db_path, "cannot stamp session library identity", error))?;
+            .map_err(|error| {
+                datastore_error(db_path, "cannot stamp session library identity", error)
+            })?;
         transaction.commit().map_err(|error| {
             datastore_error(
                 db_path,
@@ -1415,10 +1918,10 @@ fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// 只读检查旧 JSON 会话库：不存在返回 `false`；存在且被识别返回 `true`（**不删除**）。
+/// 只读检查旧 JSON 会话库：不存在返回 `false`；存在且被识别返回 `true`（**不删除、不迁移**）。
 ///
 /// 未知内容、非普通文件（目录、符号链接等）返回 `LegacyUnrecognized`；读取失败返回 `Unavailable`。
-/// 删除由调用方在确认当前库可创建/已通过校验后单独执行。
+/// 识别出的旧库始终原样留在磁盘上，由调用方记录 Degraded 启动健康项。
 fn inspect_recognized_legacy(legacy_path: &Path) -> Result<bool, SessionLibraryError> {
     let metadata = match std::fs::symlink_metadata(legacy_path) {
         Ok(metadata) => metadata,
@@ -1434,7 +1937,7 @@ fn inspect_recognized_legacy(legacy_path: &Path) -> Result<bool, SessionLibraryE
     if !metadata.file_type().is_file() {
         return Err(SessionLibraryError::LegacyUnrecognized {
             path: legacy_path.to_path_buf(),
-            detail: "legacy session library path is not a regular file; refusing to remove it"
+            detail: "legacy session library path is not a regular file; refusing to touch it"
                 .to_string(),
         });
     }
@@ -1448,20 +1951,9 @@ fn inspect_recognized_legacy(legacy_path: &Path) -> Result<bool, SessionLibraryE
     Ok(true)
 }
 
-/// 删除已经 [`inspect_recognized_legacy`] 识别过的旧 JSON 会话库文件本身（不备份、不迁移）。
-fn remove_recognized_legacy(legacy_path: &Path) -> Result<(), SessionLibraryError> {
-    std::fs::remove_file(legacy_path).map_err(|error| {
-        io_unavailable(
-            legacy_path,
-            "cannot remove the recognized legacy session library",
-            error,
-        )
-    })
-}
-
 /// 仅识别应用自己的旧会话库：版本化 `{version: 1|2, sessions: [...]}`，或由会话对象组成的
 /// 非空旧裸数组。每个元素必须是对象，且含非空字符串 `id`、`name`、`plugin_id`。
-/// 空裸数组没有足够证据，按未知格式处理（保留、不删除）。
+/// 空裸数组没有足够证据，按未知格式处理（保留、不删除）。识别后的旧库也不会被删除。
 fn recognize_legacy_bytes(bytes: &[u8]) -> Result<(), String> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|error| format!("legacy session library is not valid JSON: {error}"))?;
@@ -1546,6 +2038,22 @@ impl SessionLibrary {
     /// 按需读取工程定义及其独立修订号。未设置过时 `definition` 为 JSON `null`、修订为 1。
     pub fn get_definition(&self, id: &str) -> Result<DefinitionRecord, SessionLibraryError> {
         self.read(|conn, path| load_definition(conn, path, id))
+    }
+
+    /// Read the catalog, every session detail and every engineering definition in one consistent
+    /// read transaction for export. No per-session read can observe a newer commit than the
+    /// catalog it is exported with.
+    pub fn export_snapshot(&self) -> Result<LibraryExportSnapshot, SessionLibraryError> {
+        self.read(|conn, path| {
+            let snapshot = read_snapshot(conn, path)?;
+            let mut sessions = Vec::with_capacity(snapshot.sessions.len());
+            for summary in &snapshot.sessions {
+                let detail = load_detail(conn, path, summary.id.as_str())?;
+                let definition = load_definition(conn, path, summary.id.as_str())?;
+                sessions.push(ExportSessionRecord { detail, definition });
+            }
+            Ok(LibraryExportSnapshot { snapshot, sessions })
+        })
     }
 }
 
@@ -1895,18 +2403,19 @@ fn to_json_text(value: &Value, field: &str) -> Result<String, SessionLibraryErro
     })
 }
 
-/// trim、丢弃空项、大小写不敏感去重（保留首次出现的写法）；返回 `(name_key, display_name)`。
+/// 规范化为 [`canonical_label`]（NFC、去首尾空白、内部空白折叠为 ASCII 空格），丢弃空项，并按
+/// 大小写不敏感键去重（保留首次出现的规范写法）；返回 `(name_key, display_name)`。
 fn normalize_tag_names(names: &[impl AsRef<str>]) -> Vec<(String, String)> {
     let mut seen = HashSet::new();
     let mut normalized = Vec::new();
     for raw in names {
-        let trimmed = raw.as_ref().trim();
-        if trimmed.is_empty() {
+        let canonical = canonical_label(raw.as_ref());
+        if canonical.is_empty() {
             continue;
         }
-        let key = name_key(trimmed);
+        let key = name_key(&canonical);
         if seen.insert(key.clone()) {
-            normalized.push((key, trimmed.to_string()));
+            normalized.push((key, canonical));
         }
     }
     normalized
@@ -2005,7 +2514,10 @@ fn find_tag_by_id(
     .map_err(|error| datastore_error(path, "cannot read tag", error))
 }
 
-/// 按 `name_key` 查找标签，不存在则以 `name` 新建。返回 `(tag_id, 新建的 Tag)`。
+/// 按 `name_key` 查找标签，不存在则以规范化的 `name` 新建。返回 `(tag_id, 新建的 Tag)`。
+///
+/// 显示名始终经 [`canonical_label`] 规范化后落库，与 `create_tag`/`rename_tag` 保持同一形态；
+/// 已存在的标签保留其当前规范显示名。
 fn upsert_tag(
     conn: &Connection,
     path: &Path,
@@ -2016,9 +2528,11 @@ fn upsert_tag(
     if let Some(existing) = find_tag_by_key(conn, path, key)? {
         return Ok((existing.id, None));
     }
+    let display_name = validate_name(name, "name")?;
+    let key = name_key(&display_name);
     let tag = Tag {
         id: Uuid::new_v4().to_string(),
-        name: name.to_string(),
+        name: display_name,
         created_at: now,
     };
     conn.execute(
@@ -2264,6 +2778,14 @@ impl SessionLibrary {
                     "config",
                 ));
             }
+            if current.plugin_id != update.plugin_id {
+                return Err(SessionLibraryError::Invalid {
+                    detail: format!(
+                        "plugin of saved session {} cannot be changed in place ({} -> {}); create a new asset instead",
+                        update.id, current.plugin_id, update.plugin_id
+                    ),
+                });
+            }
             let name = validate_name(&update.name, "name")?;
             let plugin_id = validate_required_text(&update.plugin_id, "pluginId")?;
             let endpoint = validate_required_text(&update.endpoint, "endpoint")?;
@@ -2457,7 +2979,8 @@ impl SessionLibrary {
 
     /// 用标签名称集合替换会话的标签关联。
     ///
-    /// 名称 trim、忽略空项、大小写不敏感去重（保留首次写法）；不存在且非空的名称自动创建标签。
+    /// 名称规范化为 NFC、去首尾空白、内部空白折叠为单个 ASCII 空格后忽略空项、大小写不敏感
+    /// 去重（保留首次出现的规范写法）；不存在且非空的名称以规范显示名自动创建标签。
     /// 传入空集合即清空关联。替换关联不改变连接配置修订；不自动删除任何旧标签。
     pub fn set_session_tags(
         &self,
@@ -3529,8 +4052,11 @@ impl SessionLibrary {
 impl SessionLibrary {
     /// Apply one validated exchange plan in a single `BEGIN IMMEDIATE` transaction.
     ///
-    /// Local revisions pinned for `Replace` and all selected session payloads are checked before
-    /// the first row is written. Folders/tags are created only when reachable from a selected
+    /// All `Replace` targets are validated before the first row is written: the target must exist,
+    /// keep the same plugin, and still match BOTH the pinned config revision and the pinned
+    /// definition revision from the preview. Replace then writes only portable content (name,
+    /// connection config, options and definition); the local folder, favorite flag, tags and
+    /// usage history stay untouched. Folders/tags are created only when reachable from a `Create`
     /// session. Any error rolls the whole import back; credentials are never written here and the
     /// returned previous details let the caller retire old references after commit.
     pub fn apply_import(
@@ -3562,6 +4088,59 @@ impl SessionLibrary {
         }
         self.write(|transaction, path| {
             let now = now_ms();
+            // Pin every replace target's two revisions (and plugin) before any folder, tag or
+            // session row is written. The map keeps the exact pre-replace detail/definition used
+            // by the update step below; duplicate targets are rejected instead of applying twice.
+            let mut replace_targets: HashMap<String, (SessionDetail, Value)> = HashMap::new();
+            for spec in &plan.sessions {
+                let ImportSessionDecision::Replace {
+                    target_id,
+                    expected_revision,
+                    expected_definition_revision,
+                } = &spec.decision
+                else {
+                    continue;
+                };
+                if replace_targets.contains_key(target_id) {
+                    return Err(SessionLibraryError::Invalid {
+                        detail: format!(
+                            "import plan replaces session {target_id} more than once"
+                        ),
+                    });
+                }
+                let previous = load_detail(transaction, path, target_id)?;
+                if previous.summary.revision != *expected_revision {
+                    return Err(SessionLibraryError::Conflict {
+                        detail: format!(
+                            "session {target_id} config revision conflict: expected {expected_revision}, actual {}",
+                            previous.summary.revision
+                        ),
+                        expected: Some(*expected_revision),
+                        actual: Some(previous.summary.revision),
+                    });
+                }
+                if previous.summary.definition_revision != *expected_definition_revision {
+                    return Err(SessionLibraryError::Conflict {
+                        detail: format!(
+                            "session {target_id} definition revision conflict: expected {expected_definition_revision}, actual {}",
+                            previous.summary.definition_revision
+                        ),
+                        expected: Some(*expected_definition_revision),
+                        actual: Some(previous.summary.definition_revision),
+                    });
+                }
+                let plugin_id = validate_required_text(&spec.plugin_id, "pluginId")?;
+                if previous.summary.plugin_id != plugin_id {
+                    return Err(SessionLibraryError::Invalid {
+                        detail: format!(
+                            "import replace cannot change plugin of session {target_id}: local '{}' vs archive '{plugin_id}'",
+                            previous.summary.plugin_id
+                        ),
+                    });
+                }
+                let definition = load_definition(transaction, path, target_id)?.definition;
+                replace_targets.insert(target_id.clone(), (previous, definition));
+            }
             let mut local_folders = load_folders(transaction, path)?;
             let mut folder_map: HashMap<String, String> = HashMap::new();
             let mut upserted_folders: Vec<Folder> = Vec::new();
@@ -3733,56 +4312,23 @@ impl SessionLibrary {
                     }
                     ImportSessionDecision::Replace {
                         target_id,
-                        expected_revision,
+                        expected_revision: _,
+                        expected_definition_revision: _,
                     } => {
-                        let previous = load_detail(transaction, path, target_id)?;
-                        if previous.summary.revision != *expected_revision {
-                            return Err(SessionLibraryError::Conflict {
+                        let (previous, current_definition) = replace_targets.remove(target_id).ok_or_else(
+                            || SessionLibraryError::Invalid {
                                 detail: format!(
-                                    "session {target_id} config revision conflict: expected {expected_revision}, actual {}",
-                                    previous.summary.revision
+                                    "import replace target {target_id} was not validated"
                                 ),
-                                expected: Some(*expected_revision),
-                                actual: Some(previous.summary.revision),
-                            });
-                        }
+                            },
+                        )?;
                         let name = validate_name(&spec.name, "name")?;
                         let plugin_id = validate_required_text(&spec.plugin_id, "pluginId")?;
                         let endpoint = validate_required_text(&spec.endpoint, "endpoint")?;
                         let params = validate_params(spec.params.clone())?;
-                        let folder_id = match spec.folder_archive_id.as_deref() {
-                            Some(archive_id) => Some(
-                                folder_map
-                                    .get(archive_id)
-                                    .cloned()
-                                    .ok_or_else(|| SessionLibraryError::Invalid {
-                                        detail: format!(
-                                            "import session {} references unplanned folder {archive_id}",
-                                            spec.archive_id
-                                        ),
-                                    })?,
-                            ),
-                            None => None,
-                        };
-                        let mut tag_ids: Vec<String> = Vec::new();
-                        for archive_id in &spec.tag_archive_ids {
-                            let local_id = tag_map.get(archive_id).ok_or_else(|| {
-                                SessionLibraryError::Invalid {
-                                    detail: format!(
-                                        "import session {} references unplanned tag {archive_id}",
-                                        spec.archive_id
-                                    ),
-                                }
-                            })?;
-                            if !tag_ids.contains(local_id) {
-                                tag_ids.push(local_id.clone());
-                            }
-                        }
                         let transfer_protocol =
                             normalize_optional_text(spec.transfer_protocol.clone());
                         let digest = target_digest(&plugin_id, &endpoint);
-                        let current_definition =
-                            load_definition(transaction, path, target_id)?.definition;
                         let next_definition_revision = if current_definition == spec.definition {
                             previous.summary.definition_revision
                         } else {
@@ -3794,19 +4340,16 @@ impl SessionLibrary {
                         transaction
                             .execute(
                                 "UPDATE sessions SET name = ?2, plugin_id = ?3, endpoint = ?4, \
-                                 params_json = ?5, folder_id = ?6, favorite = ?7, \
-                                 transfer_enabled = ?8, transfer_protocol = ?9, \
-                                 send_bar_enabled = ?10, updated_at = ?11, revision = ?12, \
-                                 definition_revision = ?13, definition_json = ?14, \
-                                 target_digest = ?15 WHERE id = ?1",
+                                 params_json = ?5, transfer_enabled = ?6, transfer_protocol = ?7, \
+                                 send_bar_enabled = ?8, updated_at = ?9, revision = ?10, \
+                                 definition_revision = ?11, definition_json = ?12, \
+                                 target_digest = ?13 WHERE id = ?1",
                                 params![
                                     target_id,
                                     name,
                                     plugin_id,
                                     endpoint,
                                     params_json,
-                                    folder_id,
-                                    spec.favorite,
                                     spec.transfer_enabled,
                                     transfer_protocol,
                                     spec.send_bar_enabled,
@@ -3820,24 +4363,6 @@ impl SessionLibrary {
                             .map_err(|error| {
                                 write_error(path, "cannot replace session during import", error)
                             })?;
-                        transaction
-                            .execute(
-                                "DELETE FROM session_tags WHERE session_id = ?1",
-                                [target_id.as_str()],
-                            )
-                            .map_err(|error| {
-                                write_error(path, "cannot replace import session tags", error)
-                            })?;
-                        for tag_id in &tag_ids {
-                            transaction
-                                .execute(
-                                    "INSERT INTO session_tags (session_id, tag_id) VALUES (?1, ?2)",
-                                    params![target_id.as_str(), tag_id],
-                                )
-                                .map_err(|error| {
-                                    write_error(path, "cannot link import session tag", error)
-                                })?;
-                        }
                         let detail = load_detail(transaction, path, target_id.as_str())?;
                         replaced.push(target_id.clone());
                         upserted_sessions.push(detail.summary);

@@ -6,6 +6,11 @@
  */
 import type { TabInfo } from "../core/session-state";
 import type { LibrarySnapshot } from "../core/session-library";
+import {
+  collectInstanceChannelIndexes,
+  planChannelMaterialization,
+  type ChannelMaterializationPlan,
+} from "../core/session-views";
 import type {
   ConnectionRef,
   RestoredViewPlaceholder,
@@ -68,6 +73,19 @@ export function buildPlaceholderTabs(
   });
 }
 
+/**
+ * Workspace-owned channel materialization plan for one restored/processed connection
+ * instance. The lowest channel view slot is the connector's first terminal channel; the
+ * remaining saved slots are opened explicitly afterwards, so gaps stay gaps and an
+ * auto-created channel 0 never takes a Pane owned by a higher saved slot.
+ */
+export function planGroupChannelMaterialization(
+  tabs: readonly TabInfo[],
+  rootId: string,
+): ChannelMaterializationPlan {
+  return planChannelMaterialization(collectInstanceChannelIndexes(tabs, rootId));
+}
+
 /** Persisted connection reference for a runtime/restored view, or null when not persistable. */
 export function resolveTabConnectionRef(tab: TabInfo | undefined): ConnectionRef | null {
   if (!tab) return null;
@@ -90,9 +108,11 @@ export function buildViewRefResolver(tabs: readonly TabInfo[]): (viewId: string)
 }
 
 /**
- * Match restored child placeholders that were replaced by real runtime child rows.
- * Root placeholders keep their id as the runtime SessionId and need no mapping;
- * child channels are allocated fresh backend ids and must update their Pane refs.
+ * Match child views that were replaced by real runtime child rows for the same saved slot.
+ * Root placeholders keep their id as the runtime SessionId and need no mapping; child
+ * channels are allocated fresh backend ids and must update their Pane refs. Restored
+ * placeholders and processed/retained child views both rebind by parent + saved slot +
+ * group, so a runtime channel at another slot never takes over a Pane.
  */
 export function computeRestoredChannelRebind(
   previousTabs: readonly TabInfo[],
@@ -101,7 +121,7 @@ export function computeRestoredChannelRebind(
   const result = new Map<string, string>();
   const currentById = new Map(currentTabs.map(tab => [tab.id, tab]));
   for (const previous of previousTabs) {
-    if (!previous.restored || !previous.parentId || typeof previous.channelIndex !== "number") continue;
+    if (!previous.parentId || typeof previous.channelIndex !== "number") continue;
     if (currentById.has(previous.id)) continue;
     const runtimeChild = currentTabs.find(tab => !tab.restored
       && tab.parentId === previous.parentId

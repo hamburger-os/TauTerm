@@ -25,7 +25,7 @@
  */
 import {
   compareNaturalText,
-  normalizeLibraryName,
+  libraryNameKey,
   readActiveCount,
   SESSION_RUNTIME_STATUSES,
   type Folder,
@@ -377,7 +377,7 @@ function statusRank(status: SessionRuntimeStatus): number {
 /* -------------------------------------------------------------------------- */
 
 function foldLabel(value: string): string {
-  return normalizeLibraryName(value).toLowerCase();
+  return libraryNameKey(value);
 }
 
 function resolveTagConstraintIds(tags: readonly Tag[] | undefined, value: string): Set<string> {
