@@ -180,7 +180,9 @@ assert.match(splitLayoutContext, /function openAssetInFlightKey\(assetId: string
 assert.match(splitLayoutContext, /const targetPaneId = options\.paneId \?\? selectedPaneId;/, "in-flight target includes the Pane id");
 assert.match(splitLayoutContext, /options\.connect === true \? "connect" : "default"/, "in-flight key includes connect intent");
 assert.match(splitLayoutContext, /options\.newInstance === true \? "new" : "default"/, "in-flight key includes new-instance intent");
-assert.match(splitLayoutContext, /const inFlightKey = openAssetInFlightKey\(assetId, options, stateRef\.current\.selectedPaneId\);/, "openAsset keys coalescing by Pane and intent");
+assert.match(splitLayoutContext, /const targetPaneId = options\.paneId \?\? stateRef\.current\.selectedPaneId;/, "openAsset captures an implicit target Pane at click time");
+assert.match(splitLayoutContext, /const inFlightKey = openAssetInFlightKey\(assetId, options, targetPaneId\);/, "openAsset keys coalescing by the captured Pane and intent");
+assert.match(splitLayoutContext, /assignViewToPane\(sessionId, scopedOptions\.paneId\)/, "the captured Pane is also used for the async assignment");
 assert.doesNotMatch(splitLayoutContext, /const inFlightKey = `\$\{assetId\}/, "the asset-only in-flight key would merge different Panes");
 const inFlightKeyMatch = splitLayoutContext.match(/function openAssetInFlightKey\([\s\S]*?\n\}/);
 assert.ok(inFlightKeyMatch, "SplitLayoutContext must define the openAssetInFlightKey helper");
