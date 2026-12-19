@@ -178,8 +178,9 @@ pub async fn resize_pty(
 ///
 /// `rootClosed` means the owning root generation was closed as well (it was the last terminal and
 /// no other user or active work remained). `rootKeptActive` means the root was kept open because
-/// active work or another live child channel still uses it (D22); the frontend must keep the root
-/// runtime projection in that case and must not treat the terminal close as a root disconnect.
+/// active work, another live child channel or a non-terminal usage holder (expanded SFTP browser,
+/// running session data log) still uses it (D22); the frontend must keep the root runtime
+/// projection in that case and must not treat the terminal close as a root disconnect.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CloseChannelResult {
@@ -189,6 +190,8 @@ pub struct CloseChannelResult {
     pub root_kept_active: bool,
     pub active_work_count: usize,
     pub live_child_count: usize,
+    /// Non-terminal usage holders (not lossy work) that still need this root generation.
+    pub usage_holder_count: usize,
 }
 
 /// Close one terminal child. Blocking thread joins are explicitly offloaded after the SessionStore
@@ -196,8 +199,9 @@ pub struct CloseChannelResult {
 ///
 /// Closing the last terminal goes through the same backend guard/drain primitive as an
 /// interactive root disconnect: the root is only closed when no live child channel and no active
-/// work (transfer, script, registered plugin activity) remains. Otherwise the root stays connected
-/// and the result reports the remaining users so the frontend does not remove the root projection.
+/// work (transfer, script, registered plugin activity) or non-terminal usage holder remains.
+/// Otherwise the root stays connected and the result reports the remaining users so the frontend
+/// does not remove the root projection.
 #[tauri::command]
 pub async fn close_channel(
     app: AppHandle,
@@ -241,6 +245,7 @@ pub async fn close_channel(
                     store.reset_child_counter(&pid);
                 }
                 let live_child_count = store.live_child_count(&identity).unwrap_or(0);
+                let usage_holder_count = store.usage_holder_count(&identity).unwrap_or(0);
                 drop(store);
                 return Ok(CloseChannelResult {
                     channel_id: session_id,
@@ -249,6 +254,7 @@ pub async fn close_channel(
                     root_kept_active: false,
                     active_work_count: 0,
                     live_child_count,
+                    usage_holder_count,
                 });
             }
         };
@@ -276,10 +282,12 @@ pub async fn close_channel(
     let mut root_closed = false;
     let mut active_work_count = 0;
     let mut live_child_count = 0;
+    let mut usage_holder_count = 0;
     if is_last {
         let outcome = close_root_after_last_terminal(&state, &identity).await?;
         active_work_count = outcome.active_work_count;
         live_child_count = outcome.live_child_count;
+        usage_holder_count = outcome.usage_holder_count;
         if let Some(cleanup) = outcome.cleanup {
             root_closed = true;
             let mut cleanup = cleanup;
@@ -314,10 +322,11 @@ pub async fn close_channel(
             }
         } else {
             log::info!(
-                "最后一个终端已关闭，但会话仍有使用者，保持根连接: {} (active work: {}, live children: {})",
+                "最后一个终端已关闭，但会话仍有使用者，保持根连接: {} (active work: {}, live children: {}, usage holders: {})",
                 parent_id,
                 active_work_count,
-                live_child_count
+                live_child_count,
+                usage_holder_count
             );
         }
     } else if let Ok(store) = state.session_store.lock() {
@@ -332,6 +341,7 @@ pub async fn close_channel(
         root_kept_active: is_last && !root_closed,
         active_work_count,
         live_child_count,
+        usage_holder_count,
     })
 }
 

@@ -173,6 +173,37 @@ pub(crate) fn plain_session_config_handler(
     }
 }
 
+/// The single fail-closed validation rule for a saveable Session asset.
+///
+/// A plugin must have a registered asset policy. Its declared `validate` callback is the
+/// parameter authority; a plugin without one gets only the object-shape check (never a blanket
+/// skip). A non-null engineering definition must be accepted by the plugin's declared
+/// definition validator. Import preview/apply, create and update all call this rule, so a new
+/// save path cannot silently bypass plugin validation or save an unknown plugin id.
+pub(crate) fn validate_session_asset(
+    plugin_id: &str,
+    handler: Option<&SessionConfigHandler>,
+    params: &Value,
+    definition: &Value,
+) -> Result<(), String> {
+    let handler = handler
+        .ok_or_else(|| format!("plugin '{plugin_id}' does not declare a session asset policy"))?;
+    if let Some(validate) = handler.validate {
+        validate(params)?;
+    } else if !params.is_object() {
+        return Err("session params must be a JSON object".to_string());
+    }
+    if definition.is_null() {
+        return Ok(());
+    }
+    match handler.validate_definition {
+        Some(validate) => validate(definition),
+        None => Err(format!(
+            "plugin '{plugin_id}' does not store an engineering definition"
+        )),
+    }
+}
+
 // ── Session connection application contract ─────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
@@ -526,8 +557,7 @@ pub(crate) fn connect_simple_terminal_session(
     Ok(session_id)
 }
 
-/// 每个父会话允许同时存活的终端子通道上限。
-const MAX_ACTIVE_TERMINAL_CHANNELS: usize = 32;
+use crate::kernel::session_store::MAX_ACTIVE_TERMINAL_CHANNELS;
 
 fn used_channel_slots(handle: &crate::kernel::session_store::ActiveSessionHandle) -> Vec<u32> {
     handle
@@ -550,37 +580,18 @@ pub(crate) fn resolve_terminal_channel_slot(
     next_child_index: u32,
     used_slots: &[u32],
 ) -> Result<(u32, u32), AppError> {
-    let next_after_used = used_slots
-        .iter()
-        .filter_map(|slot| slot.checked_add(1))
-        .max()
-        .unwrap_or(0);
-    let slot_exhausted = || {
-        AppError::new(
+    use crate::kernel::session_store::{allocate_terminal_channel_slot, TerminalChannelSlotError};
+    match allocate_terminal_channel_slot(requested_channel_index, next_child_index, used_slots) {
+        Ok(resolved) => Ok(resolved),
+        Err(TerminalChannelSlotError::Duplicate(slot)) => Err(AppError::new(
+            "session_channel_open_failed",
+            format!("terminal channel slot {slot} is already in use"),
+        )
+        .param("channel_index", slot.to_string())),
+        Err(TerminalChannelSlotError::Exhausted) => Err(AppError::new(
             "session_channel_open_failed",
             "terminal channel slot space is exhausted",
-        )
-    };
-    match requested_channel_index {
-        Some(slot) => {
-            if used_slots.contains(&slot) {
-                return Err(AppError::new(
-                    "session_channel_open_failed",
-                    format!("terminal channel slot {slot} is already in use"),
-                )
-                .param("channel_index", slot.to_string()));
-            }
-            let next = slot.checked_add(1).ok_or_else(slot_exhausted)?;
-            Ok((slot, next_child_index.max(next).max(next_after_used)))
-        }
-        None => {
-            let mut slot = next_child_index.max(next_after_used);
-            while used_slots.contains(&slot) {
-                slot = slot.checked_add(1).ok_or_else(slot_exhausted)?;
-            }
-            let next = slot.checked_add(1).ok_or_else(slot_exhausted)?;
-            Ok((slot, next))
-        }
+        )),
     }
 }
 
@@ -767,74 +778,42 @@ pub(crate) async fn create_terminal_sub_channel(
         stats_cancel_flag.clone(),
     );
 
-    let (actual_index, channel_name) = {
+    let mut sub = crate::kernel::session_store::SubConnection::new(
+        channel_id.clone(),
+        String::new(),
+        data_plane,
+        io,
+        0,
+        elevated,
+    );
+    sub.connected_at = connected_at;
+    sub.stats_cancel_flag = Some(stats_cancel_flag);
+    // Admission, slot allocation, append and guard-revision advance happen in one SessionStore
+    // critical section. A confirmed disconnect/exit marks the root draining under that same lock,
+    // so this child is rejected instead of appearing after the user's confirmed snapshot.
+    let admission = {
         let mut store = app_state
             .session_store
             .lock()
             .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        let handle = store.get_session_mut(parent_id).ok_or_else(|| {
-            AppError::new(
-                "session_not_found",
-                format!("parent session {parent_id} does not exist"),
-            )
-        })?;
-        if handle.state != SessionState::Connected
-            || handle.runtime_id != parent_identity.runtime_id
-        {
-            stats_cancel_flag.store(true, Ordering::SeqCst);
-            data_plane.request_shutdown();
-            return Err(AppError::new(
-                "session_not_connected",
-                "parent session is disconnected or its runtime changed; cannot create a child channel",
-            ));
-        }
-        let active_children = handle
-            .sub_connections
-            .iter()
-            .filter(|child| child.state != SessionState::Disconnected)
-            .count();
-        if active_children >= MAX_ACTIVE_TERMINAL_CHANNELS {
-            stats_cancel_flag.store(true, Ordering::SeqCst);
-            data_plane.request_shutdown();
-            return Err(AppError::new(
-                "session_channel_limit_reached",
-                "parent session already has the maximum of 32 active terminal channels",
-            )
-            .param("max_channels", "32"));
-        }
-        let used_slots = used_channel_slots(handle);
-        let (actual_idx, next_child_index) = match resolve_terminal_channel_slot(
-            channel_index,
-            handle.next_child_index,
-            &used_slots,
-        ) {
-            Ok(resolved) => resolved,
+        match store.admit_terminal_sub_connection(parent_identity, sub, channel_index) {
+            Ok(admission) => admission,
             Err(error) => {
-                stats_cancel_flag.store(true, Ordering::SeqCst);
-                data_plane.request_shutdown();
-                return Err(error);
+                drop(store);
+                if let Some(flag) = &error.sub.stats_cancel_flag {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                let mut app_error = AppError::new(error.code, error.message);
+                if let Some((key, value)) = error.param {
+                    app_error = app_error.param(key, value);
+                }
+                drop(error.sub);
+                return Err(app_error);
             }
-        };
-        handle.next_child_index = next_child_index;
-        let prefix = handle
-            .channel_factory
-            .as_ref()
-            .map(|factory| factory.child_name_prefix())
-            .unwrap_or("Channel");
-        let actual_name = format!("{} {}", prefix, actual_idx.saturating_add(1));
-        let mut sub = crate::kernel::session_store::SubConnection::new(
-            channel_id.clone(),
-            actual_name.clone(),
-            data_plane,
-            io,
-            actual_idx,
-            elevated,
-        );
-        sub.connected_at = connected_at;
-        sub.stats_cancel_flag = Some(stats_cancel_flag);
-        handle.sub_connections.push(sub);
-        (actual_idx, actual_name)
+        }
     };
+    let actual_index = admission.channel_index;
+    let channel_name = admission.name;
 
     if announce_connected {
         crate::plugin_application::publish_session_connected(
@@ -1069,5 +1048,65 @@ mod tests {
         let auto_exhausted =
             resolve_terminal_channel_slot(None, u32::MAX, &[u32::MAX - 1]).unwrap_err();
         assert_eq!(auto_exhausted.code, "session_channel_open_failed");
+    }
+
+    #[test]
+    fn session_asset_validation_is_fail_closed_and_shared() {
+        let params = serde_json::json!({ "host": "example" });
+        let rejection = validate_session_asset("missing", None, &params, &Value::Null)
+            .expect_err("an unregistered plugin policy must not fall through");
+        assert!(rejection.contains("does not declare a session asset policy"));
+
+        let plain = plain_session_config_handler(None, None);
+        validate_session_asset("plain", Some(&plain), &params, &Value::Null)
+            .expect("object params are accepted without a custom validator");
+        let shape = validate_session_asset(
+            "plain",
+            Some(&plain),
+            &serde_json::json!("not-an-object"),
+            &Value::Null,
+        )
+        .expect_err("the no-validator fallback is still fail-closed on shape");
+        assert!(shape.contains("JSON object"));
+        assert!(validate_session_asset(
+            "plain",
+            Some(&plain),
+            &params,
+            &serde_json::json!({ "unexpected": true })
+        )
+        .is_err());
+
+        fn reject_params(_: &Value) -> Result<(), String> {
+            Err("host is invalid".to_string())
+        }
+        fn accept_definition(_: &Value) -> Result<(), String> {
+            Ok(())
+        }
+        let strict = SessionConfigHandler {
+            validate: Some(reject_params),
+            validate_definition: Some(reject_session_definition),
+            prepare: unchanged_session_config,
+            default_name: None,
+            project_asset: Some(project_plain_session_asset),
+            delete: None,
+        };
+        let invalid = validate_session_asset("strict", Some(&strict), &params, &Value::Null)
+            .expect_err("declared validator owns parameter semantics");
+        assert_eq!(invalid, "host is invalid");
+        let definition_only = SessionConfigHandler {
+            validate: None,
+            validate_definition: Some(accept_definition),
+            prepare: unchanged_session_config,
+            default_name: None,
+            project_asset: Some(project_plain_session_asset),
+            delete: None,
+        };
+        validate_session_asset(
+            "definition-only",
+            Some(&definition_only),
+            &params,
+            &serde_json::json!({ "definition": 1 }),
+        )
+        .expect("declared definition validator is honored");
     }
 }

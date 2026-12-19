@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { useSession } from "../../context/SessionContext";
@@ -13,10 +13,6 @@ import {
   type ModbusRequest,
   type TransactionResult,
 } from "./model";
-import {
-  modbusEndpointLabel,
-  modbusSessionTitle,
-} from "./presentation";
 import AdvancedPanel from "./components/AdvancedPanel";
 import MonitorPanel from "./components/MonitorPanel";
 import ReadWritePanel from "./components/ReadWritePanel";
@@ -28,15 +24,17 @@ type ClientAction = ModbusRequest | Extract<ModbusOperation, { kind: "raw_adu" }
 
 export default function ModbusSessionView({ sessionId }: { sessionId: string }) {
   const { t } = useTranslation();
-  const { state, reconfigureSession } = useSession();
+  const { state } = useSession();
   const tab = state.tabs.find(item => item.id === sessionId);
   const params = useMemo(() => normalizeModbusSessionParams(tab?.params ?? {}), [tab?.params]);
+  // Display labels are derived by the shared Session presentation from the existing
+  // tab/projection. This view never writes normalized params back to the saved asset:
+  // that silent write-back would bypass Session Library revision CAS.
   const role = params.role;
   const mode = params.mode as ModbusMode;
   const connected = tab?.state === "connected";
   const [page, setPage] = useState<Page>(role === "server" ? "server" : "readwrite");
   const [targetUnit, setTargetUnit] = useState(params.unit_id);
-  const identityNormalizationKey = useRef<string | null>(null);
 
   useEffect(() => {
     setPage(role === "server" ? "server" : "readwrite");
@@ -45,34 +43,6 @@ export default function ModbusSessionView({ sessionId }: { sessionId: string }) 
   useEffect(() => {
     setTargetUnit(params.unit_id);
   }, [params.unit_id, sessionId]);
-
-  const generatedTitle = modbusSessionTitle(params);
-  const generatedEndpoint = modbusEndpointLabel(params);
-  useEffect(() => {
-    if (!tab || tab.state !== "disconnected") return;
-
-    // The generated title is only an initial name. Once a session has a real
-    // name, reconfiguration may update its endpoint summary but must not rename it.
-    const nextName = tab.name === "Modbus @ modbus" ? generatedTitle : tab.name;
-    const needsNormalization = tab.endpoint !== generatedEndpoint || tab.name !== nextName;
-    if (!needsNormalization) {
-      identityNormalizationKey.current = null;
-      return;
-    }
-
-    const normalizationKey = `${sessionId}\u0000${tab.name}\u0000${tab.endpoint}\u0000${nextName}\u0000${generatedEndpoint}`;
-    if (identityNormalizationKey.current === normalizationKey) return;
-    identityNormalizationKey.current = normalizationKey;
-    void reconfigureSession(
-      sessionId,
-      generatedEndpoint,
-      params,
-      nextName,
-      false,
-      undefined,
-      false,
-    );
-  }, [generatedEndpoint, generatedTitle, params, reconfigureSession, sessionId, tab]);
 
   const execute = async (action: ClientAction) => {
     if (!connected) throw frontendError("ui_modbus_not_connected");

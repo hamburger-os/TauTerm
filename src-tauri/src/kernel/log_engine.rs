@@ -288,6 +288,9 @@ pub enum LogCommand {
     },
     StopSession {
         session_id: String,
+        /// Optional completion signal sent after the writer was flushed and removed. The stop
+        /// command waits for it before releasing the root's usage holder.
+        response: Option<mpsc::SyncSender<()>>,
     },
     StopAllSessions,
     Shutdown,
@@ -826,7 +829,10 @@ impl LogEngine {
                     }
                 }
             }
-            LogCommand::StopSession { session_id } => {
+            LogCommand::StopSession {
+                session_id,
+                response,
+            } => {
                 set_session_active(&session_id, false);
                 if let Some(mut writer) = writers.remove(&session_id) {
                     if let Err(error) = writer.flush() {
@@ -839,6 +845,11 @@ impl LogEngine {
                     logs.remove(&session_id);
                 }
                 log::info!("Session Data Log stopped: {session_id}");
+                if let Some(response) = response {
+                    // A disconnected waiter only means the caller stopped waiting; the log is
+                    // already stopped and flushed either way.
+                    let _ = response.send(());
+                }
             }
             LogCommand::StopAllSessions => {
                 clear_active_sessions();

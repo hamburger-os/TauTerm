@@ -21,6 +21,7 @@
 //! `saved_session_id` and `definition_revision`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::MutexGuard;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -38,8 +39,8 @@ use crate::kernel::session_library::{
 use crate::kernel::session_store::InstanceSource;
 use crate::kernel::session_store::{SessionState, SessionStore};
 use crate::plugin_application::{
-    ConnectSessionRequest, PreparedSessionConfig, ProjectedSessionAsset, SessionConfigHandler,
-    SessionConfigServices, SessionConnectHandler,
+    validate_session_asset, ConnectSessionRequest, PreparedSessionConfig, ProjectedSessionAsset,
+    SessionConfigHandler, SessionConfigServices, SessionConnectHandler,
 };
 use crate::security::credential_ref::accounts_in;
 use crate::security::credential_ref::CredentialRef;
@@ -62,6 +63,17 @@ pub(crate) fn library_paths(
             .join(crate::kernel::session_library::SESSION_LIBRARY_DB_FILE_NAME),
         app_data_dir.join(crate::kernel::session_library::LEGACY_SESSION_LIBRARY_FILE_NAME),
     )
+}
+
+/// Serialize credential staging/retirement with the orphan sweep. Staging writes a generation
+/// before the SQLite row that references it is committed; a sweep racing that window used to
+/// classify the new generation as an orphan and delete it, leaving the committed asset pointing
+/// at a missing secret. Holding this lock across stage → commit → retirement (and across one full
+/// sweep) closes that window without changing the database's optimistic-concurrency rules.
+fn lock_credential_coordination(state: &AppState) -> Result<MutexGuard<'_, ()>, AppError> {
+    state.credential_coordination.lock().map_err(|error| {
+        AppError::internal(format!("credential coordination lock poisoned: {error}"))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -219,6 +231,14 @@ fn sync_linked_instance_names(app: &AppHandle, state: &AppState, asset_id: &str,
 // ---------------------------------------------------------------------------
 
 fn cleanup_credentials_for_detail(state: &AppState, detail: &SessionDetail) {
+    // Explicit asset deletion/reset is a revocation, not ordinary rotation or orphan cleanup:
+    // it intentionally removes every generation owned by this asset, including a generation that
+    // an in-flight connect pinned. A connect that has not hydrated its secret yet then fails with
+    // a missing-credential error. A connect that already copied the secret into connector memory
+    // cannot be retroactively revoked: per the existing delete semantics (D08/D29) it may finish
+    // as a temporary instance with no saved-asset link, and the deleted reference can never be
+    // used for reconnect. Rotation, replacement and the orphan sweep continue to honor captured
+    // handles and in-flight pins.
     let Some(handler) = state
         .plugins
         .contribution_by_str::<SessionConfigHandler>(&detail.summary.plugin_id)
@@ -289,6 +309,13 @@ fn value_references_account(value: &Value, account: &str) -> bool {
 /// touched. Called at startup and again after the fallback vault is unlocked (it may have been
 /// unreadable at startup).
 pub(crate) fn sweep_orphan_credentials(state: &AppState) {
+    let _coordination = match state.credential_coordination.lock() {
+        Ok(guard) => guard,
+        Err(error) => {
+            log::warn!("跳过孤儿凭据清理（凭据协调锁不可用）: {error}");
+            return;
+        }
+    };
     let entries = match state.credential_store.list_credentials() {
         Ok(entries) => entries,
         Err(error) => {
@@ -350,31 +377,19 @@ pub(crate) fn sweep_orphan_credentials(state: &AppState) {
     }
 }
 
-fn validate_draft_params(
+/// Fail-closed save validation shared by create, update and import. Unknown plugins and
+/// unregistered policies are rejected instead of silently accepting an unusable asset.
+fn validate_saved_asset(
     state: &AppState,
     plugin_id: &str,
     params: &Value,
-) -> Result<(), AppError> {
-    if let Some(handler) = state
-        .plugins
-        .contribution_by_str::<SessionConfigHandler>(plugin_id)
-    {
-        if let Some(validate) = handler.validate {
-            validate(params).map_err(|detail| AppError::new("session_config_invalid", detail))?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_draft_definition(
-    state: &AppState,
-    plugin_id: &str,
     definition: &Value,
 ) -> Result<(), AppError> {
-    if definition.is_null() {
-        return Ok(());
-    }
-    validate_definition_for_plugin(state, plugin_id, definition)
+    let handler = state
+        .plugins
+        .contribution_by_str::<SessionConfigHandler>(plugin_id);
+    validate_session_asset(plugin_id, handler.as_deref(), params, definition)
+        .map_err(|detail| AppError::new("session_config_invalid", detail))
 }
 
 fn validate_definition_for_plugin(
@@ -419,8 +434,10 @@ fn prepare_draft_params(
         .contribution_by_str::<SessionConfigHandler>(plugin_id)
     {
         Some(handler) => (handler.prepare)(&services, asset_id, params).map_err(map_error),
-        None => crate::plugin_application::unchanged_session_config(&services, asset_id, params)
-            .map_err(map_error),
+        None => Err(AppError::new(
+            "session_config_invalid",
+            format!("plugin '{plugin_id}' does not declare a session asset policy"),
+        )),
     }
 }
 
@@ -472,6 +489,7 @@ pub(crate) fn commit_config_update(
     previous: &SessionDetail,
     mut prepared: PreparedSessionConfig,
 ) -> Result<SessionDetail, AppError> {
+    let coordination = lock_credential_coordination(state)?;
     let asset_id = update.id.clone();
     let updated_name = update.name.clone();
     if let Err(error) = prepared.stage(&state.credential_store) {
@@ -494,6 +512,9 @@ pub(crate) fn commit_config_update(
     if let Err(error) = prepared.commit(&state.credential_store, &state.session_store) {
         log::warn!("配置已提交，但旧凭据引用回收失败（将由启动清理重试）: {error}");
     }
+    // The new generation is now referenced by the committed row (or was rolled back); the
+    // post-commit retirement has finished. A waiting sweep may inspect the library again.
+    drop(coordination);
 
     if previous.summary.name != new_detail.summary.name {
         sync_linked_instance_names(app, state, &asset_id, &updated_name);
@@ -1034,9 +1055,9 @@ pub async fn session_library_create(
     let mut params = request.params;
     let initial_definition = request.definition.unwrap_or(Value::Null);
 
-    validate_draft_params(&state, &plugin_id, &params)?;
-    validate_draft_definition(&state, &plugin_id, &initial_definition)?;
+    validate_saved_asset(&state, &plugin_id, &params, &initial_definition)?;
     let mut prepared = prepare_draft_params(&state, &plugin_id, &asset_id, &mut params, None)?;
+    let coordination = lock_credential_coordination(&state)?;
     let name = resolve_session_name(
         &state,
         &plugin_id,
@@ -1080,6 +1101,7 @@ pub async fn session_library_create(
     if let Err(error) = prepared.commit(&state.credential_store, &state.session_store) {
         log::warn!("资产已创建，但旧凭据引用回收失败（将由启动清理重试）: {error}");
     }
+    drop(coordination);
 
     emit_committed_change(&app, commit.change);
     Ok(commit.value)
@@ -1116,7 +1138,7 @@ pub async fn session_library_update_config(
         ));
     }
     let mut params = request.params;
-    validate_draft_params(&state, &plugin_id, &params)?;
+    validate_saved_asset(&state, &plugin_id, &params, &Value::Null)?;
     let prepared = prepare_draft_params(
         &state,
         &plugin_id,
@@ -1333,6 +1355,12 @@ pub async fn session_library_duplicate(
         &source.summary.plugin_id,
         &source.params,
         &source_definition,
+    )?;
+    validate_saved_asset(
+        &state,
+        &source.summary.plugin_id,
+        &projected.params,
+        &projected.definition,
     )?;
     // D47: only the plugin-declared reusable projection is copied. Credentials and credential
     // references never enter a copy; the new asset requires fresh secrets before it can connect.
@@ -1728,6 +1756,12 @@ pub async fn session_library_template_save_from_session(
         &detail.summary.plugin_id,
         &detail.params,
         &source_definition,
+    )?;
+    validate_saved_asset(
+        &state,
+        &detail.summary.plugin_id,
+        &projected.params,
+        &projected.definition,
     )?;
     let commit = state
         .session_library
@@ -2416,23 +2450,8 @@ impl ImportEnvironment for AppState {
     ) -> Result<(), String> {
         let handler = self
             .plugins
-            .contribution_by_str::<SessionConfigHandler>(plugin_id)
-            .ok_or_else(|| format!("plugin '{plugin_id}' has no session asset policy"))?;
-        if let Some(validate) = handler.validate {
-            validate(params)?;
-        } else if !params.is_object() {
-            return Err("session params must be a JSON object".to_string());
-        }
-        if definition.is_null() {
-            Ok(())
-        } else {
-            match handler.validate_definition {
-                Some(validate) => validate(definition),
-                None => Err(format!(
-                    "plugin '{plugin_id}' does not store an engineering definition"
-                )),
-            }
-        }
+            .contribution_by_str::<SessionConfigHandler>(plugin_id);
+        validate_session_asset(plugin_id, handler.as_deref(), params, definition)
     }
 
     fn cleanup_credentials(&self, detail: &SessionDetail) {
@@ -3329,7 +3348,13 @@ pub async fn session_library_import_apply(
         ));
     }
     let planned = plan_import_actions(&preview, &decisions)?;
+    // Import Replace does not stage new credentials, but it retires the replaced rows' old
+    // generations after commit. Serialize the whole apply + retirement with the orphan sweep for
+    // the same reason ordinary rotation is serialized: a sweep that checked runtime before a
+    // connect pinned an old generation must not delete it after the import commit.
+    let coordination = lock_credential_coordination(&state)?;
     let result = execute_import(&*state, &archive, &planned, &preview.warnings)?;
+    drop(coordination);
     if !result.changed_session_ids.is_empty() {
         // The import is one kernel transaction; publish one authoritative snapshot for the
         // created/replaced rows and any folders/tags that became reachable from them. The rows

@@ -106,8 +106,6 @@ interface SessionContextValue {
   sendData: (sessionId: string, data: string | Uint8Array) => Promise<void>;
   switchTab: (sessionId: string | null) => Promise<void>;
   patchSessionParams: (sessionId: string, params: Record<string, unknown>) => void;
-  /** Compatibility helper for plugin-owned config normalization (Modbus); updates the asset without reconnecting. */
-  reconfigureSession: (sessionId: string, endpoint: string, params: Record<string, unknown>, name?: string, transferEnabled?: boolean, transferProtocol?: string, sendBarEnabled?: boolean, pluginId?: string) => Promise<void>;
   openChannel: (parentSessionId: string, elevated?: boolean) => Promise<string | null>;
   closeChannel: (channelId: string, parentId: string) => Promise<void>;
   /** Single terminal data consumer. Pass null when the consumer unmounts. */
@@ -826,86 +824,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const reconfigureSession = useCallback(async (
-    sessionId: string,
-    endpoint: string,
-    params: Record<string, unknown>,
-    name?: string,
-    transferEnabled?: boolean,
-    transferProtocol?: string,
-    sendBarEnabled?: boolean,
-    pluginId?: string,
-  ) => {
-    const tab = tabsRef.current.find(t => t.id === sessionId);
-    if (!tab || tab.restored) return;
-    const effectivePluginId = pluginId || tab.pluginId;
-    const plugin = pluginRegistry.get(effectivePluginId);
-    if (!effectivePluginId || !plugin) {
-      dispatch({ type: "SET_ERROR", error: i18n.t("session.pluginUnknown") });
-      return;
-    }
-    const effectiveName = name?.trim() || tab.name;
-    const normalizedParams = plugin.normalizeConnectionParams?.(params) ?? params;
-    const sessionOptions = pluginRegistry.resolveSessionOptions(effectivePluginId, {
-      transferEnabled: transferEnabled ?? tab.transferEnabled,
-      transferProtocol: transferProtocol ?? tab.transferProtocol,
-      sendBarEnabled: sendBarEnabled ?? tab.sendBarEnabled,
-    });
-
-    if (tab.savedSessionId) {
-      try {
-        const detail = await sessionLibraryService.get(tab.savedSessionId);
-        const updated = await sessionLibraryService.updateConfig({
-          savedSessionId: tab.savedSessionId,
-          expectedRevision: detail.revision,
-          name: effectiveName,
-          pluginId: effectivePluginId,
-          endpoint,
-          params: normalizedParams,
-          transferEnabled: sessionOptions.transferEnabled,
-          transferProtocol: sessionOptions.transferProtocol ?? null,
-          sendBarEnabled: sessionOptions.sendBarEnabled,
-        });
-        if (tabsRef.current.find(t => t.id === sessionId)) {
-          dispatch({
-            type: "UPDATE_TAB_CONFIG",
-            id: sessionId,
-            endpoint: updated.endpoint,
-            params: updated.params,
-            name: updated.name,
-            transferEnabled: updated.transferEnabled,
-            transferProtocol: updated.transferProtocol ?? undefined,
-            sendBarEnabled: updated.sendBarEnabled,
-            pluginId: updated.pluginId,
-            configRevision: updated.revision,
-          });
-        }
-      } catch (e) {
-        dispatch({
-          type: "SET_ERROR",
-          error: i18n.t("session.saveConfigFailed", { error: formatAppError(e) }),
-        });
-      }
-      return;
-    }
-
-    // Temporary instance: normalize its captured configuration locally only.
-    if (tabsRef.current.find(t => t.id === sessionId)) {
-      const persistedParams = plugin.persistedConnectionParams?.(normalizedParams, sessionId) ?? normalizedParams;
-      dispatch({
-        type: "UPDATE_TAB_CONFIG",
-        id: sessionId,
-        endpoint,
-        params: persistedParams,
-        name: effectiveName,
-        transferEnabled: sessionOptions.transferEnabled,
-        transferProtocol: sessionOptions.transferProtocol,
-        sendBarEnabled: sessionOptions.sendBarEnabled,
-        pluginId: effectivePluginId,
-      });
-    }
-  }, []);
-
   const patchSessionParams = useCallback((id: string, params: Record<string, unknown>) => {
     dispatch({ type: "PATCH_TAB_PARAMS", id, params });
   }, []);
@@ -936,16 +854,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         rootKeptActive: boolean;
         activeWorkCount: number;
         liveChildCount: number;
+        usageHolderCount: number;
       }>("close_channel", { sessionId: channelId, runtimeId, parentId, resetCounter });
       if (tabsRef.current.find(tab => tab.id === parentId)?.runtimeId === runtimeId) {
         // The child channel is gone either way. When `rootKeptActive` is true the backend kept the
-        // root connected because active work or another live child still uses it (D22): the root
-        // projection stays connected and the optional `session-disconnected` event is not emitted.
+        // root connected because active work, another live child or a non-terminal usage holder
+        // still uses it (D22): the root projection stays connected and the optional
+        // `session-disconnected` event is not emitted.
         dispatch({ type: "REMOVE_CHILD", id: channelId, parentId });
         if (result?.rootKeptActive) {
           console.info(
             `Root session ${parentId} kept open after closing its last terminal: ` +
-            `${result.activeWorkCount} active work item(s), ${result.liveChildCount} live child channel(s) remain.`,
+            `${result.activeWorkCount} active work item(s), ${result.liveChildCount} live child channel(s), ` +
+            `${result.usageHolderCount} usage holder(s) remain.`,
           );
         }
       }
@@ -1112,6 +1033,22 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
       const u2e = await listen<{ channel_id: string; parent_id: string; runtime_id: string; disconnect_info?: DisconnectInfo }>("channel-closed", event => {
         if (tabsRef.current.find(tab => tab.id === event.payload.channel_id)?.runtimeId !== event.payload.runtime_id) return;
+        // A removed child tab is no longer a place to stop its session log. Stop it while the
+        // channel-closed event is fresh so its `session_log` holder cannot outlive the visible log.
+        const closedId = event.payload.channel_id;
+        setLoggingSessions(prev => {
+          if (!prev.has(closedId)) return prev;
+          const next = new Set(prev);
+          next.delete(closedId);
+          invoke("stop_session_log", { sessionId: closedId }).catch(() => {});
+          return next;
+        });
+        setLogStatuses(prev => {
+          if (!prev.has(closedId)) return prev;
+          const next = new Map(prev);
+          next.delete(closedId);
+          return next;
+        });
         if (event.payload.disconnect_info?.retain_terminal) dispatch({ type: "SET_TAB_DISCONNECTED", id: event.payload.channel_id, info: event.payload.disconnect_info });
         else dispatch({ type: "REMOVE_CHILD", id: event.payload.channel_id, parentId: event.payload.parent_id });
       });
@@ -1209,7 +1146,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       sendData,
       switchTab,
       patchSessionParams,
-      reconfigureSession,
       openChannel,
       closeChannel,
       onSessionData,

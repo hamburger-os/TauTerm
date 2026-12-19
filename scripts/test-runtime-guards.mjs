@@ -108,6 +108,21 @@ assert.equal(pluginTasks.roots[0].draining, true);
 assert.equal(pluginTasks.activeTaskCount, 4, "registered plugin work is authoritative guard work");
 assert.equal(rootTaskCounts(pluginTasks.roots[0]).total, 4);
 assert.equal(evaluateDisconnectGuard(pluginTasks, "plugin-root").otherTasks, 4);
+const newWorkKinds = sanitizeRuntimeGuardSummary({
+  roots: [{
+    sessionId: "new-work", runtimeId: "1", state: "connected",
+    activities: [
+      { kind: "iperf_client", count: 1 },
+      { kind: "sftp_save", count: 2 },
+    ],
+  }],
+});
+assert.deepEqual(
+  newWorkKinds.roots[0].activities.map(item => item.kind),
+  ["iperf_client", "sftp_save"],
+  "iPerf client tests and in-flight SFTP saves are recognized guard work",
+);
+assert.equal(newWorkKinds.activeTaskCount, 3);
 const parsedShutdown = sanitizeShutdownResult({ closedRoots: "2", failed: [{ sessionId: "r1", message: "locked" }, { sessionId: "" }, null] });
 assert.deepEqual(parsedShutdown, { closedRoots: 2, failed: [{ sessionId: "r1", message: "locked" }] });
 assert.deepEqual(sanitizeShutdownResult(null), { closedRoots: 0, failed: [] });
@@ -291,7 +306,13 @@ assert.match(sessionContext, /guardRevision: token\?\.revision \?\? null,/, "the
 assert.match(sessionContext, /if \(attempt === 0 && isGuardConflictError\(error\)\) \{/, "a stale confirmation returns to the unified preflight instead of retrying blindly");
 assert.match(sessionContext, /isGuardConflictError/, "stale/uncovered-work rejections are recognised by structured code");
 assert.match(sessionContext, /const result = await invoke<\{[\s\S]*?rootKeptActive: boolean;[\s\S]*?activeWorkCount: number;[\s\S]*?\}>\("close_channel"/, "close_channel returns the D22 root-kept decision to the frontend");
+assert.match(sessionContext, /usageHolderCount: number;/, "close_channel reports non-terminal holders separately from lossy work");
 assert.match(sessionContext, /if \(result\?\.rootKeptActive\) \{/, "the frontend keeps the root projection when active work remains");
+assert.match(
+  sessionContext,
+  /const closedId = event\.payload\.channel_id;[\s\S]*?stop_session_log"[\s\S]*?return next;/,
+  "closing a logged child stops its log and releases the holder before the child tab disappears",
+);
 assert.match(sessionContext, /dispatch\(\{ type: "REMOVE_CHILD", id: channelId, parentId \}\);/);
 assert.match(sessionContext, /disconnectConfirmHandlerRef\.current = handler/);
 assert.match(sessionContext, /setDisconnectTaskConfirmHandler: \(handler:/);
@@ -361,10 +382,39 @@ assert.match(sessionStore, /传输 task join 超时 \(session: \{\}\); 清理保
 assert.match(sessionStore, /remaining\.push\(task\);/, "a timed-out transfer join handle is retained, never detached");
 assert.doesNotMatch(sessionStore, /if tokio::time::timeout\(Duration::from_secs\(5\), task\)/, "the old timeout-log-and-return-Ok path is gone");
 assert.match(sessionStore, /pub fn live_child_count\(&self, identity: &RuntimeIdentity\) -> Result<usize, String>/, "D22 last-terminal close counts live child users");
-assert.match(sessionStore, /pub fn last_terminal_close_blockers\([\s\S]*?&self,[\s\S]*?identity: &RuntimeIdentity,[\s\S]*?\) -> Result<Option<\(usize, usize\)>, String>/, "the D22 gate lives in SessionStore so the last-terminal caller cannot drift");
+assert.match(sessionStore, /pub fn last_terminal_close_blockers\([\s\S]*?&self,[\s\S]*?identity: &RuntimeIdentity,[\s\S]*?\) -> Result<Option<\(usize, usize, usize\)>, String>/, "the D22 gate lives in SessionStore and includes usage holders");
+assert.match(sessionStore, /pub fn admit_terminal_sub_connection\([\s\S]*?parent_identity: &RuntimeIdentity,[\s\S]*?\) -> Result<TerminalSubAdmission, TerminalSubAdmissionError>/, "terminal child admission is one atomic SessionStore commit");
+assert.match(sessionStore, /pub fn acquire_usage_holder\(/, "non-terminal usage holders are a separate backend contract");
+assert.match(sessionStore, /pub fn begin_activity_for\(/, "new work admission is generation-fenced");
 assert.match(sessionStore, /session runtime is closed; new work is not admitted/, "closed roots reject late work instead of accepting orphaned tasks");
 
+const pluginApplicationSource = await source("src-tauri/src/plugin_application.rs");
+assert.match(pluginApplicationSource, /admit_terminal_sub_connection\(parent_identity, sub, channel_index\)/, "the production terminal commit goes through the atomic admission");
+assert.doesNotMatch(pluginApplicationSource, /handle\.sub_connections\.push\(sub\)/, "production code must not bypass SessionStore child admission");
+const iperfCommandsSource = await source("src-tauri/src/plugins/iperf/commands.rs");
+assert.match(iperfCommandsSource, /"iperf_client"/, "a connected iPerf client test is registered as lossy work");
+const sshCommandsSource = await source("src-tauri/src/plugins/ssh/commands.rs");
+assert.match(sshCommandsSource, /"sftp_save"/, "an in-flight SFTP document save is registered as lossy work");
+assert.match(sshCommandsSource, /begin_activity_for\([\s\S]*?"journald"/, "journald work admission is generation-fenced");
+const sshSidebarSource = await source("src/plugins/ssh/SshRightSidebarPanels.tsx");
+assert.match(
+  sshSidebarSource,
+  /useUsageHolder\(sessionId, isConnected && browserExpanded, "sftp_browser"\)/,
+  "only an expanded SFTP browser view registers a usage holder, not lossy work",
+);
+assert.match(sshSidebarSource, /onExpandedChange=\{setBrowserExpanded\}/, "collapsing the SFTP panel releases its holder");
+const usageHolderHookSource = await source("src/hooks/useUsageHolder.ts");
+assert.match(usageHolderHookSource, /state\.activeTabId === sessionId/, "hidden right-sidebar panels do not keep a root alive");
+assert.match(usageHolderHookSource, /invoke<number>\("acquire_usage_holder"/, "the hook acquires a lease for the exact tab runtime");
+assert.match(usageHolderHookSource, /invoke\("release_usage_holder"/, "tab switch/unmount releases the holder");
+
 const commandsSource = await source("src-tauri/src/commands.rs");
+assert.match(commandsSource, /pub fn acquire_usage_holder\(/, "frontend views can register a non-terminal usage holder");
+assert.match(commandsSource, /pub fn release_usage_holder\(/, "usage holders are released explicitly on view unmount");
+assert.match(commandsSource, /acquire_usage_holder\(&identity, "session_log", Some\(session_id\.clone\(\)\)\)/, "a running session data log is a usage holder, not lossy work");
+assert.match(commandsSource, /session_log_is_active\(&session_id\)[\s\S]*?acquire_usage_holder\(&identity, "session_log"/, "start does not install a holder for a log that was stopped concurrently");
+assert.match(commandsSource, /pub async fn stop_session_log\(/, "stopping a log waits for the engine confirmation before releasing the holder");
+assert.match(commandsSource, /release_usage_holders_of_kind_label\(\s*&session_id,\s*"session_log"/, "stopping one log releases only that log target's holder");
 assert.match(commandsSource, /enum CloseAuthorization \{/, "closes are authorized by a bound snapshot, not a bare boolean");
 assert.match(commandsSource, /Confirmed \{\s*guard_revision: u64,?\s*\}/);
 assert.match(commandsSource, /fn verify_close_authorization\(/);
@@ -386,6 +436,7 @@ assert.match(commandsSource, /cleanup pending after attempt \{\}: \{message\}/, 
 const ipcTransport = await source("src-tauri/src/ipc_transport.rs");
 assert.match(ipcTransport, /pub struct CloseChannelResult \{/);
 assert.match(ipcTransport, /pub root_kept_active: bool,/);
+assert.match(ipcTransport, /pub usage_holder_count: usize,/, "close_channel reports holder-only keep-open results separately from lossy work");
 assert.match(ipcTransport, /let outcome = close_root_after_last_terminal\(&state, &identity\)\.await\?;/, "closing the last terminal routes the root close through the authoritative guard/drain primitive");
 assert.match(ipcTransport, /if let Some\(cleanup\) = outcome\.cleanup \{[\s\S]*?cleanup\.finish_retryable\(\)\.await;[\s\S]*?store\.park_pending_exit_cleanup\(PendingExitCleanup::new\(cleanup\)\);/, "a failed last-terminal cleanup is parked for retry, not forgotten");
 assert.match(ipcTransport, /root_kept_active: is_last && !root_closed,/, "the frontend is told when D22 kept the root open");
@@ -412,6 +463,20 @@ assert.match(connectDialog, /setDirtyBaseline\(connectionDraftSignature\(tab\.pl
 assert.match(connectDialog, /setDirtyBaseline\(connectionDraftSignature\(template\.pluginId/, "template baseline is prefilled, not dirty");
 assert.match(connectDialog, /setDirtyBaseline\(null\);\s*\n\s*setSelectedMode\(""\);/, "edit loading starts non-dirty until the baseline arrives");
 assert.match(connectDialog, /setDirtyBaseline\(EMPTY_DRAFT_SIGNATURE\)/, "create/quick blank form is clean until the user acts");
+assert.match(connectDialog, /import ConfirmDialog from "\.\.\/common\/ConfirmDialog"/, "the dirty-dismiss prompt reuses the shared binary confirmation shell");
+assert.match(connectDialog, /import \{ isSessionLibraryConflict \} from "\.\.\/\.\.\/services\/sessionLibraryService"/, "conflict failures are classified by the stable library error code");
+assert.match(connectDialog, /const showDiscardConfirm = discardIntent !== null && draftDirty;/, "the discard prompt only opens for a dirty draft");
+assert.match(connectDialog, /useModalFocus\(dialogRef, \{ open: isOpen, busy: connecting, onDismiss: requestDismiss, focusKey:/, "Escape goes through the dirty guard");
+assert.match(connectDialog, /if \(event\.target === event\.currentTarget\) requestDismiss\(\);/, "overlay click goes through the dirty guard");
+assert.equal((connectDialog.match(/onClick=\{requestDismiss\}/g) ?? []).length, 2, "both Cancel buttons go through the dirty guard");
+assert.match(connectDialog, /const requestDismiss = useCallback\(\(\) => \{\s*\n\s*if \(connecting\) return;\s*\n\s*if \(draftDirty\) \{\s*\n\s*setDiscardIntent\("close"\);\s*\n\s*return;\s*\n\s*\}\s*\n\s*onClose\(\);/);
+assert.match(connectDialog, /const confirmDiscard = useCallback\(\(\) => \{\s*\n\s*const intent = discardIntent;/, "only confirming the discard closes or goes back from the dirty editor");
+assert.match(connectDialog, /onClick=\{requestBack\}/, "Back goes through the dirty guard as well");
+assert.match(connectDialog, /setDiscardIntent\("back"\);/, "Back asks before discarding edited fields");
+assert.match(connectDialog, /<ConfirmDialog\s*\n\s*open=\{showDiscardConfirm\}[\s\S]*?title=\{t\("sessionLibrary\.discardDraftTitle"\)\}[\s\S]*?message=\{t\("sessionLibrary\.discardDraftMessage"\)\}[\s\S]*?onConfirm=\{confirmDiscard\}/, "dirty dismissal asks to discard with fixed Cancel/Confirm labels");
+assert.doesNotMatch(connectDialog, /<ConfirmDialog[\s\S]*?(?:confirmLabel|cancelLabel|confirmText|cancelText)/, "the shared shell owns the fixed Cancel/Confirm labels");
+assert.match(connectDialog, /setSaveFailed\(isSessionLibraryConflict\(cause\)\);/, "only session_library_conflict sets saveFailed");
+assert.doesNotMatch(connectDialog, /setSaveFailed\(true\)/, "non-conflict save errors must not offer Reload from server");
 
 const guardDialog = await source("src/components/Layout/WorkGuardDialog.tsx");
 assert.match(guardDialog, /import ConfirmDialog from "\.\.\/common\/ConfirmDialog"/, "guard is a binary confirmation and reuses the shared shell");

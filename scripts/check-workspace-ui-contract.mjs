@@ -44,6 +44,10 @@ const sessionContext = await readFile(
   path.join(ROOT, "src", "context", "SessionContext.tsx"),
   "utf8",
 );
+const modbusSessionView = await readFile(
+  path.join(ROOT, "src", "plugins", "modbus", "ModbusSessionView.tsx"),
+  "utf8",
+);
 const disconnectedSessionMenu = await readFile(
   path.join(ROOT, "src", "components", "Layout", "DisconnectedSessionContextMenu.tsx"),
   "utf8",
@@ -284,6 +288,25 @@ assert.doesNotMatch(
   sessionContext,
   /["'](?:load_sessions|save_session_config|delete_session_config|rename_session_config|switch_session)["']/,
   "SessionContext must not restore the legacy saved-session migration commands",
+);
+assert.doesNotMatch(
+  sessionContext,
+  /\breconfigureSession\b/,
+  "SessionContext must not expose the removed best-effort reconfigure helper that bypassed revision CAS",
+);
+assert.doesNotMatch(
+  modbusSessionView,
+  /\b(?:reconfigureSession|updateConfig|set_config)\b/,
+  "ModbusSessionView must derive display labels from the existing tab/projection only and never auto-write saved config",
+);
+assert.match(
+  modbusSessionView,
+  /normalizeModbusSessionParams\(tab\?\.params \?\? \{\}\)/,
+  "ModbusSessionView reads the existing tab projection as its single params source",
+);
+assert.ok(
+  !/modbusSessionTitle|modbusEndpointLabel/.test(modbusSessionView),
+  "ModbusSessionView must not synthesize identity labels for a write-back",
 );
 assert.doesNotMatch(
   connectDialog,

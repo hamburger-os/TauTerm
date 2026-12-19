@@ -568,10 +568,10 @@ export default function IperfSessionView({ sessionId }: Props) {
     });
   }, [sessionId, state.loaded, seedVersion, seedListenIp, seedListenPort, api]);
 
-  // 会话配置变更（右键"配置"/连接对话框编辑）同步到 store。
-  // 已连接路径由 reconfigureSession 的断连→重连 → session-connected 事件驱动；
-  // 未连接路径只有 tab.params 变化（reducer 以整体引用替换），此处对比应用，
-  // 避免右侧面板停留旧值。首载由播种块负责（loaded=false 跳过，不与其竞争）。
+  // 会话配置变更（右键"配置"/连接对话框编辑）同步到 store。共享编辑器保存只写资产，
+  // 不重连也不改写活动实例；实例应用最新配置并重连后的 tab.params 由 session-connected
+  // 事件驱动，此处只在变化时同步右侧面板，避免停留旧值。首载由播种块负责
+  // （loaded=false 跳过，不与其竞争）。
   const sessionParams = sessionState.tabs.find((t) => t.id === sessionId)?.params;
   useEffect(() => {
     if (!state.loaded) return;

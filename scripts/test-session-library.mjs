@@ -118,6 +118,20 @@ const snapshot = (sequence, sessions = [], folders = [], tags = []) => ({
 assert.equal(SESSION_LIBRARY_CHANGED_EVENT, "session-library-changed");
 assert.deepEqual([...SESSION_LIBRARY_VIEW_MODES], ["folders", "protocol", "tag", "flat"]);
 assert.equal(normalizeLibraryName("  Work   Stuff \t"), "Work Stuff");
+assert.equal(
+  normalizeLibraryName("Work\uFEFFStuff"),
+  "Work\uFEFFStuff",
+  "U+FEFF is not Unicode White_Space and must match Rust split_whitespace semantics",
+);
+assert.equal(normalizeLibraryName("Work\u0085Stuff"), "Work Stuff", "U+0085 is Unicode White_Space and collapses like Rust");
+assert.equal(normalizeLibraryName("\u0085Work\u0085"), "Work", "U+0085 at the edges is trimmed like Rust split_whitespace");
+assert.equal(
+  normalizeLibraryName("\uFEFFWork\uFEFF"),
+  "\uFEFFWork\uFEFF",
+  "U+FEFF is not White_Space; Rust keeps it at the edges (JS trim must not be used)",
+);
+assert.equal(normalizeLibraryName("\uFEFF  Work  \uFEFF"), "\uFEFF Work \uFEFF");
+assert.equal(normalizeLibraryName(" \u0085\uFEFF\u0085 "), "\uFEFF");
 assert.equal(normalizeFolderName("  Work   Stuff \t"), "Work Stuff");
 assert.equal(normalizeTagName("  my   tag "), "my tag");
 assert.equal(libraryNameKey("  Work   Stuff "), "work stuff");

@@ -32,6 +32,8 @@ LogEngine 使用有界生产者/消费者队列和独立写线程完成磁盘 I/
 
 Session Data Log 有两级开关。`session_enabled` 只表示应用允许使用 Session 日志；真正的数据生产还要求对应 Session 已成功创建活动 writer。未显式开始记录的 Session 必须在生产端短路，不能把 TX/RX 数据塞入共享日志队列后再由消费者丢弃。能够在调用点判断活动状态的发送路径还应在构造/复制日志 payload 前短路，避免日志关闭时仍承担无意义的数据复制成本。
 
+运行中的 Session 数据日志同时是所属根连接的非终端 usage holder（`session_log`，以被记录的 SessionId 为 label）：只有日志引擎确认启动成功后，才按启动前捕获的根代次登记；并发停止已经生效时不登记。最后一个终端关闭时它保持根连接；停止日志须等日志引擎确认 flush 并移除后才释放 holder，记录目标通道关闭或运行时关闭时也会停止日志/使 holder 失效。该 holder 只保活，不触发有损工作确认；主动断开/退出仍然关闭根并使 holder 失效。启动失败不登记；启动成功但登记失败（根已进入 draining、已关闭或重连）时不留保活占用，并尽力停止刚启动的日志。
+
 `system_enabled/system_level` 只控制应用诊断日志。Rust `log` facade 的全局 ceiling 保持可接收 Trace，真正的运行时级别过滤由 LogBridge 统一负责，因此 Settings 中的 Debug/Trace 不能在到达 LogBridge 前被静态 `Info` 上限提前吞掉。前端 `log_event` 与 Rust `log::*` 进入同一最低级别语义；非法级别不得伪装成普通日志事件。
 
 日志目录属于**进程启动期一次性资源**，不是运行时可变设置。LogEngine 创建时只建立有界队列和 LogBridge，不启动消费者、也不创建文件；Tauri setup 解析出最终可写的绝对目录后一次性完成目录配置并启动消费者。配置完成前产生的启动事件保留在有界队列中，随后统一写入最终目录。目录绑定成功后本进程不允许再次切换，因此 `get_log_dir`、设置 UI 和实际 writer 始终指向同一个位置，也不会因为 `tauri dev` 的当前工作目录而隐式创建 `src-tauri/logs`。解析顺序：可执行文件同级的 `logs`（仅当它可写，且**不用于 AppImage、也不用于位于 Windows Program Files 下的已安装程序**）；否则 `app_data_dir()/logs`；仍不可写时回退系统临时目录并在 stderr 警告。AppImage 的可执行文件位于运行时的临时解包目录（`APPIMAGE`/`APPDIR` 由 AppImage runtime 设置），写入同级目录会让日志随解包目录一起消失，因此 AppImage 始终使用持久的应用数据目录。Windows 已安装程序即使以管理员身份运行使 Program Files 变为可写，也仍写应用数据目录：否则卸载器只删除自己安装的文件与空安装目录，会留下 `Program Files\TauTerm\logs`。安装到系统目录的 deb/rpm 因普通用户对安装目录不可写而自然落到同一回退路径；便携版（未安装、exe 不在 Program Files）仍保留同级日志。

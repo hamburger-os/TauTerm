@@ -25,9 +25,12 @@ import {
   type SplitLayoutState,
 } from "../core/split-layout";
 import {
+  WORKSPACE_LAYOUT_KEY,
+  WORKSPACE_LAYOUT_V1_BACKUP_KEY,
   canPersistWorkspaceLayout,
   classifyPersistedWorkspaceLayout,
   parsePersistedWorkspaceLayout,
+  planLegacyV1LayoutReset,
   planWorkspaceRestore,
   serializeWorkspaceLayout,
   type ParsedWorkspaceLayout,
@@ -161,6 +164,18 @@ function resolveOptionsFromDetail(detail: { pluginId: string; transferEnabled: b
   });
 }
 
+/**
+ * Coalescing key for `openAsset` requests. Only duplicate requests that target
+ * the same Pane for the same asset with the same intent may share one in-flight
+ * promise: two different Panes opening the same asset concurrently must run
+ * independently, and `connect` (force live) / `newInstance` take different
+ * branches inside `openAsset`.
+ */
+function openAssetInFlightKey(assetId: string, options: OpenAssetOptions, selectedPaneId: PaneId): string {
+  const targetPaneId = options.paneId ?? selectedPaneId;
+  return `${targetPaneId}\u0000${assetId}\u0000${options.connect === true ? "connect" : "default"}\u0000${options.newInstance === true ? "new" : "default"}`;
+}
+
 export function SplitLayoutProvider({ children }: { children: ReactNode }) {
   const {
     state: sessionState,
@@ -210,31 +225,80 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
   // ── Startup: layout read (never blocks a failed read into an overwrite) ──
   useEffect(() => {
     let cancelled = false;
-    const promise = layoutReadRef.current ??= invoke<string | null>("get_config", { key: "workspace.layout" });
-    promise.then(rawLayout => {
-      if (cancelled) return;
-      // A missing layout is a fresh install and may be saved normally. A present
-      // layout that v2 rejects (v1, corrupt or unknown) must keep the on-disk
-      // evidence intact: start with an in-memory default but never autosave it.
-      if (classifyPersistedWorkspaceLayout(rawLayout) === "invalid") {
-        console.warn("SplitLayoutContext: 已保存的 Workspace Layout 无法解析（旧版本或损坏），已禁止自动保存以保留磁盘原内容");
+    const startup = async () => {
+      try {
+        const promise = layoutReadRef.current ??= invoke<string | null>("get_config", { key: WORKSPACE_LAYOUT_KEY });
+        const rawLayout = await promise;
+        if (cancelled) return;
+
+        const kind = classifyPersistedWorkspaceLayout(rawLayout);
+        // A missing layout is a fresh install and may be saved normally. A valid
+        // v2 layout is restored below. Corrupt/unknown payloads stay fail-closed:
+        // start with an in-memory default but never autosave over the evidence.
+        if (kind === "invalid") {
+          console.warn("SplitLayoutContext: 已保存的 Workspace Layout 无法解析（损坏或未知版本），已禁止自动保存以保留磁盘原内容");
+          setLayoutLoadStatus("error");
+          reportError(i18n.t("session.workspaceLayoutInvalid", {
+            defaultValue: "The saved workspace layout is invalid or from an unsupported version. Automatic layout saving is paused to preserve the on-disk layout; this session starts with a default workspace and will not overwrite it.",
+          }));
+          return;
+        }
+
+        if (kind === "legacy-v1") {
+          // v1 stored runtime SessionIds and its refs are intentionally not
+          // migrated. Preserve the raw payload (without overwriting an existing
+          // backup), then remove the active key and start from a default layout.
+          // A failed backup read/write or delete leaves the active key untouched
+          // and keeps autosave fail-closed.
+          try {
+            const existingBackup = await invoke<unknown>("get_config", { key: WORKSPACE_LAYOUT_V1_BACKUP_KEY });
+            if (cancelled) return;
+            const reset = planLegacyV1LayoutReset(rawLayout, existingBackup);
+            if (!reset) {
+              setLayoutLoadStatus("error");
+              reportError(i18n.t("session.workspaceLayoutInvalid", {
+                defaultValue: "The saved workspace layout is invalid or from an unsupported version. Automatic layout saving is paused to preserve the on-disk layout; this session starts with a default workspace and will not overwrite it.",
+              }));
+              return;
+            }
+            if (reset.action === "backup-and-delete") {
+              await invoke("set_config", { key: reset.backupKey, value: reset.raw });
+              if (cancelled) return;
+            }
+            await invoke("delete_config", { key: reset.deleteKey });
+            if (cancelled) return;
+            parsedRef.current = null;
+            restoreCacheRef.current = null;
+            setLayoutLoadStatus("ready");
+            reportError(i18n.t("session.workspaceLayoutReset", {
+              key: reset.backupKey,
+              defaultValue: "The previous workspace layout was backed up and reset to a fresh layout. Backup key: {{key}}.",
+            }));
+          } catch (error) {
+            if (cancelled) return;
+            console.warn("SplitLayoutContext: 旧版 Workspace Layout 备份/重置失败，保留当前布局并禁止自动保存:", error);
+            setLayoutLoadStatus("error");
+            reportError(i18n.t("session.workspaceLayoutResetFailed", {
+              error: formatAppError(error),
+              defaultValue: "Failed to reset the previous workspace layout: {{error}}. The saved layout was left in place and automatic layout saving is paused to preserve it. Restart the app to retry.",
+            }));
+          }
+          return;
+        }
+
+        parsedRef.current = parsePersistedWorkspaceLayout(rawLayout);
+        setLayoutLoadStatus("ready");
+      } catch (error) {
+        if (cancelled) return;
+        console.warn("SplitLayoutContext: 读取 Workspace Layout 失败，已禁止自动保存:", error);
         setLayoutLoadStatus("error");
-        reportError(i18n.t("session.workspaceLayoutInvalid", {
-          defaultValue: "The saved workspace layout is invalid or from an unsupported version. Automatic layout saving is paused to preserve the on-disk layout; this session starts with a default workspace and will not overwrite it.",
+        reportError(i18n.t("session.workspaceLoadFailed", {
+          error: formatAppError(error),
+          defaultValue: "Failed to load the workspace layout: {{error}}. Automatic layout saving is paused to preserve the on-disk layout. Restart the app to retry.",
         }));
-        return;
       }
-      parsedRef.current = parsePersistedWorkspaceLayout(rawLayout);
-      setLayoutLoadStatus("ready");
-    }).catch(error => {
-      if (cancelled) return;
-      console.warn("SplitLayoutContext: 读取 Workspace Layout 失败，已禁止自动保存:", error);
-      setLayoutLoadStatus("error");
-      reportError(i18n.t("session.workspaceLoadFailed", {
-        error: formatAppError(error),
-        defaultValue: "Failed to load the workspace layout: {{error}}. Automatic layout saving is paused to preserve the on-disk layout. Restart the app to retry.",
-      }));
-    });
+    };
+    void startup();
     return () => { cancelled = true; };
   }, [reportError]);
 
@@ -347,7 +411,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     }
     if (beforeExit !== null && beforeExit !== lastSerializedRef.current) {
       lastSerializedRef.current = beforeExit;
-      void invoke("set_config", { key: "workspace.layout", value: beforeExit }).catch(error => {
+      void invoke("set_config", { key: WORKSPACE_LAYOUT_KEY, value: beforeExit }).catch(error => {
         console.warn("SplitLayoutContext: 保存 Workspace Layout 失败:", error);
       });
     }
@@ -390,7 +454,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
       pendingSerializedRef.current = null;
       if (toWrite === null || toWrite === lastSerializedRef.current) return;
       lastSerializedRef.current = toWrite;
-      void invoke("set_config", { key: "workspace.layout", value: toWrite }).catch(error => {
+      void invoke("set_config", { key: WORKSPACE_LAYOUT_KEY, value: toWrite }).catch(error => {
         console.warn("SplitLayoutContext: 保存 Workspace Layout 失败:", error);
       });
     }, 160);
@@ -407,7 +471,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     pendingSerializedRef.current = null;
     if (toWrite === null || toWrite === lastSerializedRef.current) return;
     lastSerializedRef.current = toWrite;
-    void invoke("set_config", { key: "workspace.layout", value: toWrite }).catch(() => {});
+    void invoke("set_config", { key: WORKSPACE_LAYOUT_KEY, value: toWrite }).catch(() => {});
   }, []);
 
   const focusView = useCallback((viewId: string | null) => {
@@ -695,10 +759,17 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
   }, [assignViewToPane, focusView, patchTabMeta, reportError]);
 
   const openAsset = useCallback(async (assetId: string, options: OpenAssetOptions = {}): Promise<boolean> => {
-    const inFlightKey = `${assetId}:${options.newInstance || options.connect ? "new" : "open"}`;
+    // Bind an implicit target Pane at click time. The async library fetch must not let a later
+    // Pane selection redirect this open while a second request computes a different coalescing
+    // key and runs independently.
+    const targetPaneId = options.paneId ?? stateRef.current.selectedPaneId;
+    const inFlightKey = openAssetInFlightKey(assetId, options, targetPaneId);
     const existingRequest = openInFlightRef.current.get(inFlightKey);
     if (existingRequest) return existingRequest;
     const work = (async (): Promise<boolean> => {
+      const scopedOptions: OpenAssetOptions = options.paneId === targetPaneId
+        ? options
+        : { ...options, paneId: targetPaneId };
       const currentLibrary = libraryRef.current;
       const summary = chooseSummary(currentLibrary.snapshot, assetId);
       if (!summary) {
@@ -712,18 +783,18 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
       const live = bound.filter(isLiveOrOpenedInstance);
       const restored = bound.filter(tab => tab.restored);
 
-      if (!options.newInstance) {
+      if (!scopedOptions.newInstance) {
         // A Pane-scoped open (restored-pane Connect or an explicit target Pane) must
         // first reconnect that Pane's own placeholder group. Generic live-instance
         // focus would otherwise jump to a different Pane working on the same asset.
-        const paneAssignment = options.paneId ? stateRef.current.assignments[options.paneId] ?? null : null;
+        const paneAssignment = scopedOptions.paneId ? stateRef.current.assignments[scopedOptions.paneId] ?? null : null;
         const paneRestored = paneAssignment ? restored.find(tab => tab.id === paneAssignment) : null;
         if (paneRestored) {
           const restoredPlugin = pluginRegistry.get(summary.pluginId);
-          if (restoredPlugin?.workspace?.availability === "always" && options.connect !== true) {
-            return openRestoredOfflineWorkbench(assetId, restored, options);
+          if (restoredPlugin?.workspace?.availability === "always" && scopedOptions.connect !== true) {
+            return openRestoredOfflineWorkbench(assetId, restored, scopedOptions);
           }
-          const ok = await connectRestoredGroup(assetId, restored, options);
+          const ok = await connectRestoredGroup(assetId, restored, scopedOptions);
           if (ok) return true;
           // Stay on the explicit placeholder; never substitute another group/instance.
           return false;
@@ -741,10 +812,10 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
         }
         if (restored.length > 0) {
           const restoredPlugin = pluginRegistry.get(summary.pluginId);
-          if (restoredPlugin?.workspace?.availability === "always" && options.connect !== true) {
-            return openRestoredOfflineWorkbench(assetId, restored, options);
+          if (restoredPlugin?.workspace?.availability === "always" && scopedOptions.connect !== true) {
+            return openRestoredOfflineWorkbench(assetId, restored, scopedOptions);
           }
-          const ok = await connectRestoredGroup(assetId, restored, options);
+          const ok = await connectRestoredGroup(assetId, restored, scopedOptions);
           if (ok) return true;
           // If the restored placeholder failed to connect, stay on the placeholder
           // (no implicit new instance / target substitution).
@@ -765,7 +836,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
       const sessionId = generateId();
       const groupId = generateId();
       const availability = plugin?.workspace?.availability;
-      const openOffline = availability === "always" && options.connect !== true;
+      const openOffline = availability === "always" && scopedOptions.connect !== true;
       const baseTab: TabInfo = {
         id: sessionId,
         runtimeId: null,
@@ -793,7 +864,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
 
       if (openOffline) {
         registerOfflineInstance(baseTab, false);
-        assignViewToPane(sessionId, options.paneId);
+        assignViewToPane(sessionId, scopedOptions.paneId);
         setActiveTab(sessionId, { notifyBackend: false });
         void currentLibrary.service.markUsed(assetId).catch(error => {
           console.warn("SessionLibrary: markUsed failed", error);
@@ -816,7 +887,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
         configRevision: detail.revision,
         definitionRevision: detail.definitionRevision,
       });
-      assignViewToPane(sessionId, options.paneId);
+      assignViewToPane(sessionId, scopedOptions.paneId);
       setActiveTab(sessionId, { notifyBackend: false });
       const connectedId = await connectPromise;
       return Boolean(connectedId);

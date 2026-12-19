@@ -32,14 +32,6 @@ export const sshPlugin = definePlugin({
   isConnectionConfigValid: isSshConnectionConfigValid,
   resolveEndpoint: params => String(params.host ?? "").trim(),
   reconnectTemporaryRequiresCredentials: true,
-  persistedConnectionParams: (params, sessionId) => {
-    const persisted = { ...params };
-    delete persisted.password;
-    delete persisted.private_key;
-    delete persisted.passphrase;
-    persisted.credential_account = `ssh-session:${sessionId}`;
-    return persisted;
-  },
   sessionPresentation: {
     defaultName: params => {
       const username = typeof params.username === "string" && params.username.trim()
