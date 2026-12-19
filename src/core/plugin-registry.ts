@@ -224,10 +224,6 @@ export interface PluginRegistration {
     params: Record<string, unknown>,
     endpoint: string,
   ) => string | Promise<string>;
-  persistedConnectionParams?: (
-    params: Record<string, unknown>,
-    sessionId: string,
-  ) => Record<string, unknown>;
   reconnectGuard?: (
     context: SessionReconnectContext,
   ) => SessionReconnectGuardResult | Promise<SessionReconnectGuardResult>;

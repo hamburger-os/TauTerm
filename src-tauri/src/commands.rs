@@ -427,12 +427,13 @@ fn verify_close_authorization(
 }
 
 /// Result of an orderly root-close attempt. `cleanup: None` means the root was deliberately kept
-/// open: either another live child channel remains, or active work without a stop confirmation
-/// still uses it (D22).
+/// open because another live child channel remains, a non-terminal usage holder (an expanded SFTP
+/// browser or a running session data log) still uses it, or active work is still running (D22).
 pub(crate) struct RootCloseOutcome {
     pub(crate) cleanup: Option<SessionCleanup>,
     pub(crate) active_work_count: usize,
     pub(crate) live_child_count: usize,
+    pub(crate) usage_holder_count: usize,
 }
 
 /// Backend-authoritative orderly close. Active work without an explicit stop confirmation is
@@ -462,9 +463,10 @@ async fn drain_and_close_root(
         }
         verify_close_authorization(&store, authorization)?;
         if require_no_live_children {
-            // D22: a root with active work or another live child channel stays open. The decision
-            // is evaluated in the same critical section that would commit the close.
-            if let Some((active, live_children)) = store
+            // D22: a root with active work, another live child channel or a non-terminal usage
+            // holder stays open. The decision is evaluated in the same critical section that
+            // would commit the close.
+            if let Some((active, live_children, usage_holders)) = store
                 .last_terminal_close_blockers(identity)
                 .map_err(|error| AppError::new("session_runtime_changed", error))?
             {
@@ -472,6 +474,7 @@ async fn drain_and_close_root(
                     cleanup: None,
                     active_work_count: active,
                     live_child_count: live_children,
+                    usage_holder_count: usage_holders,
                 });
             }
         }
@@ -487,6 +490,7 @@ async fn drain_and_close_root(
                 cleanup: Some(cleanup),
                 active_work_count: 0,
                 live_child_count: 0,
+                usage_holder_count: 0,
             });
         }
         if !stop_active_work {
@@ -530,6 +534,7 @@ async fn drain_and_close_root(
                     cleanup: Some(cleanup),
                     active_work_count: 0,
                     live_child_count: 0,
+                    usage_holder_count: 0,
                 });
             }
             remaining
@@ -550,10 +555,10 @@ async fn drain_and_close_root(
 /// Close the owning root after its last terminal channel closed (D22).
 ///
 /// The root goes through the same authoritative guard/drain decision as an interactive close: it
-/// is only closed while this generation is still current, no live child channel remains and no
-/// active work (transfer, script, registered plugin activity) still uses it. Otherwise the root is
-/// kept open and `cleanup` is `None`; the caller reports the remaining users instead of silently
-/// destroying them.
+/// is only closed while this generation is still current, no live child channel or non-terminal
+/// usage holder remains and no active work (transfer, script, registered plugin activity) still
+/// uses it. Otherwise the root is kept open and `cleanup` is `None`; the caller reports the
+/// remaining users instead of silently destroying them.
 pub(crate) async fn close_root_after_last_terminal(
     state: &AppState,
     identity: &RuntimeIdentity,
@@ -691,6 +696,42 @@ pub fn get_runtime_guard_summary(
         .lock()
         .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
     Ok(store.runtime_guard_summary())
+}
+
+/// Acquire a non-terminal usage holder for the exact live root generation (for example an open
+/// SFTP browser view). A holder keeps the root alive after its last terminal closes, but unlike
+/// registered work it does not require a disconnect/exit confirmation. Returns an opaque lease id.
+#[tauri::command]
+pub fn acquire_usage_holder(
+    state: State<'_, AppState>,
+    session_id: String,
+    runtime_id: crate::session::RuntimeId,
+    kind: String,
+    label: Option<String>,
+) -> Result<u64, AppError> {
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    let identity = crate::session::RuntimeIdentity {
+        session_id,
+        runtime_id,
+    };
+    store
+        .acquire_usage_holder(&identity, &kind, label)
+        .map(|lease| lease.0)
+        .map_err(|detail| AppError::new("session_busy", detail))
+}
+
+/// Release a usage holder. Stale/duplicate releases are harmless no-ops; an explicit disconnect
+/// or exit invalidates all holders with the root generation.
+#[tauri::command]
+pub fn release_usage_holder(state: State<'_, AppState>, holder_id: u64) -> Result<bool, AppError> {
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    Ok(store.release_usage_holder(crate::kernel::session_store::UsageHolderLease(holder_id)))
 }
 
 /// Result of the exit shutdown: number of roots that were successfully closed in the store, and
@@ -1025,7 +1066,7 @@ pub async fn start_session_log(
     session_id: String,
 ) -> Result<String, AppError> {
     // 先锁定 session_store 读取会话信息（锁在块结束时释放）
-    let (session_name, port_name, data_mode) = {
+    let (identity, session_name, port_name, data_mode) = {
         let store = state
             .session_store
             .lock()
@@ -1037,7 +1078,14 @@ pub async fn start_session_log(
         let handle = store.get_session(&resolved_id).ok_or_else(|| {
             AppError::new("session_not_found", store.session_not_found(&resolved_id))
         })?;
+        let identity = store.runtime_identity(&resolved_id).ok_or_else(|| {
+            AppError::new(
+                "session_not_connected",
+                "the logged session has no live runtime",
+            )
+        })?;
         (
+            identity,
             handle.name.clone(),
             handle.endpoint.clone(),
             handle
@@ -1106,27 +1154,111 @@ pub async fn start_session_log(
     })??;
 
     match result {
-        Ok(_status) => Ok(session_id),
+        Ok(_status) => {
+            // The session data log is a non-terminal user of the root: keep the connection alive
+            // after the last terminal closes, but do not turn a deliberate disconnect/exit into a
+            // work-loss confirmation. The holder is acquired only after the log engine actually
+            // confirmed the start, so a failed start never pins the root. The identity captured
+            // before the log started keeps a reconnect during the ACK wait from attaching the
+            // holder to the new generation. The active check after acquiring closes the
+            // concurrent-start/stop window: a stop that won the race cannot leave a fresh holder.
+            let registered = (|| -> Result<(), AppError> {
+                let mut store = state.session_store.lock().map_err(|error| {
+                    AppError::internal(format!("session store lock poisoned: {error}"))
+                })?;
+                if !crate::kernel::log_engine::session_log_is_active(&session_id) {
+                    return Err(AppError::new(
+                        "log_start_failed",
+                        "session log stopped before its runtime holder could be registered",
+                    ));
+                }
+                let holder = store
+                    .acquire_usage_holder(&identity, "session_log", Some(session_id.clone()))
+                    .map_err(|detail| AppError::new("session_busy", detail))?;
+                if !crate::kernel::log_engine::session_log_is_active(&session_id) {
+                    store.release_usage_holder(holder);
+                    return Err(AppError::new(
+                        "log_start_failed",
+                        "session log stopped before its runtime holder could be registered",
+                    ));
+                }
+                Ok(())
+            })();
+            if let Err(error) = registered {
+                // The log started (or was stopping concurrently) but no holder can be kept.
+                // Queue a best-effort stop so the log does not outlive the session; this path also
+                // covers a poisoned SessionStore lock and a runtime replaced during the ACK wait.
+                let _ = log_sender.try_send(LogEntry::Command(
+                    crate::kernel::log_engine::LogCommand::StopSession {
+                        session_id: session_id.clone(),
+                        response: None,
+                    },
+                ));
+                return Err(error);
+            }
+            Ok(session_id)
+        }
         Err(error) => Err(AppError::new("log_start_failed", error)),
     }
 }
 
 /// 停止会话数据日志记录
 #[tauri::command]
-pub fn stop_session_log(state: State<'_, AppState>, session_id: String) -> Result<(), AppError> {
-    let log_engine = state
-        .log_engine
-        .lock()
-        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
-
-    let cmd = LogEntry::Command(crate::kernel::log_engine::LogCommand::StopSession { session_id });
-
-    log_engine.sender().try_send(cmd).map_err(|error| {
+pub async fn stop_session_log(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), AppError> {
+    let log_sender = {
+        let log_engine = state
+            .log_engine
+            .lock()
+            .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
+        log_engine.sender()
+    };
+    let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+    let cmd = LogEntry::Command(crate::kernel::log_engine::LogCommand::StopSession {
+        session_id: session_id.clone(),
+        response: Some(response_tx),
+    });
+    log_sender.try_send(cmd).map_err(|error| {
         AppError::new(
             "log_control_busy",
             format!("log control queue rejected the stop request: {error}"),
         )
     })?;
+
+    // Wait until the engine has flushed and removed the writer before dropping the holder. If
+    // the stop confirmation is lost, keep the holder so the root cannot lose a log that is still
+    // running; the caller can retry or explicitly disconnect.
+    tauri::async_runtime::spawn_blocking(move || {
+        response_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|error| match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => AppError::new(
+                    "log_control_timeout",
+                    "timed out waiting for the log engine to confirm stop",
+                )
+                .param("timeout_secs", "3"),
+                std::sync::mpsc::RecvTimeoutError::Disconnected => AppError::new(
+                    "log_control_unavailable",
+                    "log engine dropped the stop confirmation channel",
+                ),
+            })
+    })
+    .await
+    .map_err(|error| {
+        AppError::internal(format!("log stop confirmation worker task failed: {error}"))
+    })??;
+
+    // Release only this log target's holder, after the engine confirmed the stop. If the logged
+    // child was removed before this command ran, the labelled fallback still drops its holder.
+    if let Ok(mut store) = state.session_store.lock() {
+        store.release_usage_holders_of_kind_label(
+            &session_id,
+            "session_log",
+            Some(session_id.as_str()),
+        );
+    }
 
     Ok(())
 }

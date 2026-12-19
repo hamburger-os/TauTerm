@@ -340,6 +340,41 @@ pub async fn iperf_client_run(
     client_abort_flag.store(false, Ordering::Relaxed);
     client_test_running.store(true, Ordering::Relaxed);
 
+    // A duration-limited client test is real lossy work for a connected Session: register it in
+    // the same runtime guard ledger as transfers and scripts so disconnect/exit asks first and
+    // cancels it through the per-test abort flag. Offline client tests have no Session runtime to
+    // guard and remain transient as before.
+    let activity = {
+        let mut store = state.session_store.lock().map_err(|error| {
+            client_test_running.store(false, Ordering::Relaxed);
+            AppError::internal(format!("session store lock poisoned: {error}"))
+        })?;
+        let current = store
+            .runtime_identity(&session_id)
+            .filter(|identity| store.runtime_is_connected(identity));
+        match current {
+            Some(identity) => {
+                let cancel_flag = Arc::clone(&client_abort_flag);
+                let done_flag = Arc::clone(&client_test_running);
+                let label = format!("{target_host}:{}", params.port);
+                match store.begin_activity_for(
+                    &identity,
+                    "iperf_client",
+                    Some(label),
+                    Some(Arc::new(move || cancel_flag.store(true, Ordering::Relaxed))),
+                    Some(Arc::new(move || !done_flag.load(Ordering::Relaxed))),
+                ) {
+                    Ok(lease) => Some(lease),
+                    Err(detail) => {
+                        client_test_running.store(false, Ordering::Relaxed);
+                        return Err(AppError::new("session_busy", detail));
+                    }
+                }
+            }
+            None => None,
+        }
+    };
+
     // 同步动态参数到 typed runtime（服务端与客户端共享，含版本与监听参数）；
     // 会话未连接时静默跳过（sync_iperf_params 已容忍）
     sync_iperf_params(&state, &session_id, &params);
@@ -348,6 +383,7 @@ pub async fn iperf_client_run(
     // run_iperf_client 内部保证 iperf-test-done 一定发出（含 panic 兜底），
     // 并在 done 之后复位运行标志。注册表条目跨 run 存续（运行标志是守卫
     // 的事实源），不在此清理——会话重连时由侧通道分支清除。
+    let guard_app = app.clone();
     tokio::spawn(async move {
         let result = iperf::client::run_iperf_client(
             app,
@@ -361,6 +397,11 @@ pub async fn iperf_client_run(
         .await;
         if let Err(e) = result {
             log::warn!("[iperf] 客户端测速任务失败: {}", e);
+        }
+        if let Some(lease) = activity {
+            if let Ok(mut store) = guard_app.state::<AppState>().session_store.lock() {
+                store.end_activity(lease);
+            }
         }
     });
 

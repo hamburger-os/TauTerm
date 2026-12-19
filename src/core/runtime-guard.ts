@@ -10,7 +10,15 @@
  */
 
 export type RuntimeGuardRootState = "connected" | "disconnected";
-export const RUNTIME_GUARD_ACTIVITY_KINDS = ["transfer", "script", "journald", "modbus_watch", "trdp_capture"] as const;
+export const RUNTIME_GUARD_ACTIVITY_KINDS = [
+  "transfer",
+  "script",
+  "journald",
+  "modbus_watch",
+  "trdp_capture",
+  "iperf_client",
+  "sftp_save",
+] as const;
 export type RuntimeGuardActivityKind = typeof RUNTIME_GUARD_ACTIVITY_KINDS[number];
 
 export interface RuntimeGuardActivity {

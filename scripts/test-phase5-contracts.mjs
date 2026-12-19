@@ -315,7 +315,8 @@ assert.match(app, /deleteRequest\.folderId/, "the shared delete approval removes
 const disconnectedMenu = await source("src/components/Layout/DisconnectedSessionContextMenu.tsx");
 assert.match(disconnectedMenu, /await connectRestoredView\(tab\.id\)/, "restored-pane Connect targets exactly that Pane's placeholder");
 assert.match(splitLayout, /const connectRestoredView = useCallback/, "context exposes an explicit restored-view connect action");
-assert.match(splitLayout, /options\.paneId \? stateRef\.current\.assignments\[options\.paneId\]/, "Pane-scoped open chooses that Pane's restored group before live-instance focus");
+assert.match(splitLayout, /scopedOptions\.paneId \? stateRef\.current\.assignments\[scopedOptions\.paneId\]/, "Pane-scoped open chooses that Pane's restored group before live-instance focus");
+assert.match(splitLayout, /assignViewToPane\(sessionId, scopedOptions\.paneId\)/, "an implicit target Pane captured at click time is also used for the async assignment");
 
 /* ── Engineering definition authority, conflict + reload wiring (Q6) ─────── */
 // The duplicate host command/service wrapper is gone; plugin workbenches are the single write

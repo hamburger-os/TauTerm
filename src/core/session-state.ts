@@ -142,7 +142,6 @@ export type SessionAction =
   | { type: "SET_TAB_STATE"; id: string; state: ConnectionStatus }
   | { type: "SET_TAB_DISCONNECTED"; id: string; info?: DisconnectInfo }
   | { type: "UPDATE_TAB_STATS"; id: string; runtimeId: string; stats: SessionStats; connectedAt?: number | null }
-  | { type: "UPDATE_TAB_CONFIG"; id: string; endpoint: string; params: Record<string, unknown>; name: string; transferEnabled?: boolean; transferProtocol?: string; sendBarEnabled?: boolean; pluginId?: string; connectedAt?: number | null; configRevision?: number | null; definitionRevision?: number | null }
   | { type: "PATCH_TAB_PARAMS"; id: string; params: Record<string, unknown> }
   | { type: "PATCH_TAB_META"; id: string; patch: Partial<TabInfo> }
   | { type: "RESTORE_WORKSPACE"; tabs: TabInfo[]; activeTabId: string | null }
@@ -463,26 +462,6 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       return {
         ...state,
         tabs: state.tabs.map(tab => tab.id === action.id ? { ...tab, ...action.patch } : tab),
-      };
-    case "UPDATE_TAB_CONFIG":
-      return {
-        ...state,
-        tabs: state.tabs.map(tab => tab.id === action.id
-          ? {
-              ...tab,
-              name: action.name,
-              endpoint: action.endpoint,
-              params: action.params,
-              transferEnabled: action.transferEnabled ?? tab.transferEnabled,
-              transferProtocol: action.transferProtocol ?? tab.transferProtocol,
-              sendBarEnabled: action.sendBarEnabled ?? tab.sendBarEnabled,
-              pluginId: action.pluginId ?? tab.pluginId,
-              connection_type: action.pluginId ?? tab.connection_type,
-              connectedAt: action.connectedAt !== undefined ? action.connectedAt : tab.connectedAt,
-              configRevision: action.configRevision !== undefined ? action.configRevision : tab.configRevision,
-              definitionRevision: action.definitionRevision !== undefined ? action.definitionRevision : tab.definitionRevision,
-            }
-          : tab),
       };
     case "RESTORE_WORKSPACE": {
       const tabs = action.tabs;

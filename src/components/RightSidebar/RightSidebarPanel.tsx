@@ -10,6 +10,8 @@ export interface RightSidebarPanelProps {
   children: ReactNode;
   /** 根元素右键事件（用于文件管理器空白区域菜单等） */
   onContextMenu?: (e: React.MouseEvent) => void;
+  /** 展开/折叠状态变化（供需要把“可见面板”登记为运行时使用者的视图使用）。 */
+  onExpandedChange?: (expanded: boolean) => void;
 }
 
 /**
@@ -23,12 +25,15 @@ export default function RightSidebarPanel({
   defaultExpanded = true,
   children,
   onContextMenu,
+  onExpandedChange,
 }: RightSidebarPanelProps) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const toggle = useCallback(() => {
-    setExpanded((prev) => !prev);
-  }, []);
+    const next = !expanded;
+    setExpanded(next);
+    onExpandedChange?.(next);
+  }, [expanded, onExpandedChange]);
 
   return (
     <div

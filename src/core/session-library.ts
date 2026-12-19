@@ -107,9 +107,19 @@ export interface SessionDefinitionUpdateRequest {
 /**
  * Normalize a folder or tag label: Unicode NFC, trim ends, collapse internal
  * whitespace runs to a single ASCII space. Empty/whitespace-only input yields "".
+ *
+ * Split on `\p{White_Space}` and drop empty parts, exactly like Rust's
+ * `split_whitespace().collect::<Vec<_>>().join(" ")`. Do not add `trim()` here:
+ * JavaScript trim strips U+FEFF (which Rust keeps) and keeps U+0085 (which Rust
+ * treats as whitespace), so preview-only duplicate checks would still disagree
+ * with the backend-canonical name key at string edges.
  */
 export function normalizeLibraryName(raw: string): string {
-  return raw.normalize("NFC").trim().replace(/\s+/g, " ");
+  return raw
+    .normalize("NFC")
+    .split(/\p{White_Space}+/u)
+    .filter(part => part.length > 0)
+    .join(" ");
 }
 
 /** Trim + NFC + collapse whitespace for folder names. */

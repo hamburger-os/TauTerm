@@ -728,10 +728,54 @@ pub async fn sftp_save_document_cmd(
     state: State<'_, AppState>,
     request: RemoteDocumentSaveRequest,
 ) -> Result<RemoteDocumentSaveResult, AppError> {
+    let identity = {
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let identity = store.runtime_identity(&request.session_id).ok_or_else(|| {
+            AppError::new(
+                "ssh_session_not_found",
+                format!("SSH session '{}' was not found", request.session_id),
+            )
+        })?;
+        if !store.runtime_is_connected(&identity) {
+            return Err(AppError::new(
+                "ssh_session_unavailable",
+                format!(
+                    "SSH session '{}' runtime changed or is disconnected",
+                    request.session_id
+                ),
+            ));
+        }
+        identity
+    };
     let runtime = get_ssh_runtime(&state, &request.session_id)?;
     let cap = runtime.sftp();
     let remote_path = request.remote_path.clone();
-    match crate::plugins::ssh::sftp::document::save_document(&cap, request).await {
+    // Writing a remote document through a temp-file commit is real in-progress work: a
+    // disconnect/exit confirmation must not silently kill it. The lease is generation-fenced to
+    // the runtime captured above; it is released only after the save future settles.
+    let lease = {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store
+            .begin_activity_for(
+                &identity,
+                "sftp_save",
+                Some(remote_path.clone()),
+                None,
+                None,
+            )
+            .map_err(|detail| AppError::new("session_busy", detail))?
+    };
+    let result = crate::plugins::ssh::sftp::document::save_document(&cap, request).await;
+    if let Ok(mut store) = state.session_store.lock() {
+        store.end_activity(lease);
+    }
+    match result {
         Ok(result) => Ok(result),
         Err(error) => {
             cap.invalidate_if_broken(&error).await;
@@ -744,7 +788,7 @@ pub async fn sftp_save_document_cmd(
 
 fn begin_journald_activity(
     state: &State<'_, AppState>,
-    session_id: &str,
+    identity: &crate::session::RuntimeIdentity,
     label: &str,
     runtime: &crate::plugins::ssh::journald::JournaldRuntime,
 ) -> Result<
@@ -762,8 +806,8 @@ fn begin_journald_activity(
         .lock()
         .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
     let lease = store
-        .begin_activity(
-            session_id,
+        .begin_activity_for(
+            identity,
             "journald",
             Some(label.to_string()),
             Some(std::sync::Arc::new(move || cancel_handle.cancel_running())),
@@ -811,7 +855,10 @@ pub async fn start_journald_stream(
     };
     let (lease, activity) = begin_journald_activity(
         &state,
-        &session_id,
+        &crate::session::RuntimeIdentity {
+            session_id: session_id.clone(),
+            runtime_id,
+        },
         "journald stream",
         &ssh_runtime.journald,
     )?;
@@ -934,7 +981,10 @@ pub async fn start_journald_export(
     };
     let (lease, activity) = begin_journald_activity(
         &state,
-        &session_id,
+        &crate::session::RuntimeIdentity {
+            session_id: session_id.clone(),
+            runtime_id,
+        },
         "journald export",
         &ssh_runtime.journald,
     )?;

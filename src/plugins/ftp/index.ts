@@ -4,7 +4,7 @@ import { definePlugin, type PluginManifest } from "../../core/plugin-registry";
 import { directorySessionName } from "../../core/plugin-contracts";
 import manifest from "../../plugin-manifests/ftp.json";
 import FtpSessionView, { FtpStatusBar } from "./FtpSessionView";
-import { ftpClientProfile, ftpServerConfigValid, ftpServerProfile, FtpServerConnectForm, normalizeServerParams, prepareServerParams } from "./FtpProfileForm";
+import { ftpServerConfigValid, ftpServerProfile, FtpServerConnectForm, normalizeServerParams, prepareServerParams } from "./FtpProfileForm";
 import { ftpProfileEndpoint, ftpRolePending, ftpRuntimeStore, setFtpRoleRunning, type FtpProfiles, type FtpStatus } from "./runtime";
 
 export const ftpPlugin = definePlugin({
@@ -22,7 +22,6 @@ export const ftpPlugin = definePlugin({
       ?? ftpProfileEndpoint("client", profiles?.client ?? null)
       ?? "";
   },
-  persistedConnectionParams: params => ({ server: ftpServerProfile(params), client: ftpClientProfile(params) }),
   defaultSessionOptions: () => ({ transferEnabled: false, sendBarEnabled: false }),
   // Temporary FTP sessions keep their one-time password only in the live backend runtime.
   // Reconnect would create a fresh runtime with no secret, so require Quick Connect again or

@@ -79,6 +79,10 @@ pub struct AppState {
     pub config_store: ConfigStore,
     pub theme_engine: ThemeEngine,
     pub credential_store: CredentialStore,
+    /// Serializes credential sweep/retirement with staged credential writes. Staging happens
+    /// before the SQLite commit; without this lock a post-unlock orphan sweep could classify a
+    /// not-yet-committed generation as an orphan and delete it before its row commits.
+    pub credential_coordination: Mutex<()>,
     pub log_engine: Mutex<LogEngine>,
     pub(crate) embedded_debug: Arc<EmbeddedDebugManager>,
     pub virtual_port_manager: Mutex<Box<dyn VirtualPortBackend>>,
@@ -713,6 +717,7 @@ pub fn run() {
             config_store: ConfigStore::new(),
             theme_engine: ThemeEngine::new(),
             credential_store: CredentialStore::new(),
+            credential_coordination: Mutex::new(()),
             log_engine: Mutex::new(LogEngine::new(LogConfig::default())),
             embedded_debug: Arc::new(EmbeddedDebugManager::new()),
             #[cfg(target_os = "windows")]
@@ -734,6 +739,8 @@ pub fn run() {
             commands::reorder_tabs,
             commands::get_tabs,
             commands::get_runtime_guard_summary,
+            commands::acquire_usage_holder,
+            commands::release_usage_holder,
             commands::shutdown_all_sessions_for_exit,
             commands::open_channel,
             ipc_transport::close_channel,

@@ -47,6 +47,8 @@ RSA 私钥签名算法属于 SSH 协商结果而不是固定配置。服务端�
 
 SFTP 和 journald 属于 SSH 的侧通道工作流：它们复用已建立的 SSH 身份/连接资源，通过专用通道工作，不把文件管理或日志读取伪装成终端字节流；通道分工与能力模型见下节。SFTP 文件管理器由启动命令直接取得 `transfer_id`，再用公共传输事件跟踪单次上传/下载，并把“字节已到 100%”与“flush/提交后真正 finished”区分开。文件覆盖使用同目录临时文件 + commit/rollback，目录复制保留空目录；递归传输默认不跟随符号链接，批量 Replace 拒绝替换链接本身，唯一例外是文件管理器里用户显式选中的顶层条目（解析一次并跟随，见下文）；具体事件顺序、冲突策略和状态机由 [TRANSFER.md](TRANSFER.md) 统一定义。
 
+正在使用的 SFTP 浏览视图是非终端使用者：当前活动标签中**展开**的 SFTP 面板在所属 SSH 根连接存活时登记 `sftp_browser` usage holder；默认展开的面板即视为打开的浏览器视图，折叠、切换标签页、断开或卸载时释放。关闭最后一个终端后根连接因该 holder 保持，但主动断开/退出不会因此弹出有损工作确认；释放 holder 本身不会自动关闭已无终端的根，根保持到显式断开/退出。SFTP 批量/删除等文件操作尚未登记为使用 holder 或工作租约，不参与该检查（见产品已知边界）。
+
 ### 侧通道能力模型
 
 SSH 的三类通道分工固定：终端是 shell channel，文件工作是 `subsystem sftp` channel，远端命令输出是 exec channel。三者复用同一认证连接但互不越界：exec 通道不承载文件元数据，文件工作不要求远端 shell。
@@ -66,7 +68,7 @@ SSH 的三类通道分工固定：终端是 shell channel，文件工作是 `sub
 - 首次打开最多读取 1 MiB；完整文档上限为 4 MiB。截断快照永远只读，只有显式加载完整文档成功后才允许保存；超过完整文档上限的文件保持有界查看，不允许用前缀覆盖原文件。HEX 为保证渲染成本最多显示 128 KiB。
 - 编码自动判断只信任 BOM 与严格 UTF-8；无法严格识别的区域编码不伪造自动识别结果。用户可以显式“重新按某编码打开”，保存编码则是独立格式属性。默认保存保留读取时的 encoding、BOM 与主导 EOL；改变这些属性属于文档修改。
 - UTF-8 / UTF-16LE / UTF-16BE 由文档格式显式处理 BOM 与字节序；GB18030、Big5、Shift-JIS、EUC-JP/KR、Windows-1252 使用严格编码，遇到不可映射字符时拒绝保存，不以 `?` 静默替换工程文件内容。
-- 文档保存是专用的 SFTP document transaction，不伪装成下载/上传 Transfer 任务，也不占用 `TransferScheduler`。后端先把文本严格序列化到同目录排他临时文件，再完成 flush、权限同步与 commit/rollback。首次读取会返回 `resolvedPath`：打开路径是符号链接时它就是解析后的真实目标，保存前后端重新解析，链接已重指向时按冲突拒绝，绝不写入新目标。
+- 文档保存是专用的 SFTP document transaction，不伪装成下载/上传 Transfer 任务，也不占用 `TransferScheduler`。后端先把文本严格序列化到同目录排他临时文件，再完成 flush、权限同步与 commit/rollback。首次读取会返回 `resolvedPath`：打开路径是符号链接时它就是解析后的真实目标，保存前后端重新解析，链接已重指向时按冲突拒绝，绝不写入新目标。进行中的保存按命令受理时捕获的当前运行代次登记为有损工作租约（`sftp_save`），断开/退出前的确认与排空涵盖它；保存结算后释放，不提供取消回调，排空超时时根保持打开供重试。保存请求仍以读取时的版本 token 与解析目标校验，不会仅凭连接重建就覆盖已变化的远端文件。未保存的 Remote Document 草稿不在退出保护的“未保存内容”检查内。
 - 完整打开后版本 token 由 `size + mtime + CRC32(content)` 组成。非强制保存会在写临时文件前和正式 commit 前各验证一次 expected version；远端文件被其他工具修改时返回 conflict，由 UI 明确选择重新加载或覆盖，禁止 silent lost update。
 - SSH 断开不会销毁已经打开的 dirty 文档；编辑内容仍留在当前 UI 生命周期中，但保存被禁用。重连后保存仍重新校验远端版本，不因“本地还有编辑内容”绕过并发保护。
 - 关闭 dirty 文档统一走共享的二元确认流程：明确询问是否保存，确认只在保存成功后关闭，取消返回编辑器；不再维护“关闭 / 保存 / 取消”三项并列的私有确认卡片。
@@ -83,11 +85,11 @@ SSH 的三类通道分工固定：终端是 shell channel，文件工作是 `sub
 - “文本搜索”和“正则搜索”是显式不同语义。文本模式在客户端转义 PCRE 元字符，正则模式才把用户表达式作为 journalctl grep pattern 传递。
 - “仅内核”用 journald 字段 `_TRANSPORT=kernel` 表达，不使用会隐式限制到当前 boot 的 `-k` 快捷参数。
 - 实时、历史和导出拥有独立前端生命周期；历史查询通过 generation 丢弃过期响应，实时/导出任务由后端 operation state + notify 管理取消和完成，不用轮询注册表等待任务退出。
-- journald stream/export 操作表属于单个 `SshRuntime`，表内仍按请求的根/child ID 保持独立槽位。实例 shutdown 在同一注册锁下封闭新任务并取消已有任务；旧实例迟到 cleanup 只能作用于自己的操作表，不能取消重连实例。guard 注销验证实际操作身份。启动/停止命令与事件携带原连接代次，查询成功/失败和导出文件选择返回后都要确认实例仍有效；前端日志工作区随运行实例重建，旧卸载清理不能停止新实例任务。
+- journald stream/export 操作表属于单个 `SshRuntime`，表内仍按请求的根/child ID 保持独立槽位。实例 shutdown 在同一注册锁下封闭新任务并取消已有任务；旧实例迟到 cleanup 只能作用于自己的操作表，不能取消重连实例。实时流与导出按请求的运行代次登记为有损工作租约（`journald`）：准入经 `begin_activity_for` 代次栅栏校验，旧代次不能登记到重连后的新实例；断开/退出前确认并可取消、等待任务退出，任务结算后释放。guard 注销验证实际操作身份。启动/停止命令与事件携带原连接代次，查询成功/失败和导出文件选择返回后都要确认实例仍有效；前端日志工作区随运行实例重建，旧卸载清理不能停止新实例任务。
 - 错误分类与事件：命令以 `AppError` 拒绝，`journald:error` / `journald:export-error` 的 `error` 字段也是同一信封（`{code, params?, detail}`）。`journald_not_installed` 由 `journalctl` 退出码 127 得出，`journald_permission_denied` 由退出码 126 或本地导出 `EACCES` 得出，其余非零退出、超限、解析失败归为 `journald_failed` 且 stderr 只进入 `detail`；另有 `journald_already_running | journald_timeout | journald_cancelled | journald_connection_error | journald_export_failed`（导出/权限类带 `path` param）。后端不再从 journalctl 文案推断分类，前端只按 code 分支，不再从错误文案猜测“未安装/无权限”。`journalctl` 自身以退出码 1 报权限错误时在协议上与其它 exit 1 失败不可区分，因此不会谎称 `journald_permission_denied`。
 - 紧凑列表采用窗口化渲染，完整视图保留按需布局优化；UI 缓冲区有固定上限，日志展示不会无限增长 DOM。
 
-持久化 SSH 配置与认证秘密分离：Session Library 的 SSH 资产只保留宿主凭据引用（`credential_account`），密码、私钥和 passphrase 由平台安全模块持有。引用格式、生成/解析/归属、旧代次回收、in-flight pin、启动/解锁后的孤儿清理及删除资产回收等宿主规则由 [PLATFORM_SECURITY](PLATFORM_SECURITY.md) 与 [SESSION_LIBRARY](SESSION_LIBRARY.md) 拥有。SSH 侧只声明触发条件：保存时提供新明文即生成新代次；无新秘密的编辑只有引用来自已提交旧行、归属当前资产、在凭据库中存在且与 `auth_method` 匹配，并且主机、端口、用户名与认证方式相对旧行未变化时才可复用；目标或认证范围变化、旧式/外来引用、引用缺失或编辑态另存为新资产复用源引用时，必须重新输入秘密。临时 SSH 连接的一次性明文只保存在内存凭据对象，不写凭据库；断开后没有可重连的捕获凭据，共享菜单不提供必然失败的 Connect，只保留另存以重新输入秘密并保存。资产删除后实例转为临时，旧私有引用不可再用于隐式重连。D14 保留旧 JSON 会话库文件，不擦除整个凭据库，旧会话需要重新输入凭据。
+持久化 SSH 配置与认证秘密分离：Session Library 的 SSH 资产只保留宿主凭据引用（`credential_account`），密码、私钥和 passphrase 由平台安全模块持有。引用格式、生成/解析/归属、旧代次回收、in-flight pin、启动/解锁后的孤儿清理及删除资产回收等宿主规则由 [PLATFORM_SECURITY](PLATFORM_SECURITY.md) 与 [SESSION_LIBRARY](SESSION_LIBRARY.md) 拥有。SSH 侧只声明触发条件：保存时提供新明文即生成新代次；无新秘密的编辑只有引用来自已提交旧行、归属当前资产、在凭据库中存在且与 `auth_method` 匹配，并且主机、端口、用户名与认证方式相对旧行未变化时才可复用；目标或认证范围变化、旧式/外来引用、引用缺失或编辑态另存为新资产复用源引用时，必须重新输入秘密。临时 SSH 连接的一次性明文只保存在内存凭据对象，不写凭据库；断开后没有可重连的捕获凭据，共享菜单不提供必然失败的 Connect，只保留另存以重新输入秘密并保存。资产删除后实例转为临时，旧私有引用不可再用于隐式重连；显式删除资产或重置会话库会吊销该资产全部代次（包括已被 in-flight 连接固定的代次）：尚未读取认证材料的连接因此失败；已读取到内存的进行中或活动连接不会被追溯中断，按删除语义转为临时实例，但已删除的引用不可再用于隐式重连。D14 保留旧 JSON 会话库文件，不擦除整个凭据库，旧会话需要重新输入凭据。
 
 ## 关键数据流
 

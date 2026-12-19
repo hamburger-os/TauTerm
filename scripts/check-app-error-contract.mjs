@@ -155,8 +155,12 @@ export const NON_CODE_LITERALS = new Set([
   "transfer_protocol",
   "trdp_capture",
   "trdp_workspace",
-  // Runtime guard activity kind token (not an error code).
+  // Runtime guard usage-holder/work-lease kind tokens (not error codes).
+  "iperf_client",
   "modbus_watch",
+  "session_log",
+  "sftp_browser",
+  "sftp_save",
   // Session Library schema column and committed change-kind identifiers (data, not
   // AppError codes). User-facing failures use the session_library_* error enum.
   "target_digest",

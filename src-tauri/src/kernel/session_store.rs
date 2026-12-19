@@ -352,7 +352,9 @@ pub struct SessionStats {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeGuardActivity {
-    /// Stable kind token: `"transfer"` or `"script"`. Clients localize the label themselves.
+    /// Stable kind token: `"transfer"`, `"script"`, `"journald"`, `"modbus_watch"`,
+    /// `"trdp_capture"`, `"iperf_client"` or `"sftp_save"`. Clients localize the label
+    /// themselves.
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -387,12 +389,14 @@ pub struct RuntimeGuardRoot {
 pub struct RuntimeGuardSummary {
     /// Listed roots whose state is `"connected"` (live root sessions).
     pub active_root_count: usize,
-    /// Sum of pending transfers and running scripts across the listed roots.
+    /// Sum of pending transfers, running scripts and other registered plugin activities across
+    /// the listed roots. Non-terminal usage holders are deliberately not counted as active work.
     pub active_task_count: usize,
     /// Monotonic revision of guard-visible runtime state (live roots, child channels, active work
     /// and pending cleanup state). Confirmation commands return this revision as the guard token;
     /// any guard-visible change after the summary makes the token stale so new work is never
-    /// silently stopped by a confirmation of the previous snapshot.
+    /// silently stopped by a confirmation of the previous snapshot. Usage-holder acquire/release
+    /// does not change the summary and therefore does not bump this revision.
     pub guard_revision: u64,
     pub roots: Vec<RuntimeGuardRoot>,
 }
@@ -401,6 +405,20 @@ pub struct RuntimeGuardSummary {
 /// The lease is released when the task stops or its owning runtime closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ActivityLease(pub u64);
+
+/// Opaque lease for one non-terminal runtime user that keeps its root alive (for example an
+/// open SFTP browser or a running session data log). Usage holders are deliberately separate from
+/// work leases and from the activity ledger: closing the last terminal must keep the root for a
+/// holder, but an explicit disconnect/exit is not a work-loss confirmation for a view or log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UsageHolderLease(pub u64);
+
+struct RegisteredUsageHolder {
+    root_session_id: String,
+    runtime_id: RuntimeId,
+    kind: String,
+    label: Option<String>,
+}
 
 struct RegisteredActivity {
     root_session_id: String,
@@ -471,6 +489,57 @@ fn build_guard_activities(
         });
     }
     activities
+}
+
+/// Maximum number of live terminal child channels per root instance.
+pub(crate) const MAX_ACTIVE_TERMINAL_CHANNELS: usize = 32;
+
+/// Why a requested terminal channel slot could not be allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TerminalChannelSlotError {
+    /// The explicit Workspace-owned slot is already occupied by a child (including a disconnected
+    /// retained channel that has not been removed yet).
+    Duplicate(u32),
+    /// The slot space cannot represent another channel.
+    Exhausted,
+}
+
+/// Resolve the logical channel slot of a terminal child. Keep this pure rule beside the atomic
+/// admission below so restore materialization and new channels cannot disagree about gaps,
+/// explicit slots or the next auto-allocation.
+pub(crate) fn allocate_terminal_channel_slot(
+    requested_channel_index: Option<u32>,
+    next_child_index: u32,
+    used_slots: &[u32],
+) -> Result<(u32, u32), TerminalChannelSlotError> {
+    let next_after_used = used_slots
+        .iter()
+        .filter_map(|slot| slot.checked_add(1))
+        .max()
+        .unwrap_or(0);
+    match requested_channel_index {
+        Some(slot) => {
+            if used_slots.contains(&slot) {
+                return Err(TerminalChannelSlotError::Duplicate(slot));
+            }
+            let next = slot
+                .checked_add(1)
+                .ok_or(TerminalChannelSlotError::Exhausted)?;
+            Ok((slot, next_child_index.max(next).max(next_after_used)))
+        }
+        None => {
+            let mut slot = next_child_index.max(next_after_used);
+            while used_slots.contains(&slot) {
+                slot = slot
+                    .checked_add(1)
+                    .ok_or(TerminalChannelSlotError::Exhausted)?;
+            }
+            let next = slot
+                .checked_add(1)
+                .ok_or(TerminalChannelSlotError::Exhausted)?;
+            Ok((slot, next))
+        }
+    }
 }
 
 /// 通用子连接句柄。
@@ -577,6 +646,33 @@ impl SubConnection {
     }
 }
 
+/// Successful atomic admission of a terminal child channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSubAdmission {
+    pub channel_index: u32,
+    pub name: String,
+}
+
+/// The caller keeps ownership of the built sub-connection when admission is rejected, so it can
+/// drop/shut it down after releasing the SessionStore lock.
+pub struct TerminalSubAdmissionError {
+    pub code: &'static str,
+    pub message: String,
+    pub sub: Box<SubConnection>,
+    pub param: Option<(&'static str, String)>,
+}
+
+impl std::fmt::Debug for TerminalSubAdmissionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TerminalSubAdmissionError")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .field("param", &self.param)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for ActiveSessionHandle {
     fn drop(&mut self) {
         if let Some(attachment) = self.attachment.take() {
@@ -640,6 +736,11 @@ pub struct SessionStore {
     /// Plugin-registered unfinished work owned by one live runtime generation.
     registered_activities: HashMap<u64, RegisteredActivity>,
     next_activity_id: u64,
+    /// Non-terminal users of a live root generation (SFTP browser, session data log, ...).
+    /// They keep the root alive when the last terminal closes but are not lossy work that requires
+    /// a disconnect confirmation. Explicit close/shutdown still releases them with the root.
+    usage_holders: HashMap<u64, RegisteredUsageHolder>,
+    next_usage_holder_id: u64,
     /// Roots currently refusing new work while waiting for active work to stop.
     draining_roots: HashSet<TabId>,
     /// Monotonic revision of guard-visible runtime state. Bumped whenever a root, child channel,
@@ -730,6 +831,8 @@ impl SessionStore {
             removed_order: VecDeque::new(),
             registered_activities: HashMap::new(),
             next_activity_id: 1,
+            usage_holders: HashMap::new(),
+            next_usage_holder_id: 1,
             draining_roots: HashSet::new(),
             guard_revision: 0,
             pending_exit_cleanups: Vec::new(),
@@ -798,22 +901,45 @@ impl SessionStore {
 
     /// D22 admission for closing a root after its last terminal channel closed.
     ///
-    /// Returns `Ok(Some((active_work, live_children)))` when the root must stay open because
-    /// active work (transfers, scripts, registered plugin activities) or another live child
-    /// channel still uses it, and `Ok(None)` only when it is safe to close. Keeping this decision
-    /// inside SessionStore means the last-terminal path and any future close caller share the
-    /// same authoritative definition of a real user.
+    /// Returns `Ok(Some((active_work, live_children, usage_holders)))` when the root must stay
+    /// open because work is still running, another live child channel still uses it, or a
+    /// non-terminal usage holder (SFTP browser, session data log, ...) still needs it. Returns
+    /// `Ok(None)` only when it is safe to close. Keeping this decision inside SessionStore means
+    /// the last-terminal path and any future close caller share one authoritative definition of
+    /// a real user.
     pub fn last_terminal_close_blockers(
         &self,
         identity: &RuntimeIdentity,
-    ) -> Result<Option<(usize, usize)>, String> {
+    ) -> Result<Option<(usize, usize, usize)>, String> {
         let active_work = self.active_work_count(identity)?;
         let live_children = self.live_child_count(identity)?;
-        if active_work == 0 && live_children == 0 {
+        let usage_holders = self.usage_holder_count(identity)?;
+        if active_work == 0 && live_children == 0 && usage_holders == 0 {
             Ok(None)
         } else {
-            Ok(Some((active_work, live_children)))
+            Ok(Some((active_work, live_children, usage_holders)))
         }
+    }
+
+    /// Non-terminal holders attached to the current root generation.
+    pub fn usage_holder_count(&self, identity: &RuntimeIdentity) -> Result<usize, String> {
+        if !self.matches_runtime(identity) {
+            return Err("会话运行时已变化".into());
+        }
+        let root_id = self
+            .root_instance_session_id(&identity.session_id)
+            .ok_or_else(|| self.session_not_found(&identity.session_id))?;
+        let handle = self
+            .sessions
+            .get(&root_id)
+            .ok_or_else(|| self.session_not_found(&identity.session_id))?;
+        Ok(self
+            .usage_holders
+            .values()
+            .filter(|holder| {
+                holder.root_session_id == handle.id && holder.runtime_id == handle.runtime_id
+            })
+            .count())
     }
 
     /// Configured budget of active (non-`Disconnected`) root sessions.
@@ -1244,6 +1370,8 @@ impl SessionStore {
             .get(&id)
             .is_none_or(|handle| handle.state == SessionState::Disconnected));
         self.draining_roots.remove(&id);
+        self.usage_holders
+            .retain(|_, holder| holder.root_session_id != id);
         self.sessions.insert(id.clone(), handle);
         self.tab_order.retain(|tid| tid != &id);
         self.tab_order.push(id.clone());
@@ -1369,6 +1497,11 @@ impl SessionStore {
             .get(&id)
             .is_none_or(|handle| handle.state == SessionState::Disconnected));
         self.draining_roots.remove(&id);
+        // A container reconnect replaces the old generation without going through close_session.
+        // Drop holders owned by the former generation so a stale release cannot touch the new one
+        // (and cannot act as a guard-visible change).
+        self.usage_holders
+            .retain(|_, holder| holder.root_session_id != id);
         self.sessions.insert(id.clone(), handle);
         self.tab_order.retain(|tid| tid != &id);
         self.tab_order.push(id.clone());
@@ -1382,6 +1515,8 @@ impl SessionStore {
         self.draining_roots.remove(session_id);
         self.registered_activities
             .retain(|_, activity| activity.root_session_id != session_id);
+        self.usage_holders
+            .retain(|_, holder| holder.root_session_id != session_id);
         let mut handle = self
             .sessions
             .remove(session_id)
@@ -1497,7 +1632,11 @@ impl SessionStore {
             .map_err(|e| e.to_string())
     }
 
-    /// 添加子连接到父会话
+    /// Admit a prebuilt background child (for example a discovered TCP peer) without terminal
+    /// slot allocation. It re-checks draining, the parent generation and the child runtime under
+    /// the store lock. Terminal channels must instead use
+    /// [`admit_terminal_sub_connection`](Self::admit_terminal_sub_connection), which also enforces
+    /// the terminal limit and Workspace-owned slots.
     pub fn add_sub_connection(
         &mut self,
         parent_id: &str,
@@ -1515,6 +1654,136 @@ impl SessionStore {
         handle.sub_connections.push(sub);
         self.bump_guard_revision();
         Ok(())
+    }
+
+    /// Atomically admit a terminal child channel for an exact parent runtime generation.
+    ///
+    /// This is the production commit point for both SSH channel-0 and `open_channel`: while the
+    /// store lock is held it re-checks the runtime generation, draining state, active-channel
+    /// limit and logical slot space, allocates the slot, appends the child and bumps the guard
+    /// revision. Nothing may push into `sub_connections` around this method.
+    ///
+    /// The drain check and the append are in the same critical section, so a confirmed
+    /// disconnect/exit cannot have a child appear after its guard snapshot was taken.
+    pub fn admit_terminal_sub_connection(
+        &mut self,
+        parent_identity: &RuntimeIdentity,
+        mut sub: SubConnection,
+        requested_channel_index: Option<u32>,
+    ) -> Result<TerminalSubAdmission, TerminalSubAdmissionError> {
+        let reject =
+            |code: &'static str,
+             message: String,
+             sub: SubConnection,
+             param: Option<(&'static str, String)>| TerminalSubAdmissionError {
+                code,
+                message,
+                sub: Box::new(sub),
+                param,
+            };
+        if !self.matches_runtime(parent_identity) {
+            return Err(reject(
+                "session_not_connected",
+                "parent session is disconnected or its runtime changed; cannot create a child channel"
+                    .to_string(),
+                sub,
+                None,
+            ));
+        }
+        let parent_id = parent_identity.session_id.as_str();
+        let Some(handle) = self.sessions.get(parent_id) else {
+            return Err(reject(
+                "session_not_found",
+                format!("parent session {parent_id} does not exist"),
+                sub,
+                None,
+            ));
+        };
+        if handle.state != SessionState::Connected
+            || handle.runtime_id != parent_identity.runtime_id
+            || sub.runtime_id != parent_identity.runtime_id
+        {
+            return Err(reject(
+                "session_not_connected",
+                "parent session is disconnected or its runtime changed; cannot create a child channel"
+                    .to_string(),
+                sub,
+                None,
+            ));
+        }
+        if self.draining_roots.contains(parent_id) {
+            return Err(reject(
+                "session_busy",
+                "session runtime is draining; new channels are not admitted".to_string(),
+                sub,
+                None,
+            ));
+        }
+        let active_children = handle
+            .sub_connections
+            .iter()
+            .filter(|child| child.state != SessionState::Disconnected)
+            .count();
+        if active_children >= MAX_ACTIVE_TERMINAL_CHANNELS {
+            return Err(reject(
+                "session_channel_limit_reached",
+                format!(
+                    "parent session already has the maximum of {MAX_ACTIVE_TERMINAL_CHANNELS} active terminal channels"
+                ),
+                sub,
+                Some((
+                    "max_channels",
+                    MAX_ACTIVE_TERMINAL_CHANNELS.to_string(),
+                )),
+            ));
+        }
+        let used_slots: Vec<u32> = handle
+            .sub_connections
+            .iter()
+            .map(|child| child.channel_index)
+            .collect();
+        let (actual_index, next_child_index) = match allocate_terminal_channel_slot(
+            requested_channel_index,
+            handle.next_child_index,
+            &used_slots,
+        ) {
+            Ok(resolved) => resolved,
+            Err(TerminalChannelSlotError::Duplicate(slot)) => {
+                return Err(reject(
+                    "session_channel_open_failed",
+                    format!("terminal channel slot {slot} is already in use"),
+                    sub,
+                    Some(("channel_index", slot.to_string())),
+                ));
+            }
+            Err(TerminalChannelSlotError::Exhausted) => {
+                return Err(reject(
+                    "session_channel_open_failed",
+                    "terminal channel slot space is exhausted".to_string(),
+                    sub,
+                    None,
+                ));
+            }
+        };
+        let prefix = handle
+            .channel_factory
+            .as_ref()
+            .map(|factory| factory.child_name_prefix())
+            .unwrap_or("Channel");
+        let actual_name = format!("{} {}", prefix, actual_index.saturating_add(1));
+        let handle = self
+            .sessions
+            .get_mut(parent_id)
+            .expect("validated parent handle must remain present under the same lock");
+        sub.channel_index = actual_index;
+        sub.name = actual_name.clone();
+        handle.next_child_index = next_child_index;
+        handle.sub_connections.push(sub);
+        self.bump_guard_revision();
+        Ok(TerminalSubAdmission {
+            channel_index: actual_index,
+            name: actual_name,
+        })
     }
 
     /// 查找子连接所属的父会话与下标。
@@ -1883,16 +2152,39 @@ impl SessionStore {
         cancel: Option<Arc<dyn Fn() + Send + Sync>>,
         done: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<ActivityLease, String> {
+        let identity = self
+            .runtime_identity(session_id)
+            .ok_or_else(|| self.session_not_found(session_id))?;
+        self.begin_activity_for(&identity, kind, label, cancel, done)
+    }
+
+    /// Generation-fenced work admission. The caller presents the exact root/child runtime that
+    /// owns the work; a reconnect between an earlier validation and this registration is rejected
+    /// instead of attaching old work to the new generation.
+    pub fn begin_activity_for(
+        &mut self,
+        identity: &RuntimeIdentity,
+        kind: &str,
+        label: Option<String>,
+        cancel: Option<Arc<dyn Fn() + Send + Sync>>,
+        done: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<ActivityLease, String> {
         if kind.trim().is_empty() || kind == "transfer" || kind == "script" {
             return Err("activity kind must be a non-empty plugin-owned kind".into());
         }
+        if !self.matches_runtime(identity) {
+            return Err("会话运行时已变化，拒绝注册旧连接的旧工作".into());
+        }
         let root_id = self
-            .root_instance_session_id(session_id)
-            .ok_or_else(|| self.session_not_found(session_id))?;
+            .root_instance_session_id(&identity.session_id)
+            .ok_or_else(|| self.session_not_found(&identity.session_id))?;
         let handle = self
             .sessions
             .get(&root_id)
-            .ok_or_else(|| self.session_not_found(session_id))?;
+            .ok_or_else(|| self.session_not_found(&identity.session_id))?;
+        if handle.runtime_id != identity.runtime_id {
+            return Err("会话运行时已变化，拒绝注册旧连接的旧工作".into());
+        }
         if handle.state == SessionState::Disconnected {
             return Err("session runtime is closed; new work is not admitted".into());
         }
@@ -1919,6 +2211,101 @@ impl SessionStore {
         );
         self.bump_guard_revision();
         Ok(ActivityLease(id))
+    }
+
+    /// Register a non-terminal user of the live root generation (for example an open SFTP browser
+    /// or session data log). The root is kept alive after its last terminal closes while a holder
+    /// is registered; an explicit disconnect/exit always closes the root and invalidates holders.
+    /// Holder acquire/release is intentionally outside the guard summary and never bumps
+    /// `guardRevision`, so a view opening or closing cannot stale a confirmation for unrelated
+    /// lossy work.
+    pub fn acquire_usage_holder(
+        &mut self,
+        identity: &RuntimeIdentity,
+        kind: &str,
+        label: Option<String>,
+    ) -> Result<UsageHolderLease, String> {
+        if kind.trim().is_empty() || kind == "terminal" || kind == "transfer" || kind == "script" {
+            return Err("usage holder kind must be a non-terminal resource kind".into());
+        }
+        if !self.matches_runtime(identity) {
+            return Err("会话运行时已变化，拒绝登记旧连接的使用者".into());
+        }
+        let root_id = self
+            .root_instance_session_id(&identity.session_id)
+            .ok_or_else(|| self.session_not_found(&identity.session_id))?;
+        let handle = self
+            .sessions
+            .get(&root_id)
+            .ok_or_else(|| self.session_not_found(&identity.session_id))?;
+        if handle.runtime_id != identity.runtime_id {
+            return Err("会话运行时已变化，拒绝登记旧连接的使用者".into());
+        }
+        if handle.state == SessionState::Disconnected {
+            return Err("session runtime is closed; new usage holders are not admitted".into());
+        }
+        if self.draining_roots.contains(&root_id) {
+            return Err("session runtime is draining; new usage holders are not admitted".into());
+        }
+        // A reconnect replaces the handle and clears holders; retaining entries for a former
+        // generation would let a stale lease keep the next generation alive.
+        self.usage_holders.retain(|_, holder| {
+            !(holder.root_session_id == root_id && holder.runtime_id != handle.runtime_id)
+        });
+        let id = self.next_usage_holder_id;
+        self.next_usage_holder_id = self
+            .next_usage_holder_id
+            .checked_add(1)
+            .ok_or("usage holder id exhausted")?;
+        self.usage_holders.insert(
+            id,
+            RegisteredUsageHolder {
+                root_session_id: root_id,
+                runtime_id: handle.runtime_id,
+                kind: kind.to_string(),
+                label,
+            },
+        );
+        Ok(UsageHolderLease(id))
+    }
+
+    /// Release one usage holder; stale or duplicate releases are no-ops.
+    pub fn release_usage_holder(&mut self, lease: UsageHolderLease) -> bool {
+        self.usage_holders.remove(&lease.0).is_some()
+    }
+
+    /// Release every holder of `kind` for the current root generation (backend-owned resources
+    /// use this when their stop command is not tied to a frontend-held lease).
+    pub fn release_usage_holders_of_kind(&mut self, session_id: &str, kind: &str) -> usize {
+        self.release_usage_holders_of_kind_label(session_id, kind, None)
+    }
+
+    /// Release holders of `kind` for one root, optionally narrowed to a label (for example the
+    /// logged child SessionId when a root has several independent session data logs). If the
+    /// session id no longer resolves (the logged child channel was just removed), a labelled
+    /// release falls back to matching that label across roots; those labels are unique runtime
+    /// SessionIds. An unlabelled release never falls back to a global delete.
+    pub fn release_usage_holders_of_kind_label(
+        &mut self,
+        session_id: &str,
+        kind: &str,
+        label: Option<&str>,
+    ) -> usize {
+        let root_id = self.root_instance_session_id(session_id);
+        if root_id.is_none() && label.is_none() {
+            return 0;
+        }
+        let before = self.usage_holders.len();
+        self.usage_holders.retain(|_, holder| {
+            let root_matches = match root_id.as_deref() {
+                Some(root) => holder.root_session_id == root,
+                None => label.is_some(),
+            };
+            !(root_matches
+                && holder.kind == kind
+                && label.is_none_or(|label| holder.label.as_deref() == Some(label)))
+        });
+        before - self.usage_holders.len()
     }
 
     fn ensure_work_admitted(&self, session_id: &str) -> Result<(), String> {
@@ -3921,7 +4308,7 @@ mod persistence_tests {
         store.add_sub_connection(&id, child).unwrap();
         assert_eq!(
             store.last_terminal_close_blockers(&identity).unwrap(),
-            Some((0, 1)),
+            Some((0, 1, 0)),
             "a live child channel blocks the root close"
         );
         let child_cleanup = store.close_sub_connection(&id, "last-child").unwrap().1;
@@ -3938,7 +4325,7 @@ mod persistence_tests {
             .unwrap();
         assert_eq!(
             store.last_terminal_close_blockers(&identity).unwrap(),
-            Some((1, 0)),
+            Some((1, 0, 0)),
             "active work blocks the root close"
         );
         let transfer_cleanup = {
@@ -3947,7 +4334,7 @@ mod persistence_tests {
                 .unwrap();
             assert_eq!(
                 store.last_terminal_close_blockers(&identity).unwrap(),
-                Some((2, 0))
+                Some((2, 0, 0))
             );
             store.transfer_done(&identity, Some("last-terminal-transfer"));
             store.end_activity(lease);
@@ -3961,6 +4348,154 @@ mod persistence_tests {
         // close commits it.
         assert_eq!(store.session_state(&id), Some(SessionState::Connected));
         drop(store.close_if_current(&identity).unwrap());
+    }
+
+    #[test]
+    fn usage_holders_keep_the_root_alive_without_counting_as_lossy_work() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let identity = create_test_container(&mut store, &id);
+        let before = store.guard_revision();
+        let holder = store
+            .acquire_usage_holder(&identity, "sftp_browser", Some("SFTP".into()))
+            .unwrap();
+        assert_eq!(
+            store.guard_revision(),
+            before,
+            "non-terminal holders are not in the guard summary and must not invalidate a work confirmation"
+        );
+        assert_eq!(
+            store.last_terminal_close_blockers(&identity).unwrap(),
+            Some((0, 0, 1)),
+            "a usage holder keeps the root alive after the last terminal closes"
+        );
+        assert_eq!(store.active_work_count(&identity).unwrap(), 0);
+        assert_eq!(
+            store.runtime_guard_summary().active_task_count,
+            0,
+            "holders must not be presented as lossy work requiring confirmation"
+        );
+
+        assert!(store.release_usage_holder(holder));
+        assert!(!store.release_usage_holder(holder));
+        assert_eq!(store.guard_revision(), before);
+        assert_eq!(store.last_terminal_close_blockers(&identity).unwrap(), None);
+
+        let log = store
+            .acquire_usage_holder(&identity, "session_log", None)
+            .unwrap();
+        assert_eq!(store.release_usage_holders_of_kind(&id, "session_log"), 1);
+        assert!(!store.release_usage_holder(log));
+        assert_eq!(store.usage_holder_count(&identity).unwrap(), 0);
+
+        // Closing a logged child removes its id before the log stop command can resolve the root.
+        // A labelled release must still find and drop that holder.
+        let removed_child_log = store
+            .acquire_usage_holder(&identity, "session_log", Some("removed-child".into()))
+            .unwrap();
+        assert_eq!(
+            store.release_usage_holders_of_kind_label(
+                "removed-child",
+                "session_log",
+                Some("removed-child"),
+            ),
+            1
+        );
+        assert!(!store.release_usage_holder(removed_child_log));
+        assert_eq!(store.usage_holder_count(&identity).unwrap(), 0);
+
+        // A container reconnect replaces the old generation without going through close_session.
+        // Old holders are dropped with that generation; a stale release is a true no-op.
+        let stale = store
+            .acquire_usage_holder(&identity, "sftp_browser", None)
+            .unwrap();
+        store.sessions.get_mut(&id).unwrap().state = SessionState::Disconnected;
+        let reconnected = create_test_container(&mut store, &id);
+        assert_ne!(reconnected.runtime_id, identity.runtime_id);
+        assert_eq!(store.usage_holder_count(&reconnected).unwrap(), 0);
+        let after_reconnect = store.guard_revision();
+        assert!(!store.release_usage_holder(stale));
+        assert_eq!(store.guard_revision(), after_reconnect);
+
+        // Explicit close drops holders with the root generation.
+        let _held = store
+            .acquire_usage_holder(&reconnected, "session_log", None)
+            .unwrap();
+        let cleanup = store.close_if_current(&reconnected).unwrap();
+        cleanup.join_resources();
+        assert_eq!(store.usage_holder_count(&reconnected).unwrap(), 0);
+        assert_eq!(
+            store.last_terminal_close_blockers(&reconnected).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn terminal_admission_is_atomic_and_draining_rejects_late_channels() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let identity = create_test_container(&mut store, &id);
+        let before = store.guard_revision();
+        let (child, _input, _delivery) = test_child(&identity.for_session("channel-a".into()));
+        let admission = store
+            .admit_terminal_sub_connection(&identity, child, None)
+            .unwrap();
+        assert_eq!(admission.channel_index, 0);
+        assert_eq!(admission.name, "Channel 1");
+        assert!(store.guard_revision() > before);
+        assert_eq!(store.live_child_count(&identity).unwrap(), 1);
+
+        let (duplicate, _input, _delivery) = test_child(&identity.for_session("channel-b".into()));
+        let rejected = store
+            .admit_terminal_sub_connection(&identity, duplicate, Some(0))
+            .unwrap_err();
+        assert_eq!(rejected.code, "session_channel_open_failed");
+        assert!(rejected.message.contains("already in use"));
+        assert_eq!(
+            rejected.param,
+            Some(("channel_index", "0".to_string())),
+            "the final admission keeps the localized error parameters"
+        );
+        drop(rejected.sub);
+
+        // A confirmed drain rejects the final commit even when the caller passed the earlier
+        // preflight. This is the production race the atomic admission exists to close.
+        let work = store
+            .begin_activity(&id, "iperf_client", None, None, None)
+            .unwrap();
+        store.mark_draining(&identity).unwrap();
+        let (late, _input, _delivery) = test_child(&identity.for_session("late".into()));
+        let rejected = store
+            .admit_terminal_sub_connection(&identity, late, None)
+            .unwrap_err();
+        assert_eq!(rejected.code, "session_busy");
+        drop(rejected.sub);
+        assert!(store
+            .acquire_usage_holder(&identity, "session_log", None)
+            .is_err());
+        assert_eq!(store.live_child_count(&identity).unwrap(), 1);
+        store.end_activity(work);
+        drop(store.close_if_current(&identity).unwrap());
+    }
+
+    #[test]
+    fn generation_fenced_activity_admission_rejects_stale_runtime() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let identity = create_test_container(&mut store, &id);
+        let stale = crate::session::RuntimeIdentity {
+            session_id: id.clone(),
+            runtime_id: RuntimeId(identity.runtime_id.0 + 100),
+        };
+        assert!(store
+            .begin_activity_for(&stale, "iperf_client", None, None, None)
+            .is_err());
+        assert!(store
+            .acquire_usage_holder(&stale, "sftp_browser", None)
+            .is_err());
+        assert!(store
+            .begin_activity_for(&identity, "iperf_client", None, None, None)
+            .is_ok());
     }
 
     #[test]

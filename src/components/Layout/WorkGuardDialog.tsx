@@ -42,6 +42,8 @@ export default function WorkGuardDialog({
       case "journald": return t("workGuard.journaldCount", { count: activity.count });
       case "modbus_watch": return t("workGuard.modbusWatchCount", { count: activity.count });
       case "trdp_capture": return t("workGuard.trdpCaptureCount", { count: activity.count });
+      case "iperf_client": return t("workGuard.iperfClientCount", { count: activity.count });
+      case "sftp_save": return t("workGuard.sftpSaveCount", { count: activity.count });
     }
   };
 

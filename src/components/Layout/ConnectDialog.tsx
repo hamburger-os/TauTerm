@@ -13,10 +13,12 @@ import type { TabInfo } from "../../core/session-state";
 import type { TemplateRecord } from "../../core/session-library";
 import Icon from "../common/Icon";
 import GlassButton from "../common/GlassButton";
+import ConfirmDialog from "../common/ConfirmDialog";
 import { useModalFocus } from "../common/useModalFocus";
 import { getConnectionTypeLabel } from "./sessionPresentation";
 import { formatAppError } from "../../utils/appError";
 import { frontendError } from "../../utils/localError";
+import { isSessionLibraryConflict } from "../../services/sessionLibraryService";
 import i18n from "../../i18n";
 import styles from "./ConnectDialog.module.css";
 
@@ -116,9 +118,26 @@ export default function ConnectDialog({
   const [saveFailed, setSaveFailed] = useState(false);
   const [templateDefinition, setTemplateDefinition] = useState<unknown>(undefined);
   const [dirtyBaseline, setDirtyBaseline] = useState<string | null>(null);
+  const [discardIntent, setDiscardIntent] = useState<"close" | "back" | null>(null);
 
   const draftSignature = connectionDraftSignature(selectedMode, pluginParams, endpoint, sessionName, sessionOptions);
   const draftDirty = isOpen && dirtyBaseline !== null && !loadingDetail && draftSignature !== dirtyBaseline;
+  const showDiscardConfirm = discardIntent !== null && draftDirty;
+
+  const requestDismiss = useCallback(() => {
+    if (connecting) return;
+    if (draftDirty) {
+      setDiscardIntent("close");
+      return;
+    }
+    onClose();
+  }, [connecting, draftDirty, onClose]);
+
+  // If the draft stops being dirty (or the dialog closes) while the prompt is
+  // visible, drop the pending prompt so a later edit cannot resurrect it.
+  useEffect(() => {
+    if (!showDiscardConfirm) setDiscardIntent(null);
+  }, [showDiscardConfirm]);
 
   const selectedPlugin = pluginRegistry.get(selectedMode);
   const PluginConnectForm = selectedPlugin?.connectForm;
@@ -149,7 +168,7 @@ export default function ConnectDialog({
     modes: availableModes.filter(({ manifest }) => manifest.session_group === group),
   })).filter(({ modes }) => modes.length > 0);
   const focusedMode = selectedMode || modeGroups[0]?.modes[0].manifest.id;
-  useModalFocus(dialogRef, { open: isOpen, busy: connecting, onDismiss: onClose, focusKey: `${step}:${mode}:${loadingDetail}` });
+  useModalFocus(dialogRef, { open: isOpen, busy: connecting, onDismiss: requestDismiss, focusKey: `${step}:${mode}:${loadingDetail}` });
 
   const refreshModeEndpoints = useCallback(async (modeId: string, force = false) => {
     const requestId = ++endpointRefreshRequestRef.current;
@@ -236,6 +255,7 @@ export default function ConnectDialog({
     ++endpointRefreshRequestRef.current;
     ++defaultNameRequestRef.current;
     ++detailRequestRef.current;
+    setDiscardIntent(null);
     setRefreshingEndpoints(false);
     setError(null);
     setSaveFailed(false);
@@ -354,16 +374,22 @@ export default function ConnectDialog({
 
   const handleModeSelect = useCallback((modeId: string) => {
     const plugin = pluginRegistry.get(modeId);
+    const defaultParams = plugin?.defaultConnectionParams?.() ?? {};
+    const defaultOptions = pluginRegistry.getDefaultSessionOptions(modeId);
     setSelectedMode(modeId);
     setSavedParams(undefined);
-    setPluginParams(plugin?.defaultConnectionParams?.() ?? {});
+    setPluginParams(defaultParams);
     setEndpoint("");
-    setSessionOptions(pluginRegistry.getDefaultSessionOptions(modeId));
+    setSessionOptions(defaultOptions);
     setSessionName("");
     setResolvedDefaultSessionName("");
     setStep("config");
     setError(null);
     setSaveFailed(false);
+    // Choosing a type is navigation, not an unsaved edit. Start the dirty baseline at
+    // the type's default form state; only fields the user changes after this point (or the
+    // async auto-pick of a blank endpoint, handled below) make closing ask for confirmation.
+    setDirtyBaseline(connectionDraftSignature(modeId, defaultParams, "", "", defaultOptions));
   }, []);
 
   const handleBack = useCallback(() => {
@@ -378,6 +404,22 @@ export default function ConnectDialog({
     setSaveFailed(false);
     setDirtyBaseline(connectionDraftSignature(selectedMode, {}, "", "", { ...EMPTY_SESSION_OPTIONS }));
   }, [selectedMode]);
+
+  const confirmDiscard = useCallback(() => {
+    const intent = discardIntent;
+    setDiscardIntent(null);
+    if (intent === "back") handleBack();
+    else onClose();
+  }, [discardIntent, handleBack, onClose]);
+
+  const requestBack = useCallback(() => {
+    if (connecting) return;
+    if (draftDirty) {
+      setDiscardIntent("back");
+      return;
+    }
+    handleBack();
+  }, [connecting, draftDirty, handleBack]);
 
   const resolveDraft = useCallback(async () => {
     const plugin = pluginRegistry.get(selectedMode);
@@ -549,7 +591,7 @@ export default function ConnectDialog({
       }
       onClose();
     } catch (cause) {
-      setSaveFailed(true);
+      setSaveFailed(isSessionLibraryConflict(cause));
       setError(formatAppError(cause));
     } finally {
       setConnecting(false);
@@ -589,7 +631,8 @@ export default function ConnectDialog({
         : t("sessionLibrary.createTitle");
 
   return (
-    <AnimatePresence>
+    <>
+      <AnimatePresence>
       {isOpen && (
         <motion.div
           data-testid="connect-dialog-overlay"
@@ -599,7 +642,7 @@ export default function ConnectDialog({
           exit={{ opacity: 0 }}
           transition={{ duration: reducedMotion ? 0 : 0.18 }}
           onClick={(event) => {
-            if (!connecting && event.target === event.currentTarget) onClose();
+            if (event.target === event.currentTarget) requestDismiss();
           }}
         >
           <motion.div
@@ -644,7 +687,7 @@ export default function ConnectDialog({
                   ))}
                 </div>
                 <div className={styles.actions}>
-                  <GlassButton type="button" variant="ghost" onClick={onClose}>
+                  <GlassButton type="button" variant="ghost" onClick={requestDismiss}>
                     {t("common.cancel")}
                   </GlassButton>
                 </div>
@@ -653,7 +696,7 @@ export default function ConnectDialog({
               <>
                 <div className={styles.configHeader}>
                   {!isEdit && !isSaveAs && (
-                    <GlassButton type="button" onClick={handleBack} disabled={connecting || loadingDetail}>
+                    <GlassButton type="button" onClick={requestBack} disabled={connecting || loadingDetail}>
                       <Icon name="arrow-left" size="sm" /> {t("common.back")}
                     </GlassButton>
                   )}
@@ -723,7 +766,7 @@ export default function ConnectDialog({
                 )}
 
                 <div className={styles.actions}>
-                  <GlassButton type="button" variant="ghost" onClick={onClose} disabled={connecting}>
+                  <GlassButton type="button" variant="ghost" onClick={requestDismiss} disabled={connecting}>
                     {t("common.cancel")}
                   </GlassButton>
                   {saveFailed && isEdit && (
@@ -808,6 +851,18 @@ export default function ConnectDialog({
           </motion.div>
         </motion.div>
       )}
-    </AnimatePresence>
+      </AnimatePresence>
+      <ConfirmDialog
+        open={showDiscardConfirm}
+        title={t("sessionLibrary.discardDraftTitle")}
+        message={t("sessionLibrary.discardDraftMessage")}
+        intent="danger"
+        onCancel={() => setDiscardIntent(null)}
+        onConfirm={confirmDiscard}
+        testId="connect-discard-dialog"
+        cancelTestId="connect-discard-cancel"
+        confirmTestId="connect-discard-confirm"
+      />
+    </>
   );
 }

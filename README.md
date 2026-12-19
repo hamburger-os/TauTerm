@@ -30,6 +30,8 @@ Core engineering workflows are **local-first**: they are intended to remain usef
 
 > This README describes the current `master` branch. Packaged releases may lag behind `master`; see [CHANGELOG.md](CHANGELOG.md) for the canonical change history.
 
+> **Upgrading to 0.7.0 from 0.6.x? Back up your TauTerm app data first.** 0.7.0 starts with a new Session Library: legacy saved sessions are preserved but not imported, and the old workspace layout is reset. Downgrading is not a migration path. Read the [0.7.0 upgrade notes](CHANGELOG.md#070--2026-12-19) before installing.
+
 ![TauTerm workspace](docs/assets/hero-en.webp)
 
 ## Why TauTerm?
@@ -64,7 +66,7 @@ For TFTP and iPerf, the Session workbench remains usable while **disconnected**:
 
 TRDP includes active PD/MD Node workflows and passive Monitor/capture analysis. It does **not** claim SDTv2/SDTv4 safety validation or certification.
 
-Saved sessions live in a local SQLite **Session Library** with folders, tags, favorites, full-text-style multi-keyword search, templates, and versioned import/export. One saved configuration can produce multiple independent running instances; saving an edit does not retarget an active connection until you explicitly apply it and reconnect. Quick Open (`Ctrl+P`), most-recently-used view switching (`Ctrl+Tab`), drag-and-drop organization, and previewed batch edit/connect are available from the session sidebar. Workspace restore rebuilds panes and placeholders without connecting, starting scripts, or transferring data.
+Saved sessions live in a local SQLite **Session Library** with folders, tags, favorites, full-text-style multi-keyword search, templates, and versioned import/export. One saved configuration can produce multiple independent running instances; saving an edit does not retarget an active connection until you explicitly apply it and reconnect. Quick Open (`Ctrl+P`), most-recently-used view switching (`Ctrl+Tab`), drag-and-drop organization, batch edit of selected fields, and batch connect with existing-instance/duplicate/capacity checks are available from the session sidebar. Closing the last terminal keeps a connection alive while another channel, tracked work, an open SFTP browser view or a running session data log still uses it; disconnect and exit confirm before stopping active work. Workspace restore rebuilds panes and placeholders without connecting, starting scripts, or transferring data.
 
 ## Install
 

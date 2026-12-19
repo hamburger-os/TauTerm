@@ -43,6 +43,17 @@ npm run build:release
 
 `build:release` may update the pinned stable Rust version. Review and commit that toolchain change with the release PR. Merge only after normal CI and Runtime E2E have completed for the PR head.
 
+## Upgrade and rollback checklist
+
+v0.7.0 is a stable release (Q9=B) with an intentional storage cutover. It is not a migration release: old saved sessions and the old workspace layout are not carried forward in place.
+
+- [ ] Back up the user's TauTerm application data before installing (config, credentials, and any legacy `sessions.json`). No automatic backup covers the whole app-data tree.
+- [ ] Confirm both READMEs keep a short upgrade warning pointing to the `[0.7.0]` section of [CHANGELOG.md](../../CHANGELOG.md), and that the CHANGELOG is the detailed owner: back up data first; legacy `sessions.json` is preserved byte-for-byte but is not read, migrated, backed up or deleted, so old saved sessions are not displayed and must be re-created; the old workspace layout is reset; downgrading is not a migration path. Do not duplicate the mechanism or backup-key details in README.
+- [ ] On a real profile from the previous stable release (0.6.x) that has a structurally valid v1 `workspace.layout`, verify first start: the raw old value appears under ConfigStore key `workspace.layout.v1.backup` (an existing backup must not be overwritten or replaced), the active `workspace.layout` key is removed, the app opens a default v2 layout with layout autosave active again, and the user sees the backup/reset notice. Also verify that a corrupt or unknown non-v1 layout still blocks autosave and is left untouched.
+- [ ] On the same old profile, verify the legacy `sessions.json` bytes are unchanged after first start, an empty SQLite Session Library opens, and the Degraded `legacy_library_preserved` startup item explains that old sessions are not shown. Do not describe this as automatic deletion of the old file.
+- [ ] Record the release channel explicitly: v0.7.0 follows the stable release path. Final hosted CI, package-verification and real-WebView evidence for the exact source SHA are owned by [TESTING.md](TESTING.md); do not tag or publish on local or partial evidence.
+- [ ] Rollback: there is no downgrade or migration path back from the new SQLite library to 0.6.x. A 0.6.x build cannot read the new `library/sessions.sqlite3` and does not display its assets; reinstalling 0.6.x returns to the legacy store state, with the `workspace.layout.v1.backup` key still present. State this in release notes and support answers, and if rollback is required, instruct users to restore the app-data backup taken before upgrade.
+
 ## Windows release trust status
 
 当前开发阶段的 Windows 发布**不要求 Authenticode**。Release workflow 仍然 fail-closed 地要求并验证 Tauri updater 签名，但 NSIS、主程序、TauTerm service 和 TRDP helper 当前可能没有 Windows publisher signature，因此 Windows reputation/SmartScreen 提示属于当前已知发布限制。
