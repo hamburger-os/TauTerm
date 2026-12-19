@@ -168,7 +168,7 @@ Modbus 插件专属中英文文案由 `src/plugins/modbus/locales.ts` 所有，�
 
 ## 持久化边界
 
-保存资产把可重建配置拆成两层：连接配置 params 只保存 mode/role/endpoint、Client default Unit 或 Server Unit、timeout/retry 与 Server 限制，不再携带 `watch_rows` / `server_model` / `server_fault` 或接受这些旧字段；工程定义 `{ watchRows, serverModel, serverFault }` 只通过定义 API 保存 Watch definitions/value formats、Server model initial points 与初始故障配置，每次写入由 Modbus 插件校验形状和故障配置。定义拥有独立 `definitionRevision`，编辑读取以 Session Library 为准，运行实例只保留用于连接与重试的只读捕获快照。自动保存只在草稿确实变化时提交，携带 runtimeId 与期望修订；成功只对齐提交实例，其他实例保留各自工作副本并收到库更新，冲突保留草稿并停止自动保存直到重新加载/另存。临时实例或已删除资产的编辑只留在实例内存，不创建资产。通用规则由 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#持久化) 拥有。
+保存资产把可重建配置拆成两层：连接配置 params 只保存 mode/role/endpoint、Client default Unit 或 Server Unit、timeout/retry 与 Server 限制，不再携带 `watch_rows` / `server_model` / `server_fault` 或接受这些旧字段；工程定义 `{ watchRows, serverModel, serverFault }` 只通过定义 API 保存 Watch definitions/value formats、Server model initial points 与初始故障配置，每次写入由 Modbus 插件校验形状和故障配置。定义拥有独立 `definitionRevision`；**Session Library 的定义行是唯一编辑权威**，Watch/Server/Advanced 工作台与共享编辑器的读取都从库加载（保存资产），并把运行实例句柄上的执行/重试快照与修订对齐到该值；只有临时实例或已删除资产使用实例内存快照。所有定义写入（Watch 行、Server 管理点、Server fault）统一经宿主定义写入路径，必须携带当前 `(runtimeId, expectedRevision)`、通过插件校验并确认资产仍属于同一插件；写同一值是无操作，不推进修订或序列，成功只对齐提交实例并推进库。修改 Server 数据点或故障时以权威定义中的初始模型为基准，不把运行实例里经协议写入的实时地址空间快照整份写回定义。其他实例保留各自工作副本，不会被库更新或事件自动覆盖；只有重新读取、显式重新加载或另存后的绑定才采用新修订。自动保存只在草稿相对加载基线确实变化时提交；遇到 `session_library_conflict` 时保留本地草稿、显示明确的冲突提示并停止自动保存/写入，直到用户从库重新加载（重置基线）或另存；重新连接本身不会采用更新的库修订。临时实例或已删除资产的编辑只留在实例内存，不创建或复活资产。共享编辑器不再保留第二个定义更新命令。通用规则由 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#持久化) 拥有。
 
 不能持久化 DataPlane、subscription、TID counter、running/watch-running、poll timer、transaction history/sequence cursor、当前 request、socket/serial handle 等 runtime state。
 
@@ -185,6 +185,7 @@ TauTerm 处于预稳定阶段。本模块 schema 直接以当前模型为唯一�
 - Watch 属于 Session Runtime，切页不停止；Polling 不积压、不重入。
 - 写超时保留 outcome unknown。
 - Transaction history 通过 sequence cursor 增量读取，不以全量轮询做运行时数据总线。
+- 工程定义只能经宿主定义读写路径访问：读取以库为准并对齐实例快照，写入携带 `runtimeId` 与显式 `expectedRevision`；冲突停止自动保存并保留草稿，提供从库重新加载；Server 管理点修改不得把实时协议写入混入初始模型。
 - Server 管理定义与协议写入分离；协议写只能修改已定义地址，多地址修改原子。通过工作台修改的 Server initial model / fault 属于工程定义，写入遵循定义修订；协议写仍只作用于当前运行实例。
 - Server transport delivery failure 与 request execution result 不混淆。
 - exact Raw ADU 不做协议修正，也不能冒充已验证 transaction。

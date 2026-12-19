@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import type { Folder, Tag } from "../../core/session-library";
-import { normalizeLibraryName } from "../../core/session-library";
+import { libraryNameKey, normalizeLibraryName } from "../../core/session-library";
 import {
   buildLibraryTagEditResult,
   computeLibraryTagStates,
@@ -69,8 +69,8 @@ export function LibraryNameDialog({
       return;
     }
     if (existingNames && duplicateMessage) {
-      const normalized = normalizeLibraryName(trimmed).toLowerCase();
-      const duplicate = existingNames.some(name => normalizeLibraryName(name).toLowerCase() === normalized);
+      const normalized = libraryNameKey(trimmed);
+      const duplicate = existingNames.some(name => libraryNameKey(name) === normalized);
       if (duplicate) {
         setError(duplicateMessage);
         return;
@@ -323,9 +323,9 @@ export function LibraryTagsDialog({
     const names: string[] = [];
     const seen = new Set<string>();
     const add = (raw: string) => {
-      const name = raw.trim().replace(/\s+/g, " ");
+      const name = normalizeLibraryName(raw);
       if (!name) return;
-      const key = name.toLocaleLowerCase();
+      const key = libraryNameKey(name);
       if (seen.has(key)) return;
       seen.add(key);
       names.push(name);
@@ -349,11 +349,11 @@ export function LibraryTagsDialog({
     setError(null);
     setCreating(true);
     try {
-      let existing = tags.find(tag => normalizeLibraryName(tag.name).toLowerCase() === normalizeLibraryName(name).toLowerCase());
+      let existing = tags.find(tag => libraryNameKey(tag.name) === libraryNameKey(name));
       if (!existing) existing = await createTag(name);
       const displayName = existing.name;
       setCreatedTagNames(previous => previous.some(
-        item => item.toLocaleLowerCase() === displayName.toLocaleLowerCase(),
+        item => libraryNameKey(item) === libraryNameKey(displayName),
       ) ? previous : [...previous, displayName]);
       setDesiredByTag(previous => ({ ...previous, [displayName]: "all" }));
       setNewTagName("");

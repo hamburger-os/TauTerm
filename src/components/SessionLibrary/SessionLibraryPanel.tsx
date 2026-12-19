@@ -183,7 +183,9 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   const [importFileBusy, setImportFileBusy] = useState(false);
   const [dragOverKey, setDragOverKey] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const anchorAssetIdRef = useRef<string | null>(null);
+  // Shift-range anchoring is by visual row key, not asset id: tag view may emit the
+  // same asset under several groups, so an asset id cannot identify the anchor row.
+  const anchorRowKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     try { localStorage.setItem(VIEW_MODE_STORAGE_KEY, viewMode); } catch { /* storage unavailable */ }
@@ -288,7 +290,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   // lands on the first matching session row (roving tabindex).
   useEffect(() => {
     setFocusedRowKey(null);
-    anchorAssetIdRef.current = null;
+    anchorRowKeyRef.current = null;
     setScrollTop(0);
     const element = listRef.current;
     if (element) element.scrollTop = 0;
@@ -314,7 +316,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
       const bottom = top + ROW_HEIGHT;
       if (top < container.scrollTop) container.scrollTop = top;
       else if (bottom > container.scrollTop + container.clientHeight) container.scrollTop = bottom - container.clientHeight;
-      if (virtual) setScrollTop(container.scrollTop);
+      setScrollTop(container.scrollTop);
     }
     window.setTimeout(() => {
       const element = listRef.current?.querySelector<HTMLElement>(`[data-row-key="${escapeAttr(row.key)}"]`);
@@ -343,18 +345,21 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   const selectFolder = useCallback((folderId: string) => {
     setSelectedFolderId(folderId);
     clearSelection();
-    anchorAssetIdRef.current = null;
+    anchorRowKeyRef.current = null;
   }, [clearSelection]);
 
   const selectSession = useCallback((row: Extract<LibraryRow, { type: "session" }>, options: { additive?: boolean; range?: boolean }) => {
     const targetId = row.summary.id;
-    if (options.range && anchorAssetIdRef.current) {
-      const anchorIndex = visibleSessionIds.indexOf(anchorAssetIdRef.current);
-      const targetIndex = visibleSessionIds.indexOf(targetId);
+    if (options.range && anchorRowKeyRef.current) {
+      const anchorIndex = rows.findIndex(item => item.key === anchorRowKeyRef.current);
+      const targetIndex = rows.findIndex(item => item.key === row.key);
       if (anchorIndex >= 0 && targetIndex >= 0) {
         const [from, to] = anchorIndex <= targetIndex ? [anchorIndex, targetIndex] : [targetIndex, anchorIndex];
         const next = options.additive ? new Set(effectiveSelectedIds) : new Set<string>();
-        for (let index = from; index <= to; index += 1) next.add(visibleSessionIds[index]);
+        for (let index = from; index <= to; index += 1) {
+          const spanRow = rows[index];
+          if (spanRow.type === "session") next.add(spanRow.summary.id);
+        }
         setSelectedAssets(next);
         setSelectedFolderId(null);
         return;
@@ -365,14 +370,14 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
       if (next.has(targetId)) next.delete(targetId);
       else next.add(targetId);
       setSelectedAssets(next);
-      anchorAssetIdRef.current = targetId;
+      anchorRowKeyRef.current = row.key;
       setSelectedFolderId(null);
       return;
     }
     selectAsset(targetId);
-    anchorAssetIdRef.current = targetId;
+    anchorRowKeyRef.current = row.key;
     setSelectedFolderId(null);
-  }, [anchorAssetIdRef, visibleSessionIds, effectiveSelectedIds, setSelectedAssets, selectAsset]);
+  }, [rows, effectiveSelectedIds, setSelectedAssets, selectAsset]);
 
   const openAssetRow = useCallback((assetId: string) => {
     void openAsset(assetId);
@@ -394,7 +399,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
     const id = row.summary.id;
     if (!effectiveSelectedSet.has(id)) {
       selectAsset(id);
-      anchorAssetIdRef.current = id;
+      anchorRowKeyRef.current = row.key;
       setSelectedFolderId(null);
     }
     openMenuAt(event.clientX, event.clientY, { kind: "asset", id });
@@ -421,8 +426,10 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   }, [openMenuAt]);
 
   const handleScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
-    if (virtual) setScrollTop(event.currentTarget.scrollTop);
-  }, [virtual]);
+    // Track scroll position even before virtualization turns on, so crossing the row
+    // threshold renders the window at the real offset instead of a blank top window.
+    setScrollTop(event.currentTarget.scrollTop);
+  }, []);
 
   const handleSearchKeyDown = useCallback((event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.key === "ArrowDown") {
@@ -524,7 +531,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
     if ((event.ctrlKey || event.metaKey) && (event.key === "a" || event.key === "A")) {
       event.preventDefault();
       setSelectedAssets(visibleSessionIds);
-      anchorAssetIdRef.current = visibleSessionIds[0] ?? null;
+      anchorRowKeyRef.current = visibleSessionRows[0]?.key ?? null;
       setSelectedFolderId(null);
       return;
     }
@@ -533,7 +540,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
         event.preventDefault();
         clearSelection();
         setSelectedFolderId(null);
-        anchorAssetIdRef.current = null;
+        anchorRowKeyRef.current = null;
       }
       return;
     }
@@ -896,9 +903,9 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
 
   const handleSelectAllVisible = useCallback(() => {
     setSelectedAssets(visibleSessionIds);
-    anchorAssetIdRef.current = visibleSessionIds[0] ?? null;
+    anchorRowKeyRef.current = visibleSessionRows[0]?.key ?? null;
     setSelectedFolderId(null);
-  }, [visibleSessionIds, setSelectedAssets]);
+  }, [visibleSessionIds, visibleSessionRows, setSelectedAssets]);
 
   const dialogNode = (() => {
     if (!dialog) return null;

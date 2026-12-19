@@ -3,8 +3,14 @@ import { useTranslation } from "react-i18next";
 import { formatAppError } from "../../../utils/appError";
 import { invoke } from "@tauri-apps/api/core";
 import { useSession } from "../../../context/SessionContext";
-import { sessionLibraryService } from "../../../services/sessionLibraryService";
+import { isSessionLibraryConflict, sessionLibraryService } from "../../../services/sessionLibraryService";
 import styles from "../Modbus.module.css";
+import {
+  parseModbusDefinition,
+  parseServerFault,
+  type ModbusDefinitionState,
+} from "../definition";
+import { useBoundDefinitionRevision } from "../useBoundDefinitionRevision";
 import {
   parseHex,
   parseU16List,
@@ -15,6 +21,7 @@ import {
   type ServerFaultConfig,
   type TransactionResult,
 } from "../model";
+import DefinitionConflictNotice from "./DefinitionConflictNotice";
 import ResultCard from "./ResultCard";
 
 type ClientAction = ModbusRequest | Extract<ModbusOperation, { kind: "raw_adu" }>;
@@ -137,45 +144,76 @@ function ServerFaultPanel({ sessionId, connected }: { sessionId: string; connect
   const { t } = useTranslation();
   const { state: sessionState } = useSession();
   const runtimeId = sessionState.tabs.find(tab => tab.id === sessionId)?.runtimeId ?? null;
+  const tabDefinitionRevision = sessionState.tabs.find(tab => tab.id === sessionId)?.definitionRevision ?? null;
   const [fault, setFault] = useState<ServerFaultConfig>({ no_response: false, delay_ms: 0, exception_code: null });
   const [loaded, setLoaded] = useState(false);
   const [saved, setSaved] = useState("");
   const [error, setError] = useState("");
+  const [expectedRevision, setExpectedRevision] = useState(0);
+  const [conflict, setConflict] = useState(false);
+  const [reloading, setReloading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  useBoundDefinitionRevision(runtimeId, tabDefinitionRevision, revision => {
+    setExpectedRevision(revision);
+    setConflict(false);
+  });
   useEffect(() => {
     let cancelled = false;
     setLoaded(false);
+    setConflict(false);
+    setExpectedRevision(0);
+    setError("");
+    setSaved("");
     void sessionLibraryService.getDefinition(sessionId)
-      .then(result => {
+      .then(state => {
         if (cancelled) return;
-        const definition = result.definition;
-        const raw = definition && typeof definition === "object"
-          ? (definition as Record<string, unknown>).serverFault
-          : null;
-        if (!raw || typeof raw !== "object") return;
-        const record = raw as Record<string, unknown>;
-        const delay = record.delay_ms;
-        const exception = record.exception_code;
-        if (typeof record.no_response !== "boolean" || typeof delay !== "number"
-          || !Number.isFinite(delay) || !(exception === null || (typeof exception === "number" && Number.isInteger(exception)))) return;
-        setFault({
-          no_response: record.no_response,
-          delay_ms: Math.min(60000, Math.max(0, Math.trunc(delay))),
-          exception_code: exception as number | null,
-        });
+        // Reading the library definition aligns the instance snapshot/revision to it, so the
+        // returned revision is this draft's write baseline.
+        setExpectedRevision(state.revision);
+        const libraryFault = parseServerFault(parseModbusDefinition(state.definition));
+        if (libraryFault) setFault(libraryFault);
       })
       .catch(() => { /* Offline/temporary sessions without a definition keep safe defaults. */ })
       .finally(() => { if (!cancelled) setLoaded(true); });
     return () => { cancelled = true; };
   }, [sessionId]);
   const apply = async () => {
-    if (!connected) return;
+    if (!connected || conflict || saving) return;
     setSaved(""); setError("");
+    setSaving(true);
     try {
-      await invoke("modbus_server_set_value", {
-        request: { sessionId, runtimeId, area: null, address: null, value: null, fault },
+      const state = await invoke<ModbusDefinitionState>("modbus_server_set_value", {
+        request: { sessionId, runtimeId, expectedRevision, area: null, address: null, value: null, fault },
       });
+      setExpectedRevision(state.revision);
       setSaved(t("modbus.faultUpdated"));
-    } catch (cause) { setError(formatAppError(cause)); }
+    } catch (cause) {
+      if (isSessionLibraryConflict(cause)) {
+        // Keep the local fault draft visible; stop writing until an explicit library reload.
+        setConflict(true);
+      } else {
+        setError(formatAppError(cause));
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+  const reloadFromLibrary = async () => {
+    if (reloading) return;
+    setReloading(true);
+    try {
+      const state = await sessionLibraryService.getDefinition(sessionId);
+      const libraryFault = parseServerFault(parseModbusDefinition(state.definition));
+      setExpectedRevision(state.revision);
+      setFault(libraryFault ?? { no_response: false, delay_ms: 0, exception_code: null });
+      setSaved("");
+      setError("");
+      setConflict(false);
+    } catch (cause) {
+      setError(formatAppError(cause));
+    } finally {
+      setReloading(false);
+    }
   };
   return <div className={styles.panelPage}>
     <section className={styles.workbenchSection}>
@@ -185,7 +223,8 @@ function ServerFaultPanel({ sessionId, connected }: { sessionId: string; connect
         <Field label={t("modbus.faultDelay")}><NumberInput value={fault.delay_ms} set={value => setFault(current => ({ ...current, delay_ms: value }))} min={0} max={60000} /></Field>
         <Field label={t("modbus.faultException")}><select className="liquid-glass-input liquid-glass-select" value={fault.exception_code ?? ""} onChange={event => setFault(current => ({ ...current, exception_code: event.target.value ? Number(event.target.value) : null }))}><option value="">{t("modbus.faultNormal")}</option>{Object.entries(STANDARD_EXCEPTIONS).map(([code, label]) => <option key={code} value={code}>{code} · {label}</option>)}</select></Field>
       </div>
-      <div className={styles.actions}><button className="liquid-glass-button" disabled={!connected || !loaded} onClick={() => void apply()}>{t("modbus.faultApply")}</button>{!connected && <span className={styles.hint}>{t("modbus.faultConnectHint")}</span>}{saved && <span className={styles.success}>{saved}</span>}{error && <span className={styles.error}>{error}</span>}</div>
+      {conflict && <DefinitionConflictNotice busy={reloading} onReload={() => void reloadFromLibrary()} testId="modbus-fault-conflict" />}
+      <div className={styles.actions}><button className="liquid-glass-button" disabled={!connected || !loaded || conflict || saving} onClick={() => void apply()}>{t("modbus.faultApply")}</button>{!connected && <span className={styles.hint}>{t("modbus.faultConnectHint")}</span>}{saved && <span className={styles.success}>{saved}</span>}{error && <span className={styles.error}>{error}</span>}</div>
     </section>
   </div>;
 }

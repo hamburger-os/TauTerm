@@ -477,7 +477,10 @@ export function ImportPreviewDialog({
                         })}
                       >
                         <option value="create">{t("exchange.action.create")}</option>
-                        {session.conflicts && session.existingId && <option value="replace">{t("exchange.action.replace")}</option>}
+                    {session.conflicts
+                      && session.existingId
+                      && session.existingPluginId === session.pluginId
+                      && <option value="replace">{t("exchange.action.replace")}</option>}
                         <option value="skip">{t("exchange.action.skip")}</option>
                       </select>
                     ) : (

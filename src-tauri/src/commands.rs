@@ -16,8 +16,8 @@ use crate::kernel::plugin_adapter::{ChannelOpenMode, PluginId, TransferProtocolT
 use crate::kernel::script_engine::codegen::{hex_to_bytes, interpret_escape_sequences};
 use crate::kernel::script_engine::sandbox::create_sandboxed_lua;
 use crate::kernel::session_store::{
-    InstanceSource, RuntimeGuardSummary, SessionCleanup, SessionState, ShutdownAllOutcome,
-    ShutdownFailure,
+    InstanceSource, PendingExitCleanup, RuntimeGuardSummary, SessionCleanup, SessionState,
+    ShutdownAllOutcome, ShutdownFailure,
 };
 use crate::plugin_application::{ConnectSessionRequest, SessionConnectHandler};
 use crate::security::credential_store::CredentialStoreError;
@@ -188,17 +188,35 @@ pub async fn connect_session(
     let runtime_session_id = request.session_id.clone().ok_or_else(|| {
         AppError::internal("connect resolver did not assign a runtime session id")
     })?;
-    let plugin_id = parse_plugin_id(&request.plugin_id)?;
-    let handler = state
+    // `resolve_connect_request` pins the credential generations under the same SessionStore lock
+    // it used to resolve them. Release that pin on every early error before the common handler
+    // outcome cleanup below; a pin must never outlive a connect attempt that did not start.
+    let clear_pending_pin = || {
+        if let Ok(mut store) = state.session_store.lock() {
+            store.clear_pending_instance_source(&runtime_session_id);
+        }
+    };
+    let plugin_id = match parse_plugin_id(&request.plugin_id) {
+        Ok(plugin_id) => plugin_id,
+        Err(error) => {
+            clear_pending_pin();
+            return Err(error);
+        }
+    };
+    let handler = match state
         .plugins
         .contribution::<SessionConnectHandler>(&plugin_id)
-        .ok_or_else(|| {
-            AppError::new(
+    {
+        Some(handler) => handler,
+        None => {
+            clear_pending_pin();
+            return Err(AppError::new(
                 "plugin_connector_unavailable",
                 format!("plugin '{plugin_id}' has no registered Session connect handler"),
             )
-            .param("plugin_id", plugin_id.to_string())
-        })?;
+            .param("plugin_id", plugin_id.to_string()));
+        }
+    };
 
     // Record the saved-asset link and engineering definition this runtime generation must capture.
     // The connector keeps its own option struct; the pending source is consumed by the next
@@ -217,6 +235,7 @@ pub async fn connect_session(
             let still_active = store
                 .get_session(&runtime_session_id)
                 .is_some_and(|handle| handle.state != SessionState::Disconnected);
+            store.clear_pending_instance_source(&runtime_session_id);
             return Err(if still_active {
                 AppError::new("session_already_connected", error)
             } else {
@@ -256,6 +275,7 @@ pub async fn disconnect_session(
     session_id: String,
     runtime_id: crate::session::RuntimeId,
     stop_active_work: Option<bool>,
+    guard_revision: Option<u64>,
 ) -> Result<crate::session::RuntimeIdentity, AppError> {
     let (session_name, plugin_id) = {
         let store = state
@@ -271,10 +291,14 @@ pub async fn disconnect_session(
         session_id: session_id.clone(),
         runtime_id,
     };
-    let cleanup =
-        drain_and_close_root(&state, &identity, stop_active_work.unwrap_or(false)).await?;
+    let authorization =
+        close_authorization_for_disconnect(stop_active_work.unwrap_or(false), guard_revision)?;
+    let outcome = drain_and_close_root(&state, &identity, authorization, false).await?;
+    let mut cleanup = outcome
+        .cleanup
+        .ok_or_else(|| AppError::internal("root close succeeded without a cleanup owner"))?;
     let identity = cleanup.identity().clone();
-    let cleanup_result = cleanup.finish().await;
+    let cleanup_result = cleanup.finish_retryable().await;
 
     log::info!("会话已断开: {} ({})", session_name, plugin_id);
     let info = DisconnectInfo::user_requested();
@@ -287,21 +311,144 @@ pub async fn disconnect_session(
             "disconnect_info": &info,
         }),
     );
-    cleanup_result.map_err(|error| AppError::new("session_cleanup_failed", error))?;
+    if let Err(error) = cleanup_result {
+        // The root is already closed, but its detached resources are still unfinished. Park the
+        // cleanup handle in the store so a later exit shutdown retries it instead of forgetting it.
+        let parked = if let Ok(mut store) = state.session_store.lock() {
+            store.park_pending_exit_cleanup(PendingExitCleanup::new(cleanup));
+            true
+        } else {
+            false
+        };
+        if !parked {
+            log::error!("会话清理失败且无法保留待重试句柄: {error}");
+        }
+        return Err(AppError::new("session_cleanup_failed", error));
+    }
     Ok(identity)
 }
 
+/// How a root close was authorized.
+///
+/// A stop confirmation is bound to the guard revision the user saw (`guardRevision` from
+/// `get_runtime_guard_summary`). The backend rejects a stale snapshot instead of applying a
+/// boolean "stop" to work that appeared after the confirmation. Unconfirmed closes need no token,
+/// but still refuse active work and, for the last-terminal path, any remaining live child channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAuthorization {
+    Unconfirmed {
+        guard_revision: Option<u64>,
+    },
+    Confirmed {
+        guard_revision: u64,
+    },
+    /// Continuation of an exit shutdown that already checked the caller's snapshot and marked
+    /// every confirmed live root draining in the same critical section.
+    ExitDraining,
+    /// Continuation of a clean exit shutdown whose snapshot was already checked.
+    ExitClean,
+}
+
+impl CloseAuthorization {
+    fn stop_active_work(self) -> bool {
+        matches!(self, Self::Confirmed { .. } | Self::ExitDraining)
+    }
+}
+
+fn stale_guard_error() -> AppError {
+    AppError::new(
+        "session_guard_stale",
+        "runtime activity changed after the confirmation snapshot; re-check active work before closing",
+    )
+}
+
+fn work_active_error(active: usize) -> AppError {
+    AppError::new(
+        "session_work_active",
+        format!("session {active} active work item(s) require explicit stop confirmation"),
+    )
+}
+
+/// Build the authorization for an interactive root disconnect. A stop confirmation always needs
+/// the guard revision the user saw; an unconfirmed close may omit it (active work is still
+/// rejected separately).
+fn close_authorization_for_disconnect(
+    stop_active_work: bool,
+    guard_revision: Option<u64>,
+) -> Result<CloseAuthorization, AppError> {
+    if stop_active_work {
+        let guard_revision = guard_revision.ok_or_else(stale_guard_error)?;
+        Ok(CloseAuthorization::Confirmed { guard_revision })
+    } else {
+        Ok(CloseAuthorization::Unconfirmed { guard_revision })
+    }
+}
+
+/// Validate the exit snapshot before any root is closed. A stop confirmation (`true`) always needs
+/// a token; a clean pass (`false`) may omit it for legacy callers, but still re-checks active work.
+fn verify_exit_guard_snapshot(
+    store: &crate::kernel::session_store::SessionStore,
+    stop_active_work: bool,
+    guard_revision: Option<u64>,
+) -> Result<(), AppError> {
+    match guard_revision {
+        Some(expected) if expected != store.guard_revision() => Err(stale_guard_error()),
+        None if stop_active_work => Err(stale_guard_error()),
+        _ => Ok(()),
+    }
+}
+
+/// Reject a close whose confirmation token no longer matches the authoritative snapshot.
+///
+/// This runs while the SessionStore lock is held and in the same critical section as the
+/// active-work decision, so work registered after the summary can never be stopped by an older
+/// confirmation.
+fn verify_close_authorization(
+    store: &crate::kernel::session_store::SessionStore,
+    authorization: CloseAuthorization,
+) -> Result<(), AppError> {
+    let expected = match authorization {
+        CloseAuthorization::Unconfirmed {
+            guard_revision: Some(expected),
+        }
+        | CloseAuthorization::Confirmed {
+            guard_revision: expected,
+        } => Some(expected),
+        CloseAuthorization::Unconfirmed {
+            guard_revision: None,
+        }
+        | CloseAuthorization::ExitDraining
+        | CloseAuthorization::ExitClean => None,
+    };
+    if expected.is_some_and(|expected| expected != store.guard_revision()) {
+        return Err(stale_guard_error());
+    }
+    Ok(())
+}
+
+/// Result of an orderly root-close attempt. `cleanup: None` means the root was deliberately kept
+/// open: either another live child channel remains, or active work without a stop confirmation
+/// still uses it (D22).
+pub(crate) struct RootCloseOutcome {
+    pub(crate) cleanup: Option<SessionCleanup>,
+    pub(crate) active_work_count: usize,
+    pub(crate) live_child_count: usize,
+}
+
 /// Backend-authoritative orderly close. Active work without an explicit stop confirmation is
-/// rejected; with confirmation the root enters draining, rejects all new work, cancels tasks and
-/// waits (bounded) for every lease/transfer/script to stop. A timeout keeps ownership of the
-/// open, draining root and reports a stable error so the caller can reconcile and retry.
+/// rejected (or, for the last-terminal path, keeps the root open); with confirmation the root
+/// enters draining, rejects all new work, cancels tasks and waits (bounded) for every
+/// lease/transfer/script to stop. A timeout keeps ownership of the open, draining root and
+/// reports a stable error so the caller can reconcile and retry.
 async fn drain_and_close_root(
     state: &AppState,
     identity: &RuntimeIdentity,
-    stop_active_work: bool,
-) -> Result<SessionCleanup, AppError> {
+    authorization: CloseAuthorization,
+    require_no_live_children: bool,
+) -> Result<RootCloseOutcome, AppError> {
     const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
     const DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+    let stop_active_work = authorization.stop_active_work();
     let (active, callbacks) = {
         let mut store = state
             .session_store
@@ -313,21 +460,37 @@ async fn drain_and_close_root(
                 "session runtime has changed; refusing to close a stale connection",
             ));
         }
+        verify_close_authorization(&store, authorization)?;
+        if require_no_live_children {
+            // D22: a root with active work or another live child channel stays open. The decision
+            // is evaluated in the same critical section that would commit the close.
+            if let Some((active, live_children)) = store
+                .last_terminal_close_blockers(identity)
+                .map_err(|error| AppError::new("session_runtime_changed", error))?
+            {
+                return Ok(RootCloseOutcome {
+                    cleanup: None,
+                    active_work_count: active,
+                    live_child_count: live_children,
+                });
+            }
+        }
         let active = store
             .active_work_count(identity)
             .map_err(|error| AppError::new("session_runtime_changed", error))?;
-        if active > 0 && !stop_active_work {
-            return Err(AppError::new(
-                "session_work_active",
-                format!("session {active} active work item(s) require explicit stop confirmation"),
-            ));
-        }
         if active == 0 {
             let cleanup = store
                 .close_if_current(identity)
                 .map_err(|error| AppError::new("session_close_failed", error))?;
             store.reset_child_counter(&identity.session_id);
-            return Ok(cleanup);
+            return Ok(RootCloseOutcome {
+                cleanup: Some(cleanup),
+                active_work_count: 0,
+                live_child_count: 0,
+            });
+        }
+        if !stop_active_work {
+            return Err(work_active_error(active));
         }
         let callbacks = store.mark_draining(identity).map_err(|error| {
             if store.matches_runtime(identity) {
@@ -363,7 +526,11 @@ async fn drain_and_close_root(
                     }
                 })?;
                 store.reset_child_counter(&identity.session_id);
-                return Ok(cleanup);
+                return Ok(RootCloseOutcome {
+                    cleanup: Some(cleanup),
+                    active_work_count: 0,
+                    live_child_count: 0,
+                });
             }
             remaining
         };
@@ -378,6 +545,28 @@ async fn drain_and_close_root(
         }
         tokio::time::sleep(DRAIN_POLL).await;
     }
+}
+
+/// Close the owning root after its last terminal channel closed (D22).
+///
+/// The root goes through the same authoritative guard/drain decision as an interactive close: it
+/// is only closed while this generation is still current, no live child channel remains and no
+/// active work (transfer, script, registered plugin activity) still uses it. Otherwise the root is
+/// kept open and `cleanup` is `None`; the caller reports the remaining users instead of silently
+/// destroying them.
+pub(crate) async fn close_root_after_last_terminal(
+    state: &AppState,
+    identity: &RuntimeIdentity,
+) -> Result<RootCloseOutcome, AppError> {
+    drain_and_close_root(
+        state,
+        identity,
+        CloseAuthorization::Unconfirmed {
+            guard_revision: None,
+        },
+        true,
+    )
+    .await
 }
 
 /// 切换活跃标签页
@@ -513,24 +702,35 @@ pub struct ShutdownAllResult {
     pub failed: Vec<ShutdownFailure>,
 }
 
-/// Complete detached cleanups outside the SessionStore lock; cleanup failures are appended to the
-/// store's close failures rather than aborting the rest. Kept as a pure async helper so tests can
-/// drive it without Tauri state.
-async fn finish_shutdown_cleanups(outcome: ShutdownAllOutcome) -> ShutdownAllResult {
+/// Complete detached cleanups outside the SessionStore lock. Every cleanup that did not finish
+/// (including entries left pending by an earlier call) stays in `pending` so the next exit call can
+/// retry it; `failed` reports one entry per unfinished cleanup this pass. Kept as a pure async
+/// helper so tests can drive it without Tauri state.
+async fn finish_shutdown_cleanups(
+    pending: &mut Vec<PendingExitCleanup>,
+    outcome: ShutdownAllOutcome,
+) -> ShutdownAllResult {
     let ShutdownAllOutcome {
         closed_roots,
         cleanups,
         mut failed,
     } = outcome;
-    for cleanup in cleanups {
-        let session_id = cleanup.identity().session_id.clone();
-        if let Err(message) = cleanup.finish().await {
+    let mut queue: Vec<PendingExitCleanup> = std::mem::take(pending);
+    queue.extend(cleanups.into_iter().map(PendingExitCleanup::new));
+    let mut still_pending = Vec::new();
+    for mut item in queue {
+        if let Err(message) = item.attempt().await {
             failed.push(ShutdownFailure {
-                session_id,
-                message,
+                session_id: item.session_id().to_string(),
+                message: format!(
+                    "cleanup pending after attempt {}: {message}",
+                    item.attempts()
+                ),
             });
+            still_pending.push(item);
         }
     }
+    *pending = still_pending;
     ShutdownAllResult {
         closed_roots,
         failed,
@@ -539,41 +739,58 @@ async fn finish_shutdown_cleanups(outcome: ShutdownAllOutcome) -> ShutdownAllRes
 
 /// Ordered shutdown of every live root (and its children) for application exit (D25/D51).
 ///
+/// The confirmation is bound to `guard_revision` from `get_runtime_guard_summary`: the revision
+/// check, the clean-pass active-work check and the draining transition of every confirmed live
+/// root happen in one SessionStore critical section, so work registered after the summary cannot
+/// be stopped by the older confirmation. Clean exits use this same path without stop confirmation
+/// (`stop_active_work = false`); they still validate the snapshot and refuse active work.
+///
 /// The store lock is held only while each live root is closed through `close_if_current` and its
 /// cleanup resources are detached. All data planes/scripts/transfers/services are then finished
-/// outside the lock, and per-root failures are reported in the result. Closed handles are skipped
-/// on repeat calls, so the command is idempotent. Session Library assets/folders/tags/definitions
-/// are never modified and no library events are emitted. The `RunEvent::Exit` fallback remains in
-/// place for exits that bypass the confirmation flow.
+/// outside the lock. Cleanup failures (including a transfer join timeout) leave their handles in
+/// the store's pending set, so a later call retries them before it can report success. Closed
+/// handles are skipped on repeat calls, so the command is idempotent. Session Library
+/// assets/folders/tags/definitions are never modified and no library events are emitted. The
+/// `RunEvent::Exit` fallback remains in place for exits that bypass the confirmation flow.
 #[tauri::command]
 pub async fn shutdown_all_sessions_for_exit(
     state: State<'_, AppState>,
     stop_active_work: Option<bool>,
+    guard_revision: Option<u64>,
 ) -> Result<ShutdownAllResult, AppError> {
-    let roots = {
-        let store = state
+    let stop_active_work = stop_active_work.unwrap_or(false);
+    // Validate the confirmation snapshot and lock out new work before closing anything.
+    let confirmed_roots: std::collections::HashSet<RuntimeIdentity> = {
+        let mut store = state
             .session_store
             .lock()
             .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        store.live_root_identities()
-    };
-    if !stop_active_work.unwrap_or(false) {
-        let store = state
-            .session_store
-            .lock()
-            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        for identity in &roots {
-            if store.active_work_count(identity).unwrap_or(0) > 0 {
-                return Err(AppError::new(
-                    "session_work_active",
-                    format!(
-                        "exit refused without explicit confirmation: session {} has active work",
-                        identity.session_id
-                    ),
-                ));
+        verify_exit_guard_snapshot(&store, stop_active_work, guard_revision)?;
+        let roots = store.live_root_identities();
+        if stop_active_work {
+            // Enter draining for every confirmed live root in the same critical section as the
+            // revision check: no new transfer/script/lease/child channel is admitted afterwards.
+            for identity in &roots {
+                let _ = store.mark_draining(identity);
+            }
+        } else {
+            for identity in &roots {
+                let active = store
+                    .active_work_count(identity)
+                    .map_err(|error| AppError::new("session_runtime_changed", error))?;
+                if active > 0 {
+                    return Err(AppError::new(
+                        "session_work_active",
+                        format!(
+                            "exit refused without explicit confirmation: session {} has {active} active work item(s)",
+                            identity.session_id
+                        ),
+                    ));
+                }
             }
         }
-    }
+        roots.into_iter().collect()
+    };
     let mut outcome = ShutdownAllOutcome {
         closed_roots: 0,
         cleanups: Vec::new(),
@@ -599,11 +816,29 @@ pub async fn shutdown_all_sessions_for_exit(
         }
         let mut progressed = false;
         for identity in pending_roots {
-            match drain_and_close_root(&state, &identity, true).await {
-                Ok(cleanup) => {
-                    progressed = true;
-                    outcome.closed_roots += 1;
-                    outcome.cleanups.push(cleanup);
+            if stop_active_work && !confirmed_roots.contains(&identity) {
+                // A root/runtime generation created after the confirmation snapshot must not be
+                // silently drained by the earlier confirmation.
+                progressed = true;
+                failed_sessions.insert(identity.session_id.clone());
+                outcome.failed.push(ShutdownFailure {
+                    session_id: identity.session_id,
+                    message: "[session_guard_stale] runtime state changed after confirmation; review active work before retrying exit".to_string(),
+                });
+                continue;
+            }
+            let authorization = if stop_active_work {
+                CloseAuthorization::ExitDraining
+            } else {
+                CloseAuthorization::ExitClean
+            };
+            match drain_and_close_root(&state, &identity, authorization, false).await {
+                Ok(root_outcome) => {
+                    if let Some(cleanup) = root_outcome.cleanup {
+                        progressed = true;
+                        outcome.closed_roots += 1;
+                        outcome.cleanups.push(cleanup);
+                    }
                 }
                 Err(error) if error.code == "session_runtime_changed" => {
                     // Another close path retired this generation, or a reconnect replaced it.
@@ -624,13 +859,33 @@ pub async fn shutdown_all_sessions_for_exit(
             break;
         }
     }
-    Ok(finish_shutdown_cleanups(outcome).await)
+    // Previously-parked cleanup handles are retried in this pass; unfinished entries are restored
+    // so a later call can try again instead of forgetting an already-closed root.
+    let mut pending = {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store.take_pending_exit_cleanups()
+    };
+    let result = finish_shutdown_cleanups(&mut pending, outcome).await;
+    {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store.restore_pending_exit_cleanups(pending);
+    }
+    Ok(result)
 }
 
 // ── SSH 子通道创建（共享逻辑）───────────────────────
 // ── 多终端通道命令 ─────────────────────────────────
 
 /// 在支持子终端工厂的父会话上打开新的终端 channel。
+///
+/// `channel_index` 是 Workspace 保存的逻辑槽位：恢复连接组时显式传入剩余保存槽位；
+/// 普通“新建终端”不传，由父会话的 `next_child_index` 顺序分配。
 #[tauri::command]
 pub async fn open_channel(
     app: AppHandle,
@@ -638,6 +893,7 @@ pub async fn open_channel(
     session_id: String,
     runtime_id: crate::session::RuntimeId,
     elevated: Option<bool>,
+    channel_index: Option<u32>,
 ) -> Result<String, AppError> {
     let mode = if elevated.unwrap_or(false) {
         ChannelOpenMode::Elevated
@@ -663,6 +919,18 @@ pub async fn open_channel(
                 "session_not_connected",
                 "parent session is not connected to the requested runtime",
             ));
+        }
+        if channel_index.is_some() {
+            let used_slots: Vec<u32> = handle
+                .sub_connections
+                .iter()
+                .map(|sub| sub.channel_index)
+                .collect();
+            crate::plugin_application::resolve_terminal_channel_slot(
+                channel_index,
+                handle.next_child_index,
+                &used_slots,
+            )?;
         }
         let factory = handle
             .channel_factory
@@ -699,6 +967,7 @@ pub async fn open_channel(
         channel,
         mode == ChannelOpenMode::Elevated,
         true,
+        channel_index,
     )
     .await?;
 
@@ -732,7 +1001,11 @@ pub async fn unlock_credential_vault(
                 AppError::internal(format!("credential store lock poisoned: {error}"))
             }
             other => AppError::new("credential_unlock_failed", other.to_string()),
-        })
+        })?;
+    // Startup reconciliation runs before the fallback vault can be unlocked on headless hosts.
+    // Retry the same idempotent orphan sweep as soon as credentials become readable.
+    crate::commands::session_library::sweep_orphan_credentials(&state);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1548,11 +1821,38 @@ mod runtime_guard_command_tests {
     };
     use crate::session::RuntimeId;
 
+    fn create_exit_root(store: &mut SessionStore, id: &str) {
+        store
+            .create_container_session(
+                ContainerSessionCreateOptions {
+                    name: "exit-root".into(),
+                    plugin_id: "dummy".into(),
+                    endpoint: "loopback".into(),
+                    params: serde_json::json!({}),
+                    transfer_enabled: false,
+                    transfer_protocol: None,
+                    send_bar_enabled: false,
+                    id_override: Some(id.to_string()),
+                },
+                ContainerSessionRuntime::default(),
+            )
+            .unwrap();
+    }
+
+    fn empty_outcome() -> ShutdownAllOutcome {
+        ShutdownAllOutcome {
+            closed_roots: 0,
+            cleanups: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+
     #[test]
     fn runtime_guard_summary_wire_shape_is_camel_case_and_nullable() {
         let summary = RuntimeGuardSummary {
             active_root_count: 1,
             active_task_count: 3,
+            guard_revision: 9,
             roots: vec![RuntimeGuardRoot {
                 session_id: "root-1".into(),
                 runtime_id: RuntimeId(7),
@@ -1585,6 +1885,7 @@ mod runtime_guard_command_tests {
             serde_json::json!({
                 "activeRootCount": 1,
                 "activeTaskCount": 3,
+                "guardRevision": 9,
                 "roots": [{
                     "sessionId": "root-1",
                     "runtimeId": "7",
@@ -1606,7 +1907,12 @@ mod runtime_guard_command_tests {
         let empty = RuntimeGuardSummary::default();
         assert_eq!(
             serde_json::to_value(&empty).unwrap(),
-            serde_json::json!({ "activeRootCount": 0, "activeTaskCount": 0, "roots": [] })
+            serde_json::json!({
+                "activeRootCount": 0,
+                "activeTaskCount": 0,
+                "guardRevision": 0,
+                "roots": []
+            })
         );
     }
 
@@ -1616,26 +1922,15 @@ mod runtime_guard_command_tests {
         let first = uuid::Uuid::new_v4().to_string();
         let second = uuid::Uuid::new_v4().to_string();
         for id in [&first, &second] {
-            store
-                .create_container_session(
-                    ContainerSessionCreateOptions {
-                        name: "exit-root".into(),
-                        plugin_id: "dummy".into(),
-                        endpoint: "loopback".into(),
-                        params: serde_json::json!({}),
-                        transfer_enabled: false,
-                        transfer_protocol: None,
-                        send_bar_enabled: false,
-                        id_override: Some(id.clone()),
-                    },
-                    ContainerSessionRuntime::default(),
-                )
-                .unwrap();
+            create_exit_root(&mut store, id);
         }
         let outcome = store.shutdown_all_sessions();
         assert_eq!(outcome.closed_roots, 2);
         assert!(outcome.failed.is_empty());
-        let result = tauri::async_runtime::block_on(finish_shutdown_cleanups(outcome));
+        let mut pending = Vec::new();
+        let result =
+            tauri::async_runtime::block_on(finish_shutdown_cleanups(&mut pending, outcome));
+        assert!(pending.is_empty());
         assert_eq!(
             result,
             ShutdownAllResult {
@@ -1655,7 +1950,10 @@ mod runtime_guard_command_tests {
 
         // Repeating the shutdown helper is a no-op.
         let again = store.shutdown_all_sessions();
-        let again_result = tauri::async_runtime::block_on(finish_shutdown_cleanups(again));
+        let mut pending = Vec::new();
+        let again_result =
+            tauri::async_runtime::block_on(finish_shutdown_cleanups(&mut pending, again));
+        assert!(pending.is_empty());
         assert_eq!(
             again_result,
             ShutdownAllResult {
@@ -1674,7 +1972,10 @@ mod runtime_guard_command_tests {
             cleanups: Vec::new(),
             failed: vec![close_failure.clone()],
         };
-        let result = tauri::async_runtime::block_on(finish_shutdown_cleanups(outcome));
+        let mut pending = Vec::new();
+        let result =
+            tauri::async_runtime::block_on(finish_shutdown_cleanups(&mut pending, outcome));
+        assert!(pending.is_empty());
         assert_eq!(result.closed_roots, 1);
         assert_eq!(result.failed, vec![close_failure]);
         let wire = serde_json::to_value(&result).unwrap();
@@ -1685,5 +1986,206 @@ mod runtime_guard_command_tests {
                 "failed": [{ "sessionId": "root-x", "message": "close failed" }]
             })
         );
+    }
+
+    #[test]
+    fn close_authorization_rejects_a_stale_guard_snapshot() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        create_exit_root(&mut store, &id);
+        let base = store.guard_revision();
+        assert!(
+            verify_close_authorization(
+                &store,
+                CloseAuthorization::Confirmed {
+                    guard_revision: base
+                }
+            )
+            .is_ok(),
+            "the snapshot just read is accepted"
+        );
+        assert!(verify_close_authorization(
+            &store,
+            CloseAuthorization::Unconfirmed {
+                guard_revision: Some(base)
+            }
+        )
+        .is_ok());
+
+        // New work appears after the user saw the summary: the old confirmation is stale and must
+        // be rejected before drain/cancel logic runs, so newer work is never silently stopped.
+        let lease = store
+            .begin_activity(&id, "modbus_watch", Some("Holdings".into()), None, None)
+            .unwrap();
+        let after_work = store.guard_revision();
+        assert!(after_work > base);
+        let stale = verify_close_authorization(
+            &store,
+            CloseAuthorization::Confirmed {
+                guard_revision: base,
+            },
+        )
+        .expect_err("work appearing after the snapshot must invalidate the confirmation");
+        assert_eq!(stale.code, "session_guard_stale");
+        assert!(stale.detail.contains("confirmation"));
+        let stale_unconfirmed = verify_close_authorization(
+            &store,
+            CloseAuthorization::Unconfirmed {
+                guard_revision: Some(base),
+            },
+        )
+        .expect_err("a no-prompt close bound to a stale snapshot is rejected too");
+        assert_eq!(stale_unconfirmed.code, "session_guard_stale");
+        assert!(verify_close_authorization(
+            &store,
+            CloseAuthorization::Confirmed {
+                guard_revision: after_work
+            }
+        )
+        .is_ok());
+
+        // Work finishing also moves the revision: the caller re-reads and confirms the fresh state.
+        store.end_activity(lease);
+        let stale_after_finish = verify_close_authorization(
+            &store,
+            CloseAuthorization::Confirmed {
+                guard_revision: after_work,
+            },
+        )
+        .expect_err("a snapshot whose work set changed is stale");
+        assert_eq!(stale_after_finish.code, "session_guard_stale");
+
+        // Unbound legacy closes still carry the independent active-work safety check.
+        assert!(verify_close_authorization(
+            &store,
+            CloseAuthorization::Unconfirmed {
+                guard_revision: None
+            }
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn stop_confirmation_requires_a_token_and_clean_exit_can_bind_one() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        create_exit_root(&mut store, &id);
+        let revision = store.guard_revision();
+
+        let missing = close_authorization_for_disconnect(true, None)
+            .expect_err("stop authorization without a snapshot token is rejected");
+        assert_eq!(missing.code, "session_guard_stale");
+        assert!(matches!(
+            close_authorization_for_disconnect(true, Some(revision)).unwrap(),
+            CloseAuthorization::Confirmed {
+                guard_revision
+            } if guard_revision == revision
+        ));
+        assert!(matches!(
+            close_authorization_for_disconnect(false, Some(revision)).unwrap(),
+            CloseAuthorization::Unconfirmed {
+                guard_revision: Some(_)
+            }
+        ));
+
+        assert!(verify_exit_guard_snapshot(&store, true, None).is_err());
+        assert!(verify_exit_guard_snapshot(&store, true, Some(revision)).is_ok());
+        assert!(verify_exit_guard_snapshot(&store, false, Some(revision)).is_ok());
+        assert!(verify_exit_guard_snapshot(&store, false, None).is_ok());
+        // Any guard-visible change invalidates both confirmed and clean snapshots.
+        let lease = store
+            .begin_activity(&id, "journald", None, None, None)
+            .unwrap();
+        let stale = verify_exit_guard_snapshot(&store, true, Some(revision)).unwrap_err();
+        assert_eq!(stale.code, "session_guard_stale");
+        assert!(verify_exit_guard_snapshot(&store, false, Some(revision)).is_err());
+        store.end_activity(lease);
+    }
+
+    #[test]
+    fn transfer_join_timeout_stays_pending_and_succeeds_only_after_retry_completes() {
+        let mut store = SessionStore::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        create_exit_root(&mut store, &id);
+        let identity = store.runtime_identity(&id).unwrap();
+        store.reserve_inline_transfer(&id, "exit-transfer").unwrap();
+
+        let transfer_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("transfer test runtime");
+        let task = transfer_runtime.spawn(std::future::pending::<()>());
+        let abort = task.abort_handle();
+        store
+            .get_session_mut(&id)
+            .unwrap()
+            .transfer_tasks
+            .push(task);
+
+        let outcome = store.shutdown_all_sessions();
+        assert_eq!(outcome.closed_roots, 1);
+        let mut cleanups = outcome.cleanups;
+        assert_eq!(cleanups.len(), 1);
+        let mut cleanup = cleanups.remove(0);
+        cleanup.set_transfer_join_timeout(std::time::Duration::from_millis(30));
+
+        // First attempt: the never-ending transfer times out. That is a cleanup FAILURE, not Ok,
+        // and the handle must remain owned instead of being detached by dropping it.
+        let mut pending = vec![PendingExitCleanup::new(cleanup)];
+        let first = tauri::async_runtime::block_on(finish_shutdown_cleanups(
+            &mut pending,
+            ShutdownAllOutcome {
+                closed_roots: 1,
+                cleanups: Vec::new(),
+                failed: Vec::new(),
+            },
+        ));
+        assert_eq!(first.closed_roots, 1);
+        assert_eq!(
+            first.failed.len(),
+            1,
+            "timeout must be reported as a failure"
+        );
+        assert_eq!(first.failed[0].session_id, id);
+        assert!(
+            first.failed[0].message.contains("join 超时"),
+            "failure names the transfer join timeout: {}",
+            first.failed[0].message
+        );
+        assert_eq!(pending.len(), 1, "unfinished cleanup stays pending");
+        assert_eq!(pending[0].attempts(), 1);
+
+        // Keep it in the store between calls and verify the closed root is still visible as having
+        // unfinished work in the authoritative guard summary.
+        store.restore_pending_exit_cleanups(pending);
+        assert_eq!(store.pending_exit_cleanup_count(), 1);
+        let lingering = store.runtime_guard_summary();
+        assert_eq!(lingering.roots.len(), 1);
+        assert_eq!(lingering.roots[0].state, "disconnected");
+        assert_eq!(lingering.roots[0].pending_transfer_count, 1);
+
+        // Let the transfer actually end, release its scheduler reservation like the orchestrator
+        // guard does, and retry through the next exit call. Only now is cleanup a success.
+        abort.abort();
+        store.transfer_done(&identity, Some("exit-transfer"));
+        let mut pending = store.take_pending_exit_cleanups();
+        let second =
+            tauri::async_runtime::block_on(finish_shutdown_cleanups(&mut pending, empty_outcome()));
+        assert_eq!(
+            second,
+            ShutdownAllResult {
+                closed_roots: 0,
+                failed: Vec::new(),
+            }
+        );
+        assert!(
+            pending.is_empty(),
+            "completed cleanup is removed from pending"
+        );
+        store.restore_pending_exit_cleanups(pending);
+        assert_eq!(store.pending_exit_cleanup_count(), 0);
+        assert!(store.runtime_guard_summary().roots.is_empty());
+        transfer_runtime.shutdown_background();
     }
 }

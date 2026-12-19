@@ -2,6 +2,7 @@ use argon2::{password_hash::SaltString, Argon2, PasswordHasher};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::security::credential_ref::{self, CredentialRef};
 use crate::security::credential_store::{
     CredentialStore, CredentialStoreError, CredentialType, CredentialValue,
 };
@@ -62,42 +63,17 @@ impl Drop for ServerSecret {
 }
 
 pub(super) fn new_account(asset_id: &str) -> String {
-    format!("ftp-session:{asset_id}:{}", uuid::Uuid::new_v4())
+    CredentialRef::generate("ftp", asset_id, "workspace").account()
 }
 
 pub(super) fn account_owned_by(asset_id: &str, account: &str) -> bool {
-    account
-        .strip_prefix("ftp-session:")
-        .and_then(|rest| rest.strip_prefix(asset_id))
-        .and_then(|rest| rest.strip_prefix(':'))
-        .is_some_and(|suffix| !suffix.is_empty())
+    credential_ref::account_owned_by(account, "ftp", asset_id)
 }
 
 /// Delete every generation-specific credential owned by an asset. Only the exact plugin-owned
 /// prefix is touched; legacy fixed accounts and unrelated credentials are never removed.
 pub(super) fn delete_asset(store: &CredentialStore, asset_id: &str) -> Result<(), String> {
-    let prefix = format!("ftp-session:{asset_id}:");
-    let entries = store
-        .list_credentials()
-        .map_err(|error| format!("Could not enumerate FTP credentials: {error}"))?;
-    let mut first_error = None;
-    for entry in entries {
-        if !entry.account.starts_with(&prefix) {
-            continue;
-        }
-        match store.delete_credential(&entry.account) {
-            Ok(()) | Err(CredentialStoreError::NotFound(_)) => {}
-            Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(format!("Could not delete FTP credentials: {error}"));
-                }
-            }
-        }
-    }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    credential_ref::delete_asset(store, "ftp", asset_id)
 }
 
 pub(super) fn server_verifier(password: &str) -> Result<String, String> {

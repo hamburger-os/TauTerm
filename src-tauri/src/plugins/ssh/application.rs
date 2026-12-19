@@ -10,6 +10,7 @@ use crate::plugin_application::{
     reject_session_definition, PreparedSessionConfig, ProjectedSessionAsset, SessionConfigHandler,
     SessionConfigServices,
 };
+use crate::security::credential_ref::{self, CredentialRef};
 use crate::security::credential_store::{
     CredentialStore, CredentialStoreError, CredentialType, CredentialValue,
 };
@@ -19,10 +20,10 @@ use super::{SshConfig, SshConnectionParams};
 const CREDENTIAL_ACCOUNT_KEY: &str = "credential_account";
 
 /// Credential account for a freshly entered secret. Every save with a plaintext secret mints a new
-/// unique reference (`ssh-session:<asset id>:<uuid>`) so an interrupted rotation can never make an
-/// old target reuse a new target's credential.
+/// host-owned generation reference so an interrupted rotation can never make an old target reuse a
+/// new target's credential.
 fn new_credential_account(asset_id: &str) -> String {
-    format!("ssh-session:{asset_id}:{}", uuid::Uuid::new_v4())
+    CredentialRef::generate("ssh", asset_id, "login").account()
 }
 
 fn existing_credential_account(params: &Value) -> Option<String> {
@@ -77,15 +78,43 @@ fn credential_matches_auth(auth_method: &str, credential: &CredentialValue) -> b
     )
 }
 
+/// Login scope carried by the persisted SSH params. A saved credential may only be reused
+/// without re-entry when the host, port, username and auth method are unchanged; a target
+/// change must not silently send the old asset secret to a new destination.
+fn credential_scope(params: &Value) -> (String, u16, String, String) {
+    let host = params
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let port = params
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .unwrap_or(22);
+    let username = params
+        .get("username")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let auth_method = params
+        .get("auth_method")
+        .and_then(Value::as_str)
+        .unwrap_or("password")
+        .to_string();
+    (host, port, username, auth_method)
+}
+
+fn credential_scope_matches(previous: &Value, next: &Value) -> bool {
+    credential_scope(previous) == credential_scope(next)
+}
+
 /// A saved SSH asset may only keep a suffixed credential reference it owns. The deleted
 /// unsuffixed form is never accepted; foreign references (for example the source asset's
 /// account sent by an edit-form Save As) must re-enter credentials.
 fn credential_account_owned_by(asset_id: &str, account: &str) -> bool {
-    account
-        .strip_prefix("ssh-session:")
-        .and_then(|rest| rest.strip_prefix(asset_id))
-        .and_then(|rest| rest.strip_prefix(':'))
-        .is_some_and(|suffix| !suffix.is_empty())
+    credential_ref::account_owned_by(account, "ssh", asset_id)
 }
 
 pub(crate) fn strip_secret_fields(params: &mut Value) -> Result<bool, String> {
@@ -153,9 +182,22 @@ pub(crate) struct PendingSshCredential {
 /// `credential_account` only when it is owned by this asset, still resolves in the credential
 /// store, and matches the selected auth method; otherwise the user must re-enter the secret.
 /// Connect-time hydration repeats the resolution/type validation as the final boundary.
+#[cfg(test)]
 pub(crate) fn prepare_session_params(
     credential_store: &CredentialStore,
     asset_id: &str,
+    params: &mut Value,
+) -> Result<Option<PendingSshCredential>, String> {
+    prepare_session_params_with_previous(credential_store, asset_id, None, params)
+}
+
+/// Prepare a saved asset edit against its committed previous row. When the previous row is
+/// known, old references and the credential's target/auth scope come only from that row, never
+/// from caller-supplied draft fields.
+pub(crate) fn prepare_session_params_with_previous(
+    credential_store: &CredentialStore,
+    asset_id: &str,
+    previous: Option<&SessionDetail>,
     params: &mut Value,
 ) -> Result<Option<PendingSshCredential>, String> {
     let auth_method = params
@@ -184,6 +226,15 @@ pub(crate) fn prepare_session_params(
             .ok_or_else(|| "SSH 会话没有可用的安全凭据，请重新输入密码或私钥".to_string())?;
         if !credential_account_owned_by(asset_id, &account) {
             return Err("SSH 会话没有可用的安全凭据，请重新输入密码或私钥".into());
+        }
+        if let Some(previous) = previous {
+            let previous_account = existing_credential_account(&previous.params);
+            if previous_account.as_deref() != Some(account.as_str()) {
+                return Err("SSH 会话凭据引用已变化，请重新输入密码或私钥".into());
+            }
+            if !credential_scope_matches(&previous.params, params) {
+                return Err("SSH 目标或用户已变更，请重新输入密码或私钥".into());
+            }
         }
         match credential_store.get_credential(&account) {
             Ok(value) if credential_matches_auth(&auth_method, &value) => {}
@@ -228,12 +279,19 @@ fn prepare_persisted_config(
     asset_id: &str,
     params: &mut Value,
 ) -> Result<PreparedSessionConfig, String> {
-    let previous_account = existing_credential_account(params);
-    let pending = prepare_session_params(services.credential_store, asset_id, params)?;
+    let previous_account = services
+        .previous
+        .and_then(|detail| existing_credential_account(&detail.params));
+    let pending = prepare_session_params_with_previous(
+        services.credential_store,
+        asset_id,
+        services.previous,
+        params,
+    )?;
     Ok(match pending {
         Some(pending) => {
             let replaced = previous_account.filter(|account| {
-                account != &pending.account && account.starts_with("ssh-session:")
+                account != &pending.account && credential_account_owned_by(asset_id, account)
             });
             let new_account = pending.account.clone();
             PreparedSessionConfig::staged(
@@ -275,41 +333,10 @@ fn delete_session_config(
     credential_store: &CredentialStore,
     detail: &SessionDetail,
 ) -> Result<(), String> {
-    let mut owned = std::collections::BTreeSet::new();
-    if let Some(account) = existing_credential_account(&detail.params) {
-        owned.insert(account);
-    }
-    // Replaced references that were still captured by an instance are retained above; on asset
-    // deletion every reference owned by this asset must retire even if an instance becomes
-    // temporary, otherwise the detached instance could implicitly reconnect with the old secret
-    // (D08). The unique account prefix is plugin-owned; unrelated credential entries stay intact.
-    let prefix = format!("ssh-session:{}:", detail.summary.id.as_str());
-    let mut inventory_error = None;
-    match credential_store.list_credentials() {
-        Ok(entries) => {
-            for entry in entries {
-                if entry.account.starts_with(&prefix) {
-                    owned.insert(entry.account);
-                }
-            }
-        }
-        Err(error) => inventory_error = Some(format!("无法枚举 SSH 自有凭据引用: {error}")),
-    }
-    let mut first_error = inventory_error;
-    for account in owned {
-        match credential_store.delete_credential(&account) {
-            Ok(()) | Err(CredentialStoreError::NotFound(_)) => {}
-            Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(format!("无法删除 SSH 安全凭据: {error}"));
-                }
-            }
-        }
-    }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    // On asset deletion every host-owned generation for this asset retires, even if a live
+    // instance becomes temporary; otherwise the detached instance could implicitly reconnect
+    // with the old secret (D08). Unrelated credential entries stay intact.
+    credential_ref::delete_asset(credential_store, "ssh", detail.summary.id.as_str())
 }
 
 pub(crate) fn session_config_handler() -> SessionConfigHandler {
@@ -413,6 +440,41 @@ mod tests {
         store
     }
 
+    fn test_account(asset_id: &str, generation: &str) -> String {
+        CredentialRef {
+            plugin_id: "ssh".to_string(),
+            asset_id: asset_id.to_string(),
+            purpose: "login".to_string(),
+            generation: generation.to_string(),
+        }
+        .account()
+    }
+
+    fn test_detail(asset_id: &str, params: Value) -> SessionDetail {
+        SessionDetail {
+            summary: crate::kernel::session_library::SessionSummary {
+                id: crate::kernel::session_library::SavedSessionId::from(asset_id.to_string()),
+                name: "SSH test".to_string(),
+                plugin_id: "ssh".to_string(),
+                endpoint: "127.0.0.1:22".to_string(),
+                folder_id: None,
+                favorite: false,
+                tag_ids: Vec::new(),
+                transfer_enabled: true,
+                transfer_protocol: Some("sftp".to_string()),
+                send_bar_enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                last_used_at: None,
+                use_count: 0,
+                revision: 1,
+                definition_revision: 1,
+                target_digest: "digest".to_string(),
+            },
+            params,
+        }
+    }
+
     #[test]
     fn ephemeral_params_keep_plaintext_out_of_params_and_build_an_in_memory_credential() {
         let mut params = serde_json::json!({
@@ -484,7 +546,7 @@ mod tests {
 
     #[test]
     fn saved_ssh_params_without_a_new_secret_keep_the_explicit_credential_reference() {
-        let account = "ssh-session:asset-a:existing-ref";
+        let account = test_account("asset-a", "existing-ref");
         let mut params = serde_json::json!({
             "host": "127.0.0.1",
             "port": 22,
@@ -496,7 +558,7 @@ mod tests {
         let store = test_credential_store(&dir);
         store
             .store_credential(
-                account,
+                &account,
                 CredentialType::Password,
                 CredentialValue::Password("saved-secret".into()),
                 "SSH test",
@@ -509,7 +571,7 @@ mod tests {
 
     #[test]
     fn a_foreign_credential_reference_is_rejected_for_a_new_asset_identity() {
-        let original = "ssh-session:asset-a:existing-ref";
+        let original = test_account("asset-a", "existing-ref");
         let mut params = serde_json::json!({
             "host": "127.0.0.1",
             "port": 22,
@@ -521,7 +583,7 @@ mod tests {
         let store = test_credential_store(&dir);
         store
             .store_credential(
-                original,
+                &original,
                 CredentialType::Password,
                 CredentialValue::Password("saved-secret".into()),
                 "SSH test",
@@ -536,7 +598,7 @@ mod tests {
 
     #[test]
     fn an_auth_method_change_without_a_new_secret_is_rejected() {
-        let account = "ssh-session:asset-a:existing-ref";
+        let account = test_account("asset-a", "existing-ref");
         let mut params = serde_json::json!({
             "host": "127.0.0.1",
             "port": 22,
@@ -548,7 +610,7 @@ mod tests {
         let store = test_credential_store(&dir);
         store
             .store_credential(
-                account,
+                &account,
                 CredentialType::Password,
                 CredentialValue::Password("saved-secret".into()),
                 "SSH test",
@@ -560,12 +622,13 @@ mod tests {
 
     #[test]
     fn a_missing_credential_record_requires_reentry_instead_of_saving_a_dangling_reference() {
+        let missing = test_account("asset-a", "missing-ref");
         let mut params = serde_json::json!({
             "host": "127.0.0.1",
             "port": 22,
             "username": "engineer",
             "auth_method": "password",
-            "credential_account": "ssh-session:asset-a:missing-ref"
+            "credential_account": missing
         });
         let dir = tempfile::tempdir().unwrap();
         let store = test_credential_store(&dir);
@@ -589,6 +652,83 @@ mod tests {
     }
 
     #[test]
+    fn credential_reuse_scope_tracks_host_port_username_and_auth_method() {
+        let baseline = serde_json::json!({
+            "host": "Example.COM",
+            "port": 22,
+            "username": "engineer",
+            "auth_method": "password"
+        });
+        let same = serde_json::json!({
+            "host": "example.com",
+            "username": "engineer",
+            "auth_method": "password"
+        });
+        assert!(credential_scope_matches(&baseline, &same));
+        for changed in [
+            serde_json::json!({ "host": "other.example", "port": 22, "username": "engineer", "auth_method": "password" }),
+            serde_json::json!({ "host": "example.com", "port": 2222, "username": "engineer", "auth_method": "password" }),
+            serde_json::json!({ "host": "example.com", "port": 22, "username": "root", "auth_method": "password" }),
+            serde_json::json!({ "host": "example.com", "port": 22, "username": "engineer", "auth_method": "key" }),
+        ] {
+            assert!(
+                !credential_scope_matches(&baseline, &changed),
+                "target scope change must require re-entry: {changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn editing_against_the_committed_row_reuses_only_an_unchanged_target_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_credential_store(&dir);
+        let account = test_account("asset-a", "committed-generation");
+        store
+            .store_credential(
+                &account,
+                CredentialType::Password,
+                CredentialValue::Password("saved-secret".into()),
+                "SSH test",
+            )
+            .unwrap();
+        let previous = test_detail(
+            "asset-a",
+            serde_json::json!({
+                "host": "127.0.0.1",
+                "port": 22,
+                "username": "engineer",
+                "auth_method": "password",
+                "credential_account": account
+            }),
+        );
+
+        let mut same_scope = previous.params.clone();
+        assert!(prepare_session_params_with_previous(
+            &store,
+            "asset-a",
+            Some(&previous),
+            &mut same_scope
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(same_scope["credential_account"], account);
+
+        let mut moved = previous.params.clone();
+        moved["host"] = serde_json::json!("other.example");
+        let error =
+            prepare_session_params_with_previous(&store, "asset-a", Some(&previous), &mut moved)
+                .unwrap_err();
+        assert!(error.contains("目标或用户已变更"), "{error}");
+
+        let mut foreign = previous.params.clone();
+        foreign["credential_account"] = serde_json::json!(test_account("asset-b", "other"));
+        let error =
+            prepare_session_params_with_previous(&store, "asset-a", Some(&previous), &mut foreign)
+                .unwrap_err();
+        assert!(error.contains("重新输入"), "{error}");
+    }
+
+    #[test]
     fn a_new_plaintext_secret_mints_a_unique_reference_and_strips_secret_fields() {
         let dir = tempfile::tempdir().unwrap();
         let store = test_credential_store(&dir);
@@ -602,7 +742,7 @@ mod tests {
         let pending = prepare_session_params(&store, "asset-a", &mut first)
             .unwrap()
             .expect("plaintext password becomes a pending credential");
-        assert!(pending.account.starts_with("ssh-session:asset-a:"));
+        assert!(credential_account_owned_by("asset-a", &pending.account));
         assert_eq!(first["credential_account"], pending.account.as_str());
         assert!(first.get("password").is_none());
 

@@ -37,6 +37,12 @@ export interface RuntimeGuardRoot {
 export interface RuntimeGuardSummary {
   activeRootCount: number;
   activeTaskCount: number;
+  /**
+   * Monotonic backend revision of guard-visible runtime state. Confirmation commands send this
+   * revision back as the guard token; the backend rejects a stale snapshot with
+   * `session_guard_stale` so work appearing after the summary is never silently stopped.
+   */
+  guardRevision: number;
   roots: RuntimeGuardRoot[];
 }
 
@@ -55,6 +61,11 @@ export const RUNTIME_GUARD_COMMANDS = {
   shutdown: "shutdown_all_sessions_for_exit",
 } as const;
 
+/** Backend rejection code for a confirmation bound to a superseded guard snapshot. */
+export const GUARD_STALE_ERROR_CODE = "session_guard_stale";
+/** Backend rejection code for active work that was not covered by the caller's confirmation. */
+export const SESSION_WORK_ACTIVE_ERROR_CODE = "session_work_active";
+
 export interface UnsavedEditorInfo {
   id: string;
   title: string;
@@ -64,11 +75,23 @@ export interface UnsavedEditorInfo {
 export type DisconnectGuardOptions = {
   /** Explicit bypass for a path whose own dialog already confirmed stopping tasks (delete flow). */
   skipTaskGuard?: boolean;
+  /**
+   * Guard revision captured by the caller's own confirmation (the delete dialog). Used only with
+   * `skipTaskGuard`; a stale revision makes the backend reject the close and the unified preflight
+   * then shows the fresh work instead of stopping it silently.
+   */
+  guardRevision?: number | null;
 };
 
 function toCount(value: unknown): number {
   const numeric = Number(value);
   if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+  return Math.floor(numeric);
+}
+
+function toRevision(value: unknown): number {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric < 0) return 0;
   return Math.floor(numeric);
 }
 
@@ -127,8 +150,33 @@ export function sanitizeRuntimeGuardSummary(raw: unknown): RuntimeGuardSummary {
     activeTaskCount: typeof record.activeTaskCount === "number" && record.activeTaskCount >= 0
       ? toCount(record.activeTaskCount)
       : computedTasks,
+    guardRevision: toRevision(record.guardRevision),
     roots,
   };
+}
+
+/**
+ * Whether an error envelope is the backend's stale-confirmation rejection. Callers must re-read
+ * the guard summary and either retry against the fresh snapshot or show the new work to the user.
+ */
+export function isGuardStaleError(error: unknown): boolean {
+  return Boolean(
+    error
+    && typeof error === "object"
+    && "code" in error
+    && (error as { code?: unknown }).code === GUARD_STALE_ERROR_CODE,
+  );
+}
+
+/**
+ * Whether a close/exit rejection means the guard state is no longer what the caller saw: either
+ * the snapshot revision went stale or active work exists that the confirmation did not cover.
+ * Callers must re-read the summary and re-prompt / retry against the fresh snapshot.
+ */
+export function isGuardConflictError(error: unknown): boolean {
+  if (!error || typeof error !== "object" || !("code" in error)) return false;
+  const code = (error as { code?: unknown }).code;
+  return code === GUARD_STALE_ERROR_CODE || code === SESSION_WORK_ACTIVE_ERROR_CODE;
 }
 
 export function sanitizeShutdownResult(raw: unknown): ShutdownAllResult {
@@ -189,6 +237,8 @@ export function rootHasActiveTasks(root: RuntimeGuardRoot): boolean {
 export interface DisconnectGuardDecision {
   shouldPrompt: boolean;
   requestedRootSessionId: string;
+  /** Backend snapshot revision the decision was computed from (the confirmation token). */
+  guardRevision: number;
   root: RuntimeGuardRoot | null;
   transfers: number;
   scripts: number;
@@ -209,6 +259,7 @@ export function evaluateDisconnectGuard(
   return {
     shouldPrompt: counts.total > 0,
     requestedRootSessionId: rootSessionId,
+    guardRevision: summary.guardRevision,
     root,
     transfers: counts.transfers,
     scripts: counts.scripts,
@@ -229,6 +280,8 @@ export type ExitGuardReason = "none" | "tasks" | "unsaved" | "both" | "unknown";
 export interface ExitGuardDecision {
   shouldPrompt: boolean;
   reason: ExitGuardReason;
+  /** Backend snapshot revision the decision was computed from (the confirmation token). */
+  guardRevision: number;
   items: ExitGuardItem[];
   unsavedEditors: UnsavedEditorInfo[];
   activeTaskCount: number;
@@ -238,8 +291,10 @@ export interface ExitGuardDecision {
 }
 
 /**
- * Exit guard decision. Connected roots without tasks do NOT prompt: backend
- * RunEvent::Exit remains the fallback for a clean direct destroy.
+ * Exit guard decision. Connected roots without tasks do NOT prompt: a clean exit still goes
+ * through the backend shutdown path (bound to the snapshot revision) and only destroys the
+ * window after every cleanup completed. `RunEvent::Exit` remains the fallback for exits that
+ * bypass the close-request flow.
  */
 export function evaluateExitGuard(
   summary: RuntimeGuardSummary,
@@ -266,6 +321,7 @@ export function evaluateExitGuard(
   return {
     shouldPrompt: hasTasks || hasUnsaved,
     reason,
+    guardRevision: summary.guardRevision,
     items,
     unsavedEditors: unsaved,
     activeTaskCount,
@@ -283,6 +339,7 @@ export function createUnknownExitDecision(unsavedEditors: readonly UnsavedEditor
   return {
     shouldPrompt: true,
     reason: "unknown",
+    guardRevision: 0,
     items: [],
     unsavedEditors: [...unsavedEditors],
     activeTaskCount: 0,
@@ -290,6 +347,60 @@ export function createUnknownExitDecision(unsavedEditors: readonly UnsavedEditor
     cleanConnectedRoots: 0,
     totalRoots: 0,
   };
+}
+
+/** Per-kind work counts for one root; used to check whether a later snapshot is still covered by
+ *  an earlier explicit confirmation (for example the delete dialog's own task summary). */
+export function guardWorkVector(root: RuntimeGuardRoot): Record<string, number> {
+  const counts = rootTaskCounts(root);
+  const vector: Record<string, number> = {
+    transfer: counts.transfers,
+    script: counts.scripts,
+  };
+  for (const activity of root.activities) {
+    if (activity.kind === "transfer" || activity.kind === "script") continue;
+    vector[activity.kind] = (vector[activity.kind] ?? 0) + activity.count;
+  }
+  return vector;
+}
+
+/**
+ * True when every work item the current root reports was already visible in the confirmed
+ * snapshot (same runtime generation, no new kinds and no larger per-kind counts). Work that has
+ * finished in the meantime is fine; work that appeared beyond the confirmation is not covered and
+ * must go through the unified preflight again.
+ */
+export function guardRootWorkCoveredBy(
+  confirmed: RuntimeGuardRoot | null | undefined,
+  current: RuntimeGuardRoot | null | undefined,
+): boolean {
+  if (!current || rootTaskCounts(current).total === 0) return true;
+  if (!confirmed) return false;
+  if (current.runtimeId && confirmed.runtimeId && current.runtimeId !== confirmed.runtimeId) return false;
+  const currentVector = guardWorkVector(current);
+  const confirmedVector = guardWorkVector(confirmed);
+  return Object.keys(currentVector).every(
+    kind => (currentVector[kind] ?? 0) <= (confirmedVector[kind] ?? 0),
+  );
+}
+
+/**
+ * Whether a caller's own confirmation (for example the delete dialog) may be rebound to a fresh
+ * guard revision for one root. Counts per kind are not an identity: a task can finish and a new
+ * task of the same kind can start, leaving the counts covered while the work was never shown to
+ * the user. Rebinding is therefore allowed only when there is no live work left to stop, or when
+ * the global guard revision is still the confirmed one. If the revision moved while the current
+ * root still has work, the caller must fall back to the unified preflight and show the fresh work.
+ */
+export function guardRootConfirmationStillCovers(
+  confirmed: RuntimeGuardRoot | null | undefined,
+  current: RuntimeGuardRoot | null | undefined,
+  confirmedRevision: number | null,
+  currentRevision: number,
+): boolean {
+  if (!guardRootWorkCoveredBy(confirmed, current)) return false;
+  if (!current || !rootHasActiveTasks(current)) return true;
+  return confirmedRevision !== null && confirmedRevision === currentRevision;
 }
 
 export interface GuardSummaryLine {

@@ -80,12 +80,6 @@ export interface SessionLibraryService {
   getDefinition(sessionId: string): Promise<SessionDefinitionState>;
   /** Attach an existing temporary runtime instance to a saved asset without reconnecting. */
   bindInstance(sessionId: string, savedSessionId: string): Promise<SessionDefinitionState>;
-  updateDefinition(
-    sessionId: string,
-    runtimeId: string,
-    expectedRevision: number,
-    definition: unknown,
-  ): Promise<SessionDefinitionState>;
 }
 
 export const SESSION_LIBRARY_COMMANDS = {
@@ -120,8 +114,22 @@ export const SESSION_LIBRARY_COMMANDS = {
   importApply: "session_library_import_apply",
   getDefinition: "session_definition_get",
   bindInstance: "session_library_bind_instance",
-  updateDefinition: "session_definition_update",
 } as const;
+
+/**
+ * Whether a definition/config write lost its optimistic revision CAS.
+ *
+ * Plugin workbenches (TRDP workspace, Modbus watch/server) treat this stable code specially:
+ * autosave stops, the local draft stays visible and the user must explicitly reload the
+ * Session Library definition instead of silently overwriting the other commit.
+ */
+export function isSessionLibraryConflict(error: unknown): boolean {
+  return Boolean(
+    error
+      && typeof error === "object"
+      && (error as { code?: unknown }).code === "session_library_conflict",
+  );
+}
 
 export function createSessionLibraryService(
   invokeFn: SessionLibraryInvoke = invoke as SessionLibraryInvoke,
@@ -204,13 +212,6 @@ export function createSessionLibraryService(
       call<SessionDefinitionState>(SESSION_LIBRARY_COMMANDS.bindInstance, {
         sessionId,
         savedSessionId,
-      }),
-    updateDefinition: (sessionId, runtimeId, expectedRevision, definition) =>
-      call<SessionDefinitionState>(SESSION_LIBRARY_COMMANDS.updateDefinition, {
-        sessionId,
-        runtimeId,
-        expectedRevision,
-        definition,
       }),
   };
 }

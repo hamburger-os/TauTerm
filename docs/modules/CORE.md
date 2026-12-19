@@ -14,7 +14,7 @@ Transport、Protocol、Session Runtime 三层职责固定：Transport 只拥有�
 
 公共连接事件由当前运行时所属的 Session 统一提供会话、运行时和插件标识，并携带 root 的 `saved_session_id`（临时实例为 `null`）；子通道继承根实例的保存资产引用与定义代次。子通道沿用父会话的插件标识，前端据此选择内容渲染器。
 
-一个配置可以对应单个 Session，也可以由协议提供“一个父配置、多子终端/peer”的工厂能力。公共核心负责子连接编号、活动根 Session 资源预算、状态与清理，协议只负责创建自身资源。Network peer 和 SSH/local-shell 子终端都使用同一 `SubConnection` 生命周期；是否显示为独立 tab 属于表现能力，而不是第二套后端模型。
+一个配置可以对应单个 Session，也可以由协议提供“一个父配置、多子终端/peer”的工厂能力。公共核心负责子连接编号、活动根 Session 资源预算、状态与清理，协议只负责创建自身资源。Network peer 和 SSH/local-shell 子终端都使用同一 `SubConnection` 生命周期；是否显示为独立 tab 属于表现能力，而不是第二套后端模型。终端子通道的逻辑槽位由 [WORKSPACE.md](WORKSPACE.md) 拥有：恢复分组时连接器首个子通道使用显式的 `initial_channel_index`，其余保存槽位在根运行时建立后经 `open_channel` 的 `channel_index` 显式创建；后端拒绝已被占用（含未删除的已断开保留通道）的槽位，并把后续自动分配保持在所有已用槽位之上，避免自动 channel 0 抢占保存槽位。
 
 Session Library 是保存资产的唯一权威 owner（SQLite），不受活动运行时数量预算约束；资产身份、目录、修订、定义、模板、交换与凭据协调见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md)。SessionStore 只消费稳定配置并在内存中保存运行实例及其 `saved_session_id`、定义快照与任务，不把 socket、PTY、DataPlane、任务、计数器等运行态写回会话库。ConfigStore 与 SSH known-host 等其它自有状态继续由各自 owner 管理，数据库回滚不代替跨存储协调。
 
@@ -55,7 +55,9 @@ SessionStore 为每个运行实例分配独立于 `SavedSessionId` 的 `SessionI
 
 插件发送 contribution 接收原运行身份与通用默认发送能力；默认发送返回驱动确认后的真实线上字节，插件据此维护自身 TX 展示，不复制转码规则或猜测“原始输入就是已写入字节”。
 
-显式根会话关闭使用两阶段资源清理：SessionStore 锁内提交断开状态、取消任务并移出根/子 DataPlane、脚本、传输任务及插件 service/attachment；返回的 `SessionCleanup` 是这些资源的唯一清理 owner。请求 transport 关闭、线程 join、teardown delay 和插件 shutdown/detach 在锁外 blocking worker 执行，用户断开命令等待清理后再返回。同步生命周期回调把 cleanup owner 交给后台清理任务；插件仍只提供自身能力，公共层不解释协议字段。插件 runtime 弱索引的 detach 校验实际实例身份，旧实例的迟到清理不能移除重连后的新索引。后端维护权威活动账本与关闭状态机：活动根可进入 `draining`（拒绝新传输、脚本、子通道与登记租约），任务停止并回报完成/超时后才提交 `closed`；断开与退出命令要求显式停止确认（`stopActiveWork`），不能只依赖前端 preflight。主动断开与退出前的公共任务摘要、有序停止和退出保护规则见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#操作效率)；Lua 执行控制与取消的具体合同见 [AUTOMATION.md](AUTOMATION.md)。
+显式根会话关闭使用两阶段资源清理：SessionStore 锁内提交断开状态、取消任务并移出根/子 DataPlane、脚本、传输任务及插件 service/attachment；返回的 `SessionCleanup` 是这些资源的唯一清理 owner。请求 transport 关闭、线程 join、teardown delay 和插件 shutdown/detach 在锁外 blocking worker 执行，用户断开命令等待清理后再返回。清理是可重入的：某次尝试失败或 panic 时，失败会作为错误报告，尚未完成的 DataPlane、服务关闭或 attachment 等资源仍由清理 owner 保留并可在后续调用重试（脚本 worker 的 join panic 会被消费并报告为失败，已结束的传输任务不再占用）；传输任务 join 超时是失败而不是成功，下一次尝试继续等待同一个任务句柄。断开清理失败时句柄停放在 store 的待清理集合，后续退出命令先重试这些项；退出清理失败则保持窗口打开并同样留待下一次调用重试，只有所有清理真正完成后才报告成功。同步生命周期回调把 cleanup owner 交给后台清理任务；插件仍只提供自身能力，公共层不解释协议字段。插件 runtime 弱索引的 detach 校验实际实例身份，旧实例的迟到清理不能移除重连后的新索引。
+
+后端维护权威活动账本、`guardRevision` 与关闭状态机。摘要含活动任务种类/标签/计数与单调修订；断开和退出的停止确认绑定到用户看到的修订快照，快照之后新登记的工作或新的运行代次不会套用旧确认，后端返回 `session_guard_stale`；未带确认且仍有活动时返回 `session_work_active`。确认后根进入 `draining`（拒绝新传输、脚本、子通道与登记租约），取消并在有界时间内等待任务/租约退出；超时才返回 `session_drain_timeout` 并保留打开且仍在排空的根供重试。所有退出路径（包括没有任务的普通退出）都经后端 `shutdown_all_sessions_for_exit` 校验快照并完成清理后才销毁窗口；`RunEvent::Exit` 仅作为绕过关闭流程的兜底。最后一个终端通道关闭时，`close_channel` 与同步断开回调复用同一使用者检查（D22）：根仍有活动工作或其它 live 子通道时保持连接，`CloseChannelResult` 返回 `rootClosed`/`rootKeptActive` 以及 `activeWorkCount`/`liveChildCount`，前端不得把终端关闭误当作根断开；没有使用者时才按正常根关闭处理。主动断开与退出前的公共任务摘要、有序停止和退出保护规则见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md#操作效率)；Lua 执行控制与取消的具体合同见 [AUTOMATION.md](AUTOMATION.md)。
 
 ## 设计边界
 

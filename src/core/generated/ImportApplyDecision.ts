@@ -4,4 +4,8 @@ export type ImportApplyDecision = { index: number, action: 'create' | 'replace' 
 /**
  * Required for `replace`: the target asset's config revision shown by the preview.
  */
-expectedRevision?: number | null, };
+expectedRevision?: number | null, 
+/**
+ * Required for `replace`: the target asset's definition revision shown by the preview.
+ */
+expectedDefinitionRevision?: number | null, };

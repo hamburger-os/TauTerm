@@ -137,6 +137,7 @@ assert.deepEqual(initialSessionLibraryState, {
   snapshot: null,
   error: null,
   appliedSequence: 0,
+  highestObservedSequence: 0,
   needsResync: false,
 });
 assert.equal(selectResyncNeeded(initialSessionLibraryState), false);
@@ -376,11 +377,135 @@ const deltaBeforeSnapshot = changeReceived(initialSessionLibraryState, {
 assert.equal(deltaBeforeSnapshot.snapshot, null);
 assert.equal(deltaBeforeSnapshot.needsResync, true);
 assert.equal(deltaBeforeSnapshot.appliedSequence, 0);
-// Resync snapshot may be older than the delta sequence; >= applied still clears.
-const recoveredEarly = snapshotLoaded(deltaBeforeSnapshot, snapshot(0, [summary("z")], [], []));
+// A refresh snapshot that predates an observed commit (0 < watermark 1) must be
+// rejected: accepting it would silently drop that commit and clear the resync.
+const rejectedEarly = snapshotLoaded(deltaBeforeSnapshot, snapshot(0, [summary("z")], [], []));
+assert.strictEqual(
+  rejectedEarly,
+  deltaBeforeSnapshot,
+  "snapshot.sequence < highestObservedSequence must be ignored even when status is still loading",
+);
+assert.equal(rejectedEarly.status, "loading");
+assert.equal(rejectedEarly.snapshot, null);
+assert.equal(rejectedEarly.needsResync, true, "a lagging snapshot can never clear needsResync");
+assert.equal(rejectedEarly.highestObservedSequence, 1);
+// Once the snapshot covers every observed sequence, resync clears and it is ready.
+const recoveredEarly = snapshotLoaded(deltaBeforeSnapshot, snapshot(1, [summary("z")], [], []));
 assert.equal(recoveredEarly.status, "ready");
 assert.equal(recoveredEarly.needsResync, false);
-assert.equal(recoveredEarly.appliedSequence, 0);
+assert.equal(recoveredEarly.appliedSequence, 1);
+assert.equal(recoveredEarly.highestObservedSequence, 1);
+
+// ---------------------------------------------------------------------------
+// Regression (Q8): a resync refresh in flight must never drop a newer commit.
+// Sequence 10 applied -> gap event 12 triggers a refresh (which reads 12) ->
+// commit 13 arrives while the refresh is in flight -> the stale refresh snapshot
+// 12 must be rejected and a follow-up fetch must be issued by the owner.
+// ---------------------------------------------------------------------------
+const at10 = snapshotLoaded(initialSessionLibraryState, snapshot(10, [summary("s10")], [], []));
+assert.equal(at10.appliedSequence, 10);
+assert.equal(at10.highestObservedSequence, 10);
+assert.equal(at10.needsResync, false);
+
+const gap12 = changeReceived(at10, { sequence: 12, kind: "gap", upsertedSessions: [summary("s12")] });
+assert.notStrictEqual(gap12, at10);
+assert.equal(gap12.appliedSequence, 10, "a gap never applies the delta");
+assert.equal(gap12.highestObservedSequence, 12, "a gap event advances the observation watermark");
+assert.equal(gap12.needsResync, true);
+assert.equal(gap12.snapshot, at10.snapshot, "a gap keeps the last good snapshot");
+
+// While needsResync is already true, every newer observed sequence still advances
+// the watermark and returns a new state so the owner can queue a follow-up refresh.
+const newerDuringResync = changeReceived(gap12, { sequence: 13, kind: "session.rename", upsertedSessions: [summary("s13")] });
+assert.notStrictEqual(newerDuringResync, gap12, "a newer sequence during a pending resync must be observable to the owner");
+assert.equal(newerDuringResync.appliedSequence, 10);
+assert.equal(newerDuringResync.highestObservedSequence, 13);
+assert.equal(newerDuringResync.needsResync, true);
+assert.equal(newerDuringResync.snapshot, at10.snapshot, "observed-but-gapped deltas are never partially applied");
+// Replayed/duplicate events neither advance the watermark nor force a state change.
+assert.strictEqual(changeReceived(newerDuringResync, { sequence: 13, kind: "session.rename" }), newerDuringResync);
+assert.strictEqual(changeReceived(newerDuringResync, { sequence: 12, kind: "gap" }), newerDuringResync);
+assert.strictEqual(changeReceived(newerDuringResync, { sequence: 10, kind: "stale" }), newerDuringResync);
+
+// The in-flight refresh read snapshot 12 before commit 13; it lags the watermark
+// and must be rejected atomically, keeping needsResync open for the follow-up.
+const staleRefresh12 = snapshotLoaded(newerDuringResync, snapshot(12, [summary("s10"), summary("s12")], [], []));
+assert.strictEqual(
+  staleRefresh12,
+  newerDuringResync,
+  "snapshot.sequence < highestObservedSequence must be ignored while needsResync is true",
+);
+assert.equal(staleRefresh12.needsResync, true, "a lagging refresh snapshot never clears needsResync");
+assert.equal(staleRefresh12.appliedSequence, 10);
+assert.equal(staleRefresh12.highestObservedSequence, 13);
+assert.equal(staleRefresh12.snapshot, at10.snapshot, "the stale refresh snapshot never replaces the catalog");
+
+// The follow-up refresh returns the authoritative snapshot covering commit 13.
+const resynced13 = snapshotLoaded(
+  staleRefresh12,
+  snapshot(13, [summary("s10"), summary("s12"), summary("s13")], [], []),
+);
+assert.equal(resynced13.status, "ready");
+assert.equal(resynced13.appliedSequence, 13, "the follow-up snapshot folds in the commit that arrived during the refresh");
+assert.equal(resynced13.highestObservedSequence, 13);
+assert.equal(resynced13.needsResync, false);
+assert.deepEqual(resynced13.snapshot.sessions.map(s => s.id), ["s10", "s12", "s13"]);
+assert.strictEqual(snapshotLoaded(resynced13, resynced13.snapshot), resynced13, "identical snapshot at the watermark stays idempotent");
+
+// resyncRequired events while needsResync is already true behave the same way.
+const flaggedResync15 = changeReceived(resynced13, { sequence: 15, kind: "resync", resyncRequired: true });
+assert.equal(flaggedResync15.appliedSequence, 13);
+assert.equal(flaggedResync15.highestObservedSequence, 15);
+assert.equal(flaggedResync15.needsResync, true);
+const flaggedResync16 = changeReceived(flaggedResync15, { sequence: 16, kind: "resync", resyncRequired: true });
+assert.notStrictEqual(flaggedResync16, flaggedResync15, "a newer resync event must still raise the watermark");
+assert.equal(flaggedResync16.appliedSequence, 13);
+assert.equal(flaggedResync16.highestObservedSequence, 16);
+assert.equal(flaggedResync16.needsResync, true);
+const staleResyncSnapshot = snapshotLoaded(flaggedResync16, snapshot(15, [summary("stale15")], [], []));
+assert.strictEqual(staleResyncSnapshot, flaggedResync16, "a stale snapshot after a newer resync event is rejected");
+assert.equal(staleResyncSnapshot.needsResync, true);
+const coveredResyncSnapshot = snapshotLoaded(flaggedResync16, snapshot(16, [summary("fresh16")], [], []));
+assert.equal(coveredResyncSnapshot.appliedSequence, 16);
+assert.equal(coveredResyncSnapshot.highestObservedSequence, 16);
+assert.equal(coveredResyncSnapshot.needsResync, false);
+assert.deepEqual(coveredResyncSnapshot.snapshot.sessions.map(s => s.id), ["fresh16"]);
+
+// A late, exact-next delta fills only its own gap: it can never clear needsResync
+// while a higher sequence has already been observed and remains unapplied.
+const lateFill11 = changeReceived(gap12, { sequence: 11, kind: "late", upsertedSessions: [summary("s11")] });
+assert.equal(lateFill11.appliedSequence, 11);
+assert.equal(lateFill11.highestObservedSequence, 12);
+assert.equal(lateFill11.needsResync, true, "event 12 is still observed but unapplied");
+const caughtUp12 = changeReceived(lateFill11, { sequence: 12, kind: "catch-up", upsertedSessions: [summary("s12")] });
+assert.equal(caughtUp12.appliedSequence, 12);
+assert.equal(caughtUp12.highestObservedSequence, 12);
+assert.equal(caughtUp12.needsResync, false, "contiguous replay of every observed sequence clears the resync flag");
+
+// Embedded snapshots are held to the same watermark. Event 11 fills the gap next
+// to applied 10, but an embedded snapshot at 11 still lags the observed gap event
+// 12 and must not replace the catalog or clear needsResync.
+const embeddedLagging12 = changeReceived(gap12, {
+  sequence: 11,
+  kind: "embedded",
+  upsertedSessions: [summary("s11")],
+  snapshot: snapshot(11, [summary("embedded11")], [], []),
+});
+assert.equal(embeddedLagging12.appliedSequence, 10);
+assert.equal(embeddedLagging12.highestObservedSequence, 12);
+assert.equal(embeddedLagging12.needsResync, true);
+assert.equal(embeddedLagging12.snapshot, at10.snapshot, "an embedded snapshot below the watermark is never applied");
+// An embedded snapshot that covers the event and the watermark is applied atomically.
+const embeddedCovering12 = changeReceived(gap12, {
+  sequence: 11,
+  kind: "embedded",
+  upsertedSessions: [summary("s11")],
+  snapshot: snapshot(12, [summary("embedded12")], [], []),
+});
+assert.equal(embeddedCovering12.appliedSequence, 12);
+assert.equal(embeddedCovering12.highestObservedSequence, 12);
+assert.equal(embeddedCovering12.needsResync, false);
+assert.equal(embeddedCovering12.snapshot.sessions[0].id, "embedded12");
 
 // A delta received while status=error (retained snapshot) may still advance the
 // catalog on an exact contiguous sequence, but does not hide the load error.
@@ -406,10 +531,12 @@ for (const bad of [
   { sequence: 2.5 },
   { sequence: 5, removedSessionIds: "a" },
   { sequence: 5, upsertedSessions: [{ name: "missing id" }] },
+  { sequence: 99, upsertedSessions: [{ name: "missing id" }] },
 ]) {
   assert.equal(isLibraryChange(bad), false, `bad change rejected: ${JSON.stringify(bad)}`);
   assert.strictEqual(changeReceived(resynced, bad), resynced);
 }
+assert.equal(resynced.highestObservedSequence, 7, "malformed events never advance the watermark");
 
 // Action creators + reducer wiring + reset.
 let reduced = sessionLibraryReducer(initialSessionLibraryState, sessionLibraryActions.snapshotLoaded(snap1));
@@ -839,11 +966,10 @@ assert.deepEqual(favs.rows.filter(r => r.type === "session").map(r => r.summary.
   await service.importApply("C:/in.json", "digest", [{ index: 0, action: "create" }]);
   await service.getDefinition("s1");
   await service.bindInstance("s1", "s2");
-  await service.updateDefinition("s1", "7", 4, { x: 1 });
   await service.snapshot(); // stateless: each call invokes again
 
   const byCommand = (name) => calls.filter(call => call.command === name);
-  assert.equal(calls.length, 36);
+  assert.equal(calls.length, 35);
   assert.equal(calls[calls.length - 1].command, "session_library_snapshot");
   assert.equal(byCommand("session_library_snapshot").length, 2);
   assert.deepEqual(byCommand("session_library_get")[0].args, { savedSessionId: "s1" });
@@ -878,7 +1004,6 @@ assert.deepEqual(favs.rows.filter(r => r.type === "session").map(r => r.summary.
   assert.deepEqual(byCommand("session_library_import_apply")[0].args, { path: "C:/in.json", expectedDigest: "digest", decisions: [{ index: 0, action: "create" }] });
   assert.deepEqual(byCommand("session_definition_get")[0].args, { sessionId: "s1" });
   assert.deepEqual(byCommand("session_library_bind_instance")[0].args, { sessionId: "s1", savedSessionId: "s2" });
-  assert.deepEqual(byCommand("session_definition_update")[0].args, { sessionId: "s1", runtimeId: "7", expectedRevision: 4, definition: { x: 1 } });
 
   // Every documented command is reachable through the wrapper table.
   const expectedCommands = [
@@ -892,7 +1017,7 @@ assert.deepEqual(favs.rows.filter(r => r.type === "session").map(r => r.summary.
     "session_library_templates_list", "session_library_template_get",
     "session_library_template_save_from_session", "session_library_template_delete",
     "session_library_export", "session_library_reset", "session_library_import_preview", "session_library_import_apply",
-    "session_definition_get", "session_definition_update", "session_library_bind_instance",
+    "session_definition_get", "session_library_bind_instance",
   ];
   assert.deepEqual(Object.values(SESSION_LIBRARY_COMMANDS).sort(), expectedCommands.sort());
 

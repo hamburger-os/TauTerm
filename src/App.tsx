@@ -40,11 +40,15 @@ import type { TemplateRecord } from "./core/session-library";
 import {
   createUnknownExitDecision,
   evaluateExitGuard,
+  guardRootConfirmationStillCovers,
+  isGuardConflictError,
   listLocalRuntimeRootIds,
   planExitCleanup,
   type DisconnectGuardDecision,
   type ExitGuardDecision,
   type RuntimeGuardRoot,
+  type RuntimeGuardSummary,
+  type ShutdownFailure,
   type UnsavedEditorInfo,
 } from "./core/runtime-guard";
 import { getRuntimeGuardSummary, shutdownAllSessionsForExit } from "./services/runtimeGuardService";
@@ -135,6 +139,7 @@ function AppInner() {
   const [deleteRequest, setDeleteRequest] = useState<{ assetIds: string[]; folderId?: string } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteGuardRoots, setDeleteGuardRoots] = useState<Record<string, RuntimeGuardRoot>>({});
+  const [deleteGuardRevision, setDeleteGuardRevision] = useState<number | null>(null);
   const [editorDirty, setEditorDirty] = useState(false);
   const [disconnectGuardDecision, setDisconnectGuardDecision] = useState<DisconnectGuardDecision | null>(null);
   const disconnectGuardResolveRef = useRef<((allowed: boolean) => void) | null>(null);
@@ -271,17 +276,23 @@ function AppInner() {
   useEffect(() => {
     if (!deleteRequest) {
       setDeleteGuardRoots({});
+      setDeleteGuardRevision(null);
       return;
     }
     setDeleteGuardRoots({});
+    setDeleteGuardRevision(null);
     let cancelled = false;
     void getRuntimeGuardSummary().then(summary => {
       if (cancelled) return;
       const roots: Record<string, RuntimeGuardRoot> = {};
       for (const root of summary.roots) roots[root.sessionId] = root;
       setDeleteGuardRoots(roots);
+      setDeleteGuardRevision(summary.guardRevision);
     }).catch(() => {
-      if (!cancelled) setDeleteGuardRoots({});
+      if (!cancelled) {
+        setDeleteGuardRoots({});
+        setDeleteGuardRevision(null);
+      }
     });
     return () => { cancelled = true; };
   }, [deleteRequest]);
@@ -299,12 +310,134 @@ function AppInner() {
     }];
   }, [editorState, editorDirty, t]);
 
+  const exitFailureText = useCallback((failed: ShutdownFailure[], decision: ExitGuardDecision): string => {
+    const names = new Map<string, string>();
+    for (const item of decision.items) names.set(item.sessionId, item.name);
+    for (const tab of sessionTabsRef.current) if (!names.has(tab.id)) names.set(tab.id, tab.name);
+    const lines = failed.map(({ sessionId, message: shutdownMessage }) => {
+      // Backend cleanup failures are plain diagnostic strings; cap them through the shared
+      // technical-detail helper instead of rendering raw error text as primary copy.
+      const detail = shutdownMessage ? appErrorDetail(new Error(shutdownMessage)) : undefined;
+      return t("workGuard.shutdownFailureLine", {
+        name: names.get(sessionId) ?? sessionId,
+        message: detail ?? t("workGuard.shutdownFailureUnknown"),
+      });
+    });
+    return `${t("workGuard.shutdownFailed", { count: failed.length })}\n${lines.join("\n")}`;
+  }, [t]);
+
+  const destroyAfterSuccessfulShutdown = useCallback(async (fallbackDecision: ExitGuardDecision) => {
+    // Success: suspend layout persistence so clearing runtime tabs is not saved as an empty
+    // layout / asset deletion, clear the runtime projection, then destroy the window.
+    setWorkspacePersistenceSuspended(true);
+    const localRoots = listLocalRuntimeRootIds(sessionTabsRef.current);
+    const localTabIds = sessionTabsRef.current.filter(tab => !tab.restored).map(tab => tab.id);
+    const clearIds = [...new Set([...localRoots, ...localTabIds])];
+    removeInstanceTabs(clearIds);
+    try {
+      destroyingRef.current = true;
+      await getCurrentWindow().destroy();
+    } catch (cause) {
+      destroyingRef.current = false;
+      setWorkspacePersistenceSuspended(false);
+      setExitGuard({
+        decision: fallbackDecision,
+        busy: false,
+        error: t("workGuard.directDestroyFailed", { error: formatAppError(cause) }),
+      });
+    }
+  }, [removeInstanceTabs, setWorkspacePersistenceSuspended, t]);
+
+  /**
+   * Ask the backend to shut down every live root (or retry pending cleanups). Success is reported
+   * only when the backend finished every cleanup; partial failures keep the window open, store the
+   * unfinished cleanup handles and update the dialog so the next confirmation is bound to fresh
+   * state.
+   */
+  const requestExitShutdown = useCallback(async (
+    stopActiveWork: boolean,
+    summary: RuntimeGuardSummary,
+    decision: ExitGuardDecision,
+  ): Promise<"success" | "stale" | "failed"> => {
+    let result: Awaited<ReturnType<typeof shutdownAllSessionsForExit>>;
+    try {
+      result = await shutdownAllSessionsForExit(stopActiveWork, summary.guardRevision);
+    } catch (cause) {
+      if (isGuardConflictError(cause)) return "stale";
+      setExitGuard({
+        decision,
+        busy: false,
+        error: t("workGuard.shutdownFailedGeneric", { error: formatAppError(cause) }),
+      });
+      return "failed";
+    }
+    const localRoots = listLocalRuntimeRootIds(sessionTabsRef.current);
+    const cleanup = planExitCleanup(summary, result, localRoots);
+    if (cleanup.allSucceeded) return "success";
+    let nextDecision = decision;
+    try {
+      const fresh = await getRuntimeGuardSummary();
+      const candidate = evaluateExitGuard(fresh, collectUnsavedEditors());
+      if (candidate.shouldPrompt) nextDecision = candidate;
+    } catch { /* Keep the previous decision; a retry re-reads before invoking the backend. */ }
+    setExitGuard({
+      decision: nextDecision,
+      busy: false,
+      error: exitFailureText(cleanup.failed, nextDecision),
+    });
+    return "failed";
+  }, [collectUnsavedEditors, exitFailureText, t]);
+
+  /**
+   * Clean exit still goes through the same backend shutdown path: it validates the snapshot
+   * revision and only reports success after cleanup completes. A stale rejection means work
+   * appeared (or state changed) after the snapshot: re-evaluate and either prompt or retry cleanly.
+   */
+  const runCleanExit = useCallback(async (
+    initialSummary: RuntimeGuardSummary,
+    initialDecision: ExitGuardDecision,
+    fallbackDecision: ExitGuardDecision,
+  ) => {
+    let summary = initialSummary;
+    let decision = initialDecision;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const outcome = await requestExitShutdown(false, summary, decision);
+      if (outcome === "success") {
+        await destroyAfterSuccessfulShutdown(fallbackDecision);
+        return;
+      }
+      if (outcome === "failed") return;
+      try {
+        summary = await getRuntimeGuardSummary();
+      } catch (cause) {
+        setExitGuard({
+          decision: fallbackDecision,
+          busy: false,
+          error: t("workGuard.guardUnavailable", { error: formatAppError(cause) }),
+        });
+        return;
+      }
+      decision = evaluateExitGuard(summary, collectUnsavedEditors());
+      if (decision.shouldPrompt) {
+        setExitGuard({ decision, busy: false, error: null });
+        return;
+      }
+    }
+    setExitGuard({
+      decision: fallbackDecision,
+      busy: false,
+      error: t("workGuard.shutdownFailedGeneric", {
+        error: formatAppError(new Error("runtime guard state kept changing during clean exit")),
+      }),
+    });
+  }, [collectUnsavedEditors, destroyAfterSuccessfulShutdown, requestExitShutdown, t]);
+
   const runExitGuardCheck = useCallback(async () => {
     if (exitCheckBusyRef.current) return;
     exitCheckBusyRef.current = true;
     const unsaved = collectUnsavedEditors();
     try {
-      let summary: Awaited<ReturnType<typeof getRuntimeGuardSummary>>;
+      let summary: RuntimeGuardSummary;
       try {
         summary = await getRuntimeGuardSummary();
       } catch (cause) {
@@ -317,25 +450,16 @@ function AppInner() {
       }
       const decision = evaluateExitGuard(summary, unsaved);
       if (!decision.shouldPrompt) {
-        // No tasks and no unsaved draft: no guard dialog, destroy without recursion.
-        try {
-          destroyingRef.current = true;
-          await getCurrentWindow().destroy();
-        } catch (cause) {
-          destroyingRef.current = false;
-          setExitGuard({
-            decision: createUnknownExitDecision(unsaved),
-            busy: false,
-            error: t("workGuard.directDestroyFailed", { error: formatAppError(cause) }),
-          });
-        }
+        // Clean exit goes through the same authoritative backend shutdown path rather than
+        // destroying the window behind the backend's back (D51 / Q4).
+        await runCleanExit(summary, decision, createUnknownExitDecision(unsaved));
         return;
       }
       setExitGuard({ decision, busy: false, error: null });
     } finally {
       exitCheckBusyRef.current = false;
     }
-  }, [collectUnsavedEditors, t]);
+  }, [collectUnsavedEditors, runCleanExit, t]);
 
   const handleExitCancel = useCallback(() => {
     if (exitGuardRef.current?.busy) return;
@@ -352,71 +476,58 @@ function AppInner() {
     }
     exitCheckBusyRef.current = true;
     setExitGuard(previous => previous ? { ...previous, busy: true, error: null } : previous);
+    let activeDecision = current.decision;
     try {
-      let summary: Awaited<ReturnType<typeof getRuntimeGuardSummary>> | null = null;
-      try {
-        summary = await getRuntimeGuardSummary();
-      } catch { /* best-effort refresh before the authoritative shutdown */ }
-      const result = await shutdownAllSessionsForExit(true);
-      const localRoots = listLocalRuntimeRootIds(sessionTabsRef.current);
-      const cleanup = planExitCleanup(
-        summary ?? { activeRootCount: 0, activeTaskCount: 0, roots: [] },
-        result,
-        localRoots,
-      );
-      if (!cleanup.allSucceeded) {
-        const names = new Map<string, string>();
-        for (const item of current.decision.items) names.set(item.sessionId, item.name);
-        for (const tab of sessionTabsRef.current) if (!names.has(tab.id)) names.set(tab.id, tab.name);
-        const lines = cleanup.failed.map(({ sessionId, message: shutdownMessage }) => {
-          // Backend cleanup failures are plain diagnostic strings; cap them through the shared
-          // technical-detail helper instead of rendering raw error text as primary copy.
-          const detail = shutdownMessage ? appErrorDetail(new Error(shutdownMessage)) : undefined;
-          return t("workGuard.shutdownFailureLine", {
-            name: names.get(sessionId) ?? sessionId,
-            message: detail ?? t("workGuard.shutdownFailureUnknown"),
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let summary: RuntimeGuardSummary;
+        try {
+          summary = await getRuntimeGuardSummary();
+        } catch (cause) {
+          setExitGuard({
+            decision: activeDecision,
+            busy: false,
+            error: t("workGuard.guardUnavailable", { error: formatAppError(cause) }),
           });
-        });
-        const errorText = `${t("workGuard.shutdownFailed", { count: cleanup.failed.length })}\n${lines.join("\n")}`;
-        let nextDecision = current.decision;
-        if (summary) {
-          const fresh = evaluateExitGuard(summary, collectUnsavedEditors());
-          if (fresh.shouldPrompt) nextDecision = fresh;
+          return;
         }
-        setExitGuard({ decision: nextDecision, busy: false, error: errorText });
-        return;
+        const freshDecision = evaluateExitGuard(summary, collectUnsavedEditors());
+        if (freshDecision.guardRevision !== activeDecision.guardRevision) {
+          // Guard-visible state changed since the confirmation was shown. Never apply the old
+          // confirmation to it: show the fresh work, or continue clean if nothing remains.
+          activeDecision = freshDecision;
+          if (freshDecision.shouldPrompt) {
+            setExitGuard({ decision: freshDecision, busy: false, error: null });
+            return;
+          }
+          const outcome = await requestExitShutdown(false, summary, freshDecision);
+          if (outcome === "success") {
+            await destroyAfterSuccessfulShutdown(freshDecision);
+            return;
+          }
+          if (outcome === "failed") return;
+          continue;
+        }
+        const stopActiveWork = freshDecision.activeTaskCount > 0 || freshDecision.items.length > 0;
+        const outcome = await requestExitShutdown(stopActiveWork, summary, freshDecision);
+        if (outcome === "success") {
+          await destroyAfterSuccessfulShutdown(freshDecision);
+          return;
+        }
+        if (outcome === "failed") return;
+        // Stale: work changed between the snapshot read and the command. The next pass re-reads
+        // and either prompts for the new work or continues against the fresh clean snapshot.
       }
-      // Success: suspend layout persistence so clearing runtime tabs is not saved
-      // as an empty layout / asset deletion, clear the projection, then destroy.
-      setWorkspacePersistenceSuspended(true);
-      const localTabIds = sessionTabsRef.current.filter(tab => !tab.restored).map(tab => tab.id);
-      const clearIds = [...new Set([
-        ...(cleanup.removeRootSessionIds.length > 0 ? cleanup.removeRootSessionIds : localRoots),
-        ...localTabIds,
-      ])];
-      removeInstanceTabs(clearIds);
-      try {
-        destroyingRef.current = true;
-        await getCurrentWindow().destroy();
-      } catch (cause) {
-        destroyingRef.current = false;
-        setWorkspacePersistenceSuspended(false);
-        setExitGuard({
-          decision: current.decision,
-          busy: false,
-          error: t("workGuard.directDestroyFailed", { error: formatAppError(cause) }),
-        });
-      }
-    } catch (cause) {
       setExitGuard({
-        decision: current.decision,
+        decision: activeDecision,
         busy: false,
-        error: t("workGuard.shutdownFailedGeneric", { error: formatAppError(cause) }),
+        error: t("workGuard.shutdownFailedGeneric", {
+          error: formatAppError(new Error("runtime guard state kept changing during exit")),
+        }),
       });
     } finally {
       exitCheckBusyRef.current = false;
     }
-  }, [collectUnsavedEditors, removeInstanceTabs, setWorkspacePersistenceSuspended, t]);
+  }, [collectUnsavedEditors, destroyAfterSuccessfulShutdown, requestExitShutdown, runExitGuardCheck, t]);
 
   const handleCloseRequested = useCallback(() => {
     if (exitCheckBusyRef.current || exitGuardRef.current) return;
@@ -506,6 +617,38 @@ function AppInner() {
       })()
     : [];
 
+  /**
+   * The delete dialog only renders transfer and script counts; plugin activities (journald, Modbus
+   * watch, TRDP capture) are never shown there. Re-read the authoritative summary right before
+   * closing each root: a root carrying only dialog-visible work may reuse the confirmation when the
+   * guard revision is still the confirmed one, or when no work is left to stop. Roots with plugin
+   * activity, work beyond the snapshot, or work on a moved revision fall back to the unified
+   * preflight, which shows every kind for explicit confirmation instead of stopping it silently.
+   * Roots with no active work at all can still close directly after earlier roots changed the
+   * global revision.
+   */
+  const deleteDisconnectOptions = useCallback(async (rootId: string) => {
+    const confirmedRoot = deleteGuardRoots[rootId] ?? null;
+    try {
+      const fresh = await getRuntimeGuardSummary();
+      const currentRoot = fresh.roots.find(root => root.sessionId === rootId) ?? null;
+      // A plugin activity has no place in the delete dialog's transfer/script counts, so it is not
+      // covered by that confirmation even if the aggregate work vector looks unchanged.
+      const dialogVisibleWorkOnly = !currentRoot || currentRoot.activities.every(
+        activity => activity.count <= 0 || activity.kind === "transfer" || activity.kind === "script",
+      );
+      if (dialogVisibleWorkOnly && guardRootConfirmationStillCovers(
+        confirmedRoot,
+        currentRoot,
+        deleteGuardRevision,
+        fresh.guardRevision,
+      )) {
+        return { skipTaskGuard: true, guardRevision: fresh.guardRevision };
+      }
+    } catch { /* Fall through to the unified preflight, which reports the guard read error. */ }
+    return {};
+  }, [deleteGuardRoots, deleteGuardRevision]);
+
   const handleDeleteConfirm = useCallback(async (mode: AssetDeleteMode) => {
     if (!deleteRequest || deleteBusy) return;
     const assetIds = deleteRequest.assetIds;
@@ -537,14 +680,14 @@ function AppInner() {
             if (root.state !== "disconnected") {
               // The delete dialog already showed active tasks and the user chose
               // disconnect-and-delete; do not prompt a second time.
-              const ok = await disconnect(root.id, { skipTaskGuard: true });
+              const ok = await disconnect(root.id, await deleteDisconnectOptions(root.id));
               if (!ok) {
                 showToast("error", t("sessionLibrary.disconnectBeforeDeleteFailed"));
                 return;
               }
             }
           } else if (root.state !== "disconnected") {
-            const ok = await disconnect(root.id, { skipTaskGuard: true });
+            const ok = await disconnect(root.id, await deleteDisconnectOptions(root.id));
             if (!ok) {
               showToast("error", t("sessionLibrary.disconnectBeforeDeleteFailed"));
               return;
@@ -577,7 +720,7 @@ function AppInner() {
     } finally {
       setDeleteBusy(false);
     }
-  }, [deleteRequest, deleteBusy, sessionState.tabs, libraryService, reconnectSession, getSessionRuntimeId, disconnect, detachSavedAssets, removeInstanceTabs, showToast, t]);
+  }, [deleteRequest, deleteBusy, sessionState.tabs, libraryService, reconnectSession, getSessionRuntimeId, disconnect, deleteDisconnectOptions, detachSavedAssets, removeInstanceTabs, showToast, t]);
 
   const openEditorForAsset = useCallback((assetId: string) => {
     setEditorState({ mode: "edit", editAssetId: assetId });

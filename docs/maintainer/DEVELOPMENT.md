@@ -23,7 +23,7 @@
 | `npm run build` | TypeScript 检查并生成前端生产资源，结尾以 `check:terminal-bundle` 加载真实压缩产物校验 xterm 解析管线（不能只靠源码级检查替代） |
 | `npm run test:e2e:build` | 构建独立测试标识的桌面应用；流程与外部驱动准备见 [测试文档](../community/TESTING.md#runtime-e2e) |
 | `npm run test:e2e` | 执行真实 WebView 的会话创建、回环收发、异常断开与重连回归 |
-| `npm run test:e2e:perf` | 在真实 WebView 中运行渲染/吞吐基准（10,000 行终端 flood 的解析/绘制耗时、rAF 帧间隔、SendBar 输入回显），写出带环境溯源的 measurement JSON；不改变默认 23 项与故障注入 2 项 E2E 选择，规则见 [测试文档](../community/TESTING.md#renderthroughput-performance-gate-real-webview) |
+| `npm run test:e2e:perf` | 在真实 WebView 中运行渲染/吞吐基准（10,000 行终端 flood 的解析/绘制耗时、rAF 帧间隔、SendBar 输入回显），写出带环境溯源的 measurement JSON；不改变默认 26 项与故障注入 2 项 E2E 选择（计数与已执行证据以 [测试文档](../community/TESTING.md#runtime-e2e) 为准），规则见 [测试文档](../community/TESTING.md#renderthroughput-performance-gate-real-webview) |
 | `npm run perf:render` | 本地串联 `test:e2e:perf` 与 `scripts/check-render-perf.mjs`，对默认输出执行硬下限与同类环境基线相对回归门 |
 | `npm run check:render-perf` | 校验渲染/吞吐 gate 自身：缺失/过短/畸形/零样本测量、硬下限、相对回退、环境与 workload/基线不匹配、无基线类报告 `hard-floor-only` 以及 `record` 的拒绝规则 |
 | `npm run check:agents` | 校验根 `AGENTS.md`、`.agents/skills/*/SKILL.md` frontmatter、命名、行数与按需参考资料引用 |
@@ -45,6 +45,7 @@
 | `npm run check:fault-injection` | 校验 `TAUTERM_FAULT_INJECT` 故障注入只存在于 `#[cfg(debug_assertions)]` 模块与文档/测试中；可附加 release 二进制路径扫描注入标记，发布 staging 也会扫描实际可执行文件 |
 | `npm run preview` | 本地预览已经生成的前端生产资源 |
 | `npm run docs:check` | 检查文档层级、链接、资产引用、README 对齐等 |
+| `npm run check:changelog-history` | 校验已打 tag 发布的 CHANGELOG 段落未被改写，防止新条目误写进已发布版本；需要完整 Git 历史与 tag |
 | `npm run license:check` | 检查第三方许可证、来源记录和分发 notice 契约 |
 | `npm run license:cargo` | 读取完整 Cargo dependency metadata，检查缺失或需人工复核的许可证表达式 |
 | `npm run trdp:build` | 单独诊断 TRDP native helper / vendored TCNOpen 构建 |
@@ -77,14 +78,14 @@
 | `npm run check:file-manager` | 检查文件管理器符号链接契约：`entry_type` 单一真源、链接解析只在激活路径、远程文档绑定 `resolvedPath` 与拒绝重指向保存 |
 | `npm run check:journald` | 检查 journald 历史分页方向、精确 `hasMore`、实时批量事件、搜索语义、任务取消与紧凑列表窗口化合同 |
 | `npm run check:product-integrity` | 检查插件单一来源、工程资产持久化、日志可观测性、SSH 主机信任与 Pane UI 结构合同 |
-| `npm run check:split-layout` | Workspace/Split View 几何、持久化与 1/2/2×2 Pane 不变量回归 |
+| `npm run check:split-layout` | Workspace/Split View 几何、持久化、稳定通道槽位与 1/2/2×2 Pane 不变量回归 |
 | `npm run check:session-buffer` | 会话启动数据缓冲回归 |
-| `npm run check:session-lifecycle` | 会话代次、子连接归属、传输终态及 RTT/Network 真实 store 的异步竞态与首包行为回归 |
+| `npm run check:session-lifecycle` | 会话代次、子连接归属、传输终态、Workspace 通道槽位/重绑及 RTT/Network 真实 store 的异步竞态与首包行为回归 |
 | `npm run check:session-library` | 会话库目录快照/增量序列、筛选与搜索排序、模板/视图分组合同，以及 10,000 资产下的目录投影压力回归（纯前端模型） |
 | `npm run check:session-library-types` | 从 Rust DTO 重新生成并校验 `src/core/generated/` 的 TypeScript 合同是否最新（ts-rs） |
 | `npm run perf:session-library` | 隔离 E2E 调试应用的确定性 10k 会话库真实 WebView 交互基准，并按冻结 p95 预算门禁（需匹配 WebDriver） |
 | `npm run check:phase5` | Quick Open、MRU Ctrl+Tab、拖放载荷、批量编辑/连接、模板/交换决策与共享侧栏静态合同回归 |
-| `npm run check:runtime-guards` | 运行任务摘要、断开预检与退出保护纯逻辑（无任务不提示、dirty/任务阻止、失败保留、成功清理）及静态接线合同 |
+| `npm run check:runtime-guards` | 运行任务摘要、guard 修订令牌/陈旧确认、断开预检与退出保护纯逻辑（无任务不提示、dirty/任务阻止、失败保留、成功清理）及静态接线合同 |
 | `npm run check:icons -- --strict` | 图标资产严格检查 |
 | `npm run prompt:icon -- <key>` | 按图标语义规范生成提示词 |
 | `npm run preview:icons` | 生成图标小尺寸/主题预览 |

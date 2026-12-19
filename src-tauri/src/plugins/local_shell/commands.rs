@@ -95,6 +95,7 @@ async fn connect_session(
         first_channel,
         initial_mode == ChannelOpenMode::Elevated,
         false,
+        request.initial_channel_index,
     )
     .await
     .inspect_err(|error| {

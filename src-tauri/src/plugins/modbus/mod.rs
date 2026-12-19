@@ -255,19 +255,16 @@ fn read_modbus_definition(
     state: &AppState,
     session_id: &str,
 ) -> Result<ModbusDefinition, AppError> {
-    let definition = {
-        let store = state
-            .session_store
-            .lock()
-            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        let (definition, _) = store.instance_definition(session_id).ok_or_else(|| {
+    // Editing reads use the Session Library row as the authority for a saved asset and align the
+    // instance handle snapshot/revision to it; temporary/deleted assets keep memory only.
+    let definition = crate::commands::session_library::sync_instance_definition(state, session_id)?
+        .ok_or_else(|| {
             AppError::new(
                 "modbus_session_not_found",
                 format!("Modbus session {session_id} is not connected"),
             )
-        })?;
-        definition
-    };
+        })?
+        .definition;
     parse_modbus_definition(&definition)
         .map_err(|detail| AppError::new("modbus_config_persist_failed", detail))
 }
@@ -277,13 +274,18 @@ fn persist_modbus_definition(
     state: &AppState,
     session_id: &str,
     runtime_id: crate::session::RuntimeId,
+    expected_revision: u64,
     definition: &ModbusDefinition,
-) -> Result<(), AppError> {
+) -> Result<crate::commands::session_library::SessionDefinitionState, AppError> {
     let value = serde_json::to_value(definition)?;
     crate::commands::session_library::persist_instance_definition(
-        app, state, session_id, runtime_id, value,
-    )?;
-    Ok(())
+        app,
+        state,
+        session_id,
+        runtime_id,
+        expected_revision,
+        value,
+    )
 }
 
 /// Validate Modbus connection params before a library save (same rules as adapter connect).
@@ -596,8 +598,9 @@ pub fn modbus_watch_set(
     state: State<'_, AppState>,
     session_id: String,
     runtime_id: crate::session::RuntimeId,
+    expected_revision: u64,
     rows: Vec<WatchRow>,
-) -> Result<(), AppError> {
+) -> Result<crate::commands::session_library::SessionDefinitionState, AppError> {
     let (mode, watch) = with_modbus(&state, &session_id, |side| {
         let watch = side
             .watch
@@ -615,10 +618,18 @@ pub fn modbus_watch_set(
         .map_err(|detail| AppError::new("modbus_watch_invalid", detail))?;
     let mut definition = read_modbus_definition(&state, &session_id)?;
     definition.watch_rows = rows.clone();
-    persist_modbus_definition(&app, &state, &session_id, runtime_id, &definition)?;
+    let saved = persist_modbus_definition(
+        &app,
+        &state,
+        &session_id,
+        runtime_id,
+        expected_revision,
+        &definition,
+    )?;
     watch
         .set_rows(rows)
-        .map_err(|detail| AppError::new("modbus_watch_invalid", detail))
+        .map_err(|detail| AppError::new("modbus_watch_invalid", detail))?;
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -748,6 +759,7 @@ fn apply_server_point(server: &ModbusServer, area: ServerArea, address: u16, val
 pub struct ModbusServerSetRequest {
     pub session_id: String,
     pub runtime_id: crate::session::RuntimeId,
+    pub expected_revision: u64,
     pub area: Option<ServerArea>,
     pub address: Option<u16>,
     pub value: Option<u16>,
@@ -759,10 +771,11 @@ pub fn modbus_server_set_value(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ModbusServerSetRequest,
-) -> Result<(), AppError> {
+) -> Result<crate::commands::session_library::SessionDefinitionState, AppError> {
     let ModbusServerSetRequest {
         session_id,
         runtime_id,
+        expected_revision,
         area,
         address,
         value,
@@ -800,23 +813,50 @@ pub fn modbus_server_set_value(
                 "value is required when area is set",
             )
         })?;
-        let mut snapshot = server.model.snapshot();
-        set_snapshot_point(&mut snapshot, area, address, value);
+        // Merge into the authoritative definition's initial model (library row for a saved
+        // asset). The live runtime model may also contain protocol writes, which stay scoped to
+        // the running instance and must neither become initial points nor overwrite another
+        // instance's committed definition.
         let mut definition = read_modbus_definition(&state, &session_id)?;
+        let mut snapshot = definition
+            .server_model
+            .clone()
+            .unwrap_or(DataModelSnapshot {
+                coils: Vec::new(),
+                discrete_inputs: Vec::new(),
+                holding_registers: Vec::new(),
+                input_registers: Vec::new(),
+            });
+        set_snapshot_point(&mut snapshot, area, address, value);
         definition.server_model = Some(snapshot);
-        persist_modbus_definition(&app, &state, &session_id, runtime_id, &definition)?;
+        let saved = persist_modbus_definition(
+            &app,
+            &state,
+            &session_id,
+            runtime_id,
+            expected_revision,
+            &definition,
+        )?;
         apply_server_point(&server, area, address, value);
-        return Ok(());
+        return Ok(saved);
     }
 
     let fault = fault.expect("exclusive area/fault check");
     validate_fault(&fault).map_err(|detail| AppError::new("modbus_invalid_fault", detail))?;
     let mut definition = read_modbus_definition(&state, &session_id)?;
     definition.server_fault = Some(fault.clone());
-    persist_modbus_definition(&app, &state, &session_id, runtime_id, &definition)?;
+    let saved = persist_modbus_definition(
+        &app,
+        &state,
+        &session_id,
+        runtime_id,
+        expected_revision,
+        &definition,
+    )?;
     server
         .set_fault(fault)
-        .map_err(|detail| AppError::new("modbus_server_update_failed", detail))
+        .map_err(|detail| AppError::new("modbus_server_update_failed", detail))?;
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -842,6 +882,7 @@ pub fn modbus_server_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn coded_session_errors_keep_their_code_across_the_session_error_boundary() {
@@ -850,5 +891,86 @@ mod tests {
             crate::plugin_application::session_error_to_app_error(error, "fallback_connect");
         assert_eq!(mapped.code, "modbus_connect_failed");
         assert!(mapped.detail.contains("502 refused"));
+    }
+
+    #[test]
+    fn server_set_request_requires_expected_revision_for_definition_writes() {
+        let request: ModbusServerSetRequest = serde_json::from_value(json!({
+            "sessionId": "session-1",
+            "runtimeId": "7",
+            "expectedRevision": 4,
+            "area": "holding_register",
+            "address": 5,
+            "value": 9,
+            "fault": null
+        }))
+        .expect("a complete server-set request must deserialize");
+        assert_eq!(request.session_id, "session-1");
+        assert_eq!(request.runtime_id.0, 7);
+        assert_eq!(request.expected_revision, 4);
+        assert!(request.area.is_some());
+        assert!(request.fault.is_none());
+
+        let missing = serde_json::from_value::<ModbusServerSetRequest>(json!({
+            "sessionId": "session-1",
+            "runtimeId": "7",
+            "area": "coil",
+            "address": 1,
+            "value": 1,
+            "fault": null
+        }));
+        assert!(
+            missing.is_err(),
+            "a definition write without expectedRevision must be rejected"
+        );
+    }
+
+    #[test]
+    fn definition_round_trip_preserves_watch_rows_and_server_state() {
+        let value = json!({
+            "watchRows": [{
+                "id": "watch-1",
+                "enabled": true,
+                "name": "Holding 0",
+                "unit_id": 1,
+                "request": {
+                    "kind": "read_registers",
+                    "area": "holding_registers",
+                    "address": 0,
+                    "quantity": 1
+                },
+                "period_ms": 1000,
+                "format": null
+            }],
+            "serverModel": {
+                "coils": [[1, true]],
+                "discrete_inputs": [],
+                "holding_registers": [],
+                "input_registers": []
+            },
+            "serverFault": { "no_response": true, "delay_ms": 25, "exception_code": 4 }
+        });
+        let parsed = parse_modbus_definition(&value).expect("parse definition");
+        assert_eq!(parsed.watch_rows.len(), 1);
+        assert_eq!(parsed.watch_rows[0].id, "watch-1");
+        assert_eq!(
+            parsed.server_fault.as_ref().map(|fault| fault.delay_ms),
+            Some(25)
+        );
+        assert_eq!(
+            parsed
+                .server_model
+                .as_ref()
+                .map(|model| model.coils.clone()),
+            Some(vec![(1, true)])
+        );
+        let serialized = serde_json::to_value(&parsed).expect("serialize definition");
+        assert!(
+            serialized.get("watchRows").is_some(),
+            "wire keys stay camelCase"
+        );
+        assert!(serialized.get("serverModel").is_some());
+        assert!(serialized.get("serverFault").is_some());
+        assert!(parse_modbus_definition(&Value::Null).is_ok());
     }
 }

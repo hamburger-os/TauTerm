@@ -2,7 +2,7 @@ import { createContext, useContext, useCallback, useEffect, useRef, useState, ty
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { pluginRegistry } from "../core/plugin-registry";
-import { formatAppError } from "../utils/appError";
+import { appErrorDetail, formatAppError } from "../utils/appError";
 import { releaseSessionStore } from "../hooks/usePluginSessionStore";
 import i18n from "../i18n";
 import { AsyncRequestScope } from "../core/session-lifecycle";
@@ -11,9 +11,11 @@ import { sessionLibraryService } from "../services/sessionLibraryService";
 import type { AssetSummaryPatch } from "./workspaceRestore";
 import {
   evaluateDisconnectGuard,
+  isGuardConflictError,
   resolveRootSessionId,
   type DisconnectGuardDecision,
   type DisconnectGuardOptions,
+  type RuntimeGuardSummary,
 } from "../core/runtime-guard";
 import { getRuntimeGuardSummary } from "../services/runtimeGuardService";
 
@@ -22,6 +24,11 @@ import {
   type SessionAction, type SessionState, type TabInfo,
   type DisconnectInfo, type ConnectionTypeInfo, type EndpointInfo,
 } from "../core/session-state";
+import {
+  collectInstanceChannelIndexes,
+  normalizeChannelIndex,
+  normalizeChannelIndexes,
+} from "../core/session-views";
 export type { TabInfo, SessionStats, ConnectionStatus, DisconnectInfo, ConnectOptions, ConnectionTypeInfo, EndpointInfo } from "../core/session-state";
 export type { DisconnectGuardDecision, DisconnectGuardOptions } from "../core/runtime-guard";
 
@@ -40,6 +47,19 @@ export interface ConnectInstanceRequest {
   transferProtocol?: string;
   sendBarEnabled?: boolean;
   initialElevated?: boolean;
+  /**
+   * Lowest Workspace-owned channel slot to create as this root's first terminal channel.
+   * Restored group connects pass the lowest saved slot; when omitted (direct reconnect), the
+   * lowest existing channel view of this instance is used. Remaining saved slots are opened
+   * explicitly with `open_channel` once the root runtime exists.
+   */
+  initialChannelIndex?: number | null;
+  /**
+   * Complete saved logical slots for a restored group (ascending). The lowest slot is the
+   * connector's first channel and the rest are opened explicitly; when omitted, the existing
+   * channel views of this instance supply the slots (direct reconnect).
+   */
+  channelIndexes?: number[];
   /** Connection group for a brand-new independent instance; existing rows keep theirs. */
   instanceGroupId?: string | null;
   configRevision?: number | null;
@@ -139,6 +159,63 @@ interface SessionDisconnectedPayload {
   disconnect_info?: DisconnectInfo;
 }
 
+/**
+ * Open the remaining saved channel slots after the root runtime exists. The runtime id is read
+ * from the authoritative `get_tabs` snapshot rather than React state, so materialization does
+ * not depend on the `session-connected` event having flushed into the provider.
+ */
+async function materializeRestoredChannels(
+  rootSessionId: string,
+  channelIndexes: readonly number[],
+): Promise<{ error: unknown } | null> {
+  if (channelIndexes.length === 0) return null;
+  let runtimeId: string | null = null;
+  try {
+    const tabs = await invoke<Array<{ id: string; runtimeId?: string | null }>>("get_tabs");
+    runtimeId = tabs.find(tab => tab.id === rootSessionId)?.runtimeId ?? null;
+  } catch (error) {
+    console.warn("SessionContext: reading get_tabs for restored channels failed:", error);
+    // Do not report a successful connect with silently missing saved channels: the root is
+    // connected, but the user must know the remaining workspace channels were not materialized.
+    return {
+      error: {
+        code: "session_channel_open_failed",
+        detail: appErrorDetail(error) ?? "get_tabs failed while materializing saved channels",
+      },
+    };
+  }
+  if (!runtimeId) {
+    console.warn(
+      `SessionContext: root ${rootSessionId} has no current runtime; saved channels [${channelIndexes.join(", ")}] were not opened.`,
+    );
+    return {
+      error: {
+        code: "session_channel_open_failed",
+        detail: `root ${rootSessionId} has no current runtime for saved channels [${channelIndexes.join(", ")}]`,
+      },
+    };
+  }
+  let failed = false;
+  let firstFailure: unknown = null;
+  for (const channelIndex of channelIndexes) {
+    try {
+      await invoke<string>("open_channel", {
+        sessionId: rootSessionId,
+        runtimeId,
+        elevated: false,
+        channelIndex,
+      });
+    } catch (error) {
+      console.warn(`SessionContext: opening saved channel slot ${channelIndex} failed:`, error);
+      if (!failed) {
+        failed = true;
+        firstFailure = error;
+      }
+    }
+  }
+  return failed ? { error: firstFailure } : null;
+}
+
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState(initialSessionState);
   const stateRef = useRef(state);
@@ -151,6 +228,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const pendingOperations = useRef(new Set<string>());
   const disconnectConfirmHandlerRef = useRef<((decision: DisconnectGuardDecision) => Promise<boolean>) | null>(null);
   const disconnectPreflightRef = useRef(new Set<string>());
+  /**
+   * Guard confirmation tokens produced by the unified preflight. Workspace-owned flows call
+   * `confirmDisconnectGuard` and then `disconnect(..., { skipTaskGuard: true })`; the token is
+   * consumed by that close and validated by the backend as `guardRevision`.
+   */
+  const disconnectConfirmationRef = useRef(new Map<string, { revision: number | null; authorizedStop: boolean }>());
   const scopeFor = (sessionId: string) => {
     let scope = operationScopes.current.get(sessionId);
     if (!scope) { scope = new AsyncRequestScope(); operationScopes.current.set(sessionId, scope); }
@@ -322,10 +405,24 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       configRevision: request.configRevision !== undefined ? request.configRevision : (existingTab?.configRevision ?? null),
       definitionRevision: request.definitionRevision !== undefined ? request.definitionRevision : (existingTab?.definitionRevision ?? null),
     };
+    // Restored/processed channel views own the logical slots. The lowest saved slot becomes the
+    // connector's first child channel; the remaining slots are opened explicitly after connect.
+    const isRootConnect = !existingTab?.parentId;
+    const existingChannelIndexes = isRootConnect
+      ? collectInstanceChannelIndexes(tabsRef.current, sessionId)
+      : [];
+    const savedChannelIndexes = isRootConnect && request.channelIndexes !== undefined
+      ? normalizeChannelIndexes(request.channelIndexes)
+      : existingChannelIndexes;
+    const initialChannelIndex = normalizeChannelIndex(request.initialChannelIndex)
+      ?? savedChannelIndexes[0]
+      ?? existingChannelIndexes[0]
+      ?? null;
+    const remainingChannelIndexes = savedChannelIndexes.filter(slot => slot !== initialChannelIndex);
     dispatch({ type: "TAB_CONNECTING", tab: connectingTab, activate: false });
 
     try {
-      return await invoke<string>("connect_session", {
+      const connectedId = await invoke<string>("connect_session", {
         request: {
           endpoint: request.endpoint,
           params: normalizedParams,
@@ -336,10 +433,20 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           sendBarEnabled: sessionOptions.sendBarEnabled,
           sessionId,
           initialElevated: request.initialElevated ?? false,
+          initialChannelIndex,
           savedSessionId,
           preserveCaptured: request.preserveCaptured === true,
         },
       });
+      const materializeFailure = await materializeRestoredChannels(connectedId, remainingChannelIndexes);
+      if (materializeFailure !== null && isCurrent()) {
+        dispatch({
+          type: "SET_ERROR",
+          error: plugin?.formatSessionError?.(materializeFailure.error, "open_channel")
+            ?? formatAppError(materializeFailure.error),
+        });
+      }
+      return connectedId;
     } catch (e) {
       if (isCurrent() && tabsRef.current.find(tab => tab.id === sessionId)?.state === "connecting") {
         if (existingTab) {
@@ -424,9 +531,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const confirmDisconnectGuard = useCallback(async (sessionId: string): Promise<boolean> => {
     if (disconnectPreflightRef.current.has(sessionId)) return false;
     disconnectPreflightRef.current.add(sessionId);
+    disconnectConfirmationRef.current.delete(sessionId);
     try {
       const rootSessionId = resolveRootSessionId(tabsRef.current, sessionId);
-      let summary: Awaited<ReturnType<typeof getRuntimeGuardSummary>>;
+      let summary: RuntimeGuardSummary;
       try {
         summary = await getRuntimeGuardSummary();
       } catch (error) {
@@ -436,16 +544,46 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         });
         return false;
       }
-      const decision = evaluateDisconnectGuard(summary, rootSessionId);
-      if (!decision.shouldPrompt) return true;
-      const handler = disconnectConfirmHandlerRef.current;
-      if (!handler) return false;
-      try {
-        return await handler(decision);
-      } catch (error) {
-        console.warn("Disconnect task confirmation failed:", error);
-        return false;
+      let decision = evaluateDisconnectGuard(summary, rootSessionId);
+      while (decision.shouldPrompt) {
+        const handler = disconnectConfirmHandlerRef.current;
+        if (!handler) return false;
+        let allowed = false;
+        try {
+          allowed = await handler(decision);
+        } catch (error) {
+          console.warn("Disconnect task confirmation failed:", error);
+          return false;
+        }
+        if (!allowed) return false;
+        // The confirmation is bound to the revision the user saw. If guard-visible state changed
+        // while the dialog was open, re-read it and show the fresh work instead of stopping work
+        // that was never confirmed.
+        try {
+          summary = await getRuntimeGuardSummary();
+        } catch (error) {
+          dispatch({
+            type: "SET_ERROR",
+            error: i18n.t("session.guardCheckFailed", { error: formatAppError(error) }),
+          });
+          return false;
+        }
+        if (summary.guardRevision === decision.guardRevision) {
+          disconnectConfirmationRef.current.set(sessionId, {
+            revision: summary.guardRevision,
+            authorizedStop: true,
+          });
+          return true;
+        }
+        decision = evaluateDisconnectGuard(summary, rootSessionId);
       }
+      // No tasks to confirm (or the confirmed work ended): bind the clean snapshot; the backend
+      // still refuses the close if active work appears before the command executes.
+      disconnectConfirmationRef.current.set(sessionId, {
+        revision: summary.guardRevision,
+        authorizedStop: false,
+      });
+      return true;
     } finally {
       disconnectPreflightRef.current.delete(sessionId);
     }
@@ -455,47 +593,74 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     const initialTab = tabsRef.current.find(item => item.id === sessionId);
     if (initialTab?.state === "disconnected") return true;
     if (!initialTab?.runtimeId || initialTab.state !== "connected" || pendingOperations.current.has(sessionId)) return false;
-    if (!options?.skipTaskGuard) {
-      const allowed = await confirmDisconnectGuard(sessionId);
-      if (!allowed) return false;
-      // The runtime may have disconnected/changed ownership while the task
-      // confirmation was open; reconcile against the latest local projection.
-      const latest = tabsRef.current.find(item => item.id === sessionId);
-      if (latest?.state === "disconnected") return true;
-      if (!latest?.runtimeId || latest.state !== "connected" || latest.runtimeId !== initialTab.runtimeId || pendingOperations.current.has(sessionId)) return false;
+    let token: { revision: number | null; authorizedStop: boolean } | null = null;
+    if (options?.skipTaskGuard) {
+      // Reuse the token from an immediately preceding confirmDisconnectGuard (workspace-owned
+      // flows), or the caller's own confirmation snapshot (delete flow), without prompting again.
+      token = disconnectConfirmationRef.current.get(sessionId) ?? null;
+      disconnectConfirmationRef.current.delete(sessionId);
+      if (!token && options.guardRevision !== undefined && options.guardRevision !== null) {
+        token = { revision: options.guardRevision, authorizedStop: true };
+      }
     }
-    const tab = tabsRef.current.find(item => item.id === sessionId);
-    if (!tab?.runtimeId || tab.state !== "connected" || pendingOperations.current.has(sessionId)) return false;
     const isCurrent = scopeFor(sessionId).begin();
     pendingOperations.current.add(sessionId);
-    dispatch({ type: "SET_TAB_STATE", id: sessionId, state: "disconnecting" });
     try {
-      const ack = await invoke<{ session_id: string; runtime_id: string }>("disconnect_session", {
-        sessionId,
-        runtimeId: tab.runtimeId,
-        // Reaching this point means the shared task guard (or a delete flow's own explicit
-        // confirmation) already confirmed stopping active work. The backend still authoritatively
-        // rejects stale/race work that appeared after confirmation.
-        stopActiveWork: true,
-      });
-      if (!isCurrent() || tabsRef.current.find(item => item.id === sessionId)?.runtimeId !== ack.runtime_id) return false;
-      dispatch({ type: "SESSION_DISCONNECTED", id: sessionId, runtimeId: ack.runtime_id });
-      return true;
-    } catch (error) {
-      // Reconcile from the authoritative runtime snapshot, never infer connected from failure.
-      try {
-        const snapshot = await invoke<Array<{ id: string; runtimeId: string; state: string }>>("get_tabs");
-        const pending = tabsRef.current.find(item => item.id === sessionId);
-        if (isCurrent() && pending?.runtimeId === tab.runtimeId && pending.state === "disconnecting") {
-          const current = snapshot.find(item => item.id === sessionId);
-          if (!current) dispatch({ type: "SESSION_DISCONNECTED", id: sessionId, runtimeId: tab.runtimeId });
-          else if (current.runtimeId === tab.runtimeId && current.state === "connected") dispatch({ type: "SET_TAB_STATE", id: sessionId, state: "connected" });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!token) {
+          const allowed = await confirmDisconnectGuard(sessionId);
+          if (!allowed) return false;
+          token = disconnectConfirmationRef.current.get(sessionId) ?? null;
+          disconnectConfirmationRef.current.delete(sessionId);
+          // The runtime may have disconnected/changed ownership while the task confirmation was
+          // open; reconcile against the latest local projection.
+          const latest = tabsRef.current.find(item => item.id === sessionId);
+          if (latest?.state === "disconnected") return true;
+          if (!latest?.runtimeId || latest.state !== "connected" || latest.runtimeId !== initialTab.runtimeId) return false;
         }
-      } catch { /* Preserve the pending state when runtime authority cannot be reached. */ }
-      if (isCurrent()) dispatch({
-        type: "SET_ERROR",
-        error: i18n.t("session.disconnectFailed", { error: formatAppError(error) }),
-      });
+        const tab = tabsRef.current.find(item => item.id === sessionId);
+        if (!tab?.runtimeId || tab.state !== "connected") return false;
+        dispatch({ type: "SET_TAB_STATE", id: sessionId, state: "disconnecting" });
+        try {
+          const ack = await invoke<{ session_id: string; runtime_id: string }>("disconnect_session", {
+            sessionId,
+            runtimeId: tab.runtimeId,
+            // A stop is only authorized when the user confirmed this exact guard snapshot. The
+            // backend rejects a stale token with session_guard_stale instead of stopping work that
+            // appeared after the summary.
+            stopActiveWork: token?.authorizedStop === true,
+            guardRevision: token?.revision ?? null,
+          });
+          if (!isCurrent() || tabsRef.current.find(item => item.id === sessionId)?.runtimeId !== ack.runtime_id) return false;
+          dispatch({ type: "SESSION_DISCONNECTED", id: sessionId, runtimeId: ack.runtime_id });
+          return true;
+        } catch (error) {
+          if (attempt === 0 && isGuardConflictError(error)) {
+            // Guard-visible state changed after the snapshot/confirmation. Return to connected and
+            // re-run the unified preflight so fresh work is shown and explicitly confirmed.
+            if (isCurrent() && tabsRef.current.find(item => item.id === sessionId)?.runtimeId === tab.runtimeId) {
+              dispatch({ type: "SET_TAB_STATE", id: sessionId, state: "connected" });
+            }
+            token = null;
+            continue;
+          }
+          // Reconcile from the authoritative runtime snapshot, never infer connected from failure.
+          try {
+            const snapshot = await invoke<Array<{ id: string; runtimeId: string; state: string }>>("get_tabs");
+            const pending = tabsRef.current.find(item => item.id === sessionId);
+            if (isCurrent() && pending?.runtimeId === tab.runtimeId && pending.state === "disconnecting") {
+              const current = snapshot.find(item => item.id === sessionId);
+              if (!current) dispatch({ type: "SESSION_DISCONNECTED", id: sessionId, runtimeId: tab.runtimeId });
+              else if (current.runtimeId === tab.runtimeId && current.state === "connected") dispatch({ type: "SET_TAB_STATE", id: sessionId, state: "connected" });
+            }
+          } catch { /* Preserve the pending state when runtime authority cannot be reached. */ }
+          if (isCurrent()) dispatch({
+            type: "SET_ERROR",
+            error: i18n.t("session.disconnectFailed", { error: formatAppError(error) }),
+          });
+          return false;
+        }
+      }
       return false;
     } finally {
       if (isCurrent()) pendingOperations.current.delete(sessionId);
@@ -749,7 +914,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     try {
       const runtimeId = tabsRef.current.find(tab => tab.id === parentSessionId)?.runtimeId;
       if (!runtimeId) return null;
-      return await invoke<string>("open_channel", { sessionId: parentSessionId, runtimeId, elevated });
+      return await invoke<string>("open_channel", { sessionId: parentSessionId, runtimeId, elevated, channelIndex: null });
     } catch (e) {
       const parent = tabsRef.current.find(tab => tab.id === parentSessionId);
       const plugin = parent ? pluginRegistry.get(parent.pluginId) : undefined;
@@ -764,8 +929,26 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     if (!runtimeId) return;
     const resetCounter = !tabsRef.current.some(tab => tab.parentId === parentId && tab.id !== channelId);
     try {
-      await invoke("close_channel", { sessionId: channelId, runtimeId, parentId, resetCounter });
-      if (tabsRef.current.find(tab => tab.id === parentId)?.runtimeId === runtimeId) dispatch({ type: "REMOVE_CHILD", id: channelId, parentId });
+      const result = await invoke<{
+        channelId: string;
+        parentId: string;
+        rootClosed: boolean;
+        rootKeptActive: boolean;
+        activeWorkCount: number;
+        liveChildCount: number;
+      }>("close_channel", { sessionId: channelId, runtimeId, parentId, resetCounter });
+      if (tabsRef.current.find(tab => tab.id === parentId)?.runtimeId === runtimeId) {
+        // The child channel is gone either way. When `rootKeptActive` is true the backend kept the
+        // root connected because active work or another live child still uses it (D22): the root
+        // projection stays connected and the optional `session-disconnected` event is not emitted.
+        dispatch({ type: "REMOVE_CHILD", id: channelId, parentId });
+        if (result?.rootKeptActive) {
+          console.info(
+            `Root session ${parentId} kept open after closing its last terminal: ` +
+            `${result.activeWorkCount} active work item(s), ${result.liveChildCount} live child channel(s) remain.`,
+          );
+        }
+      }
     } catch (e) {
       dispatch({
         type: "SET_ERROR",
@@ -899,8 +1082,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             endpoint: payload.endpoint,
             state: "connected",
             pluginId: eventPluginId,
-            params: workspaceControls
-              ? (existingTab?.params ?? eventParams)
+            // The connected payload is the sanitized server-side snapshot (for example FTP
+            // Quick Connect publishes profiles without the plaintext password). Prefer it over
+            // the locally prepared draft params so a secret never remains in WebView session
+            // state; fall back to the draft only when a connector sends no params at all.
+            params: workspaceControls && Object.keys(eventParams).length === 0
+              ? (existingTab?.params ?? {})
               : eventParams,
             stats: { txBytes: 0, rxBytes: 0 },
             connectedAt: payload.connected_at ?? Date.now(),

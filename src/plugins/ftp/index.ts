@@ -24,6 +24,10 @@ export const ftpPlugin = definePlugin({
   },
   persistedConnectionParams: params => ({ server: ftpServerProfile(params), client: ftpClientProfile(params) }),
   defaultSessionOptions: () => ({ transferEnabled: false, sendBarEnabled: false }),
+  // Temporary FTP sessions keep their one-time password only in the live backend runtime.
+  // Reconnect would create a fresh runtime with no secret, so require Quick Connect again or
+  // save the workspace as an asset first.
+  reconnectTemporaryRequiresCredentials: true,
   workspace: {
     availability: "always",
     connectionControls: "workspace",

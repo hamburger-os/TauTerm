@@ -1,10 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { formatAppError } from "../../../utils/appError";
 import { invoke } from "@tauri-apps/api/core";
 import { useSession } from "../../../context/SessionContext";
 import Icon from "../../../components/common/Icon";
+import { isSessionLibraryConflict, sessionLibraryService } from "../../../services/sessionLibraryService";
 import styles from "../Modbus.module.css";
+import {
+  parseModbusDefinition,
+  parseWatchRows,
+  type ModbusDefinitionState,
+} from "../definition";
+import { useBoundDefinitionRevision } from "../useBoundDefinitionRevision";
+import DefinitionConflictNotice from "./DefinitionConflictNotice";
 import { unitIdMax, type ModbusMode, type ModbusRequest, type ModbusStatus, type TransactionStatus, type ValueFormat, type WatchRow, type WatchValue } from "../model";
 import { createDefaultRegisterFormat, createDefaultWatchRequest, MODBUS_WORKBENCH_DEFAULTS } from "../workbenchDefaults";
 
@@ -101,19 +109,49 @@ export default function MonitorPanel({
   const { t } = useTranslation();
   const { state: sessionState } = useSession();
   const runtimeId = sessionState.tabs.find(tab => tab.id === sessionId)?.runtimeId ?? null;
+  const tabDefinitionRevision = sessionState.tabs.find(tab => tab.id === sessionId)?.definitionRevision ?? null;
   const [rows, setRows] = useState<WatchRow[]>(() => [defaultWatchRow(defaultUnitId)]);
   const [values, setValues] = useState<Record<string, WatchValue>>({});
   const [running, setRunning] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [expectedRevision, setExpectedRevision] = useState(0);
+  const [conflict, setConflict] = useState(false);
+  const [reloading, setReloading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const rowsFromDefinitionRef = useRef(false);
+  useBoundDefinitionRevision(runtimeId, tabDefinitionRevision, revision => {
+    setExpectedRevision(revision);
+    setConflict(false);
+  });
 
   useEffect(() => {
+    let cancelled = false;
     const initial = defaultWatchRow(defaultUnitId);
     setRows([initial]);
     setSelectedId(initial.id);
     setValues({});
     setRunning(false);
     setError("");
+    setConflict(false);
+    setExpectedRevision(0);
+    rowsFromDefinitionRef.current = false;
+    // The Session Library definition row is the editing authority for a saved asset; a
+    // temporary instance returns its in-memory snapshot. The backend aligns the handle
+    // snapshot/revision to what it returns, so `state.revision` is the write baseline.
+    void sessionLibraryService.getDefinition(sessionId).then(state => {
+      if (cancelled) return;
+      setExpectedRevision(state.revision);
+      const definitionRows = parseWatchRows(parseModbusDefinition(state.definition));
+      if (definitionRows && definitionRows.length > 0) {
+        rowsFromDefinitionRef.current = true;
+        setRows(definitionRows);
+        setSelectedId(definitionRows[0].id);
+      }
+    }).catch(() => {
+      // Temporary/offline sessions without a readable definition fall back to runtime/default rows.
+    });
+    return () => { cancelled = true; };
   }, [defaultUnitId, sessionId]);
 
   useEffect(() => {
@@ -131,7 +169,7 @@ export default function MonitorPanel({
     })
       .then(status => {
         if (!mounted) return;
-        if (status.watch_rows.length > 0) {
+        if (!rowsFromDefinitionRef.current && status.watch_rows.length > 0) {
           setRows(status.watch_rows);
           setSelectedId(current => status.watch_rows.some(row => row.id === current) ? current : status.watch_rows[0].id);
         }
@@ -197,15 +235,52 @@ export default function MonitorPanel({
     });
   };
   const apply = async (start: boolean) => {
-    if (!connected) return;
+    if (!connected || conflict || saving) return;
     setError("");
+    setSaving(true);
     try {
-      await invoke("modbus_watch_set", { sessionId, runtimeId, rows });
+      const saved = await invoke<ModbusDefinitionState>("modbus_watch_set", {
+        sessionId,
+        runtimeId,
+        expectedRevision,
+        rows,
+      });
+      setExpectedRevision(saved.revision);
       await invoke(start ? "modbus_watch_start" : "modbus_watch_stop", { sessionId });
       setRunning(start);
       if (!start) setValues({});
     } catch (cause) {
+      if (isSessionLibraryConflict(cause)) {
+        // The library moved ahead of this draft: stop writing, keep the rows visible and let the
+        // user explicitly reload the authoritative definition (which resets the baseline).
+        setConflict(true);
+      } else {
+        setError(formatAppError(cause));
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const reloadFromLibrary = async () => {
+    if (reloading) return;
+    setReloading(true);
+    try {
+      const state = await sessionLibraryService.getDefinition(sessionId);
+      const definitionRows = parseWatchRows(parseModbusDefinition(state.definition));
+      const initial = defaultWatchRow(defaultUnitId);
+      const nextRows = definitionRows && definitionRows.length > 0 ? definitionRows : [initial];
+      rowsFromDefinitionRef.current = Boolean(definitionRows && definitionRows.length > 0);
+      setExpectedRevision(state.revision);
+      setRows(nextRows);
+      setSelectedId(nextRows[0].id);
+      setValues({});
+      setError("");
+      setConflict(false);
+    } catch (cause) {
       setError(formatAppError(cause));
+    } finally {
+      setReloading(false);
     }
   };
 
@@ -229,10 +304,11 @@ export default function MonitorPanel({
           <div className={styles.actions}>
             <span className={`${styles.runtimeState} ${running ? styles.runtimeStateActive : ""}`}>{running ? t("modbus.monitorRunning", { enabled: enabledCount, total: rows.length }) : t("modbus.monitorStopped")}</span>
             <button className="liquid-glass-button" onClick={add}>{t("modbus.monitorAdd")}</button>
-            <button className="liquid-glass-button" disabled={!connected} onClick={() => void apply(!running)}>{running ? t("modbus.monitorStop") : t("modbus.monitorStart")}</button>
+            <button className="liquid-glass-button" disabled={!connected || conflict || saving} onClick={() => void apply(!running)}>{running ? t("modbus.monitorStop") : t("modbus.monitorStart")}</button>
           </div>
         </div>
         {!connected && <span className={styles.hint}>{t("modbus.monitorConnectHint")}</span>}
+        {conflict && <DefinitionConflictNotice busy={reloading} onReload={() => void reloadFromLibrary()} testId="modbus-monitor-conflict" />}
         {error && <span className={styles.error}>{error}</span>}
       </section>
 

@@ -229,15 +229,44 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         disconnectInfo: undefined,
       };
 
-      const tabs = state.tabs.filter(current => {
-        if (current.id === incoming.id) return false;
-        if (reboundFromId && current.id === reboundFromId) return false;
-        // A fresh root runtime replaces live children from an older runtime, but
-        // restored channel placeholders survive so they can be rebound.
+      // An unbound child channel may only become active when it sits above every restored
+      // slot still pending for its parent. An auto-created lower channel (for example channel 0
+      // for a group saved at slots 2/5) must not steal a Pane from those restored views.
+      const pendingRestoredSlots = incoming.parentId
+        ? state.tabs
+            .filter(current => current.restored
+              && current.parentId === incoming.parentId
+              && typeof current.channelIndex === "number")
+            .map(current => current.channelIndex as number)
+        : [];
+      const mayActivateUnboundChild = pendingRestoredSlots.length === 0
+        || (typeof incoming.channelIndex === "number"
+          && incoming.channelIndex > Math.max(...pendingRestoredSlots));
+      const tabs: TabInfo[] = [];
+      for (const current of state.tabs) {
+        if (current.id === incoming.id) continue;
+        if (reboundFromId && current.id === reboundFromId) continue;
+        // A fresh root runtime replaces live children from an older runtime, while restored
+        // placeholders and disconnected/retained channel views survive as restored placeholders
+        // so the channels materialized for their saved slots can rebind them.
         if (!incoming.parentId && current.parentId === incoming.id
-          && current.runtimeId !== incoming.runtimeId && !current.restored) return false;
-        return true;
-      });
+          && current.runtimeId !== incoming.runtimeId && !current.restored) {
+          if (current.state === "disconnected") {
+            tabs.push({
+              ...current,
+              runtimeId: null,
+              state: "disconnected",
+              restored: true,
+              disconnectInfo: undefined,
+              params: undefined,
+              connectedAt: null,
+              stats: emptyStats(),
+            });
+          }
+          continue;
+        }
+        tabs.push(current);
+      }
       const insertAt = base
         ? state.tabs.findIndex(current => current.id === base!.id)
         : state.tabs.findIndex(current => current.id === incoming.id);
@@ -247,9 +276,10 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       if (reboundFromId) {
         if (activeTabId === reboundFromId || activeTabId === null) activeTabId = incoming.id;
       } else if (incoming.parentId) {
-        // A newly opened child channel becomes the active view so it can be placed
-        // into the selected Pane. Restored group root connections keep selection.
-        activeTabId = incoming.id;
+        // A newly opened child channel becomes the active view so it can be placed into the
+        // selected Pane. Restored group root connections keep selection, and an auto-created
+        // lower channel cannot steal a Pane while saved channel slots are still pending.
+        if (mayActivateUnboundChild) activeTabId = incoming.id;
       } else if (activeTabId === null || !tabs.some(current => current.id === activeTabId)) {
         // Root connections do not steal an existing selection. When nothing is
         // selected (e.g. an empty Pane), the connected root becomes the target.

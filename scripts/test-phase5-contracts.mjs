@@ -30,6 +30,13 @@ import {
 } from "../src/core/session-library-exchange.ts";
 import { ACTION_IDS } from "../src/shortcuts/actionIds.ts";
 import {
+  parseModbusDefinition,
+  parseServerFault,
+  parseServerModel,
+  parseWatchRows,
+} from "../src/plugins/modbus/definition.ts";
+import { isSessionLibraryConflict } from "../src/services/sessionLibraryService.ts";
+import {
   encodeAssetsPayload,
   encodeFolderPayload,
   encodeViewPayload,
@@ -165,9 +172,9 @@ const preview = {
   missingPlugins: [],
   warnings: [],
   sessions: [
-    { index: 0, name: "fresh", pluginId: "ssh", endpoint: "a", conflicts: false, existingId: null, existingRevision: null, differences: [], valid: true, reason: null },
-    { index: 1, name: "conflict", pluginId: "ssh", endpoint: "b", conflicts: true, existingId: "local-b", existingRevision: 7, differences: ["endpoint"], valid: true, reason: null },
-    { index: 2, name: "invalid", pluginId: "missing", endpoint: "c", conflicts: true, existingId: "local-c", existingRevision: 3, differences: [], valid: false, reason: "missing_plugin" },
+    { index: 0, name: "fresh", pluginId: "ssh", endpoint: "a", conflicts: false, existingId: null, existingRevision: null, existingDefinitionRevision: null, existingPluginId: null, differences: [], valid: true, reason: null },
+    { index: 1, name: "conflict", pluginId: "ssh", endpoint: "b", conflicts: true, existingId: "local-b", existingRevision: 7, existingDefinitionRevision: 4, existingPluginId: "ssh", differences: ["endpoint"], valid: true, reason: null },
+    { index: 2, name: "invalid", pluginId: "missing", endpoint: "c", conflicts: true, existingId: "local-c", existingRevision: 3, existingDefinitionRevision: 1, existingPluginId: "missing", differences: [], valid: false, reason: "missing_plugin" },
   ],
 };
 assert.deepEqual(defaultImportActions(preview), ["create", "create", "skip"], "non-conflict defaults to create; invalid defaults to skip");
@@ -179,12 +186,23 @@ assert.deepEqual(defaultDecisions, [
 ]);
 assert.deepEqual(buildImportDecisions(preview, ["skip", "replace", "replace"]), [
   { index: 0, action: "skip" },
-  { index: 1, action: "replace", expectedRevision: 7 },
+  { index: 1, action: "replace", expectedRevision: 7, expectedDefinitionRevision: 4 },
   { index: 2, action: "skip" },
 ], "invalid items always skip; replace maps to the explicit local choice");
 assert.deepEqual(buildImportDecisions(preview, ["create", "replace", "create"]).length, 3, "every index receives a decision (omitted decisions mean skip on the backend)");
 const nonConflictReplace = { ...preview, sessions: [{ ...preview.sessions[0], conflicts: true, existingId: null }] };
 assert.deepEqual(buildImportDecisions(nonConflictReplace, ["replace"]), [{ index: 0, action: "skip" }], "replace without an existing local asset is downgraded to skip");
+const crossPluginReplace = { ...preview, sessions: [{ ...preview.sessions[1], existingPluginId: "modbus" }] };
+assert.deepEqual(
+  buildImportDecisions(crossPluginReplace, ["replace"]),
+  [{ index: 0, action: "skip" }],
+  "replace never changes an asset plugin; a different-plugin archive entry can only be created new or skipped",
+);
+assert.deepEqual(
+  setAllConflictActions(crossPluginReplace, ["create"], "replace"),
+  ["skip"],
+  "bulk replace skips conflicting assets owned by another plugin",
+);
 assert.deepEqual(setAllConflictActions(preview, ["create", "create", "skip"], "replace"), ["create", "replace", "skip"]);
 assert.deepEqual(setAllConflictActions(preview, ["create", "create", "skip"], "skip"), ["create", "skip", "skip"]);
 assert.deepEqual(setAllConflictActions(preview, ["skip", "replace", "skip"], "create"), ["skip", "create", "skip"]);
@@ -299,4 +317,81 @@ assert.match(disconnectedMenu, /await connectRestoredView\(tab\.id\)/, "restored
 assert.match(splitLayout, /const connectRestoredView = useCallback/, "context exposes an explicit restored-view connect action");
 assert.match(splitLayout, /options\.paneId \? stateRef\.current\.assignments\[options\.paneId\]/, "Pane-scoped open chooses that Pane's restored group before live-instance focus");
 
-console.log("phase5 contracts: Quick Open shared palette, MRU Ctrl+Tab frozen cycle, batch edit/connect, templates, import/export and definition wiring passed.");
+/* ── Engineering definition authority, conflict + reload wiring (Q6) ─────── */
+// The duplicate host command/service wrapper is gone; plugin workbenches are the single write
+// path through the shared `persist_instance_definition` helper with explicit expected revisions.
+const service = await source("src/services/sessionLibraryService.ts");
+assert.doesNotMatch(service, /session_definition_update|updateDefinition/, "the unused duplicate definition update path is removed");
+assert.match(service, /export function isSessionLibraryConflict/);
+assert.match(service, /code === "session_library_conflict"/);
+assert.equal(isSessionLibraryConflict({ code: "session_library_conflict" }), true);
+assert.equal(isSessionLibraryConflict({ code: "session_library_invalid" }), false);
+assert.equal(isSessionLibraryConflict(new Error("session_library_conflict")), false, "conflicts are classified by stable code, not message text");
+
+const trdpView = await source("src/plugins/trdp/TrdpSessionView.tsx");
+assert.match(trdpView, /command: "workspace_store"[\s\S]*expectedRevision: workspaceRevisionRef\.current/, "TRDP autosave sends the loaded expected revision");
+assert.match(trdpView, /isSessionLibraryConflict\(cause\)/);
+assert.match(trdpView, /if \(!workspaceLoaded \|\| workspaceConflict\) return;/, "TRDP autosave stops while a conflict is unresolved");
+assert.match(trdpView, /setWorkspaceConflict\(true\)/, "a conflict keeps the draft and blocks autosave");
+assert.match(trdpView, /workspaceBaselineRef\.current = null;/, "loading/reloading resets the autosave baseline");
+assert.match(trdpView, /command: \{ command: "workspace_get" \}/, "reload refetches the library definition through workspace_get");
+assert.match(trdpView, /data-testid="trdp-definition-conflict"/);
+assert.match(trdpView, /t\("sessionLibrary\.reloadFromServer"\)/, "the conflict banner offers an explicit Reload action");
+assert.match(trdpView, /typeof state\?\.revision === "number" \? state\.revision : 0/, "TRDP adopts the revision returned by the library read");
+
+const monitorPanel = await source("src/plugins/modbus/components/MonitorPanel.tsx");
+assert.match(monitorPanel, /sessionLibraryService\.getDefinition\(sessionId\)/, "Monitor reads the library definition for its rows/revision");
+assert.match(monitorPanel, /invoke<ModbusDefinitionState>\("modbus_watch_set", \{[\s\S]*expectedRevision,/, "Modbus watch writes carry expectedRevision");
+assert.match(monitorPanel, /isSessionLibraryConflict\(cause\)/);
+assert.match(monitorPanel, /DefinitionConflictNotice/, "Modbus conflict handling offers an explicit Reload");
+assert.match(monitorPanel, /reloadFromLibrary/);
+assert.match(monitorPanel, /disabled=\{!connected \|\| conflict \|\| saving\}/, "conflicted Modbus drafts stop writing until reload");
+assert.match(monitorPanel, /parseWatchRows\(parseModbusDefinition\(state\.definition\)\)/, "Monitor reload resets rows from the authoritative definition");
+assert.match(monitorPanel, /useBoundDefinitionRevision\(runtimeId, tabDefinitionRevision/, "Save As binding adopts the new asset's definition revision");
+
+const serverPanel = await source("src/plugins/modbus/components/ServerPanel.tsx");
+assert.match(serverPanel, /sessionLibraryService\.getDefinition\(sessionId\)/);
+assert.match(serverPanel, /invoke<ModbusDefinitionState>\("modbus_server_set_value", \{[\s\S]*expectedRevision,/, "Modbus server writes carry expectedRevision");
+assert.match(serverPanel, /isSessionLibraryConflict\(cause\)/);
+assert.match(serverPanel, /DefinitionConflictNotice/);
+assert.match(serverPanel, /parseServerModel\(definition\)/, "reload resets the displayed baseline from the library definition");
+
+const advancedPanel = await source("src/plugins/modbus/components/AdvancedPanel.tsx");
+assert.match(advancedPanel, /expectedRevision, area: null, address: null, value: null, fault/, "Modbus server fault writes carry expectedRevision");
+assert.match(advancedPanel, /isSessionLibraryConflict\(cause\)/);
+assert.match(advancedPanel, /DefinitionConflictNotice/);
+assert.match(advancedPanel, /parseServerFault\(parseModbusDefinition\(state\.definition\)\)/, "fault reload adopts the library definition");
+
+const conflictNotice = await source("src/plugins/modbus/components/DefinitionConflictNotice.tsx");
+assert.match(conflictNotice, /t\("appErrors\.session_library_conflict"\)/);
+assert.match(conflictNotice, /t\("sessionLibrary\.reloadFromServer"\)/);
+assert.match(conflictNotice, /role="alert"/);
+assert.match(conflictNotice, /disabled=\{busy\}/);
+
+// Modbus definition parsing mirrors the backend wire shape and rejects malformed drafts.
+const parsedDefinition = parseModbusDefinition({
+  watchRows: [{ id: "w1" }, { nope: true }],
+  serverModel: { coils: [[0, true]], discrete_inputs: [], holding_registers: [], input_registers: [] },
+  serverFault: { no_response: true, delay_ms: 120000, exception_code: 4 },
+});
+assert.deepEqual(parsedDefinition.watchRows, [{ id: "w1" }], "malformed watch rows are dropped");
+assert.equal(parseWatchRows(parsedDefinition)?.length, 1);
+assert.equal(parseServerModel(parsedDefinition)?.coils[0][1], true);
+assert.deepEqual(
+  parseServerFault(parsedDefinition),
+  { no_response: true, delay_ms: 60000, exception_code: 4 },
+  "server fault delay is clamped like the backend",
+);
+assert.equal(
+  parseServerFault(parseModbusDefinition({ serverFault: { no_response: "yes", delay_ms: 1, exception_code: null } })),
+  null,
+  "a malformed server fault draft is not loaded",
+);
+assert.equal(
+  parseServerFault(parseModbusDefinition({ serverFault: { no_response: true, delay_ms: 1, exception_code: 1.5 } })),
+  null,
+);
+assert.deepEqual(parseModbusDefinition(null), {});
+assert.equal(parseWatchRows({}), null);
+
+console.log("phase5 contracts: Quick Open shared palette, MRU Ctrl+Tab frozen cycle, batch edit/connect, templates, import/export and definition conflict/reload wiring passed.");

@@ -194,6 +194,67 @@ export function allocateChannelIndex(usedChannelIndexes: Iterable<number | null 
   return max + 1;
 }
 
+/** One valid logical channel slot (non-negative safe integer), or null. */
+export function normalizeChannelIndex(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/**
+ * Normalize candidate logical channel slots: valid non-negative safe integers only,
+ * unique and ascending. Persisted slot order is never renumbered into 0..n-1.
+ */
+export function normalizeChannelIndexes(indexes: Iterable<number | null | undefined>): number[] {
+  const slots = new Set<number>();
+  for (const index of indexes) {
+    const slot = normalizeChannelIndex(index);
+    if (slot !== null) slots.add(slot);
+  }
+  return [...slots].sort((left, right) => left - right);
+}
+
+/** Minimal channel-view shape needed to derive Workspace-owned logical slots. */
+export interface ChannelViewRow {
+  readonly parentId?: string | null;
+  readonly channelIndex?: number | null;
+}
+
+/**
+ * Logical channel slots represented by the child views of one root instance.
+ * Restored channel placeholders and processed/retained child views contribute their
+ * saved `channelIndex`, so a gap (for example `[2, 5]`) stays exactly `[2, 5]`.
+ */
+export function collectInstanceChannelIndexes(
+  rows: Iterable<ChannelViewRow>,
+  rootId: string,
+): number[] {
+  const slots: Array<number | null | undefined> = [];
+  for (const row of rows) {
+    if (row.parentId === rootId) slots.push(row.channelIndex);
+  }
+  return normalizeChannelIndexes(slots);
+}
+
+/**
+ * Materialization plan for one root connect: the lowest saved slot becomes the
+ * connector's first terminal channel (`initialChannelIndex`), and the remaining
+ * saved slots are opened explicitly afterwards. `initialChannelIndex: null`
+ * means a fresh connection with no saved channel views (historical auto slot 0).
+ */
+export interface ChannelMaterializationPlan {
+  readonly initialChannelIndex: number | null;
+  readonly remainingChannelIndexes: number[];
+}
+
+export function planChannelMaterialization(
+  channelIndexes: Iterable<number | null | undefined>,
+): ChannelMaterializationPlan {
+  const slots = normalizeChannelIndexes(channelIndexes);
+  return {
+    initialChannelIndex: slots[0] ?? null,
+    remainingChannelIndexes: slots.slice(1),
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* View instance factories + registry resolver                                  */
 /* -------------------------------------------------------------------------- */

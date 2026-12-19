@@ -5,4 +5,14 @@ export type ImportPreviewSession = { index: number, name: string, pluginId: stri
  * Local config revision at preview time. A `replace` decision pins this value and the
  * kernel rejects the whole import if the target changed after the preview.
  */
-existingRevision: number | null, differences: Array<string>, valid: boolean, reason: string | null, };
+existingRevision: number | null, 
+/**
+ * Local definition revision at preview time. A `replace` decision must pin this value too;
+ * the kernel rejects the whole import if the definition changed after the preview.
+ */
+existingDefinitionRevision: number | null, 
+/**
+ * Plugin of the existing local asset. `replace` is only allowed when it equals `plugin_id`:
+ * replace updates portable content in place and never changes an asset's plugin.
+ */
+existingPluginId: string | null, differences: Array<string>, valid: boolean, reason: string | null, };

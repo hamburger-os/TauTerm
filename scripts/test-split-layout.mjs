@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
 import {
   MAX_WORKSPACE_PANES,
   activateSessionInLayout,
@@ -23,9 +26,14 @@ import {
   serializeWorkspaceLayout,
 } from "../src/core/workspace-layout.ts";
 import {
+  allocateChannelIndex,
+  collectInstanceChannelIndexes,
   createChannelViewInstance,
   createRootViewInstance,
   createViewRefResolver,
+  normalizeChannelIndex,
+  normalizeChannelIndexes,
+  planChannelMaterialization,
 } from "../src/core/session-views.ts";
 
 // Failed or incomplete startup I/O must preserve yesterday's on-disk layout. Both read orders
@@ -680,5 +688,159 @@ connectedParentWorkspace = remapRemovedChildrenToDisconnectedRoots(
 );
 connectedParentWorkspace = pruneAssignments(connectedParentWorkspace, new Set(["ssh-root"]));
 assert.equal(connectedParentWorkspace.assignments.cp1, null);
+
+/* -------------------------------------------------------------------------- */
+/* Q3: logical channel slots are owned by the workspace                       */
+/* -------------------------------------------------------------------------- */
+
+// Slot normalization/planning keeps saved slots verbatim (gaps included) and orders them.
+assert.deepEqual(normalizeChannelIndexes([5, null, 2, 2, -1, 1.5, Number.NaN, "3", 0]), [0, 2, 5]);
+assert.equal(normalizeChannelIndex(2), 2);
+assert.equal(normalizeChannelIndex(0), 0);
+assert.equal(normalizeChannelIndex(-1), null);
+assert.equal(normalizeChannelIndex(1.5), null);
+assert.equal(normalizeChannelIndex("2"), null);
+assert.deepEqual(collectInstanceChannelIndexes([
+  { parentId: "root-a", channelIndex: 5 },
+  { parentId: "root-a", channelIndex: 2 },
+  { parentId: "root-b", channelIndex: 0 },
+  { parentId: "root-a", channelIndex: null },
+  { parentId: null, channelIndex: null },
+], "root-a"), [2, 5], "a root's saved slots survive gaps and ignore other groups");
+assert.deepEqual(planChannelMaterialization([5, 2]), {
+  initialChannelIndex: 2,
+  remainingChannelIndexes: [5],
+});
+assert.deepEqual(planChannelMaterialization([]), {
+  initialChannelIndex: null,
+  remainingChannelIndexes: [],
+});
+assert.equal(
+  allocateChannelIndex([0, 2]),
+  3,
+  "a fresh logical slot is above the highest saved slot, not the channel count",
+);
+
+// Restored placeholders for higher saved slots: the restore plan and the real TabInfo
+// mapping keep channelIndex 2/5 (never renumbered to 0/1), so group connect can pass the
+// lowest saved slot as the initial channel index.
+{
+  const layout = withAssignments(twoPaneRoot(), { p1: "v-ch5", p2: "v-ch2" }, "p1");
+  const resolver = makeResolver([
+    ["v-ch5", makeRef("ssh-slot", "g-slot", 5)],
+    ["v-ch2", makeRef("ssh-slot", "g-slot", 2)],
+  ]);
+  const parsedSlots = parsePersistedWorkspaceLayout(serializeWorkspaceLayout(layout, resolver));
+  assert.ok(parsedSlots);
+  const planSlots = planWorkspaceRestore(parsedSlots, libraryOf("ssh-slot"), makeIdGen("sl"));
+  assert.deepEqual(planSlots.tabs.map(tab => ({
+    viewId: tab.viewId,
+    kind: tab.kind,
+    channelIndex: tab.channelIndex,
+    placeholderParentId: tab.placeholderParentId,
+    placeholderChannelIndex: tab.placeholderChannelIndex,
+    groupId: tab.groupId,
+  })), [
+    { viewId: "sl1", kind: "root", channelIndex: null, placeholderParentId: null, placeholderChannelIndex: null, groupId: "g-slot" },
+    { viewId: "sl2", kind: "channel", channelIndex: 2, placeholderParentId: "sl1", placeholderChannelIndex: 2, groupId: "g-slot" },
+    { viewId: "sl3", kind: "channel", channelIndex: 5, placeholderParentId: "sl1", placeholderChannelIndex: 5, groupId: "g-slot" },
+  ]);
+  assert.deepEqual(planSlots.assignments, { p1: "sl3", p2: "sl2" });
+  assert.equal(planSlots.selectedPaneId, "p1");
+  assert.equal(planSlots.selectedViewId, "sl3");
+
+  // Load the real restore helper with only i18n/lifecycle boundaries mocked.
+  const loadCjsModule = (path, requireMock) => {
+    const code = ts.transpileModule(readFileSync(new URL(path, import.meta.url), "utf8"), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+    }).outputText;
+    const exports = {};
+    runInNewContext(code, { exports, require: requireMock, console, setTimeout, clearTimeout, Uint8Array, TextDecoder, TextEncoder, atob, btoa });
+    return exports;
+  };
+  const unexpectedImport = name => { throw new Error(`Unexpected import: ${name}`); };
+  const sessionViewsModule = await import("../src/core/session-views.ts");
+  const sessionLifecycleModule = await import("../src/core/session-lifecycle.ts");
+  const restoreModule = loadCjsModule("../src/context/workspaceRestore.ts", name => {
+    if (name.includes("session-views")) return sessionViewsModule;
+    if (name.includes("i18n")) return { default: { t: (_key, options) => options?.defaultValue ?? _key } };
+    if (name.includes("session-lifecycle")) return sessionLifecycleModule;
+    return unexpectedImport(name);
+  });
+
+  const placeholders = restoreModule.buildPlaceholderTabs(planSlots, {
+    sessions: [{
+      id: "ssh-slot", name: "Gap SSH", endpoint: "gap.example:22", pluginId: "ssh",
+      transferEnabled: true, transferProtocol: "sftp", sendBarEnabled: true,
+    }],
+  });
+  assert.deepEqual(placeholders.map(tab => [
+    tab.id, tab.parentId, tab.channelIndex, tab.restored, tab.instanceGroupId, tab.savedSessionId,
+  ]), [
+    ["sl1", null, undefined, true, "g-slot", "ssh-slot"],
+    ["sl2", "sl1", 2, true, "g-slot", "ssh-slot"],
+    ["sl3", "sl1", 5, true, "g-slot", "ssh-slot"],
+  ]);
+  assert.equal(placeholders[1].name, "Channel 3", "placeholder label follows saved slot 2");
+  assert.equal(placeholders[2].name, "Channel 6", "placeholder label follows saved slot 5");
+  assert.equal(placeholders[0].isContainer, true);
+  assert.equal(placeholders[1].isContainer, undefined);
+
+  const groupPlan = restoreModule.planGroupChannelMaterialization(placeholders, "sl1");
+  assert.deepEqual(groupPlan, {
+    initialChannelIndex: 2,
+    remainingChannelIndexes: [5],
+  }, "group connect materializes the lowest saved slot first and opens remaining slots explicitly");
+  assert.equal(placeholders.some(tab => tab.channelIndex === 0), false, "no auto channel slot 0 is invented for the gap group");
+
+  const rebound = restoreModule.computeRestoredChannelRebind(placeholders, [
+    { ...placeholders[0], runtimeId: "rt-1", state: "connected", restored: false },
+    { ...placeholders[1], id: "live-ch2", runtimeId: "rt-1", state: "connected", restored: false },
+    { ...placeholders[2], id: "live-ch5", runtimeId: "rt-1", state: "connected", restored: false },
+  ]);
+  assert.deepEqual(Array.from(rebound, ([key, value]) => [key, value]), [["sl2", "live-ch2"], ["sl3", "live-ch5"]],
+    "Pane assignments follow each saved slot to its materialized channel view");
+  const wrongSlot = restoreModule.computeRestoredChannelRebind(placeholders, [
+    { ...placeholders[1], id: "live-ch0", channelIndex: 0, runtimeId: "rt-2", state: "connected", restored: false },
+  ]);
+  assert.equal(wrongSlot.size, 0, "an auto-created channel 0 cannot rebind a saved slot 2 placeholder");
+  const processedRebound = restoreModule.computeRestoredChannelRebind([
+    { ...placeholders[1], restored: false, runtimeId: "rt-old", state: "disconnected" },
+    { ...placeholders[2], restored: false, runtimeId: "rt-old", state: "disconnected" },
+  ], [
+    { ...placeholders[1], id: "live-ch2", channelIndex: 2, restored: false, runtimeId: "rt-new", state: "connected" },
+    { ...placeholders[2], id: "live-ch5", channelIndex: 5, restored: false, runtimeId: "rt-new", state: "connected" },
+  ]);
+  assert.deepEqual(Array.from(processedRebound, ([key, value]) => [key, value]), [["sl2", "live-ch2"], ["sl3", "live-ch5"]],
+    "processed/retained child views rebind Panes by saved slot on direct reconnect as well");
+}
+
+// Group connect wiring: SplitLayoutContext passes the lowest saved slot from the group's
+// logical slots; SessionContext forwards initialChannelIndex and explicitly opens the rest
+// using the root runtimeId from get_tabs (never from React state flush).
+{
+  const splitLayoutSource = readFileSync("src/context/SplitLayoutContext.tsx", "utf8");
+  const sessionContextSource = readFileSync("src/context/SessionContext.tsx", "utf8");
+  assert.match(splitLayoutSource, /const channelPlan = planGroupChannelMaterialization\(groupTabs, rootTab\.id\)/,
+    "restored group connect derives logical channel slots from the group's channel views");
+  assert.match(splitLayoutSource, /initialChannelIndex: channelPlan\.initialChannelIndex/,
+    "restored group connect passes the lowest saved slot as the initial channel index");
+  assert.match(splitLayoutSource, /channelIndexes: savedChannelIndexes/,
+    "restored group connect passes the exact saved channel slot list");
+  assert.match(sessionContextSource, /const savedChannelIndexes = isRootConnect && request\.channelIndexes !== undefined/,
+    "connectInstance materializes the explicit saved slot list when the group connect provides it");
+  assert.match(sessionContextSource, /const initialChannelIndex = normalizeChannelIndex\(request\.initialChannelIndex\)/,
+    "connectInstance honors an explicit initial channel slot");
+  assert.match(sessionContextSource, /collectInstanceChannelIndexes\(tabsRef\.current, sessionId\)/,
+    "direct reconnect derives saved slots from existing channel views");
+  assert.match(sessionContextSource, /initialChannelIndex,\n\s+savedSessionId,\n\s+preserveCaptured/,
+    "connect_session request carries initialChannelIndex alongside saved-session/preserve semantics");
+  assert.match(sessionContextSource, /async function materializeRestoredChannels\(/,
+    "remaining saved slots are materialized only after the root connect succeeds");
+  assert.match(sessionContextSource, /const tabs = await invoke<Array<\{ id: string; runtimeId\?: string \| null \}>>\("get_tabs"\)/,
+    "remaining slot materialization resolves the root runtimeId through get_tabs");
+  assert.match(sessionContextSource, /await invoke<string>\("open_channel", \{\s*sessionId: rootSessionId,\s*runtimeId,\s*elevated: false,\s*channelIndex,\s*\}\)/,
+    "remaining saved slots open explicitly with their saved channelIndex and the root runtimeId");
+}
 
 console.log("split-layout: geometry and workspace layout v2 invariants passed");
