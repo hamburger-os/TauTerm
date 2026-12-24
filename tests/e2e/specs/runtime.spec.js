@@ -1424,7 +1424,12 @@ describe("TauTerm runtime smoke", () => {
       const nameInput = await visibleTestId("library-dialog-input");
       await fill(nameInput, templateName);
       await testId("library-dialog-confirm").click();
-      await testId("library-dialog-confirm").waitForExist({ reverse: true });
+      // WebKitWebDriver can raise a stale-element error while polling an element that is
+      // unmounting after the confirm; check DOM absence directly to keep this transition stable.
+      await browser.waitUntil(
+        async () => browser.execute(() => !document.querySelector('[data-testid="library-dialog-confirm"]')),
+        { timeout: 10_000, timeoutMsg: "The template-name dialog did not close after confirmation" },
+      );
       await testId("library-templates-button").click();
       await testId("template-manager").waitForDisplayed();
       let templateId = null;
