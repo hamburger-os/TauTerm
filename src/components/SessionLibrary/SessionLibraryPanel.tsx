@@ -9,11 +9,13 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { invoke } from "@tauri-apps/api/core";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { useSession } from "../../context/SessionContext";
 import { useSessionLibrary } from "../../context/SessionLibraryContext";
 import { useSplitLayout } from "../../context/SplitLayoutContext";
 import { useToast } from "../../context/ToastContext";
+import { useStartupHealth } from "../../context/platform-context";
 import ContextMenu, { type ContextMenuItem } from "../common/ContextMenu";
 import type { ContextMenuState } from "../../hooks/useContextMenu";
 import ConfirmDialog from "../common/ConfirmDialog";
@@ -54,6 +56,12 @@ import { pluginRegistry } from "../../core/plugin-registry";
 import { getConnectionTypeLabel } from "../Layout/sessionPresentation";
 import { formatAppError } from "../../utils/appError";
 import { hasPotentialDragPayload, readDragPayload, writeDragPayload } from "../../core/session-dnd";
+import {
+  LEGACY_LIBRARY_NOTICE_ACK_KEY,
+  LEGACY_LIBRARY_NOTICE_ID,
+  shouldShowLegacyLibraryNotice,
+  startupHealthMessageKey,
+} from "../../core/startup-notices";
 import styles from "./SessionLibrary.module.css";
 
 interface SessionLibraryPanelProps {
@@ -152,8 +160,11 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   } = useSessionLibrary();
   const { openAsset } = useSplitLayout();
   const { showToast } = useToast();
+  const startupHealth = useStartupHealth();
 
   const [query, setQuery] = useState("");
+  const [legacyNoticeAcknowledged, setLegacyNoticeAcknowledged] = useState<boolean | null>(null);
+  const [legacyNoticeAckBusy, setLegacyNoticeAckBusy] = useState(false);
   const [viewMode, setViewMode] = useState<SessionLibraryViewMode>(readStoredViewMode);
   const [sortMode, setSortMode] = useState<LibrarySortMode>(readStoredSortMode);
   const [showFilters, setShowFilters] = useState(false);
@@ -194,6 +205,32 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   useEffect(() => {
     try { localStorage.setItem(SORT_MODE_STORAGE_KEY, sortMode); } catch { /* storage unavailable */ }
   }, [sortMode]);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<boolean | null>("get_config", { key: LEGACY_LIBRARY_NOTICE_ACK_KEY })
+      .then(value => {
+        if (!cancelled) setLegacyNoticeAcknowledged(value === true);
+      })
+      .catch(() => {
+        // If the acknowledgment cannot be read, keep the notice visible rather than
+        // silently pretending the user already dismissed it.
+        if (!cancelled) setLegacyNoticeAcknowledged(false);
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  const handleDismissLegacyNotice = useCallback(async () => {
+    setLegacyNoticeAckBusy(true);
+    try {
+      await invoke("set_config", { key: LEGACY_LIBRARY_NOTICE_ACK_KEY, value: true });
+      setLegacyNoticeAcknowledged(true);
+    } catch (cause) {
+      showToast("error", t("sessionLibrary.legacyNoticeAckFailed", { error: formatAppError(cause) }));
+    } finally {
+      setLegacyNoticeAckBusy(false);
+    }
+  }, [showToast, t]);
 
   useEffect(() => {
     const element = listRef.current;
@@ -1271,9 +1308,40 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   const filtering = result?.filtering ?? false;
   const hasExplicitFilters = Boolean(filterType || filterTag || filterFolder || filterFavorite || filterStatus);
   const activeFilterCount = (filterType ? 1 : 0) + (filterTag ? 1 : 0) + (filterFolder ? 1 : 0) + (filterFavorite ? 1 : 0) + (filterStatus ? 1 : 0);
+  const showLegacyNotice = legacyNoticeAcknowledged === false
+    && shouldShowLegacyLibraryNotice(startupHealth, false);
+  const legacyNoticeBody = t(startupHealthMessageKey(LEGACY_LIBRARY_NOTICE_ID), {
+    defaultValue: t("startupHealth.unknown"),
+  });
 
   return (
     <div className={styles.panel} data-testid="session-library-panel">
+      {showLegacyNotice && (
+        <aside
+          className={styles.legacyNotice}
+          data-testid="library-legacy-notice"
+          aria-label={t("sessionLibrary.legacyNoticeTitle")}
+        >
+          <div className={styles.legacyNoticeHeader}>
+            <Icon name="info" size="sm" className={styles.legacyNoticeIcon} aria-hidden="true" />
+            <strong className={styles.legacyNoticeTitle}>{t("sessionLibrary.legacyNoticeTitle")}</strong>
+          </div>
+          <p className={styles.legacyNoticeText}>{legacyNoticeBody}</p>
+          <div className={styles.legacyNoticeActions}>
+            <GlassButton
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={legacyNoticeAckBusy}
+              data-testid="library-legacy-notice-dismiss"
+              aria-label={t("sessionLibrary.legacyNoticeDismissAria")}
+              onClick={() => { void handleDismissLegacyNotice(); }}
+            >
+              {t("sessionLibrary.legacyNoticeDismiss")}
+            </GlassButton>
+          </div>
+        </aside>
+      )}
       {status === "error" && (
         <div className={styles.errorBanner} role="alert">
           <span>{t("sessionLibrary.loadFailed", { error: error ?? "" })}</span>

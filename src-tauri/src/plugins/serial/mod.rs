@@ -87,6 +87,12 @@ impl SerialRuntime {
 
     /// 幂等关闭 Serial 私有运行时资源。
     pub fn shutdown_runtime(&self) {
+        self.shutdown_bridge();
+        let endpoints = self.take_endpoints();
+        self.destroy_endpoints(&endpoints);
+    }
+
+    fn shutdown_bridge(&self) {
         let bridge = match self.bridge.lock() {
             Ok(mut bridge) => bridge.take(),
             Err(poisoned) => poisoned.into_inner().take(),
@@ -94,8 +100,6 @@ impl SerialRuntime {
         if let Some(bridge) = bridge {
             bridge.shutdown();
         }
-        let endpoints = self.take_endpoints();
-        self.destroy_endpoints(&endpoints);
     }
 
     /// 初始化 Serial 可选虚拟串口能力。
@@ -276,6 +280,12 @@ impl SerialRuntime {
 }
 
 impl SessionService for SerialRuntime {
+    fn prepare_data_plane_shutdown(&self) {
+        // Stop the DataPlane subscription pump and bridge actors before DataPlane emits its
+        // terminal event. Endpoint destruction stays in `shutdown` (after teardown delay).
+        self.shutdown_bridge();
+    }
+
     fn shutdown(&self) {
         self.shutdown_runtime();
     }

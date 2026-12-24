@@ -18,7 +18,7 @@ metadata:
 
 修改虚拟串口之前先确认以下规则全部成立：
 
-1. **Windows 生产路径优先通过 `TauTermService` 执行 com0com 特权操作。** 服务以 LocalSystem 运行，App 通过窄类型命名管道协议请求固定操作，绝不透传任意 setupc 参数。Release 构建服务不可用时进入 `direct-uac-on-demand`，但 release helper 只接受 Program Files 中受 ACL 保护的安装目录；portable/user-writable release 必须 fail closed。Debug 开发构建直接使用该模式。direct-UAC 通过当前 TauTerm 可执行文件的窄类型 one-shot helper 执行，GUI/helper 双向校验 pipe PID；普通 GUI 永不执行 `setupc.exe`。普通启动不执行 `setupc list`/orphan cleanup，只有用户明确创建、安装或手动清理时才进入按需 UAC。
+1. **Windows 生产路径优先通过 `TauTermService` 执行 com0com 特权操作。** 服务以 LocalSystem 运行，App 通过窄类型命名管道协议请求固定操作，绝不透传任意 setupc 参数。Release 构建服务不可用时进入 `direct-uac-on-demand`，但 release helper 只接受 Program Files 中受 ACL 保护的安装目录；portable/user-writable release 必须 fail closed。Debug 开发构建直接使用该模式。direct-UAC 通过当前 TauTerm 可执行文件的窄类型 one-shot helper 执行，GUI/helper 双向校验 pipe PID；普通 GUI 永不执行 `setupc.exe`。普通启动不执行直接 UAC/普通 GUI 侧的 `setupc list` 或 orphan cleanup；空账本下也不由服务运行 setupc，只有 protected ownership 账本非空时服务才对账，或用户明确创建、安装、手动清理时才进入按需提权事务。
 2. **用户只看到 external endpoint。** `VirtualEndpoint.bridge_path` 是 TauTerm 内部桥接资源，`external_path` 才是用户和第三方串口工具应该打开的端口。
 3. **内部 bridge 必须从普通 Serial 端点发现中隐藏。** Windows 直连后端和 ServiceBackend 客户端都通过 `virtual_port::backend` 的内部端点注册表维护可见性。
 4. **前端契约只暴露 `external_path`。** 不把 `bridge_path`、CNCA/CNCB 或 bus 编号泄漏到 UI。状态栏示例：`VPort: COM21`。
@@ -27,9 +27,9 @@ metadata:
 7. **第三方 com0com 端口对不可被 TauTerm 清理。** 手动“清理残留端口”只能处理 TauTerm 有 ownership 证据且当前无 active owner 的资源。
 8. **服务与 direct-UAC 共用受保护的机器级 endpoint ownership。** 唯一 ledger 位于 `%ProgramData%\TauTerm\virtual-port\com0com_state.json`；Authenticated Users 只读，SYSTEM/Administrators 可写。普通 GUI 不能修改该文件，删除授权只能由特权服务/helper 创建的记录产生。
 9. **ownership 记录带 owner PID。** 另一个仍在运行的 TauTerm 实例创建的 endpoint 不能被当前服务/helper 当作 orphan；服务崩溃、App 异常退出后才允许按 protected ledger 恢复。
-10. **在线升级保留 endpoint ownership；正式卸载删除 TauTerm 自己的机器级状态。** NSIS hook 负责服务生命周期以及 `%ProgramData%\TauTerm\virtual-port` 与 driver 归属值清理。
+10. **在线升级保留 endpoint ownership；正式卸载在服务确认停止后删除 TauTerm 自己的机器级状态。** NSIS hook 负责服务生命周期以及 `%ProgramData%\TauTerm\virtual-port`（账本、备份、服务日志）与 driver 归属值清理；服务未停止时不改变驱动或账本。
 11. **当前 endpoint ownership schema 唯一，不做旧 bus-only 兼容迁移。** 预稳定阶段遇到旧/损坏 schema，只允许特权边界做诊断备份并重置；普通 GUI 不修写机器级状态。
-12. **com0com 驱动是系统级共享资源，driver ownership 与 endpoint ownership 完全分离。** 只有安装前确认系统没有 com0com、且本次由 TauTerm 成功安装时，才写 `HKLM\SYSTEM\CurrentControlSet\Services\com0com\TauTermInstalled (DWORD 1)`。卸载时必须同时满足“driver 归属值为 1”和“`setupc list` 已确认没有任何端口对”，才允许全局 `setupc uninstall`；否则保留共享驱动。
+12. **com0com 驱动是系统级共享资源，driver ownership 与 endpoint ownership 完全分离。** 只有安装前确认系统没有 com0com、且本次由 TauTerm 成功安装时，才写 `HKLM\SYSTEM\CurrentControlSet\Services\com0com\TauTermInstalled (DWORD 1)`。卸载时必须同时满足“driver 归属值为 1”和“`setupc list` 已确认没有任何端口对”，才允许全局 `setupc uninstall`；否则保留共享驱动与 marker，待后续卸载重试，不能提前清除归属。驱动服务是否注册、是否正在运行由 SCM 真实状态区分；只注册但已停止时必须显式尝试启动，失败不能报告为已就绪。
 13. **DataPlane pump 不做 external COM 阻塞 I/O。** 物理 → 虚拟 fan-out 只向每个 endpoint 的独立有界 egress 入队；一个已打开但停止读取的 external peer 只能把自己的 endpoint 标记为 backpressured，不能堵塞 DataPlane 或其它 endpoint。Windows 发生数据完整性缺口后必须观察到 close → reopen 才以 fresh stream 恢复，不补发缺口期间的历史数据。
 14. **每个 bridge endpoint 只有一个 handle owner，并使用 event-driven overlapped I/O。** Windows bridge handle 必须以 `FILE_FLAG_OVERLAPPED` 打开；一个 Endpoint Actor 通过 `WaitCommEvent(EV_DSR | EV_ERR | EV_RXCHAR)`、独立的 overlapped `ReadFile` / `WriteFile` 串行拥有该 handle，禁止用 `SerialPort::try_clone` 建立并发 reader/writer worker，也禁止恢复固定周期 DSR 轮询。presence 查询失败只表示 health degraded，不能自行制造数据缺口；真实 gap 仍按 backpressure + close→reopen 恢复。shutdown 由 Actor 使用 `CancelIoEx` 收口未完成 I/O，再由 Bridge join handle owner，禁止 detach。
 
@@ -104,7 +104,7 @@ CNCB<n> -> external_path  -> PortName=COMyy,PlugInMode=yes
 
 产品安装后由 `TauTermService` 承担 endpoint 特权操作与启动期 orphan reconciliation；服务不可用时 GUI 只通过 narrow direct-UAC helper 在用户明确动作中按需提权，普通启动阶段不启动 `setupc.exe` 做全局枚举/清理。direct helper 只接收 typed operation，不允许 `.cmd`、PowerShell 或任意 setupc 参数透传。
 
-NSIS 安装器/卸载器同样不直接拼接 `setupc.exe` 命令行：它们调用随包的 `tauterm-setupc.exe` 包装器（`src-tauri/src/setupc_runner.rs`），只接受固定命令（`install 0 - -`、`remove 0`、`list`、`uninstall`），由包装器自行以 `--silent` 从资源目录启动 `setupc.exe`，强制 90 s 超时（退出码 124）、缺失 127、参数拒绝 2，并转发 stdout/stderr。任何非零退出或诊断输出都不能被当作“驱动不存在”。
+NSIS 安装器/卸载器同样不直接拼接 `setupc.exe` 命令行：它们调用随包的 `tauterm-setupc.exe` 包装器（`src-tauri/src/setupc_runner.rs`），只接受固定命令（`install 0 - -`、`remove 0`、`list`、`uninstall`），由包装器自行以 `--silent` 从资源目录启动 `setupc.exe`，强制 90 s 超时（退出码 124）、缺失 127、参数拒绝 2，并转发 stdout/stderr。任何非零退出或诊断输出都不能被当作“驱动不存在”。该 runner 也是特权服务所有 setupc 调用的唯一实现：stdin=null、kill-on-close Job Object、有界 `try_wait`、验证后的进程树终止与输出收集；一次超时会打开当前服务进程的失败断路器并写 `virtual-port/tauterm-service.log`，不能继续反复拉起新 setupc。普通启动/`hello` 仅在 owned ledger 非空时对账，空账本不运行 `setupc list`。
 
 ### 3.3 setupc 必须在资源目录运行
 
@@ -358,8 +358,8 @@ endpoint ∈ active
 NSIS 规则：
 
 - **安装**：安装前先查询 `sc query com0com`。若驱动原本不存在且 TauTerm 成功通过临时端口对装入驱动，写入机器级 driver 归属值；驱动已存在时直接复用，查询失败时跳过安装；
-- **在线升级**：先停止/结束旧 App 与服务以释放文件锁，保留 `%ProgramData%\TauTerm\virtual-port` endpoint ownership 和 driver marker，新服务启动后继续恢复；
-- **卸载**：先结束 GUI，让服务处理客户端管道断开；再 `sc stop` 并最多轮询 120 s 等待 `tauterm-service.exe` 真正退出（使用 `$SYSDIR\tasklist.exe`，查询本身失败视为仍存活），仍未退出则强杀兜底。只有 driver marker 存在且 `tauterm-setupc.exe list` 已确认没有任何端口对时，才卸载 com0com；否则保留共享驱动。服务未确认退出时保留 `%ProgramData%\TauTerm\virtual-port` 的 endpoint ownership 账本；仅当服务确认退出后才清理账本，随后删除 driver 归属值及安装清单列出的文件；
+- **在线升级与手工覆盖安装**：两者都在复制文件前先关闭旧 App，再停止并确认服务进程真正退出以释放文件锁（服务不是 Tauri GUI 进程检查的管理对象；手工非静默安装会先提示，取消则在服务被触碰前中止；不停服务会留下旧 `tauterm-service.exe` 却安装成功；无法确认服务退出则中止安装）；保留 `%ProgramData%\TauTerm\virtual-port` endpoint ownership 和 driver marker，新服务启动后继续恢复；
+- **卸载**：先结束 GUI，让服务处理客户端管道断开；再 `sc stop` 并最多轮询 120 s 等待 `tauterm-service.exe` 真正退出（使用 `$SYSDIR\tasklist.exe`，查询本身失败视为仍存活），仍未退出则强杀兜底。只有服务确认退出后，才在 driver marker 为 1 且 `tauterm-setupc.exe list` 已确认没有任何端口对时执行 `setupc uninstall`；仅在 `setupc uninstall` 成功后才删除 marker。列表非空、查询/卸载失败、超时或服务仍存活时，驱动、marker 与 `%ProgramData%\TauTerm\virtual-port` 账本均保留，待下一次卸载重试；随后清理安装清单列出的文件；
 - **禁止**：因为 TauTerm 曾使用 com0com 就无条件执行全局 `setupc uninstall`。全局驱动和 endpoint ownership 是两个不同资源层级；
 - 不用“重启后删除”掩盖安装目录锁问题。
 

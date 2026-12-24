@@ -37,7 +37,7 @@ const EGRESS_MAX_BYTES: usize = 1024 * 1024;
 const VPORT_SUBSCRIPTION_MIN_MESSAGES: usize = 4 * 1024;
 const VPORT_SUBSCRIPTION_MAX_MESSAGES: usize = 64 * 1024;
 const VPORT_SUBSCRIPTION_WINDOW_MS: u64 = 3_000;
-const WRITE_STALL_DEADLINE: Duration = Duration::from_secs(2);
+const WRITE_STALL_MIN_DEADLINE: Duration = Duration::from_secs(2);
 
 const ENDPOINT_READY: u8 = 0;
 #[cfg(any(target_os = "windows", test))]
@@ -77,6 +77,7 @@ struct BridgeEndpoint {
 
 struct EndpointShared {
     external_path: String,
+    baud_rate: u32,
     peer_known: AtomicBool,
     peer_open: AtomicBool,
     state: AtomicU8,
@@ -92,10 +93,12 @@ impl EndpointShared {
         backlog_limit_bytes: usize,
         peer_known: bool,
         peer_open: bool,
+        baud_rate: u32,
         events: mpsc::Sender<VirtualPortBridgeEvent>,
     ) -> Self {
         Self {
             external_path,
+            baud_rate,
             peer_known: AtomicBool::new(peer_known),
             peer_open: AtomicBool::new(peer_open),
             state: AtomicU8::new(ENDPOINT_READY),
@@ -135,6 +138,21 @@ impl EndpointShared {
             Err(poisoned) => poisoned.into_inner().elapsed(),
         };
         elapsed.as_millis().min(u64::MAX as u128) as u64
+    }
+
+    /// A blocked overlapped `WriteFile` is only evidence of a dead peer once the full byte
+    /// payload could actually have been sent at the configured line rate. Previously a fixed
+    /// 2 s wall clock marked an ordinary 4 KiB write at 9600 8N1 (about 4.3 s) as a permanent
+    /// backpressure/data-integrity gap. Allow twice the nominal wire time plus 2 s scheduling
+    /// grace; each partial write completion advances `last_progress` and shrinks the remainder.
+    fn write_stall_deadline(&self, remaining_bytes: usize) -> Duration {
+        let baud = u64::from(self.baud_rate.max(1));
+        let nominal_ms = (remaining_bytes as u64)
+            .saturating_mul(10)
+            .saturating_mul(1_000)
+            / baud;
+        let grace_ms = nominal_ms.saturating_mul(2).saturating_add(2_000);
+        WRITE_STALL_MIN_DEADLINE.max(Duration::from_millis(grace_ms))
     }
 
     fn reserve_bytes(&self, bytes: usize) -> bool {
@@ -357,6 +375,7 @@ impl VirtualPortBridge {
                 backlog_limit_bytes,
                 peer_known,
                 peer_open,
+                baud_rate,
                 event_tx.clone(),
             ));
             let (egress_tx, egress_rx) = mpsc::sync_channel(EGRESS_QUEUE_MESSAGES);
@@ -485,7 +504,7 @@ fn open_bridge_endpoint(
 ) -> Result<BridgeEndpoint, String> {
     #[cfg(target_os = "windows")]
     {
-        let handle = WindowsBridgeHandle::open(&endpoint.bridge_path, baud_rate)?;
+        let handle = WindowsBridgeHandle::open_when_ready(&endpoint.bridge_path, baud_rate)?;
         Ok(BridgeEndpoint {
             external_path: endpoint.external_path,
             handle,
@@ -765,8 +784,9 @@ fn endpoint_actor_loop(
             }
         }
 
-        if let Some((_, _, last_progress)) = pending_egress.as_ref() {
-            if last_progress.elapsed() >= WRITE_STALL_DEADLINE {
+        if let Some((data, offset, last_progress)) = pending_egress.as_ref() {
+            let deadline = shared.write_stall_deadline(data.len().saturating_sub(*offset));
+            if last_progress.elapsed() >= deadline {
                 match port.peer_is_open() {
                     Ok(false) => {
                         port.cancel_write()?;
@@ -778,7 +798,7 @@ fn endpoint_actor_loop(
                         port.cancel_write()?;
                         shared.mark_backpressured(format!(
                             "no write progress for {} ms while peer remained open",
-                            WRITE_STALL_DEADLINE.as_millis()
+                            deadline.as_millis()
                         ));
                         pending_egress = None;
                         drain_egress_queue(&receiver, shared);
@@ -982,7 +1002,7 @@ fn write_chunk_to_peer(
             }
         }
 
-        if last_progress.elapsed() >= WRITE_STALL_DEADLINE {
+        if last_progress.elapsed() >= shared.write_stall_deadline(data.len() - offset) {
             return Ok(WriteOutcome::PeerUnavailable);
         }
         std::thread::sleep(Duration::from_millis(PEER_RETRY_DELAY_MS));
@@ -1007,6 +1027,7 @@ mod tests {
             backlog_limit_bytes,
             true,
             true,
+            115_200,
             events,
         ))
     }
@@ -1027,6 +1048,19 @@ mod tests {
             vport_subscription_capacity_messages(10_000_000),
             VPORT_SUBSCRIPTION_MAX_MESSAGES
         );
+    }
+
+    #[test]
+    fn write_stall_deadline_scales_with_remaining_bytes_and_line_rate() {
+        let (tx, _rx) = mpsc::channel();
+        let slow = EndpointShared::new("COM21".into(), 64, true, true, 9_600, tx.clone());
+        let fast = EndpointShared::new("COM21".into(), 64, true, true, 115_200, tx);
+
+        assert_eq!(fast.write_stall_deadline(1), WRITE_STALL_MIN_DEADLINE);
+        // 4 KiB at 9600 8N1 is ~4.3 s on the wire; a fixed 2 s deadline used to drop it.
+        assert!(slow.write_stall_deadline(4_096) >= Duration::from_millis(10_000));
+        assert!(slow.write_stall_deadline(16_384) > slow.write_stall_deadline(4_096));
+        assert!(slow.write_stall_deadline(4_096) > fast.write_stall_deadline(4_096));
     }
 
     #[test]
@@ -1138,6 +1172,7 @@ mod tests {
             64,
             false,
             false,
+            115_200,
             event_tx,
         ));
 

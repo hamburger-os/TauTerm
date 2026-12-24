@@ -118,6 +118,20 @@ impl BlockingCleanup {
             }
         }
         self.children.retain(|child| !child.is_complete());
+        // Give protocol services a chance to stop consumers (virtual-port pump/actors) while
+        // the DataPlane subscription is still healthy. Otherwise DataPlane shutdown reports
+        // `Disconnected`/`Closed` to a bridge that has no shutdown intent yet, and the bridge
+        // turns an ordinary disconnect into a Fatal error + `virtual-port-failed` event.
+        if let Some(service) = self.service.as_ref() {
+            match catch_unwind(AssertUnwindSafe(|| service.prepare_data_plane_shutdown())) {
+                Ok(()) => {}
+                Err(payload) => errors.push(format!(
+                    "会话 {} 数据面前置清理 panic: {}",
+                    identity.session_id,
+                    panic_payload_message(payload)
+                )),
+            }
+        }
         if let Some(data_plane) = self.data_plane.as_mut() {
             match catch_unwind(AssertUnwindSafe(|| data_plane.shutdown())) {
                 Ok(()) => self.data_plane = None,

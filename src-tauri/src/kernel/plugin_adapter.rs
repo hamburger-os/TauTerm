@@ -18,6 +18,14 @@ pub trait SessionAttach: Send + Sync {
 
 /// 协议拥有的通用生命周期服务。
 pub trait SessionService: Send + Sync {
+    /// Stop protocol-owned producers/workers that depend on the session DataPlane before the
+    /// DataPlane itself is shut down. The default is a no-op; services that fan data out of a
+    /// DataPlane subscription (for example the virtual-port bridge) use this to stop their pump
+    /// while the subscription is still healthy.
+    ///
+    /// This hook must be idempotent: `shutdown` still runs afterwards for final resource cleanup
+    /// and both methods can be retried after a panic.
+    fn prepare_data_plane_shutdown(&self) {}
     fn shutdown(&self) {}
 }
 

@@ -11,8 +11,12 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use crate::setupc_runner::{run_bounded_command, Completion};
 
 use super::backend::{
     register_internal_endpoint_path, unregister_internal_endpoint_path, VirtualEndpoint,
@@ -23,12 +27,13 @@ use super::driver_mutation_lock::DriverMutationGuard;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-const SETUPC_TIMEOUT_SECS: u64 = 30;
+const SETUPC_TIMEOUT: Duration = Duration::from_secs(30);
 const COM_PORT_SCAN_START: u32 = 20;
 const MAX_COM_PORT: u32 = 256;
 const CANDIDATE_MULTIPLIER: u32 = 8;
 const DESTROY_RETRY_COUNT: u32 = 3;
 const DESTROY_RETRY_DELAY_MS: u64 = 200;
+const PENDING_TEMPORARY_PAIR_FILE: &str = "temporary-driver-pair.json";
 
 // scripts/test-serial-session.py 专用预留区。产品分配端口/bus 必须避开。
 pub(crate) const RESERVED_PORT_BASE: u32 = 200;
@@ -45,6 +50,16 @@ fn is_reserved_port(port: u32) -> bool {
 }
 
 const OWNERSHIP_SCHEMA_VERSION: u32 = 2;
+
+/// Set once `setupc` times out in this process.
+///
+/// A timed-out write command may have left a half-registered PnP device behind. Spawning another
+/// `setupc` immediately only creates more phantoms and consumes more service threads; recovery
+/// requires a service restart, a reboot, or explicit administrator repair. The exact message is
+/// kept so later attempts in this process explain why they are refused instead of timing out
+/// again. The circuit is process-local: it covers the long-lived service and one-shot direct-UAC
+/// helpers independently (each fresh helper retries once).
+static SETUPC_CIRCUIT_OPEN: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OwnedEndpointRecord {
@@ -86,6 +101,31 @@ struct DriverState {
     queried: bool,
 }
 
+/// Protected evidence for the temporary pair created while installing the driver itself.
+///
+/// The marker is written before `setupc install` runs. If the post-install `list` fails or
+/// the process exits before verification/removal, the next privileged retry or orphan-cleanup
+/// reconciles only an exact new-bus mapping and then clears the marker. `before_buses` keeps a
+/// pre-existing pair on the same COM names out of the removal candidate set.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PendingTemporaryPair {
+    endpoint: VirtualEndpoint,
+    before_buses: Vec<u32>,
+}
+
+fn matching_pending_buses(state: &DriverState, pending: &PendingTemporaryPair) -> Vec<u32> {
+    let mut buses: Vec<u32> = state
+        .endpoints_by_bus
+        .iter()
+        .filter_map(|(bus, identity)| {
+            (identity.matches(&pending.endpoint) && !pending.before_buses.contains(bus))
+                .then_some(*bus)
+        })
+        .collect();
+    buses.sort_unstable();
+    buses
+}
+
 pub struct VirtualPortManager {
     active_endpoints: HashSet<VirtualEndpoint>,
     resource_dir: PathBuf,
@@ -108,47 +148,113 @@ fn normalize_windows_path(path: &Path) -> PathBuf {
     }
 }
 
-fn run_setupc(resource_dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+#[derive(Debug)]
+struct SetupcOutput {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl SetupcOutput {
+    fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+
+    fn code(&self) -> Option<i32> {
+        self.code
+    }
+}
+
+fn output_tail(stdout: &[u8], stderr: &[u8], limit: usize) -> String {
+    let mut combined = String::new();
+    let out = String::from_utf8_lossy(stdout);
+    let err = String::from_utf8_lossy(stderr);
+    if !out.trim().is_empty() {
+        combined.push_str("stdout: ");
+        combined.push_str(out.trim());
+    }
+    if !err.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push_str(" | ");
+        }
+        combined.push_str("stderr: ");
+        combined.push_str(err.trim());
+    }
+    if combined.is_empty() {
+        return "(no output)".to_string();
+    }
+    let characters: Vec<char> = combined.chars().collect();
+    if characters.len() <= limit {
+        return combined;
+    }
+    let start = characters.len() - limit;
+    format!("…{}", characters[start..].iter().collect::<String>())
+}
+
+fn run_setupc(resource_dir: &Path, operation: &str, args: &[&str]) -> Result<SetupcOutput, String> {
+    if let Ok(guard) = SETUPC_CIRCUIT_OPEN.lock() {
+        if let Some(reason) = guard.as_deref() {
+            return Err(format!(
+                "setupc unavailable after an earlier timeout ({reason}); restart TauTermService (if in use) or Windows before retrying"
+            ));
+        }
+    }
+
     let setupc = resource_dir.join("setupc.exe");
     if !setupc.exists() {
         return Err(format!("setupc.exe not found: {:?}", setupc));
     }
 
-    let mut command = crate::kernel::process::hidden_command(&setupc);
-    command
-        .current_dir(resource_dir)
-        .arg("--silent")
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    // `setupc` resolves `setup.dll`, INF and SYS files from its working directory.
+    // `run_bounded_command` applies `CREATE_NO_WINDOW`, a null stdin, a hard timeout, a private
+    // kill-on-close job object and verified termination before returning.
+    let argv: Vec<&str> = std::iter::once("--silent")
+        .chain(args.iter().copied())
+        .collect();
+    let run = run_bounded_command(&setupc, &argv, SETUPC_TIMEOUT, Some(resource_dir));
 
-    let child = command
-        .spawn()
-        .map_err(|error| format!("Failed to spawn setupc.exe: {error}"))?;
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-
-    match rx.recv_timeout(std::time::Duration::from_secs(SETUPC_TIMEOUT_SECS)) {
-        Ok(result) => result.map_err(|error| format!("setupc.exe execution failed: {error}")),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            log::warn!(
-                "setupc.exe (PID {}) timed out after {}s; terminating it",
-                pid,
-                SETUPC_TIMEOUT_SECS
+    let summary = output_tail(&run.stdout, &run.stderr, 600);
+    match run.completion {
+        Completion::Exited(code) => {
+            log::debug!(
+                "setupc {} exited with {:?} after {} ms (PID {})",
+                operation,
+                code,
+                run.elapsed.as_millis(),
+                run.pid
             );
-            let _ = crate::kernel::process::hidden_command("taskkill")
-                .args(["/F", "/PID", &pid.to_string()])
-                .output();
-            Err("setupc.exe execution timed out".into())
+            Ok(SetupcOutput {
+                code: Some(code),
+                stdout: run.stdout,
+                stderr: run.stderr,
+            })
         }
-        Err(_) => Err("setupc.exe process exited abnormally".into()),
+        Completion::TimedOut | Completion::WaitFailed | Completion::SpawnFailed => {
+            let kind = match run.completion {
+                Completion::TimedOut => "timed out",
+                Completion::WaitFailed => "wait failed",
+                Completion::SpawnFailed => "could not start",
+                Completion::Exited(_) => unreachable!(),
+            };
+            let detail = format!(
+                "{operation} {kind} after {} ms (PID {}, still_running={}): {summary}",
+                run.elapsed.as_millis(),
+                run.pid,
+                run.still_running
+            );
+            log::error!("setupc {detail}");
+            if matches!(run.completion, Completion::TimedOut) {
+                let reason = detail.clone();
+                if let Ok(mut guard) = SETUPC_CIRCUIT_OPEN.lock() {
+                    *guard = Some(reason);
+                }
+            }
+            Err(detail)
+        }
     }
 }
 
-fn output_detail(output: &std::process::Output) -> String {
+fn output_detail(output: &SetupcOutput) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     if stderr.trim().is_empty() {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
@@ -257,6 +363,62 @@ impl VirtualPortManager {
     fn state_path(&self) -> PathBuf {
         self.state_dir
             .join(super::windows_state::OWNERSHIP_STATE_FILE)
+    }
+
+    fn pending_temporary_pair_path(&self) -> PathBuf {
+        self.state_dir.join(PENDING_TEMPORARY_PAIR_FILE)
+    }
+
+    fn load_pending_temporary_pair(&self) -> Result<Option<PendingTemporaryPair>, String> {
+        let path = self.pending_temporary_pair_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&path).map_err(|error| {
+            format!(
+                "failed to read pending temporary-driver-pair marker {}: {error}",
+                path.display()
+            )
+        })?;
+        serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+            format!(
+                "pending temporary-driver-pair marker {} is invalid: {error}",
+                path.display()
+            )
+        })
+    }
+
+    fn save_pending_temporary_pair(&self, pending: &PendingTemporaryPair) -> Result<(), String> {
+        let path = self.pending_temporary_pair_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "failed to create state directory {} for pending temporary-driver-pair marker: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+        let bytes = serde_json::to_vec_pretty(pending).map_err(|error| {
+            format!("failed to serialize pending temporary-driver-pair marker: {error}")
+        })?;
+        std::fs::write(&path, bytes).map_err(|error| {
+            format!(
+                "failed to write pending temporary-driver-pair marker {}: {error}",
+                path.display()
+            )
+        })
+    }
+
+    fn clear_pending_temporary_pair(&self) -> Result<(), String> {
+        let path = self.pending_temporary_pair_path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "failed to clear pending temporary-driver-pair marker {}: {error}",
+                path.display()
+            )),
+        }
     }
 
     fn try_load_owned_records(&self) -> Result<Vec<OwnedEndpointRecord>, String> {
@@ -515,8 +677,8 @@ impl VirtualPortManager {
     /// 特权上下文中的完整驱动状态查询。只由 TauTermService/管理员直接路径调用。
     fn query_driver_state(&self) -> DriverState {
         let mut state = DriverState::default();
-        match run_setupc(&self.resource_dir, &["list"]) {
-            Ok(output) if output.status.success() => {
+        match run_setupc(&self.resource_dir, "list", &["list"]) {
+            Ok(output) if output.success() => {
                 state.queried = true;
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 for line in stdout.lines() {
@@ -563,7 +725,7 @@ impl VirtualPortManager {
             Ok(output) => {
                 log::warn!(
                     "setupc list returned {:?}: {}",
-                    output.status.code(),
+                    output.code(),
                     output_detail(&output)
                 );
             }
@@ -573,8 +735,8 @@ impl VirtualPortManager {
     }
 
     fn augment_busy_com_names(&self, state: &mut DriverState) {
-        match run_setupc(&self.resource_dir, &["busynames", "COM?*"]) {
-            Ok(output) if output.status.success() => {
+        match run_setupc(&self.resource_dir, "busynames", &["busynames", "COM?*"]) {
+            Ok(output) if output.success() => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 for token in stdout.split(|ch: char| !ch.is_ascii_alphanumeric()) {
                     let upper = token.to_ascii_uppercase();
@@ -589,7 +751,7 @@ impl VirtualPortManager {
             Ok(output) => {
                 log::warn!(
                     "setupc busynames returned {:?}: {}",
-                    output.status.code(),
+                    output.code(),
                     output_detail(&output)
                 );
             }
@@ -610,16 +772,22 @@ impl VirtualPortManager {
     }
 
     fn reconcile_owned_state_locked(&mut self) -> Result<(), String> {
-        let driver = self.query_driver_state();
-        if !driver.queried {
-            return Err("cannot enumerate com0com state while reconciling ownership".into());
-        }
-
         let owned = self
             .try_load_owned_records()?
             .into_iter()
             .map(|record| record.endpoint)
             .collect::<Vec<_>>();
+        // An empty ledger has nothing to reconcile. Do not launch `setupc list` during ordinary
+        // startup / hello / cleanup when there are no TauTerm-owned endpoints to verify; a hung
+        // driver must not turn every app launch into a privileged process spawn.
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let driver = self.query_driver_state();
+        if !driver.queried {
+            return Err("cannot enumerate com0com state while reconciling ownership".into());
+        }
+
         for endpoint in owned {
             let exact = driver
                 .endpoints_by_bus
@@ -669,26 +837,239 @@ impl VirtualPortManager {
         bus
     }
 
+    fn reconcile_pending_temporary_pair(&self) -> Result<bool, String> {
+        let _mutation = DriverMutationGuard::acquire()?;
+        self.reconcile_pending_temporary_pair_locked()
+    }
+
+    /// Reconcile a temporary installer pair whose marker survived a failed verification or a
+    /// process interruption. Only an exact COM mapping on a bus outside the recorded pre-install
+    /// set is removable; ambiguous or unreadable states keep the marker for the next retry.
+    fn reconcile_pending_temporary_pair_locked(&self) -> Result<bool, String> {
+        let Some(pending) = self.load_pending_temporary_pair()? else {
+            return Ok(false);
+        };
+        let state = self.query_driver_state();
+        if !state.queried {
+            // A failed install may never have registered the driver, in which case `setupc list`
+            // cannot run and no pair can exist. Only confirmed SCM absence clears the marker;
+            // access/query errors keep it fail-closed for a retry.
+            let driver = super::windows_driver::query_com0com_driver();
+            if !driver.registered {
+                self.clear_pending_temporary_pair()?;
+                return Ok(false);
+            }
+            return Err(format!(
+                "pending temporary com0com pair {} ↔ {} could not be reconciled because the driver state is unreadable; marker retained for retry",
+                pending.endpoint.bridge_path, pending.endpoint.external_path
+            ));
+        }
+        let buses = matching_pending_buses(&state, &pending);
+        let bus = match buses.as_slice() {
+            [] => {
+                // The install never created the pair (or a previous attempt already removed it).
+                self.clear_pending_temporary_pair()?;
+                return Ok(false);
+            }
+            [bus] => *bus,
+            many => {
+                return Err(format!(
+                    "pending temporary com0com pair {} ↔ {} matches multiple buses {many:?}; refusing automatic removal and keeping the marker",
+                    pending.endpoint.bridge_path, pending.endpoint.external_path
+                ));
+            }
+        };
+        let removed = run_setupc(
+            &self.resource_dir,
+            "remove pending temporary driver pair",
+            &["remove", &bus.to_string()],
+        )
+        .map_err(|error| {
+            format!(
+                "pending temporary com0com pair on bus {bus} could not be removed: {error}; marker retained for retry"
+            )
+        })?;
+        if !removed.success() {
+            return Err(format!(
+                "pending temporary com0com pair on bus {bus} could not be removed (exit {:?}): {}; marker retained for retry",
+                removed.code(),
+                output_detail(&removed)
+            ));
+        }
+        let verified = self.query_driver_state();
+        if !verified.queried || verified.actual_buses.contains(&bus) {
+            return Err(format!(
+                "pending temporary com0com pair on bus {bus} could not be verified as removed; marker retained for retry"
+            ));
+        }
+        self.clear_pending_temporary_pair()?;
+        Ok(true)
+    }
+
     fn install_driver_privileged(&mut self) -> Result<(), String> {
         let _mutation = DriverMutationGuard::acquire()?;
-        if self.detect_driver() {
-            return Ok(());
-        }
         if !self.are_files_present() {
             return Err("com0com driver files missing".into());
         }
+        self.reconcile_pending_temporary_pair_locked()?;
+        if self.detect_driver() {
+            return super::windows_driver::ensure_com0com_running(Duration::from_secs(10))
+                .map(|_| ())
+                .map_err(|error| format!("com0com driver is registered but not running: {error}"));
+        }
 
-        let driver = self.query_driver_state();
-        let bus = self.next_free_bus(&driver);
-        let output = run_setupc(&self.resource_dir, &["install", &bus.to_string(), "-", "-"])?;
-        if !output.status.success() {
-            return Err(format!(
+        // SCM has confirmed the driver is absent, so no pre-existing com0com bus exists; list is
+        // used when readable to refresh the occupied-COM view, and the install itself uses
+        // explicit COM names so the temporary pair can be proven by exact mapping before removal.
+        let before = self.query_driver_state();
+        if !before.queried {
+            log::warn!(
+                "setupc list failed before driver installation; the driver is SCM-confirmed absent, so bus/COM allocation falls back to system port enumeration and exact post-install verification"
+            );
+        }
+        let Some((bridge_number, external_number)) =
+            Self::find_available_port_pairs(1, &before.occupied_ports)
+                .first()
+                .copied()
+        else {
+            return Err("No available COM port pair for temporary driver installation".into());
+        };
+        let bridge_path = format!("COM{bridge_number}");
+        let external_path = format!("COM{external_number}");
+        let bridge_arg = format!("PortName={bridge_path}");
+        let external_arg = format!("PortName={external_path}");
+        let bus = self.next_free_bus(&before);
+        let temporary_endpoint = VirtualEndpoint {
+            bridge_path,
+            external_path,
+            resource_id: bus,
+        };
+        let mut before_buses: Vec<u32> = before.actual_buses.iter().copied().collect();
+        before_buses.sort_unstable();
+        let pending = PendingTemporaryPair {
+            endpoint: temporary_endpoint.clone(),
+            before_buses,
+        };
+        // Persist the exact identity before mutating the driver. If verification/removal fails
+        // or the process is interrupted, the next privileged retry or startup orphan cleanup
+        // reconciles this pair instead of treating the installed driver as fully initialized.
+        self.save_pending_temporary_pair(&pending)?;
+        let output = match run_setupc(
+            &self.resource_dir,
+            "install com0com driver",
+            &["install", &bus.to_string(), &bridge_arg, &external_arg],
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                let install_error =
+                    format!("com0com driver install failed before verification: {error}");
+                return match self.reconcile_pending_temporary_pair_locked() {
+                    Ok(_) => Err(install_error),
+                    Err(cleanup_error) => Err(format!(
+                        "{install_error}; temporary installer pair cleanup could not be confirmed: {cleanup_error}"
+                    )),
+                };
+            }
+        };
+        if !output.success() {
+            let install_error = format!(
                 "com0com driver install failed (exit {:?}): {}",
-                output.status.code(),
+                output.code(),
                 output_detail(&output)
+            );
+            return match self.reconcile_pending_temporary_pair_locked() {
+                Ok(_) => Err(install_error),
+                Err(cleanup_error) => Err(format!(
+                    "{install_error}; temporary installer pair cleanup could not be confirmed: {cleanup_error}"
+                )),
+            };
+        }
+        // Verify the exact CNCA/CNCB → COM mapping before removing the temporary pair. `setupc`
+        // may auto-renumber the bus, and a third-party setupc could race us by adding another
+        // bus; a mere "new bus" is never enough to authorize removal. The protected marker
+        // keeps the exact identity so an unreadable post-state can be reconciled later.
+        let after = self.query_driver_state();
+        if !after.queried {
+            return Err(format!(
+                "com0com driver install returned success but the resulting state could not be verified; temporary pair {} ↔ {} marker retained for the next retry",
+                temporary_endpoint.bridge_path, temporary_endpoint.external_path
             ));
         }
-        let _ = run_setupc(&self.resource_dir, &["remove", &bus.to_string()]);
+        let matching = matching_pending_buses(&after, &pending);
+        let added: Vec<u32> = after
+            .actual_buses
+            .difference(&before.actual_buses)
+            .copied()
+            .collect();
+        let Some(actual_bus) = matching
+            .as_slice()
+            .first()
+            .copied()
+            .filter(|_| matching.len() == 1 && added.len() == 1 && added[0] == matching[0])
+        else {
+            return Err(format!(
+                "com0com driver install returned success but the temporary {} ↔ {} mapping was not uniquely verified (matching buses {matching:?}, added buses {added:?}); refusing to remove any bus automatically and retaining the marker for retry",
+                temporary_endpoint.bridge_path, temporary_endpoint.external_path
+            ));
+        };
+        let actual = actual_bus.to_string();
+        let removed = run_setupc(
+            &self.resource_dir,
+            "remove temporary driver pair",
+            &["remove", &actual],
+        )
+        .map_err(|error| {
+            format!(
+                "temporary com0com pair on bus {actual_bus} could not be removed: {error}; marker retained for retry"
+            )
+        })?;
+        if !removed.success() {
+            return Err(format!(
+                "temporary com0com pair on bus {actual_bus} could not be removed (exit {:?}): {}; marker retained for retry",
+                removed.code(),
+                output_detail(&removed)
+            ));
+        }
+        let verified = self.query_driver_state();
+        if !verified.queried || verified.actual_buses.contains(&actual_bus) {
+            return Err(format!(
+                "temporary com0com pair on bus {actual_bus} is still present after remove; marker retained for retry"
+            ));
+        }
+        self.clear_pending_temporary_pair()?;
+        Ok(())
+    }
+
+    /// A registered kernel service can still be stopped. Starting it before touching PnP is
+    /// cheaper and more predictable than letting `setupc install` wait on a stopped driver.
+    /// Starting failure is logged and does not abort creation: restoring the root device may be
+    /// exactly what lets PnP start the driver. The subsequent setupc call remains bounded.
+    fn try_start_driver_service(&self) {
+        match super::windows_driver::ensure_com0com_running(Duration::from_secs(10)) {
+            Ok(status) => log::info!(
+                "com0com service is running before virtual-port mutation (exit={})",
+                status.win32_exit_code
+            ),
+            Err(error) => log::warn!(
+                "com0com service was not running and could not be started before virtual-port mutation: {error}"
+            ),
+        }
+    }
+
+    fn prepare_driver_for_endpoints(&mut self) -> Result<(), String> {
+        if !self.detect_driver() {
+            self.install_driver_privileged()?;
+            if !self.detect_driver() {
+                return Err(
+                    "virtual port driver is not installed after privileged initialization".into(),
+                );
+            }
+        }
+        {
+            let _mutation = DriverMutationGuard::acquire()?;
+            self.reconcile_pending_temporary_pair_locked()?;
+        }
+        self.try_start_driver_service();
         Ok(())
     }
 
@@ -727,13 +1108,8 @@ impl VirtualPortManager {
                 Ok(result.endpoints)
             }
             ManagementMode::Privileged => {
-                if !self.detect_driver() {
-                    self.install_driver_privileged()
-                        .map_err(VirtualPortError::from_backend)?;
-                    if !self.detect_driver() {
-                        return Err(VirtualPortError::DriverMissing);
-                    }
-                }
+                self.prepare_driver_for_endpoints()
+                    .map_err(VirtualPortError::from_backend)?;
                 self.create_endpoints_privileged(config, self.owner_pid)
                     .map_err(VirtualPortError::from_backend)
             }
@@ -787,13 +1163,8 @@ impl VirtualPortManager {
         if !self.are_files_present() {
             return Err(VirtualPortError::FilesMissing);
         }
-        if !self.detect_driver() {
-            self.install_driver_privileged()
-                .map_err(VirtualPortError::from_backend)?;
-            if !self.detect_driver() {
-                return Err(VirtualPortError::DriverMissing);
-            }
-        }
+        self.prepare_driver_for_endpoints()
+            .map_err(VirtualPortError::from_backend)?;
         self.create_endpoints_privileged(config, Some(owner_pid))
             .map_err(VirtualPortError::from_backend)
     }
@@ -906,13 +1277,18 @@ impl VirtualPortManager {
             let bridge_arg = format!("PortName={},dsr=ropen", endpoint.bridge_path);
             let external_arg = format!("PortName={},PlugInMode=yes", endpoint.external_path);
             let bus_arg = bus.to_string();
+            let operation = format!(
+                "install pair {} <-> {} (bus {})",
+                endpoint.bridge_path, endpoint.external_path, bus
+            );
             let install = run_setupc(
                 &self.resource_dir,
+                &operation,
                 &["install", &bus_arg, &bridge_arg, &external_arg],
             );
 
             match install {
-                Ok(output) if output.status.success() => {
+                Ok(output) if output.success() => {
                     let Some(actual_bus) =
                         self.resolve_installed_bus(&endpoint.bridge_path, &endpoint.external_path)
                     else {
@@ -994,7 +1370,7 @@ impl VirtualPortManager {
                         "Failed to create port pair {}↔{} (exit {:?}): {}",
                         endpoint.bridge_path,
                         endpoint.external_path,
-                        output.status.code(),
+                        output.code(),
                         detail
                     ));
                 }
@@ -1097,8 +1473,15 @@ impl VirtualPortManager {
                 }
             }
 
-            match run_setupc(&self.resource_dir, &["remove", &bus]) {
-                Ok(output) if output.status.success() => {
+            match run_setupc(
+                &self.resource_dir,
+                &format!(
+                    "remove pair {} <-> {} (bus {})",
+                    endpoint.bridge_path, endpoint.external_path, bus
+                ),
+                &["remove", &bus],
+            ) {
+                Ok(output) if output.success() => {
                     self.forget_owned_endpoint(endpoint)?;
                     log::info!(
                         "Virtual port pair destroyed: {} ↔ {}",
@@ -1110,7 +1493,7 @@ impl VirtualPortManager {
                 Ok(output) => {
                     last_error = Some(format!(
                         "setupc remove returned {:?}: {}",
-                        output.status.code(),
+                        output.code(),
                         output_detail(&output)
                     ));
                 }
@@ -1179,6 +1562,12 @@ impl VirtualPortManager {
     }
 
     pub fn cleanup_orphans(&mut self) -> Result<u32, String> {
+        if self.mode == ManagementMode::Privileged && self.pending_temporary_pair_path().exists() {
+            self.reconcile_pending_temporary_pair()?;
+        }
+        if self.try_load_owned_records()?.is_empty() {
+            return Ok(0);
+        }
         if self.mode == ManagementMode::Privileged {
             self.reconcile_owned_state()?;
         }
@@ -1433,6 +1822,57 @@ mod tests {
             external_path: None,
         };
         assert!(!incomplete.matches(&endpoint));
+    }
+
+    #[test]
+    fn pending_temporary_pair_matches_only_a_new_bus_with_exact_mapping() {
+        let endpoint = sample_endpoint(9);
+        let pending = PendingTemporaryPair {
+            endpoint: endpoint.clone(),
+            before_buses: vec![8],
+        };
+        let mut state = DriverState {
+            queried: true,
+            ..Default::default()
+        };
+        let exact = DriverEndpointIdentity {
+            bridge_path: Some(endpoint.bridge_path.clone()),
+            external_path: Some(endpoint.external_path.clone()),
+        };
+        // The same COM pair on a bus that existed before installation is not ours to remove.
+        state.endpoints_by_bus.insert(8, exact.clone());
+        assert!(matching_pending_buses(&state, &pending).is_empty());
+
+        state.endpoints_by_bus.insert(10, exact.clone());
+        assert_eq!(matching_pending_buses(&state, &pending), vec![10]);
+
+        // A different COM mapping on another new bus is ignored as well.
+        state.endpoints_by_bus.insert(
+            11,
+            DriverEndpointIdentity {
+                external_path: Some("COM199".into()),
+                ..exact
+            },
+        );
+        assert_eq!(matching_pending_buses(&state, &pending), vec![10]);
+    }
+
+    #[test]
+    fn pending_temporary_pair_marker_round_trips_and_clears() {
+        let (manager, root) = test_manager();
+        let pending = PendingTemporaryPair {
+            endpoint: sample_endpoint(9),
+            before_buses: vec![0, 2],
+        };
+        assert!(manager.load_pending_temporary_pair().unwrap().is_none());
+        manager.save_pending_temporary_pair(&pending).unwrap();
+        assert_eq!(
+            manager.load_pending_temporary_pair().unwrap(),
+            Some(pending)
+        );
+        manager.clear_pending_temporary_pair().unwrap();
+        assert!(manager.load_pending_temporary_pair().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -86,7 +86,7 @@ pub struct AppState {
     pub log_engine: Mutex<LogEngine>,
     pub(crate) embedded_debug: Arc<EmbeddedDebugManager>,
     pub virtual_port_manager: Mutex<Box<dyn VirtualPortBackend>>,
-    /// Startup three-state report (ok / degraded / fatal); see `runtime_health`.
+    /// Startup four-state report (ok / info / degraded / fatal); see `runtime_health`.
     pub startup_health: Mutex<runtime_health::StartupHealth>,
 }
 
@@ -166,10 +166,11 @@ pub fn run() {
             }
             // Session Library initialization happens after identity validation and before any
             // config/plugin persistence: D14 preserves the application's own legacy JSON file at
-            // `<app data>/sessions.json` without migrating or deleting it, and reports its
-            // presence as a Degraded startup item. A failure is reported as a Degraded startup
-            // item and leaves the database untouched; the UI can still open and every library
-            // command returns a concrete error code.
+            // `<app data>/sessions.json` without migrating or deleting it, and records its
+            // presence as an Info startup item (the Session Library shows it inline as an
+            // acknowledged notice; it is not a capability degradation). A real initialization
+            // failure is reported as a Degraded startup item and leaves the database untouched;
+            // the UI can still open and every library command returns a concrete error code.
             if let Some(state) = app.try_state::<AppState>() {
                 match app.path().app_data_dir() {
                     Ok(data_dir) => {
@@ -193,9 +194,12 @@ pub fn run() {
                                         "已识别旧 JSON 会话库并按 D14 原样保留（不迁移、不删除）: {}",
                                         legacy_path.display()
                                     );
+                                    // Informational notice only: old sessions are intentionally
+                                    // not migrated; the Session Library owns the inline,
+                                    // persistently acknowledged notice for this fact.
                                     startup_health.record(
                                         "legacy_library_preserved",
-                                        runtime_health::HealthLevel::Degraded,
+                                        runtime_health::HealthLevel::Info,
                                         format!(
                                             "legacy session library was preserved without migration: {}",
                                             legacy_path.display()
@@ -582,11 +586,25 @@ pub fn run() {
                                     }
                                 }
                                 Err(error) => {
-                                    startup_health.record(
-                                        "virtual_port_privilege",
-                                        runtime_health::HealthLevel::Degraded,
-                                        format!("privileged service unavailable: {error}"),
-                                    );
+                                    // Direct-UAC fallback is only usable from the trusted Program
+                                    // Files install. A portable/user-writable release fails closed
+                                    // at the helper boundary, so losing the service there is a
+                                    // real capability degradation and must stay Degraded.
+                                    if virtual_port::elevated::current_exe_trusted_for_direct_uac() {
+                                        startup_health.record(
+                                            "virtual_port_privilege",
+                                            runtime_health::HealthLevel::Info,
+                                            format!("privileged service unavailable: {error}"),
+                                        );
+                                    } else {
+                                        startup_health.record(
+                                            "virtual_port_privilege_unavailable",
+                                            runtime_health::HealthLevel::Degraded,
+                                            format!(
+                                                "privileged service unavailable outside Program Files; direct-UAC fallback is disabled: {error}"
+                                            ),
+                                        );
+                                    }
                                     log::warn!(
                                         "虚拟串口管理后端: direct-uac-on-demand（特权服务不可用: {}）",
                                         error
@@ -604,14 +622,35 @@ pub fn run() {
                         #[cfg(debug_assertions)]
                         let files_present = files_present
                             && !injected_faults.contains(fault_injection::Fault::DriverMissing);
+                        // `registered` is fail-closed on SCM access errors; `Missing` together
+                        // with `registered` means the service could not be verified (1060 would
+                        // be unregistered). Only a confirmed absence is the benign first-use
+                        // Info state.
+                        let driver_status =
+                            virtual_port::windows_driver::query_com0com_driver();
+                        let driver_unverified = driver_status.could_not_verify();
                         let driver_installed = files_present
-                            && virtual_port::windows_driver::is_com0com_driver_installed();
+                            && driver_status.registered
+                            && !driver_unverified;
                         if !files_present {
                             log::warn!("com0com 驱动文件状态: missing；虚拟串口功能不可用");
                             startup_health.record(
-                                "virtual_port_driver",
+                                "virtual_port_driver_files",
                                 runtime_health::HealthLevel::Degraded,
                                 "com0com driver files are missing from the installation".to_string(),
+                            );
+                        } else if driver_unverified {
+                            log::warn!(
+                                "com0com 驱动状态无法验证 (Win32 {})；不将缺失当作正常首次使用",
+                                driver_status.win32_exit_code
+                            );
+                            startup_health.record(
+                                "virtual_port_driver_unverified",
+                                runtime_health::HealthLevel::Degraded,
+                                format!(
+                                    "com0com driver state could not be verified (Win32 {})",
+                                    driver_status.win32_exit_code
+                                ),
                             );
                         } else if driver_installed {
                             log::info!("com0com 驱动状态: installed");
@@ -624,15 +663,18 @@ pub fn run() {
                             log::info!(
                                 "com0com 驱动状态: not-installed；首次使用时需要安装或管理员权限"
                             );
+                            // A not-yet-installed driver is the normal first-use state; the
+                            // Serial status surface owns the install action. Missing driver
+                            // files and an unavailable backend above/below stay Degraded.
                             startup_health.record(
                                 "virtual_port_driver",
-                                runtime_health::HealthLevel::Degraded,
+                                runtime_health::HealthLevel::Info,
                                 "com0com driver not installed yet; it is installed on first use".to_string(),
                             );
                         }
 
                         drop(vpm);
-                        if files_present && !driver_installed {
+                        if files_present && !driver_installed && !driver_unverified {
                             let _ = app.handle().emit("com0com-driver-missing", serde_json::json!({
                                 "reason": "com0com driver not installed. Run TauTerm as administrator once to install the driver.",
                                 "can_install": true,

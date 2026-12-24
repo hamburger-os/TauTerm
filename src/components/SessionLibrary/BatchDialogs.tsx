@@ -359,8 +359,6 @@ export function BatchConnectDialog({ open, assetIds, onClose }: BatchConnectDial
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, idsSignature]);
 
-  if (!open) return null;
-
   const toggle = (id: string) => {
     setSelected(previous => {
       const next = new Set(previous);
@@ -442,6 +440,11 @@ export function BatchConnectDialog({ open, assetIds, onClose }: BatchConnectDial
     const failCount = ordered.filter(row => row.outcome === "failed").length;
     showToast(failCount > 0 || okCount === 0 ? "warning" : "success", t("batch.connectFinished", { succeeded: okCount, failed: failCount, skipped: ordered.length - okCount - failCount }));
   }, [assetIds, selected, busy, service, displayName, t, openAsset, showToast]);
+
+  // Every hook above must run on every render: returning before `execute` made
+  // opening this dialog add one useCallback to the hook list and crashed the
+  // whole app with React #310 on the first selection-bar "connect" action.
+  if (!open) return null;
 
   const executableIds = plan?.items.filter(item => item.status === "executable").map(item => item.savedSessionId) ?? [];
   const skippedItems = plan?.items.filter(item => item.status !== "executable") ?? [];

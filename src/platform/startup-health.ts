@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type HealthLevel = "ok" | "degraded" | "fatal";
+export type HealthLevel = "ok" | "info" | "degraded" | "fatal";
 
 export interface StartupHealthItem {
   id: string;
@@ -8,7 +8,7 @@ export interface StartupHealthItem {
   detail: string;
 }
 
-/** Startup three-state report produced by `src-tauri/src/runtime_health.rs`. */
+/** Startup four-state report (ok / info / degraded / fatal) produced by `src-tauri/src/runtime_health.rs`. */
 export interface StartupHealth {
   items: StartupHealthItem[];
 }

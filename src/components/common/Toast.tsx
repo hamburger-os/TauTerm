@@ -1,20 +1,28 @@
-import { useEffect } from "react";
-import { useTranslation } from "react-i18next";
+import { useEffect, useRef, useState, type FocusEvent } from "react";
+import type { ToastType } from "../../core/notification-state";
 import Icon from "./Icon";
 import type { IconName } from "./Icon";
 import styles from "./Toast.module.css";
 
+export type { ToastType };
+
 interface ToastProps {
-  type: "success" | "error" | "warning" | "info";
+  /** Stable notification id (`toast:<n>` or `health:<startup item id>`). */
+  id: string;
+  type: ToastType;
   message: string;
-  /** 在列表中的位置索引（用于堆叠） */
-  index?: number;
-  /** 关闭回调 */
-  onClose: () => void;
+  /** Persistent notifications stay until closed; timed toasts live in ToastContext. */
+  persistent?: boolean;
+  /** Message-specific accessible name for the close button. */
+  closeLabel: string;
+  /** Provider-owned callbacks; the card never schedules its own timer. */
+  onClose: (id: string) => void;
+  onPause?: (id: string) => void;
+  onResume?: (id: string) => void;
 }
 
-/** Toast 图标映射 */
-const iconMap: Record<string, IconName> = {
+/** Notification icon mapping */
+const iconMap: Record<ToastType, IconName> = {
   success: "check",
   error: "x-circle",
   warning: "warning",
@@ -22,26 +30,61 @@ const iconMap: Record<string, IconName> = {
 };
 
 /**
- * Toast 通知组件
+ * One card in the global bottom-right notification stack.
  *
- * 显示在右下角的浮动通知，5 秒后自动消失。
+ * Timers are owned by `ToastContext` and use absolute deadlines, so re-rendering
+ * never extends an existing notification. Hovering or focusing a timed toast
+ * pauses its countdown.
  */
-export default function Toast({ type, message, index = 0, onClose }: ToastProps) {
-  const { t } = useTranslation();
+export default function Toast({
+  id,
+  type,
+  message,
+  persistent = false,
+  closeLabel,
+  onClose,
+  onPause,
+  onResume,
+}: ToastProps) {
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const paused = !persistent && (hovered || focused);
+  const pausedRef = useRef(false);
+
   useEffect(() => {
-    const timer = setTimeout(onClose, 5000);
-    return () => clearTimeout(timer);
-  }, [onClose]);
+    if (persistent || paused === pausedRef.current) return;
+    pausedRef.current = paused;
+    if (paused) onPause?.(id);
+    else onResume?.(id);
+  }, [id, paused, persistent, onPause, onResume]);
+
+  const handleBlur = (event: FocusEvent<HTMLDivElement>) => {
+    const next = event.relatedTarget;
+    if (!(next instanceof Node) || !event.currentTarget.contains(next)) {
+      setFocused(false);
+    }
+  };
 
   return (
     <div
       className={`${styles.toast} liquid-glass-float liquid-glass-sampling`}
+      data-testid="notification"
       data-tone={type === "error" ? "danger" : type}
-      style={{ bottom: `${24 + index * 56}px` }}
+      data-persistent={persistent ? "true" : "false"}
+      data-notification-id={id}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={handleBlur}
     >
-      <Icon name={iconMap[type]} size="sm" className={styles.icon} />
+      <Icon name={iconMap[type]} size="sm" className={styles.icon} aria-hidden="true" />
       <span className={styles.message} role={type === "error" ? "alert" : "status"}>{message}</span>
-      <button type="button" aria-label={t("common.close")} className={`${styles.close} liquid-glass-ghost-button`} onClick={onClose}>
+      <button
+        type="button"
+        aria-label={closeLabel}
+        className={`${styles.close} liquid-glass-ghost-button`}
+        onClick={() => onClose(id)}
+      >
         <Icon name="close" size="sm" />
       </button>
     </div>

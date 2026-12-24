@@ -24,18 +24,23 @@
 ; and the driver-lock macro use $0-$4 / $R0-$R9 freely.
 Var TauTermServiceStillAlive ; 1 = service did not stop within the bounded wait
 Var TauTermDeleteAppData    ; 1 = remove Tauri app data, done with the reparse-safe walker
+Var TauTermGuiRunning       ; 1 = a running GUI must be closed before stopping/updating the service
+Var TauTermKeepEndpointLedger ; 1 = driver ownership was retained; keep the ledger for later cleanup
 
-; Run setupc with a hard timeout and no user-writable temporary result files.
+; Run setupc with a bounded timeout plus a fixed termination/drain grace, and no user-writable
+; temporary result files.
 ;
 ; NSIS `ExecWait` has no timeout: a driver install that waits for a reboot would hang the
 ; installer forever. The previous wrapper started cmd.exe and polled an exit-code/output file in
 ; $PLUGINSDIR, which lives in the invoking user's %TEMP%: a medium-integrity process of the same
 ; user could forge "exit 0" and an empty `list` output (authorizing removal of a shared driver
 ; that still has port pairs). `tauterm-setupc.exe`, bundled next to setupc.exe, accepts only the
-; fixed command set below, enforces the 90 s bound itself, forwards stdout/stderr, and exits
-; with setupc's code (124 on timeout, 127 when setupc is missing, 2 on a rejected command).
+; fixed command set below, uses a 90 s completion deadline plus a fixed bounded termination/drain
+; grace, forwards stdout/stderr, and exits with setupc's code (124 on timeout, 127 when setupc is
+; missing, 2 on a rejected command).
 ; `nsExec::ExecToStack` captures output and exit code without any temporary file; it waits for
-; the helper, which cannot exceed its own bound.
+; the helper, whose total runtime is the timeout plus a bounded termination grace (it never
+; waits indefinitely on pipe readers).
 ;
 ; Set TAUTERM_SETUPC_ARGS (without the leading --silent) before inserting.
 ; The exit code is stored in OUT and the captured output in $R4 (see ReadSetupcOutput).
@@ -90,37 +95,56 @@ Var TauTermDeleteAppData    ; 1 = remove Tauri app data, done with the reparse-s
 !macroend
 
 !macro UninstallOwnedCom0com
+  StrCpy $TauTermKeepEndpointLedger 0
   ClearErrors
   ReadRegDWORD $R5 HKLM "${COM0COM_SERVICE_KEY}" "${DRIVER_OWNER_VALUE}"
   ${IfNot} ${Errors}
-  ${AndIf} $R5 == 1
-  ${AndIf} ${FileExists} "$INSTDIR\setupc.exe"
-    SetOutPath "$INSTDIR"
-    ; Any output (including an unfamiliar diagnostic) or process failure keeps
-    ; the shared driver installed. `list` goes through the same timed runner so a
-    ; hung setupc cannot block the uninstaller either.
-    !define TAUTERM_SETUPC_ARGS "list"
-    !insertmacro RunSetupcTimed $R6
-    !undef TAUTERM_SETUPC_ARGS
-    !insertmacro ReadSetupcOutput $R5
-    ${If} $R6 == 0
-    ${AndIf} $R5 == ""
-      !define TAUTERM_SETUPC_ARGS "uninstall"
-      !insertmacro RunSetupcTimed $0
-      !undef TAUTERM_SETUPC_ARGS
-      ${If} $0 != 0
-        DetailPrint "TauTerm: Driver removal did not complete."
+    ${If} $R5 == 1
+      ${If} ${FileExists} "$INSTDIR\setupc.exe"
+        SetOutPath "$INSTDIR"
+        ; Any output (including an unfamiliar diagnostic) or process failure keeps
+        ; the shared driver installed. `list` goes through the same timed runner so a
+        ; hung setupc cannot block the uninstaller either.
+        !define TAUTERM_SETUPC_ARGS "list"
+        !insertmacro RunSetupcTimed $R6
+        !undef TAUTERM_SETUPC_ARGS
+        !insertmacro ReadSetupcOutput $R5
+        ${If} $R6 == 0
+        ${AndIf} $R5 == ""
+          !define TAUTERM_SETUPC_ARGS "uninstall"
+          !insertmacro RunSetupcTimed $0
+          !undef TAUTERM_SETUPC_ARGS
+          ${If} $0 == 0
+            ; Only a confirmed successful driver uninstall gives up TauTerm's ownership proof.
+            ; A timeout, non-empty list or failed uninstall keeps the marker so a later
+            ; uninstall can still remove the driver that TauTerm itself installed.
+            DeleteRegValue HKLM "${COM0COM_SERVICE_KEY}" "${DRIVER_OWNER_VALUE}"
+          ${Else}
+            DetailPrint "TauTerm: Driver removal did not complete."
+            DetailPrint "TauTerm: Keeping driver ownership marker and endpoint ledger for a later uninstall attempt."
+            StrCpy $TauTermKeepEndpointLedger 1
+          ${EndIf}
+        ${Else}
+          DetailPrint "TauTerm: Empty port list not confirmed; keeping shared driver, ownership marker and endpoint ledger."
+          StrCpy $TauTermKeepEndpointLedger 1
+        ${EndIf}
+        SetOutPath "$TEMP"
+      ${Else}
+        ; The marker says TauTerm owns the driver, but the installed setupc toolset is missing.
+        ; Keep both the marker and ledger so a later repair/uninstall still has the evidence.
+        DetailPrint "TauTerm: setupc.exe is unavailable; keeping driver ownership marker and endpoint ledger."
+        StrCpy $TauTermKeepEndpointLedger 1
       ${EndIf}
     ${Else}
-      DetailPrint "TauTerm: Empty port list not confirmed; keeping shared driver."
+      ; No ownership marker: this is a shared/third-party driver, so the uninstaller does not
+      ; run setupc uninstall. The caller still removes the ledger unless the service failed to stop.
     ${EndIf}
-    SetOutPath "$TEMP"
   ${EndIf}
-  DeleteRegValue HKLM "${COM0COM_SERVICE_KEY}" "${DRIVER_OWNER_VALUE}"
 !macroend
 
-; Only remove the ledger and its own backups. Unknown files keep the directory
-; alive. Never traverse a junction at either TauTerm-owned path component.
+; Only remove the ledger, its own backups, the pending temporary-pair marker and the service
+; log/rotated log. Unknown files keep the directory alive. Never traverse a junction at either
+; TauTerm-owned path component.
 !macro RemoveEndpointLedger ROOT
   StrCpy $R8 "${ROOT}\TauTerm"
   System::Call 'kernel32::GetFileAttributesW(w R8) i.r1'
@@ -132,36 +156,122 @@ Var TauTermDeleteAppData    ; 1 = remove Tauri app data, done with the reparse-s
     ${If} $1 = 0x10
       Delete "$R9\com0com_state.json"
       Delete "$R9\com0com_state.json.*.bak"
+      Delete "$R9\temporary-driver-pair.json"
+      Delete "$R9\tauterm-service.log"
+      Delete "$R9\tauterm-service.log.1"
       RMDir "$R9"
     ${EndIf}
     RMDir "$R8"
   ${EndIf}
 !macroend
 
-; Tauri updater 以 /UPDATE 启动同一个 NSIS 安装器，并在更新模式下原地覆盖
-; 文件，而不会先运行旧版本卸载器。因此必须在 Tauri 模板复制新文件之前
-; 停掉 TauTermService；否则正在运行的 tauterm-service.exe 可能锁住旧文件，
-; 导致在线更新无法覆盖。该 hook 位于 Tauri 的 CheckIfAppIsRunning 和 File
-; 指令之前。普通手工安装/重装仍交给 Tauri 默认流程处理，不在这里强杀进程。
+; Tauri 的 GUI 进程检查只覆盖 tauterm.exe，不管理 LocalSystem 的 TauTermService，而且
+; 它在本 hook 之后才运行。因此安装前必须先关闭运行中的 GUI（在线更新由 updater 发起，
+; 手工安装/静默安装在此确认或强制关闭）并轮询确认 GUI 真正退出；只有 GUI 已退出才停止
+; 并确认服务进程真正退出，最后才允许模板复制文件。否则：先停服务而用户随后取消 Tauri 的
+; 关闭提示会留下失去后端的运行中 GUI；GUI 或服务未退出就开始复制则会成功退出却留下旧
+; 二进制（服务场景已真机复现）。POSTINSTALL 会重新注册并启动服务。若 GUI 无法关闭则在
+; 触碰服务前中止；若服务无法确认停止，安装中止而不是假装成功。
 !macro NSIS_HOOK_PREINSTALL
+  StrCpy $TauTermGuiRunning 0
   ${If} $UpdateMode = 1
-    DetailPrint "TauTerm: Preparing running components for online update..."
+    StrCpy $TauTermGuiRunning 1
+  ${Else}
+    ; A failed probe is treated as "may be running" so the install never stops the service
+    ; while an unconfirmed GUI can remain alive.
+    nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq tauterm.exe" /NH /FO CSV'
+    Pop $R6
+    Pop $R5
+    ${If} $R6 != "0"
+      StrCpy $TauTermGuiRunning 1
+    ${Else}
+      StrCpy $R4 $R5 13
+      ${If} $R4 == '"tauterm.exe"'
+        StrCpy $TauTermGuiRunning 1
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
 
-    ; updater 通过 ShellExecute 启动安装器后才退出当前 GUI 进程。这里再次
-    ; 结束主进程和 TauTerm 专属 WebView2 子进程，消除启动/退出之间的竞态。
+  ${If} $TauTermGuiRunning == 1
+    ${If} $UpdateMode != 1
+      IfSilent TauTermGuiReadyToClose
+      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "TauTerm is running. Click OK to close it and continue the installation, or Cancel to exit and close TauTerm yourself." IDOK TauTermGuiReadyToClose
+      Abort
+    ${EndIf}
+TauTermGuiReadyToClose:
+    DetailPrint "TauTerm: Closing running application before updating the service..."
     ExecWait '"$SYSDIR\taskkill.exe" /IM tauterm.exe /F /T' $0
     ExecWait '"$SYSDIR\taskkill.exe" /F /IM msedgewebview2.exe /FI "COMMANDLINE eq *TauTerm*" /T' $0
+    Sleep 500
+    ; The service must never be stopped while a GUI can still survive: Tauri's own app check
+    ; runs after this hook and a later Cancel would then strand that live GUI without its
+    ; privileged backend. Poll for actual exit and abort before touching the service.
+    StrCpy $R7 0
+    ${Do}
+      nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq tauterm.exe" /NH /FO CSV'
+      Pop $R6
+      Pop $R5
+      ${If} $R6 != "0"
+        StrCpy $TauTermGuiRunning 1
+        ${Break}
+      ${EndIf}
+      StrCpy $R4 $R5 13
+      ${If} $R4 != '"tauterm.exe"'
+        StrCpy $TauTermGuiRunning 0
+        ${Break}
+      ${EndIf}
+      Sleep 500
+      IntOp $R7 $R7 + 1
+    ${LoopWhile} $R7 < 20
+    ${If} $TauTermGuiRunning == 1
+      MessageBox MB_ICONSTOP "TauTerm could not be closed. Close it manually, then run the installer again. The TauTermService has not been stopped." /SD IDOK
+      Abort
+    ${EndIf}
+  ${EndIf}
 
-    ; 服务是 LocalSystem 常驻进程，必须在复制 tauterm-service.exe 前停止。
-    ; 此处只停止进程以释放文件锁，不提前删除 SCM 注册：删除动作留到
-    ; POSTINSTALL，避免 service marked-for-deletion 状态横跨文件复制阶段。
-    ExecWait '"$SYSDIR\sc.exe" stop TauTermService' $0
+  ; Service is a LocalSystem daemon that must be gone before copying tauterm-service.exe.
+  ; Do not stop it before the GUI step above: a cancelled app-close prompt would otherwise
+  ; leave the running app without its privileged backend.
+  ExecWait '"$SYSDIR\sc.exe" stop TauTermService' $0
+  StrCpy $TauTermServiceStillAlive 1
+  StrCpy $R7 0
+  ${Do}
+    nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq tauterm-service.exe" /NH /FO CSV'
+    Pop $R6
+    Pop $R5
+    ${If} $R6 != "0"
+      ; Cannot confirm exit; go to bounded force-kill, then verify.
+      ${Break}
+    ${EndIf}
+    StrCpy $R4 $R5 21
+    ${If} $R4 != '"tauterm-service.exe"'
+      StrCpy $TauTermServiceStillAlive 0
+      ${Break}
+    ${EndIf}
+    Sleep 1000
+    IntOp $R7 $R7 + 1
+  ${LoopWhile} $R7 < 60
+  ${If} $TauTermServiceStillAlive == 1
     StrCpy $R7 0
     ${Do}
       ExecWait '"$SYSDIR\taskkill.exe" /F /IM tauterm-service.exe /T' $0
       Sleep 300
+      nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq tauterm-service.exe" /NH /FO CSV'
+      Pop $R6
+      Pop $R5
+      ${If} $R6 == "0"
+        StrCpy $R4 $R5 21
+        ${If} $R4 != '"tauterm-service.exe"'
+          StrCpy $TauTermServiceStillAlive 0
+          ${Break}
+        ${EndIf}
+      ${EndIf}
       IntOp $R7 $R7 + 1
     ${LoopWhile} $R7 < 5
+  ${EndIf}
+  ${If} $TauTermServiceStillAlive == 1
+    MessageBox MB_ICONSTOP "TauTermService could not be stopped. Restart Windows and run the installer again." /SD IDOK
+    Abort
   ${EndIf}
 !macroend
 
@@ -322,24 +432,38 @@ Var TauTermDeleteAppData    ; 1 = remove Tauri app data, done with the reparse-s
         DeleteRegKey /ifempty HKCU "${MANUKEY}"
       !endif
     ${EndIf}
-    ; Locked files can survive the template's plain RMDir; ask for a reboot-time retry.
+    ; Locked files can survive the template's plain Delete/RMDir. A stuck com0com helper
+    ; keeps setupc.exe/setup.dll mapped past its own process lifetime; scheduling only the
+    ; directory for reboot deletion is not enough when files inside still exist at boot
+    ; (observed by real uninstall + reboot: both files survived). Schedule the files too.
+    Delete /REBOOTOK "$INSTDIR\setupc.exe"
+    Delete /REBOOTOK "$INSTDIR\setup.dll"
     RMDir /REBOOTOK "$INSTDIR"
     SetShellVarContext all
   ${EndIf}
 !macroend
 
 !macro RemoveCom0comState
-  !insertmacro UninstallOwnedCom0com
-  ; A still-running service may be about to reclaim its endpoints; deleting the
-  ; ledger first would strand them with no ownership evidence.
   ${If} $TauTermServiceStillAlive != 1
-    ; CSIDL_COMMON_APPDATA explicitly resolves the machine folder regardless
-    ; of the shell context. On failure, leave the ledger in place.
-    System::Call 'shell32::SHGetFolderPathW(p 0, i 0x23, p 0, i 0, w .r0) i.r1'
-    ${If} $1 == 0
-    ${AndIf} $0 != ""
-      !insertmacro RemoveEndpointLedger "$0"
+    ; Driver mutation runs only after the service is confirmed stopped. A still-running
+    ; service may be about to reclaim endpoints; changing the driver or deleting ownership
+    ; state first would strand them with no evidence.
+    !insertmacro UninstallOwnedCom0com
+    ${If} $TauTermKeepEndpointLedger != 1
+      ; CSIDL_COMMON_APPDATA explicitly resolves the machine folder regardless
+      ; of the shell context. On failure, leave the ledger in place.
+      System::Call 'shell32::SHGetFolderPathW(p 0, i 0x23, p 0, i 0, w .r0) i.r1'
+      ${If} $1 == 0
+      ${AndIf} $0 != ""
+        !insertmacro RemoveEndpointLedger "$0"
+      ${EndIf}
+    ${Else}
+      ; Marker/driver/pair survived, so the ledger is still the only proof of which
+      ; endpoints TauTerm owns. Keep it for the next uninstall/cleanup attempt.
+      DetailPrint "TauTerm: Keeping endpoint ledger while driver ownership is retained."
     ${EndIf}
+  ${Else}
+    DetailPrint "TauTerm: Service did not stop; keeping driver ownership and endpoint ledger."
   ${EndIf}
 !macroend
 

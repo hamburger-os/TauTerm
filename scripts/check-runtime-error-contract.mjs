@@ -51,8 +51,11 @@ if (!terminalSurface.includes("onMeasurable: (measurable) => setHostMeasurable(m
 }
 const terminalHost = fs.readFileSync("src/components/Terminal/xtermHostLifecycle.ts", "utf8");
 for (const required of [
-  'toAppError(error).code === "session_io_unavailable"',
+  'const code = toAppError(error).code;',
+  'code === "session_io_unavailable"',
+  'code === "session_not_connected" && !isConnectedRef.current',
   'reportFrontendError("terminal.resize"',
+  'if (!isConnectedRef.current) return;',
 ]) {
   if (!terminal.includes(required)) {
     fail("Terminal resize diagnostics contract missing " + required);
@@ -135,8 +138,11 @@ if (!platformCommands.includes("windows_driver::is_com0com_driver_installed")) {
   fail("virtual-port status/install commands must use the SCM-only Windows driver probe.");
 }
 const rustRuntime = fs.readFileSync("src-tauri/src/lib.rs", "utf8");
-if (!rustRuntime.includes("windows_driver::is_com0com_driver_installed")) {
-  fail("Windows startup must use the SCM-only driver probe.");
+if (
+  !rustRuntime.includes("windows_driver::query_com0com_driver") &&
+  !rustRuntime.includes("windows_driver::is_com0com_driver_installed")
+) {
+  fail("Windows startup must use the SCM-only Windows driver probe.");
 }
 const directFallback = rustRuntime.indexOf("direct-uac-on-demand");
 const linuxBranch = rustRuntime.indexOf('#[cfg(any(target_os = "linux", target_os = "macos"))]');

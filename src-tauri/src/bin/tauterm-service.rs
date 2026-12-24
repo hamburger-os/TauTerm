@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 mod service {
+    use std::fs::OpenOptions;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -74,6 +75,9 @@ mod service {
     const EXPECTED_CLIENT_EXE: &str = "tauterm.exe";
     const SERVICE_PROTOCOL_VERSION: u64 = 2;
     const MAX_FRAME: usize = 1024 * 1024;
+    const SERVICE_LOG_FILE: &str = "tauterm-service.log";
+    const SERVICE_LOG_ROTATED_FILE: &str = "tauterm-service.log.1";
+    const SERVICE_LOG_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
 
     /// 收到 STOP/SHUTDOWN 时置位，主循环据此退出。
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -305,6 +309,36 @@ mod service {
         Some(data)
     }
 
+    /// Services have no visible stderr. Without a durable log, every `warn!` from the
+    /// privileged ownership/driver layer is lost and the GUI can only report a generic
+    /// "setupc timed out". Keep the service log beside the protected ownership ledger so the
+    /// uninstall hook can delete it together with TauTerm's machine state.
+    fn init_service_logging() {
+        let state_dir = match tauterm_lib::virtual_port::windows_state::ensure_ownership_state_dir()
+        {
+            Ok(dir) => dir,
+            Err(_) => return,
+        };
+        let path = state_dir.join(SERVICE_LOG_FILE);
+        if std::fs::metadata(&path)
+            .map(|meta| meta.len() >= SERVICE_LOG_ROTATE_BYTES)
+            .unwrap_or(false)
+        {
+            let _ = std::fs::rename(&path, state_dir.join(SERVICE_LOG_ROTATED_FILE));
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok();
+        if let Some(file) = file {
+            let _ = env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .target(env_logger::Target::Pipe(Box::new(file)))
+                .try_init();
+        }
+    }
+
     fn write_frame(pipe: HANDLE, data: &[u8]) -> bool {
         if data.is_empty() || data.len() > MAX_FRAME {
             return false;
@@ -480,6 +514,24 @@ mod service {
         }
     }
 
+    /// Endpoints whose creation belongs to an unanswered request. Only `create_endpoints`
+    /// creates connection-owned resources; `hello` adopts pre-existing live endpoints and
+    /// driver installation only creates/removes a temporary pair inside the manager.
+    fn created_by_unanswered_request(
+        operation: &str,
+        previous_endpoints: &[VirtualEndpoint],
+        endpoints: &[VirtualEndpoint],
+    ) -> Vec<VirtualEndpoint> {
+        if operation != "create_endpoints" {
+            return Vec::new();
+        }
+        endpoints
+            .iter()
+            .filter(|endpoint| !previous_endpoints.contains(endpoint))
+            .cloned()
+            .collect()
+    }
+
     fn handle_client(pipe: HANDLE, vpm: &Arc<Mutex<VirtualPortManager>>, client_pid: u32) {
         let mut client_id = None;
         let mut endpoints = Vec::new();
@@ -492,6 +544,7 @@ mod service {
                     break;
                 }
             };
+            let previous_endpoints = endpoints.clone();
             let response = match vpm.lock() {
                 Ok(mut manager) => dispatch(
                     &mut manager,
@@ -513,6 +566,38 @@ mod service {
                 }
             };
             if !write_frame(pipe, &body) {
+                // The request may have succeeded after the client already timed out and closed
+                // the pipe. Roll back endpoints created by this unanswered request now instead
+                // of leaving them active until the (still running) GUI eventually exits.
+                let added = created_by_unanswered_request(&req.op, &previous_endpoints, &endpoints);
+                if !added.is_empty() {
+                    let mut rolled_back = 0usize;
+                    match vpm.lock() {
+                        Ok(mut manager) => {
+                            for endpoint in &added {
+                                match manager.destroy_endpoint(endpoint) {
+                                    Ok(()) => {
+                                        rolled_back += 1;
+                                        endpoints.retain(|candidate| candidate != endpoint);
+                                    }
+                                    Err(error) => log::warn!(
+                                        "failed to roll back unanswered virtual endpoint {} (bus {}): {error}",
+                                        endpoint.external_path,
+                                        endpoint.resource_id
+                                    ),
+                                }
+                            }
+                        }
+                        Err(error) => log::error!(
+                            "virtual-port manager lock poisoned while rolling back unanswered request: {error}"
+                        ),
+                    }
+                    log::warn!(
+                        "service response write failed (op={}); rolled back {rolled_back}/{} endpoint(s) created by the unanswered request",
+                        req.op,
+                        added.len()
+                    );
+                }
                 break;
             }
         }
@@ -706,9 +791,7 @@ mod service {
     }
 
     pub fn entry() {
-        let _ = env_logger::builder()
-            .filter_level(log::LevelFilter::Info)
-            .try_init();
+        init_service_logging();
 
         let name = wide(SERVICE_NAME);
         let table = [
@@ -731,6 +814,41 @@ mod service {
                 .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                 .unwrap_or_else(|| PathBuf::from("."));
             run_server(resource_dir);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn endpoint(bus: u32) -> VirtualEndpoint {
+            VirtualEndpoint {
+                bridge_path: format!("COM{}", 20 + bus * 2),
+                external_path: format!("COM{}", 21 + bus * 2),
+                resource_id: bus,
+            }
+        }
+
+        #[test]
+        fn unanswered_hello_never_rolls_back_adopted_endpoints() {
+            let adopted = vec![endpoint(0), endpoint(1)];
+            let added = created_by_unanswered_request("hello", &[], &adopted);
+            assert!(added.is_empty());
+        }
+
+        #[test]
+        fn unanswered_create_rolls_back_only_new_endpoints() {
+            let previous = vec![endpoint(0)];
+            let current = vec![endpoint(0), endpoint(1)];
+            let added = created_by_unanswered_request("create_endpoints", &previous, &current);
+            assert_eq!(added, vec![endpoint(1)]);
+
+            for operation in ["status", "install_driver", "remove_pair", "cleanup_orphans"] {
+                assert!(
+                    created_by_unanswered_request(operation, &previous, &current).is_empty(),
+                    "{operation} must not authorize endpoint rollback"
+                );
+            }
         }
     }
 }

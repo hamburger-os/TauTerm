@@ -68,7 +68,7 @@ Session Data Log 与 System Log 的安全边界不同：Session Data Log 的用�
 
 ### 诊断与性能合同
 
-前端未捕获异常通过受限诊断桥进入 System Log。Settings/About 可以导出版本化、脱敏的诊断 JSON（当前 schema 3），包含构建/平台信息（`platform`：OS/WebView 版本与平台能力）、启动三态报告（`startupHealth`）、更新器安装身份（`updater`）、日志目录路径（`logDir`）、ConfigStore/凭据后端健康、日志丢失计数、插件元数据与按插件聚合的 Session 状态；健康状态锁或更新器/日志状态无法读取时，对应字段必须表达“不可用”而不是伪装为健康或空对象。凭据、端点、Session 名称、raw payload、System Log 内容、Session Data Log 与 crash dump 正文不进入诊断包。保存路径由 Rust 发起的 native dialog 决定，WebView 不接收任意目标路径。
+前端未捕获异常通过受限诊断桥进入 System Log。Settings/About 可以导出版本化、脱敏的诊断 JSON（当前 schema 3），包含构建/平台信息（`platform`：OS/WebView 版本与平台能力）、启动健康报告（`startupHealth`，含 Ok/Info/Degraded/Fatal 项）、更新器安装身份（`updater`）、日志目录路径（`logDir`）、ConfigStore/凭据后端健康、日志丢失计数、插件元数据与按插件聚合的 Session 状态；健康状态锁或更新器/日志状态无法读取时，对应字段必须表达“不可用”而不是伪装为健康或空对象。凭据、端点、Session 名称、raw payload、System Log 内容、Session Data Log 与 crash dump 正文不进入诊断包。保存路径由 Rust 发起的 native dialog 决定，WebView 不接收任意目标路径。
 
 性能与长稳验证是独立工程合同：release-mode performance workflow 记录固定 32 MiB I/O dispatch 与原子持久化的趋势数据；reliability workflow 反复创建/发送/Shutdown I/O 生命周期并输出 JSON。Hosted Runner 的性能数值在形成稳定历史前只作为趋势证据，不凭单次波动设置拍脑袋阈值。
 

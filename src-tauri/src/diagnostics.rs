@@ -4,7 +4,7 @@
 //! session endpoints, session names, raw payloads, System Log contents and Session Data Log files.
 //!
 //! Since schema 3 the bundle carries the platform profile (OS/WebView versions and capabilities),
-//! the startup three-state report, the updater installation identity and the log directory path.
+//! the startup four-state report, the updater installation identity and the log directory path.
 //! Log *contents* and crash dump bodies stay out; the paths tell support where to look.
 
 use crate::app_error::AppError;

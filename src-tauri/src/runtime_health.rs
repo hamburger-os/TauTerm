@@ -1,8 +1,12 @@
-//! Startup health: the three-state model for "did this installation come up intact".
+//! Startup health: the four-state model for "did this installation come up intact".
 //!
 //! - `ok`: the subsystem is available.
+//! - `info`: informational state that does not degrade health, such as a one-time migration notice
+//!   or an on-demand/fallback capability (a not-yet-installed driver). It is reported for
+//!   diagnostics and the owning surface, never as a global "capability unavailable" alert.
 //! - `degraded`: the application runs, but a capability is unavailable for a known reason. The UI
-//!   must show this; related entry points are disabled.
+//!   must show this as a persistent, closable notification; related entry points keep their own
+//!   capability state instead of being globally disabled.
 //! - `fatal`: TauTerm cannot function (unsupported platform, unusable config directory, WebView
 //!   below the supported floor). The startup path reports it and exits instead of "warning and
 //!   continuing" with a broken installation.
@@ -15,6 +19,8 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub enum HealthLevel {
     Ok,
+    /// Informational only: never counted as degraded or fatal, and never a global alert.
+    Info,
     Degraded,
     Fatal,
 }
@@ -23,8 +29,9 @@ impl HealthLevel {
     fn rank(self) -> u8 {
         match self {
             HealthLevel::Ok => 0,
-            HealthLevel::Degraded => 1,
-            HealthLevel::Fatal => 2,
+            HealthLevel::Info => 1,
+            HealthLevel::Degraded => 2,
+            HealthLevel::Fatal => 3,
         }
     }
 }
@@ -111,7 +118,8 @@ pub fn abort_if_fatal(app: &tauri::AppHandle, health: &StartupHealth) {
     std::process::exit(1);
 }
 
-/// Read-only view of the startup report for the UI banner.
+/// Read-only view of the startup report consumed by the notification stack, inline notices,
+/// diagnostics and the Fatal startup check.
 #[tauri::command]
 pub fn get_startup_health(state: tauri::State<'_, crate::AppState>) -> StartupHealth {
     match state.startup_health.lock() {
@@ -130,10 +138,30 @@ mod tests {
     fn worst_level_wins() {
         let mut health = StartupHealth::default();
         assert_eq!(health.level(), HealthLevel::Ok);
+        health.record("legacy_library_preserved", HealthLevel::Info, "preserved");
+        assert_eq!(health.level(), HealthLevel::Info);
+        assert!(health.fatal_details().is_empty());
         health.record("logging", HealthLevel::Degraded, "using fallback directory");
         assert_eq!(health.level(), HealthLevel::Degraded);
         health.record("platform", HealthLevel::Fatal, "unsupported");
         assert_eq!(health.level(), HealthLevel::Fatal);
         assert_eq!(health.fatal_details().len(), 1);
+    }
+
+    #[test]
+    fn info_items_never_count_as_degraded_or_fatal() {
+        let mut health = StartupHealth::default();
+        health.record("legacy_library_preserved", HealthLevel::Info, "preserved");
+        health.record(
+            "virtual_port_driver",
+            HealthLevel::Info,
+            "installed on first use",
+        );
+        assert_eq!(health.level(), HealthLevel::Info);
+        assert!(health
+            .items
+            .iter()
+            .all(|item| item.level != HealthLevel::Degraded && item.level != HealthLevel::Fatal));
+        assert!(health.fatal_details().is_empty());
     }
 }
