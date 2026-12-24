@@ -766,6 +766,10 @@ describe("TauTerm render/throughput performance", () => {
       await dismissStartupHealthNotifications();
       await installErrorCollectors();
       originals = await pinPreferences();
+      // pinPreferences refreshes the WebView to apply the pinned settings; startup health is
+      // loaded again on that fresh page, so dismiss the persistent notice once more before the
+      // benchmark clicks the SendBar.
+      await dismissStartupHealthNotifications();
       prefsPinned = true;
       fixture = createRenderPerfFixture();
       fixture.port = await fixture.listen();
