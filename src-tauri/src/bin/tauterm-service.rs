@@ -326,9 +326,18 @@ mod service {
         // paths immediately before opening/renaming them so a file swap can never redirect the
         // service's append stream into another target.
         for candidate in [&path, &rotated] {
-            if std::fs::symlink_metadata(candidate).is_ok() {
-                if let Err(reason) = verify_privileged_state_file(candidate) {
-                    eprintln!("refusing to use untrusted service log {candidate:?}: {reason}");
+            match std::fs::symlink_metadata(candidate) {
+                Ok(_) => {
+                    if let Err(reason) = verify_privileged_state_file(candidate) {
+                        eprintln!("refusing to use untrusted service log {candidate:?}: {reason}");
+                        return;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    eprintln!(
+                        "refusing to use service log {candidate:?}: cannot inspect it: {error}"
+                    );
                     return;
                 }
             }
@@ -349,11 +358,11 @@ mod service {
         }
     }
 
-    /// Rotate the active log to the single rotated slot, replacing an older rotation first.
+    /// Rotate the active log to the single rotated slot.
     ///
-    /// `rename` on Windows refuses to overwrite an existing destination, so without removing
-    /// `.log.1` the threshold would only ever rotate once and the service log would grow
-    /// unbounded on later restarts.
+    /// `std::fs::rename` replaces an existing destination on both Unix and Windows
+    /// (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` / replace-if-exists), so the previous
+    /// `.log.1` is replaced atomically and must not be deleted first.
     fn rotate_service_log(
         path: &std::path::Path,
         rotated: &std::path::Path,
@@ -366,11 +375,6 @@ mod service {
         };
         if !oversized {
             return Ok(());
-        }
-        match std::fs::remove_file(rotated) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
         }
         std::fs::rename(path, rotated)
     }

@@ -40,9 +40,11 @@ pub const SERVICE_LOG_FILE: &str = "tauterm-service.log";
 /// Single rotated service-log file replaced at the next rotation.
 pub const SERVICE_LOG_ROTATED_FILE: &str = "tauterm-service.log.1";
 
-/// Every file name a privileged TauTerm component reads, follows, renames or writes inside the
-/// protected state directory. The list is the single owner of that inventory: the directory
-/// bootstrap validates and quarantines each entry before any service/helper uses the directory.
+/// Every live state file a privileged TauTerm component trusts, opens, renames or rotates inside
+/// the protected state directory. The directory bootstrap validates and isolates each entry before
+/// any service/helper uses the directory. Timestamped ledger backups (`OWNERSHIP_STATE_FILE`
+/// plus a suffix) and atomic-write temp files are not trust evidence; they are never read for
+/// authorization and are cleaned up by uninstall patterns rather than this list.
 pub const PRIVILEGED_STATE_FILES: [&str; 4] = [
     OWNERSHIP_STATE_FILE,
     PENDING_TEMPORARY_PAIR_FILE,
@@ -132,10 +134,12 @@ pub fn ensure_ownership_state_dir() -> Result<PathBuf, String> {
     Ok(directory)
 }
 
-/// Remove any known state file that a privileged process cannot vouch for.
+/// Remove or isolate any known live state file that a privileged process cannot vouch for.
 ///
-/// Returns the number of discarded files. Only privileged callers reach this (it requires
-/// deleting files inside a protected directory).
+/// Returns the number of entries removed or isolated. A lone untrusted entry that cannot be
+/// deleted (for example a non-empty directory at a state-file name) is renamed aside so directory
+/// bootstrap and the service remain available; every later read still fails closed on provenance.
+/// Only privileged callers reach this (it modifies a protected directory).
 pub fn quarantine_untrusted_state_files(directory: &Path) -> Result<usize, String> {
     let mut discarded = 0usize;
     for name in PRIVILEGED_STATE_FILES {
@@ -152,27 +156,60 @@ pub fn quarantine_untrusted_state_files(directory: &Path) -> Result<usize, Strin
         };
 
         if let Err(reason) = verify_privileged_state_file(&path) {
-            // `remove_file` unlinks a symlink itself instead of its target; a junction or
-            // directory occupying a state path is removed with `remove_dir`, which never recurses.
-            let removed = if metadata.is_dir() {
-                std::fs::remove_dir(&path)
+            if discard_untrusted_state_entry(&path, name, &metadata) {
+                log::warn!(
+                    "discarded untrusted virtual-port state {:?}: {reason}",
+                    path
+                );
+                discarded += 1;
             } else {
-                std::fs::remove_file(&path)
-            };
-            removed.map_err(|error| {
-                format!(
-                    "failed to discard untrusted virtual-port state {}: {error}",
-                    path.display()
-                )
-            })?;
-            log::warn!(
-                "discarded untrusted virtual-port state {:?}: {reason}",
-                path
-            );
-            discarded += 1;
+                log::warn!(
+                    "could not isolate untrusted virtual-port state {:?}; later use stays fail-closed: {reason}",
+                    path
+                );
+            }
         }
     }
     Ok(discarded)
+}
+
+/// Remove an untrusted entry, or rename a directory/reparse entry aside without following it.
+///
+/// A non-empty directory planted at a state-file name must not wedge privileged bootstrap; moving
+/// it to a random sibling name frees the state path without reading or traversing attacker
+/// content. Plain files are unlinked directly. Failure to remove or isolate is logged and left
+/// to the per-read provenance checks rather than turning into a startup outage.
+fn discard_untrusted_state_entry(path: &Path, name: &str, metadata: &std::fs::Metadata) -> bool {
+    let is_reparse_point = file_attributes(path)
+        .is_some_and(|attributes| attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0);
+    if !metadata.is_dir() && std::fs::remove_file(path).is_ok() {
+        return true;
+    }
+    let quarantine = path.with_file_name(format!(
+        ".quarantine-{name}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    match std::fs::rename(path, &quarantine) {
+        Ok(()) => {
+            if metadata.is_dir() && !is_reparse_point {
+                // std remove_dir_all does not follow nested symlinks; a best-effort recursive
+                // cleanup avoids leaving a moved untrusted tree behind after normal handling.
+                let _ = std::fs::remove_dir_all(&quarantine);
+            } else if metadata.is_dir() {
+                let _ = std::fs::remove_dir(&quarantine);
+            } else {
+                let _ = std::fs::remove_file(&quarantine);
+            }
+            true
+        }
+        Err(error) => {
+            log::warn!(
+                "failed to discard or isolate untrusted virtual-port state {:?}: {error}",
+                path
+            );
+            false
+        }
+    }
 }
 
 /// Verify that a privileged state file was created by a privileged principal and is a regular,
@@ -185,9 +222,12 @@ pub fn verify_privileged_state_file(path: &Path) -> Result<(), String> {
         .ok_or_else(|| format!("failed to read attributes of {}", path.display()))?;
     let is_reparse_point = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
     let is_directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    if let Some(reason) = state_file_type_error(is_reparse_point, is_directory) {
+        return Err(format!("{}: {reason}", path.display()));
+    }
     let owner = file_owner_sid(path)?;
-    let hard_link_count = hard_link_count(path);
-    match state_file_provenance_error(&owner, is_reparse_point, is_directory, hard_link_count) {
+    let hard_link_count = hard_link_count(path)?;
+    match state_file_provenance_error(&owner, false, false, hard_link_count) {
         Some(reason) => Err(format!("{}: {reason}", path.display())),
         None => Ok(()),
     }
@@ -205,25 +245,30 @@ fn state_file_provenance_error(
     owner_sid: &str,
     is_reparse_point: bool,
     is_directory: bool,
-    hard_link_count: Option<u32>,
+    hard_link_count: u32,
 ) -> Option<String> {
-    if is_reparse_point {
-        return Some("is a reparse point, not a regular ownership file".into());
+    if let Some(reason) = state_file_type_error(is_reparse_point, is_directory) {
+        return Some(reason);
     }
-    if is_directory {
-        return Some("is a directory, not a regular ownership file".into());
-    }
-    if let Some(count) = hard_link_count {
-        if count != 1 {
-            return Some(format!(
-                "has {count} hard links, so it may be an alias of another file"
-            ));
-        }
+    if hard_link_count != 1 {
+        return Some(format!(
+            "has {hard_link_count} hard links, so it may be an alias of another file"
+        ));
     }
     if !is_privileged_owner_sid(owner_sid) {
         return Some(format!(
             "owned by {owner_sid}, which is not SYSTEM or Administrators"
         ));
+    }
+    None
+}
+
+fn state_file_type_error(is_reparse_point: bool, is_directory: bool) -> Option<String> {
+    if is_reparse_point {
+        return Some("is a reparse point, not a regular ownership file".into());
+    }
+    if is_directory {
+        return Some("is a directory, not a regular ownership file".into());
     }
     None
 }
@@ -234,11 +279,23 @@ fn file_attributes(path: &Path) -> Option<u32> {
     (attributes != INVALID_FILE_ATTRIBUTES).then_some(attributes)
 }
 
-fn hard_link_count(path: &Path) -> Option<u32> {
-    let file = std::fs::File::open(path).ok()?;
+fn hard_link_count(path: &Path) -> Result<u32, String> {
+    let file = std::fs::File::open(path).map_err(|error| {
+        format!(
+            "failed to open {} to inspect its hard-link count: {error}",
+            path.display()
+        )
+    })?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
-    (ok != 0).then_some(info.nNumberOfLinks)
+    if ok == 0 {
+        return Err(format!(
+            "failed to inspect the hard-link count of {} (Win32 {})",
+            path.display(),
+            unsafe { GetLastError() }
+        ));
+    }
+    Ok(info.nNumberOfLinks)
 }
 
 fn file_owner_sid(path: &Path) -> Result<String, String> {
@@ -411,33 +468,41 @@ mod tests {
 
     #[test]
     fn user_owned_or_redirected_ledgers_are_rejected() {
-        assert!(state_file_provenance_error("S-1-5-18", false, false, Some(1)).is_none());
-        assert!(state_file_provenance_error("S-1-5-32-544", false, false, Some(1)).is_none());
+        assert!(state_file_provenance_error("S-1-5-18", false, false, 1).is_none());
+        assert!(state_file_provenance_error("S-1-5-32-544", false, false, 1).is_none());
         // The forged-ledger case: a standard user created the file before the first privileged run.
         assert!(
-            state_file_provenance_error("S-1-5-21-1-2-3-1001", false, false, Some(1))
+            state_file_provenance_error("S-1-5-21-1-2-3-1001", false, false, 1)
                 .unwrap()
                 .contains("not SYSTEM or Administrators")
         );
         // A junction/symlink would redirect the protected ledger to attacker-controlled content.
-        assert!(
-            state_file_provenance_error("S-1-5-32-544", true, false, Some(1))
-                .unwrap()
-                .contains("reparse point")
-        );
+        assert!(state_file_provenance_error("S-1-5-32-544", true, false, 1)
+            .unwrap()
+            .contains("reparse point"));
         // A directory at the ledger path is not a regular ownership file even when its owner
         // looks privileged; quarantine must remove it instead of letting every read fail.
-        assert!(
-            state_file_provenance_error("S-1-5-32-544", false, true, Some(1))
-                .unwrap()
-                .contains("directory")
-        );
+        assert!(state_file_provenance_error("S-1-5-32-544", false, true, 1)
+            .unwrap()
+            .contains("directory"));
         // An alias can let another owner rewrite a file that otherwise looks privileged.
-        assert!(
-            state_file_provenance_error("S-1-5-32-544", false, false, Some(2))
-                .unwrap()
-                .contains("hard links")
-        );
-        assert!(state_file_provenance_error("S-1-5-18", false, false, None).is_none());
+        assert!(state_file_provenance_error("S-1-5-32-544", false, false, 2)
+            .unwrap()
+            .contains("hard links"));
+    }
+
+    #[test]
+    fn hard_link_count_reads_a_file_currently_open_for_append() {
+        use std::io::Write;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tauterm-service.log");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"service log line\n").unwrap();
+        assert_eq!(hard_link_count(&path).unwrap(), 1);
     }
 }

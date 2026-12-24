@@ -41,7 +41,7 @@ COM/tty 名称是瞬时属性，不能把它当成未来 same-device reconnect �
 - Windows 由受控的 com0com 后端创建端口对，生产安装场景优先通过特权服务执行；特权服务不可用时进入 `direct-uac-on-demand`。Release helper 仅信任 Program Files 下的受保护安装目录；portable/user-writable release 不执行 privileged setupc。该回退通过当前 TauTerm 可执行文件启动窄类型 one-shot UAC helper，普通 GUI 不执行 `setupc.exe`，也不会仅因普通启动而进入待清理流程：`setupc list`/orphan 对账只在受保护入口确认 owned ledger 或 `temporary-driver-pair.json` 待处理标记存在时运行，两者皆空不启动 setupc；创建、安装、手动清理等明确动作才进入特权事务；
 - Linux/macOS 使用进程内 POSIX PTY 桥接，不依赖外部 helper。
 
-驱动状态由 SCM 的真实服务状态给出，而不是“注册表里存在服务键”这一个布尔值：`installed` 只表示驱动服务已注册，`running` 才表示已加载。虚拟端口创建前会先尝试启动已注册但停止的 com0com 服务并记录真实错误；启动失败不会把“已注册”报告为就绪。只有 owned ledger 或 pending 临时对标记存在时，启动/`hello` 才对账并运行 `setupc list`；两者皆空不触发任何 setupc 进程。
+驱动状态由 SCM 的真实服务状态给出，而不是“注册表里存在服务键”这一个布尔值：`installed` 只表示驱动服务已注册，`running` 才表示已加载。虚拟端口创建前会先尝试启动已注册但停止的 com0com 服务并记录真实错误；启动失败不会把“已注册”报告为就绪。只有 owned ledger 非空时，启动/`hello` 才按账本对账并运行 `setupc list`；pending 临时对标记只在服务启动、显式安装/创建重试或手动清理时对账；owned ledger 与 pending 标记都为空时不触发任何 setupc 进程。
 
 Serial 运行时只调用统一的 `ensure_endpoints` capability，并消费强类型的创建失败语义；驱动安装、UAC、特权服务选择和 setupc 文本错误归一化全部留在 virtual-port backend 边界，Serial 不通过字符串猜测平台权限状态。
 
@@ -79,7 +79,7 @@ Windows endpoint 删除权限只来自 TauTerm 自己的**受保护 ownership le
 
 `%ProgramData%\TauTerm\virtual-port\com0com_state.json`
 
-目录由特权进程创建/修复 DACL：Authenticated Users 只读，SYSTEM 与 Administrators 完全控制；普通 GUI 可以读取 ownership 用于隐藏内部 bridge、计算 orphan，但**不能写入或伪造删除授权**。同一目录下的 `temporary-driver-pair.json` 与服务日志属于同一特权状态面，必须通过相同的来源、非重解析点和单硬链接校验；首次接管目录时不可信状态文件全部丢弃。状态记录包含完整 `VirtualEndpoint` 和创建 owner PID；当前进程/服务仍持有的 endpoint 另外存在内存 `active_endpoints` 中。
+目录由特权进程创建/修复 DACL：Authenticated Users 只读，SYSTEM 与 Administrators 完全控制；普通 GUI 可以读取 ownership 用于隐藏内部 bridge、计算 orphan，但**不能写入或伪造删除授权**。同一目录下的 `temporary-driver-pair.json` 与两份服务日志属于同一组活动特权状态，必须通过相同的来源、非重解析点和可读取的单硬链接校验；首次接管目录时不可信活动状态文件会被删除或改名隔离，之后每次读取仍 fail closed。时间戳账本备份与原子写临时文件不作为信任依据。状态记录包含完整 `VirtualEndpoint` 和创建 owner PID；当前进程/服务仍持有的 endpoint 另外存在内存 `active_endpoints` 中。
 
 语义上：
 

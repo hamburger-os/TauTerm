@@ -63,6 +63,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     () => new Set<string>(),
   );
   const toastIdRef = useRef(0);
+  const stackRef = useRef<HTMLDivElement>(null);
+  const seenNotificationKeysRef = useRef<Set<string>>(new Set());
 
   const showToast = useCallback((type: ToastType, message: string, options?: ToastOptions) => {
     const key = options?.key ?? `${type}:${message}`;
@@ -124,12 +126,30 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       .filter(item => !dismissedHealthIds.has(item.id)),
     [startupHealth, dismissedHealthIds],
   );
+  const notificationKeys = [
+    ...healthNotifications.map(item => `${HEALTH_ID_PREFIX}${item.id}`),
+    ...toasts.map(toast => `${TOAST_ID_PREFIX}${toast.id}`),
+  ];
+  const notificationSignature = notificationKeys.join("\u0000");
+
+  // Appended cards live below the fold once the stack is bounded. Reveal genuinely new
+  // notifications without scrolling on same-key refreshes, pauses or dismissals.
+  useEffect(() => {
+    const stack = stackRef.current;
+    const seen = seenNotificationKeysRef.current;
+    const hasNewNotification = notificationKeys.some(key => !seen.has(key));
+    seenNotificationKeysRef.current = new Set(notificationKeys);
+    if (hasNewNotification && stack) {
+      stack.scrollTop = stack.scrollHeight;
+    }
+  }, [notificationSignature]);
 
   return (
     <ToastContext.Provider value={contextValue}>
       {children}
       {(healthNotifications.length > 0 || toasts.length > 0) && (
         <div
+          ref={stackRef}
           className={styles.stack}
           data-testid="notification-stack"
           role="region"
