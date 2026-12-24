@@ -1,4 +1,5 @@
 import { tcpFixture, udpFixture, availableTcpPort, tcpClient, ftpDirectoryFixture } from "../helpers/loopback.mjs";
+import { dismissStartupHealthNotifications } from "../helpers/notifications.mjs";
 import { mkdtemp, rmdir, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -379,6 +380,13 @@ describe("TauTerm runtime smoke", () => {
       console.error("TauTerm startup diagnostics:", JSON.stringify(diagnostics, null, 2));
       throw error;
     }
+    // A degraded startup item (for example missing com0com payload files in the isolated E2E
+    // staging) stays closable in the bottom-right stack; close it before normal UI clicks so
+    // the persistent card cannot cover Send/Start/Save controls.
+    await dismissStartupHealthNotifications();
+    await browser.execute(() => {
+      window.__tautermE2ePointerEvents = [];
+    });
     const previousFixtures = [];
     for (const entry of await $$('[data-testid="session-entry"]')) {
       const name = await entry.getAttribute("data-session-name");

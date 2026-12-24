@@ -35,6 +35,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 
+import { dismissStartupHealthNotifications } from "../helpers/notifications.mjs";
 import {
   MEASUREMENT_KIND,
   SCHEMA_VERSION,
@@ -762,6 +763,7 @@ describe("TauTerm render/throughput performance", () => {
     prefsPinned = false;
     try {
       await waitForAppInteractive();
+      await dismissStartupHealthNotifications();
       await installErrorCollectors();
       originals = await pinPreferences();
       prefsPinned = true;
