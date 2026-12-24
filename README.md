@@ -30,7 +30,7 @@ Core engineering workflows are **local-first**: they are intended to remain usef
 
 > This README describes the current `master` branch. Packaged releases may lag behind `master`; see [CHANGELOG.md](CHANGELOG.md) for the canonical change history.
 
-> **Upgrading to 0.7.0 from 0.6.x? Back up your TauTerm app data first.** 0.7.0 starts with a new Session Library: legacy saved sessions are preserved but not imported, and the old workspace layout is reset. Downgrading is not a migration path. Read the [0.7.0 upgrade notes](CHANGELOG.md#070--2026-12-19) before installing.
+> **Upgrading from 0.6.x to 0.7.x (including 0.7.1)? Back up your TauTerm app data first.** The 0.7 line starts with a new Session Library: legacy saved sessions are preserved but not imported, and the old workspace layout is reset. Downgrading is not a migration path. Read the [0.7.1 upgrade notes](CHANGELOG.md#071--2026-12-24) and the [0.7.0 storage details](CHANGELOG.md#070--2026-12-19) before installing.
 
 ![TauTerm workspace](docs/assets/hero-en.webp)
 
