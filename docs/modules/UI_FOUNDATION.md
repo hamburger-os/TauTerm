@@ -57,7 +57,7 @@ React 应用由全局上下文和通用组件组成：
 - 右侧可折叠工具面板使用 CSS 布局状态完成展开/收起，不为装饰性高度动画持续挂载 ResizeObserver；
 - ErrorBoundary、`window.error` 与 `unhandledrejection` 通过统一诊断桥进入 Rust System Log，并进行重复错误节流；公共错误页只消费 i18n key；
 - Windows/Linux 的真实 TauTerm WebView 使用稳定 `data-testid` 合同通过外部 `tauri-driver` 执行最小运行时 smoke，测试自动化不进入生产运行时插件边界；
-- 全局通知只有一个渲染落点：右下通知栈同时承载临时 Toast 与可关闭、持久的启动健康通知；到期计时、去重、hover/focus 暂停与消息专属的关闭按钮可访问名由 `ToastProvider` 统一拥有，展示组件不自行计时。启动健康按等级分流：真实 Degraded 项进入通知栈；Info 项（旧 `sessions.json` 未迁移须知、在受信任安装位置确认缺失的 com0com 驱动未安装、可用 direct-UAC 回退等）不作为全局告警——旧库须知在会话库面板内联呈现并持久确认，按需安装/回退状态不预先占用全局通知，只在 Serial 能力入口的安装/修复动作结果或失败错误中表达（驱动文件缺失、无法验证驱动状态或不可用回退仍是 Degraded 通知）；不存在通用通知中心；
+- 全局通知只有一个渲染落点：右下通知栈同时承载临时 Toast 与可关闭、持久的启动健康通知；到期计时、去重、hover/focus 暂停与消息专属的关闭按钮可访问名由 `ToastProvider` 统一拥有，展示组件不自行计时。通知栈受视口高度约束并可滚动，多子系统同时降级时所有卡片与关闭动作仍可到达。启动健康的等级归类、状态判定与各能力入口的呈现责任由 [PLATFORM_SECURITY.md](PLATFORM_SECURITY.md) 及所属能力模块拥有；本模块只定义呈现路由：Degraded 项进入通知栈并保持到用户关闭；Info 项不进入全局告警，旧库须知由会话库面板内联呈现并持久确认，其余 Info 由所属能力入口或诊断按需呈现；不存在通用通知中心；
 - 底边 `StatusBar` 是应用唯一常驻状态带：全局组件只负责 surface、左右区域、排序与响应式收缩，不解释 Serial/SSH/Modbus/TRDP 等协议字段；左侧表达当前活跃 Session 的运行上下文，右侧由应用壳独占，保留版本、更新器等应用级状态；
 - 协议专属运行信息统一通过 `PluginRegistration.statusBarItems` 注入左侧。状态项 ID 在插件注册时校验唯一，宿主渲染 key 自动加入 plugin namespace；插件 API 不提供右侧对齐入口，避免协议模块把应用级区域变成第二套状态栏；
 - 状态项视觉统一复用 `StatusBarPrimitives` 提供的 Text / Badge / Indicator / Action / Group。插件可以组合运行态内容，但不各自复制 padding、badge、action、focus 与颜色规则；复杂编辑仍回到 Session 工作区；

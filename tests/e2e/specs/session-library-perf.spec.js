@@ -170,13 +170,15 @@ describe("Session Library 10k real-WebView benchmark", () => {
     });
     if (identifier !== "com.tauterm.e2e") throw new Error(`benchmark must run in com.tauterm.e2e, got ${identifier}`);
     await waitApp();
-    await dismissStartupHealthNotifications();
     const seeded = await invoke("session_library_e2e_seed", { count: LIBRARY_PERF_WORKLOAD.assets });
     if (!seeded || seeded.__error || seeded.count !== LIBRARY_PERF_WORKLOAD.assets) {
       throw new Error(`could not seed deterministic 10k library: ${JSON.stringify(seeded)}`);
     }
     await browser.refresh();
     await waitApp();
+    // Refresh remounts the provider and re-fetches startup health, so dismiss only after the
+    // refreshed app is ready; a call before refresh is discarded with the old document.
+    await dismissStartupHealthNotifications();
     environment = await browser.execute(() => ({
       platform: navigator.platform,
       userAgent: navigator.userAgent,

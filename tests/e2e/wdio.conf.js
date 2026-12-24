@@ -36,7 +36,7 @@ export const config = {
   // The fault-injection spec needs a non-default environment, so it runs as its own invocation
   // (TAUTERM_E2E_FAULT_INJECTION=1) against the same real WebView build. The render/throughput
   // benchmark is likewise opt-in (TAUTERM_E2E_PERF=1 or wdio.perf.conf.js) so the default
-  // selection stays the 23 runtime smoke tests and the fault-injection selection stays 2 tests.
+  // selection stays the 26 runtime smoke tests and the fault-injection selection stays 2 tests.
   specs: [
     process.env.TAUTERM_E2E_PERF === "1"
       ? "./specs/render-perf.spec.js"

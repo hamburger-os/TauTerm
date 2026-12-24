@@ -38,10 +38,10 @@ COM/tty 名称是瞬时属性，不能把它当成未来 same-device reconnect �
 
 虚拟串口是平台能力而不是协议替代品：
 
-- Windows 由受控的 com0com 后端创建端口对，生产安装场景优先通过特权服务执行；特权服务不可用时进入 `direct-uac-on-demand`。Release helper 仅信任 Program Files 下的受保护安装目录；portable/user-writable release 不执行 privileged setupc。该回退通过当前 TauTerm 可执行文件启动窄类型 one-shot UAC helper，普通 GUI 不执行 `setupc.exe`，普通启动也不运行 `setupc list` 或 orphan 清理；只有创建、安装、手动清理等明确动作才进入特权事务；
+- Windows 由受控的 com0com 后端创建端口对，生产安装场景优先通过特权服务执行；特权服务不可用时进入 `direct-uac-on-demand`。Release helper 仅信任 Program Files 下的受保护安装目录；portable/user-writable release 不执行 privileged setupc。该回退通过当前 TauTerm 可执行文件启动窄类型 one-shot UAC helper，普通 GUI 不执行 `setupc.exe`，也不会仅因普通启动而进入待清理流程：`setupc list`/orphan 对账只在受保护入口确认 owned ledger 或 `temporary-driver-pair.json` 待处理标记存在时运行，两者皆空不启动 setupc；创建、安装、手动清理等明确动作才进入特权事务；
 - Linux/macOS 使用进程内 POSIX PTY 桥接，不依赖外部 helper。
 
-驱动状态由 SCM 的真实服务状态给出，而不是“注册表里存在服务键”这一个布尔值：`installed` 只表示驱动服务已注册，`running` 才表示已加载。虚拟端口创建前会先尝试启动已注册但停止的 com0com 服务并记录真实错误；启动失败不会把“已注册”报告为就绪。只有 owned ledger 非空时，启动/`hello` 才对账并运行 `setupc list`；空账本不触发任何 setupc 进程。
+驱动状态由 SCM 的真实服务状态给出，而不是“注册表里存在服务键”这一个布尔值：`installed` 只表示驱动服务已注册，`running` 才表示已加载。虚拟端口创建前会先尝试启动已注册但停止的 com0com 服务并记录真实错误；启动失败不会把“已注册”报告为就绪。只有 owned ledger 或 pending 临时对标记存在时，启动/`hello` 才对账并运行 `setupc list`；两者皆空不触发任何 setupc 进程。
 
 Serial 运行时只调用统一的 `ensure_endpoints` capability，并消费强类型的创建失败语义；驱动安装、UAC、特权服务选择和 setupc 文本错误归一化全部留在 virtual-port backend 边界，Serial 不通过字符串猜测平台权限状态。
 
@@ -65,7 +65,7 @@ external COM → actor serial read → SessionIo confirmed write → 物理 COM6
 
 桥接不挂在 UI `on_data` 回调。物理 → 虚拟方向只有一个**有界 DataPlane subscription pump**，它只负责接收与非阻塞 fan-out，绝不执行可能阻塞的虚拟端口 I/O。DataPlane subscription 支持按消费者指定消息容量并记录明确的 detach reason；VPort 根据串口线速给上游分配有限 burst 窗口，避免 Windows 驱动产生大量小 chunk 时被通用 256-message 默认值误摘除，同时仍有硬上限。每个 external endpoint 独占自己的 Endpoint Actor、单一 bridge handle 与按字节计量的有界 egress backlog；Windows bridge handle 直接以 `FILE_FLAG_OVERLAPPED` 打开，Actor 通过 `WaitCommEvent(EV_DSR | EV_ERR | EV_RXCHAR)` 接收 peer/RX/线路错误事件，并用独立 `OVERLAPPED` 执行 `ReadFile` / `WriteFile`。同一个 Windows COM 资源不会被 `try_clone` 给并发 reader/writer worker。一个外部工具停止读取时只能耗尽自己的 endpoint 预算，不能拖慢 DataPlane subscription，也不能阻塞其它虚拟端口。多个 endpoint 共享物理数据块的不可变引用，fan-out 不为每个端口复制整块数据。写停滞判定必须考虑当前线速和剩余字节的名义发送时长（至少 2 s，并按剩余字节动态放宽）；不能用固定 2 s 把 9600 8N1 下 4 KiB 的正常传输误判为停滞/丢数据。
 
-多个请求的虚拟端点采用原子启动：所有内部 endpoint 必须在任何 Actor 启动之前同步打开成功，任何一个失败都会判定本次 VPort 启动失败并回滚刚创建的 endpoint 资源。`setupc install` 返回及 `setupc list` 已报告映射并不保证 com0com 的 PnP COM 节点已可打开（断开后立即重连曾出现 `CreateFileW(\\.\COM21)` 返回 Win32 2 的竞态），因此 Windows bridge 在启动 Actor 前对每个内部 endpoint 做最多 4 s 的有界就绪等待，仅对 `FILE_NOT_FOUND` / `ACCESS_DENIED` / `NOT_READY` / `BUSY` 这类节点尚未就绪的瞬态每 100 ms 重试打开；一旦打开，Actor 运行期间不自动重开、不隐藏 I/O 错误。等待耗尽仍失败则按原子启动规则回滚本次已创建端点。VPort 是可选能力，启动失败只报告 `virtual-port-failed`，不能把已经有效建立的物理 Serial Session 伪装成连接失败。Session cleanup 在关闭 DataPlane 之前先调用 `SessionService::prepare_data_plane_shutdown`，Serial 在该 hook 中停止 bridge pump/actors；随后才关闭 DataPlane、等待 teardown delay、最终 `shutdown` 销毁端点。这样普通断开不会把 DataPlane 的正常 `Closed/Disconnected` 误判为 bridge Fatal。Windows Actor 在自己的 handle 上通过 `CancelIoEx` 取消未完成的 overlapped comm/read/write，再退出并由 Bridge join。持有 COM handle 的 worker 不允许超时后 detach。
+多个请求的虚拟端点采用原子启动：所有内部 endpoint 必须在任何 Actor 启动之前同步打开成功，任何一个失败都会判定本次 VPort 启动失败并回滚刚创建的 endpoint 资源。`setupc install` 返回及 `setupc list` 已报告映射并不保证 com0com 的 PnP COM 节点已可打开（断开后立即重连曾出现 `CreateFileW(\\.\COM21)` 返回 Win32 2 的竞态），因此 Windows bridge 在启动 Actor 前对每个内部 endpoint 做最多 4 s 的有界就绪等待，仅对 `FILE_NOT_FOUND` / `ACCESS_DENIED` / `NOT_READY` / `BUSY` 这类节点尚未就绪的瞬态每 100 ms 重试打开；一旦打开，Actor 运行期间不自动重开、不隐藏 I/O 错误。等待耗尽仍失败则按原子启动规则回滚本次已创建端点：Service 后端立即移除；direct-UAC GUI 只把端点记为受保护 ledger 中等待下一次创建或手动清理的 deferred orphan，不立即删除 external COM。VPort 是可选能力，启动失败只报告 `virtual-port-failed`，不能把已经有效建立的物理 Serial Session 伪装成连接失败。Session cleanup 在关闭 DataPlane 之前先调用 `SessionService::prepare_data_plane_shutdown`，Serial 在该 hook 中停止 bridge pump/actors；随后才关闭 DataPlane、等待 teardown delay、最终 `shutdown` 销毁端点。这样普通断开不会把 DataPlane 的正常 `Closed/Disconnected` 误判为 bridge Fatal。Windows Actor 在自己的 handle 上通过 `CancelIoEx` 取消未完成的 overlapped comm/read/write，再退出并由 Bridge join。持有 COM handle 的 worker 不允许超时后 detach。
 
 X/Y/ZModem 获得 Exclusive lease 时 Endpoint Actor 不再读取 external endpoint 的新字节，避免消费随后无法写入物理端口的数据；lease 释放后恢复共享桥接。DataPlane subscription 自身若溢出/断开，或 virtual → physical 的确认写失败，说明共享数据面已经失去完整性，属于整个 Bridge 的明确失败。单个 external endpoint 的写入/读取持续无进展或 egress 预算耗尽则只把该 endpoint 标记为 `backpressured`，暂停它的双向镜像并保留父 Serial Session、其它 endpoint 与 bridge supervisor。
 
@@ -79,7 +79,7 @@ Windows endpoint 删除权限只来自 TauTerm 自己的**受保护 ownership le
 
 `%ProgramData%\TauTerm\virtual-port\com0com_state.json`
 
-目录由特权进程创建/修复 DACL：Authenticated Users 只读，SYSTEM 与 Administrators 完全控制；普通 GUI 可以读取 ownership 用于隐藏内部 bridge、计算 orphan，但**不能写入或伪造删除授权**。状态记录包含完整 `VirtualEndpoint` 和创建 owner PID；当前进程/服务仍持有的 endpoint 另外存在内存 `active_endpoints` 中。
+目录由特权进程创建/修复 DACL：Authenticated Users 只读，SYSTEM 与 Administrators 完全控制；普通 GUI 可以读取 ownership 用于隐藏内部 bridge、计算 orphan，但**不能写入或伪造删除授权**。同一目录下的 `temporary-driver-pair.json` 与服务日志属于同一特权状态面，必须通过相同的来源、非重解析点和单硬链接校验；首次接管目录时不可信状态文件全部丢弃。状态记录包含完整 `VirtualEndpoint` 和创建 owner PID；当前进程/服务仍持有的 endpoint 另外存在内存 `active_endpoints` 中。
 
 语义上：
 

@@ -13,6 +13,7 @@ import Toast, { type ToastType } from "../components/common/Toast";
 import styles from "../components/common/Toast.module.css";
 import {
   addNotification,
+  expireNotification,
   pauseNotification as pauseTimedNotification,
   removeNotification,
   resumeNotification as resumeTimedNotification,
@@ -106,9 +107,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const timers = toasts.flatMap(toast => {
       if (toast.expiresAt === null) return [];
-      const delay = Math.max(0, toast.expiresAt - Date.now());
+      const deadline = toast.expiresAt;
+      const delay = Math.max(0, deadline - Date.now());
       return [setTimeout(() => {
-        setToasts(prev => removeNotification(prev, toast.id));
+        setToasts(prev => expireNotification(prev, toast.id, deadline));
       }, delay)];
     });
     return () => {

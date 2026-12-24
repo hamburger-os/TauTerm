@@ -88,6 +88,23 @@ export function removeNotification(
   return previous.filter(item => item.id !== id);
 }
 
+/**
+ * Expire a timed notification only when the timer's deadline is still current.
+ *
+ * A same-key refresh keeps the card id but assigns a new deadline, and a pause clears the
+ * deadline. An already-queued timer from the previous deadline must not remove that refreshed or
+ * paused card.
+ */
+export function expireNotification(
+  previous: TimedNotification[],
+  id: number,
+  expectedExpiresAt: number,
+): TimedNotification[] {
+  const target = previous.find(item => item.id === id);
+  if (!target || target.expiresAt !== expectedExpiresAt) return previous;
+  return removeNotification(previous, id);
+}
+
 /** Freeze a timed notification's remaining time. Returns the same array when nothing changed. */
 export function pauseNotification(
   previous: TimedNotification[],

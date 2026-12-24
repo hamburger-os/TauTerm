@@ -8,8 +8,9 @@
 //! `TAUTERM_FAULT_INJECT=service_down,driver_missing,webview_old` lets a test exercise the
 //! Degraded/Fatal startup paths that are otherwise hard to produce on a developer machine:
 //!
-//! - `service_down` — the `virtual_port_privilege` health item reports Degraded even though the
-//!   debug build uses its development backend;
+//! - `service_down` — mirrors the real release failure mode where the privileged service is
+//!   unavailable and the direct-UAC fallback is unusable: `virtual_port_privilege_unavailable`
+//!   reports Degraded instead of the debug build's Ok development backend;
 //! - `driver_missing` — the driver file probe reports missing, so the startup emits the usual
 //!   degraded state and `com0com-driver-missing` event;
 //! - `webview_old` — the platform profile reports a WebView below the floor, so startup takes
@@ -88,24 +89,27 @@ impl Faults {
         }
     }
 
-    /// Simulate the privileged service being unavailable for startup health. The debug build
-    /// normally records its development backend as Ok; the real service path is release-only.
+    /// Simulate the privileged service being unavailable with no usable direct-UAC fallback.
+    ///
+    /// The debug build normally records its development backend under `virtual_port_privilege`
+    /// as Ok. Replace that item with the same real `virtual_port_privilege_unavailable` Degraded
+    /// item (and localized copy) that a release build records outside Program Files, rather than
+    /// changing the level of an item whose message describes the benign Info fallback state.
     pub fn apply_health_overrides(&self, health: &mut StartupHealth) {
         if !self.contains(Fault::ServiceDown) {
             return;
         }
-        let detail = "fault injection: privileged service unavailable".to_string();
-        match health
-            .items
-            .iter_mut()
-            .find(|item| item.id == "virtual_port_privilege")
-        {
-            Some(item) => {
-                item.level = HealthLevel::Degraded;
-                item.detail = detail;
-            }
-            None => health.record("virtual_port_privilege", HealthLevel::Degraded, detail),
-        }
+        let detail =
+            "fault injection: privileged service unavailable and direct-UAC fallback disabled"
+                .to_string();
+        health.items.retain(|item| {
+            item.id != "virtual_port_privilege" && item.id != "virtual_port_privilege_unavailable"
+        });
+        health.record(
+            "virtual_port_privilege_unavailable",
+            HealthLevel::Degraded,
+            detail,
+        );
     }
 }
 
@@ -131,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn service_down_replaces_the_ok_privilege_item() {
+    fn service_down_reports_the_real_degraded_privilege_item() {
         let mut health = StartupHealth::default();
         health.record(
             "virtual_port_privilege",
@@ -142,10 +146,14 @@ mod tests {
         Faults::parse("service_down")
             .unwrap()
             .apply_health_overrides(&mut health);
+        assert!(!health
+            .items
+            .iter()
+            .any(|item| item.id == "virtual_port_privilege"));
         let item = health
             .items
             .iter()
-            .find(|item| item.id == "virtual_port_privilege")
+            .find(|item| item.id == "virtual_port_privilege_unavailable")
             .unwrap();
         assert_eq!(item.level, HealthLevel::Degraded);
         assert!(item.detail.contains("fault injection"));

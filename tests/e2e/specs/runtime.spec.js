@@ -1403,6 +1403,19 @@ describe("TauTerm runtime smoke", () => {
       await browser.execute(entry => entry.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true })), await sessionEntry(beta));
       await testId("library-selection-bar").waitForDisplayed();
       expect(await testId("selection-edit").isDisplayed()).toBe(true);
+
+      // Regression for the React #310 crash: opening Batch Connect used to add a hook after the
+      // closed-state return. The dialog must open for the real selection and close without
+      // connecting or unmounting the shell.
+      await testId("selection-connect").click();
+      await testId("batch-connect-dialog").waitForDisplayed();
+      await testId("batch-connect-confirm").waitForDisplayed();
+      expect(await findInstanceEntry(alpha)).toBeNull();
+      expect(await findInstanceEntry(beta)).toBeNull();
+      await browser.keys("Escape");
+      await testId("batch-connect-dialog").waitForExist({ reverse: true });
+      await testId("library-selection-bar").waitForDisplayed();
+
       await testId("selection-edit").click();
       await testId("batch-edit-dialog").waitForDisplayed();
       await testId("batch-field-favorite").click();

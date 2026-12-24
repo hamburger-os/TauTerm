@@ -29,10 +29,12 @@ describe("TauTerm startup health fault injection", () => {
     });
     expect(health.error).toBeUndefined();
     expect(Array.isArray(health.items)).toBe(true);
-    const privilege = health.items.find(item => item.id === "virtual_port_privilege");
-    expect(privilege).toBeDefined();
-    expect(privilege.level).toBe("degraded");
-    expect(privilege.detail).toContain("fault injection");
+    const unavailable = health.items.find(item => item.id === "virtual_port_privilege_unavailable");
+    expect(unavailable).toBeDefined();
+    expect(unavailable.level).toBe("degraded");
+    expect(unavailable.detail).toContain("fault injection");
+    // The benign Info fallback item must be replaced, not relabelled as a degradation.
+    expect(health.items.some(item => item.id === "virtual_port_privilege")).toBe(false);
     // The injected state must not fake a fatal failure: the app is usable and shows a notification.
     expect(health.items.some(item => item.level === "fatal")).toBe(false);
   });
@@ -42,8 +44,18 @@ describe("TauTerm startup health fault injection", () => {
     const stack = $('[data-testid="notification-stack"]');
     await stack.waitForDisplayed();
     expect(await stack.getAttribute("role")).toBe("region");
+    // Many simultaneous degradations must scroll inside the viewport instead of pushing the
+    // oldest notice and its close control above the window.
+    const stackLayout = await browser.execute(() => {
+      const element = document.querySelector('[data-testid="notification-stack"]');
+      const style = element ? getComputedStyle(element) : null;
+      return style ? { overflowY: style.overflowY, maxHeight: style.maxHeight } : null;
+    });
+    expect(stackLayout).not.toBeNull();
+    expect(stackLayout.overflowY).toBe("auto");
+    expect(stackLayout.maxHeight).not.toBe("none");
 
-    const notice = $(persistentSelector);
+    const notice = $('[data-testid="notification"][data-notification-id="health:virtual_port_privilege_unavailable"]');
     await notice.waitForDisplayed();
     expect(await notice.getAttribute("data-persistent")).toBe("true");
     const text = (await notice.getText()).trim();
@@ -76,6 +88,7 @@ describe("TauTerm startup health fault injection", () => {
     const before = (await $$(persistentSelector)).length;
     expect(before).toBeGreaterThan(0);
     await close.click();
+    await notice.waitForExist({ reverse: true });
     await browser.waitUntil(
       async () => (await $$(persistentSelector)).length < before,
       { timeout: 5_000, timeoutMsg: "Persistent startup health notification did not close" },
