@@ -18,6 +18,7 @@ import {
 } from "../src/core/startup-notices.ts";
 import {
   addNotification,
+  expireNotification,
   pauseNotification,
   removeNotification,
   resumeNotification,
@@ -129,6 +130,14 @@ assert.equal(
   resumeNotification(refreshedWhilePaused, 1, 10000).find(item => item.id === 1).expiresAt,
   15000,
 );
+// A timer armed for an old deadline must not delete a refreshed or paused card.
+assert.deepEqual(
+  expireNotification(resumed, 1, 9000).map(item => item.id),
+  [1, 2],
+  "a stale timer must not expire a card whose deadline was refreshed",
+);
+assert.deepEqual(expireNotification(paused, 1, 9000).map(item => item.id), [1, 2]);
+assert.deepEqual(expireNotification(resumed, 1, 11000).map(item => item.id), [2]);
 const persistentToast = addNotification([], {
   id: 9, type: "warning", message: "stays", key: "p", durationMs: null, now: 1000,
 });

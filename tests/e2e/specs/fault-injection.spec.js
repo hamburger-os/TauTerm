@@ -29,10 +29,12 @@ describe("TauTerm startup health fault injection", () => {
     });
     expect(health.error).toBeUndefined();
     expect(Array.isArray(health.items)).toBe(true);
-    const privilege = health.items.find(item => item.id === "virtual_port_privilege");
-    expect(privilege).toBeDefined();
-    expect(privilege.level).toBe("degraded");
-    expect(privilege.detail).toContain("fault injection");
+    const unavailable = health.items.find(item => item.id === "virtual_port_privilege_unavailable");
+    expect(unavailable).toBeDefined();
+    expect(unavailable.level).toBe("degraded");
+    expect(unavailable.detail).toContain("fault injection");
+    // The benign Info fallback item must be replaced, not relabelled as a degradation.
+    expect(health.items.some(item => item.id === "virtual_port_privilege")).toBe(false);
     // The injected state must not fake a fatal failure: the app is usable and shows a notification.
     expect(health.items.some(item => item.level === "fatal")).toBe(false);
   });
@@ -42,8 +44,46 @@ describe("TauTerm startup health fault injection", () => {
     const stack = $('[data-testid="notification-stack"]');
     await stack.waitForDisplayed();
     expect(await stack.getAttribute("role")).toBe("region");
+    // Many simultaneous degradations must scroll inside the viewport instead of pushing the
+    // oldest notice and its close control above the window.
+    const stackLayout = await browser.execute(() => {
+      const element = document.querySelector('[data-testid="notification-stack"]');
+      const style = element ? getComputedStyle(element) : null;
+      return style
+        ? { overflowY: style.overflowY, maxHeight: style.maxHeight, pointerEvents: style.pointerEvents }
+        : null;
+    });
+    expect(stackLayout).not.toBeNull();
+    expect(stackLayout.overflowY).toBe("auto");
+    expect(stackLayout.maxHeight).not.toBe("none");
+    expect(stackLayout.pointerEvents).toBe("auto");
 
-    const notice = $(persistentSelector);
+    // A real overflow probe: non-empty clone cards must make the bounded stack scrollable, and
+    // the scroll region itself must accept pointer input rather than passing it through.
+    const overflowProbe = await browser.execute(() => {
+      const element = document.querySelector('[data-testid="notification-stack"]');
+      const card = element?.querySelector('[data-testid="notification"][data-persistent="true"]');
+      if (!element || !card) return null;
+      const clones = [];
+      for (let index = 0; index < 40; index += 1) {
+        const clone = card.cloneNode(true);
+        clone.setAttribute("data-testid", "notification-overflow-probe");
+        element.appendChild(clone);
+        clones.push(clone);
+      }
+      const overflow = element.scrollHeight > element.clientHeight;
+      element.scrollTop = element.scrollHeight;
+      const scrolled = element.scrollTop > 0;
+      for (const clone of clones) clone.remove();
+      element.scrollTop = 0;
+      return { overflow, scrolled, pointerEvents: getComputedStyle(element).pointerEvents };
+    });
+    expect(overflowProbe).not.toBeNull();
+    expect(overflowProbe.overflow).toBe(true);
+    expect(overflowProbe.scrolled).toBe(true);
+    expect(overflowProbe.pointerEvents).toBe("auto");
+
+    const notice = $('[data-testid="notification"][data-notification-id="health:virtual_port_privilege_unavailable"]');
     await notice.waitForDisplayed();
     expect(await notice.getAttribute("data-persistent")).toBe("true");
     const text = (await notice.getText()).trim();
@@ -62,12 +102,17 @@ describe("TauTerm startup health fault injection", () => {
     expect(closeLabel).not.toBe("Close");
     expect(closeLabel).toContain(text);
 
-    // The stack itself is click-through between cards, but the card and its close control are not.
+    // The stack, card and close control are real pointer targets; no click-through scrollbar.
     const pointerEvents = await browser.execute(() => {
+      const stackElement = document.querySelector('[data-testid="notification-stack"]');
       const card = document.querySelector('[data-testid="notification"][data-persistent="true"]');
-      return card ? getComputedStyle(card).pointerEvents : "missing";
+      return {
+        stack: stackElement ? getComputedStyle(stackElement).pointerEvents : "missing",
+        card: card ? getComputedStyle(card).pointerEvents : "missing",
+      };
     });
-    expect(pointerEvents).not.toBe("none");
+    expect(pointerEvents.stack).toBe("auto");
+    expect(pointerEvents.card).toBe("auto");
 
     // Persistent health notices must outlive the 5 s transient-toast timer.
     await browser.pause(5_500);
@@ -76,6 +121,7 @@ describe("TauTerm startup health fault injection", () => {
     const before = (await $$(persistentSelector)).length;
     expect(before).toBeGreaterThan(0);
     await close.click();
+    await notice.waitForExist({ reverse: true });
     await browser.waitUntil(
       async () => (await $$(persistentSelector)).length < before,
       { timeout: 5_000, timeoutMsg: "Persistent startup health notification did not close" },

@@ -24,6 +24,7 @@ use super::backend::{
 };
 
 use super::driver_mutation_lock::DriverMutationGuard;
+use super::windows_state::{verify_privileged_state_file, PENDING_TEMPORARY_PAIR_FILE};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
@@ -33,7 +34,6 @@ const MAX_COM_PORT: u32 = 256;
 const CANDIDATE_MULTIPLIER: u32 = 8;
 const DESTROY_RETRY_COUNT: u32 = 3;
 const DESTROY_RETRY_DELAY_MS: u64 = 200;
-const PENDING_TEMPORARY_PAIR_FILE: &str = "temporary-driver-pair.json";
 
 // scripts/test-serial-session.py 专用预留区。产品分配端口/bus 必须避开。
 pub(crate) const RESERVED_PORT_BASE: u32 = 200;
@@ -132,11 +132,11 @@ pub struct VirtualPortManager {
     state_dir: PathBuf,
     mode: ManagementMode,
     owner_pid: Option<u32>,
-    /// Whether persisted ownership must prove it was written by a privileged principal.
+    /// Whether persisted state must prove it was written by a privileged principal.
     ///
     /// Production managers always enforce this. Unit tests that drive the ownership logic with
     /// temporary files created by the test process opt out explicitly.
-    verify_ledger_provenance: bool,
+    verify_state_provenance: bool,
 }
 
 fn normalize_windows_path(path: &Path) -> PathBuf {
@@ -282,7 +282,7 @@ impl VirtualPortManager {
         state_dir: PathBuf,
         mode: ManagementMode,
         owner_pid: Option<u32>,
-        verify_ledger_provenance: bool,
+        verify_state_provenance: bool,
     ) -> Self {
         let manager = Self {
             active_endpoints: HashSet::new(),
@@ -290,7 +290,7 @@ impl VirtualPortManager {
             state_dir: normalize_windows_path(&state_dir),
             mode,
             owner_pid,
-            verify_ledger_provenance,
+            verify_state_provenance,
         };
         for endpoint in manager.load_owned_endpoints() {
             register_internal_endpoint_path(&endpoint.bridge_path);
@@ -371,21 +371,65 @@ impl VirtualPortManager {
 
     fn load_pending_temporary_pair(&self) -> Result<Option<PendingTemporaryPair>, String> {
         let path = self.pending_temporary_pair_path();
-        if !path.exists() {
-            return Ok(None);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "failed to inspect pending temporary-driver-pair marker {}: {error}",
+                    path.display()
+                ))
+            }
+        };
+        // The marker authorizes removing a bus during startup/recovery, so it must carry the
+        // same privileged provenance as the ledger. Directory bootstrap removes untrusted files;
+        // repeating the check here keeps a direct manager read fail-closed as well.
+        if self.verify_state_provenance {
+            verify_privileged_state_file(&path)?;
         }
-        let bytes = std::fs::read(&path).map_err(|error| {
-            format!(
-                "failed to read pending temporary-driver-pair marker {}: {error}",
-                path.display()
-            )
-        })?;
-        serde_json::from_slice(&bytes).map(Some).map_err(|error| {
-            format!(
-                "pending temporary-driver-pair marker {} is invalid: {error}",
-                path.display()
-            )
-        })
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "failed to read pending temporary-driver-pair marker {}: {error}",
+                    path.display()
+                ))
+            }
+        };
+        match serde_json::from_slice::<PendingTemporaryPair>(&bytes) {
+            Ok(pending) => Ok(Some(pending)),
+            Err(error) => {
+                let reason = error.to_string();
+                if self.mode != ManagementMode::Privileged {
+                    return Err(format!(
+                        "pending temporary-driver-pair marker {} is invalid: {reason}",
+                        path.display()
+                    ));
+                }
+                // A marker can be truncated by a crash or disk-full during an earlier
+                // installation. Refusing every later retry would permanently disable driver
+                // recovery with no privileged recovery path, so discard the unusable marker
+                // instead of trusting any partial identity. The recovery bus is never derived
+                // from corrupt data; only exact, complete markers may authorize `setupc remove`.
+                let removed = if metadata.is_dir() {
+                    std::fs::remove_dir(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                removed.map_err(|remove_error| {
+                    format!(
+                        "failed to discard invalid pending temporary-driver-pair marker {}: {remove_error}",
+                        path.display()
+                    )
+                })?;
+                log::warn!(
+                    "discarded invalid pending temporary-driver-pair marker {:?}: {reason}",
+                    path
+                );
+                Ok(None)
+            }
+        }
     }
 
     fn save_pending_temporary_pair(&self, pending: &PendingTemporaryPair) -> Result<(), String> {
@@ -401,9 +445,24 @@ impl VirtualPortManager {
         let bytes = serde_json::to_vec_pretty(pending).map_err(|error| {
             format!("failed to serialize pending temporary-driver-pair marker: {error}")
         })?;
-        std::fs::write(&path, bytes).map_err(|error| {
+        // This marker is the only recovery evidence between `setupc install` and the verified
+        // removal of the temporary pair. Write it atomically like the ledger so a crash cannot
+        // leave truncated JSON behind.
+        let mut file = atomic_write_file::AtomicWriteFile::open(&path).map_err(|error| {
+            format!(
+                "failed to open pending temporary-driver-pair marker {} for atomic write: {error}",
+                path.display()
+            )
+        })?;
+        file.write_all(&bytes).map_err(|error| {
             format!(
                 "failed to write pending temporary-driver-pair marker {}: {error}",
+                path.display()
+            )
+        })?;
+        file.commit().map_err(|error| {
+            format!(
+                "failed to atomically commit pending temporary-driver-pair marker {}: {error}",
                 path.display()
             )
         })
@@ -430,8 +489,8 @@ impl VirtualPortManager {
         // Ownership records authorize privileged driver mutations (`setupc remove`). A file that
         // TauTerm did not write must never be able to authorize deleting a bus, so provenance is
         // checked on every read — including the unprivileged GUI's read-only view.
-        if self.verify_ledger_provenance {
-            super::windows_state::verify_ownership_state_file(&path)?;
+        if self.verify_state_provenance {
+            verify_privileged_state_file(&path)?;
         }
 
         let content = std::fs::read_to_string(&path)
@@ -1873,6 +1932,21 @@ mod tests {
         manager.clear_pending_temporary_pair().unwrap();
         assert!(manager.load_pending_temporary_pair().unwrap().is_none());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn corrupt_pending_temporary_pair_marker_is_discarded_instead_of_blocking_recovery() {
+        for bytes in [&b""[..], &b"{\"endpoint\":"[..], &b"null"[..]] {
+            let (manager, root) = test_manager();
+            let path = manager.pending_temporary_pair_path();
+            std::fs::write(&path, bytes).unwrap();
+
+            // The unusable marker cannot authorize any bus removal, and leaving it in place
+            // would make every later privileged install/cleanup attempt fail forever.
+            assert!(manager.load_pending_temporary_pair().unwrap().is_none());
+            assert!(!path.exists());
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]

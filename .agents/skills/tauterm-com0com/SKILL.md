@@ -18,16 +18,16 @@ metadata:
 
 修改虚拟串口之前先确认以下规则全部成立：
 
-1. **Windows 生产路径优先通过 `TauTermService` 执行 com0com 特权操作。** 服务以 LocalSystem 运行，App 通过窄类型命名管道协议请求固定操作，绝不透传任意 setupc 参数。Release 构建服务不可用时进入 `direct-uac-on-demand`，但 release helper 只接受 Program Files 中受 ACL 保护的安装目录；portable/user-writable release 必须 fail closed。Debug 开发构建直接使用该模式。direct-UAC 通过当前 TauTerm 可执行文件的窄类型 one-shot helper 执行，GUI/helper 双向校验 pipe PID；普通 GUI 永不执行 `setupc.exe`。普通启动不执行直接 UAC/普通 GUI 侧的 `setupc list` 或 orphan cleanup；空账本下也不由服务运行 setupc，只有 protected ownership 账本非空时服务才对账，或用户明确创建、安装、手动清理时才进入按需提权事务。
+1. **Windows 生产路径优先通过 `TauTermService` 执行 com0com 特权操作。** 服务以 LocalSystem 运行，App 通过窄类型命名管道协议请求固定操作，绝不透传任意 setupc 参数。Release 构建服务不可用时进入 `direct-uac-on-demand`，但 release helper 只接受 Program Files 中受 ACL 保护的安装目录；portable/user-writable release 必须 fail closed。Debug 开发构建直接使用该模式。direct-UAC 通过当前 TauTerm 可执行文件的窄类型 one-shot helper 执行，GUI/helper 双向校验 pipe PID；普通 GUI 永不执行 `setupc.exe`。普通启动不执行直接 UAC/普通 GUI 侧的 `setupc list` 或 orphan cleanup；服务只在 protected ownership 账本非空时按账本对账，或在服务启动、显式安装/创建重试、手动清理时对账受保护的 `temporary-driver-pair.json` 标记；账本与 pending 标记都为空时不运行 setupc，只有用户明确创建、安装、手动清理时才进入按需提权事务。
 2. **用户只看到 external endpoint。** `VirtualEndpoint.bridge_path` 是 TauTerm 内部桥接资源，`external_path` 才是用户和第三方串口工具应该打开的端口。
 3. **内部 bridge 必须从普通 Serial 端点发现中隐藏。** Windows 直连后端和 ServiceBackend 客户端都通过 `virtual_port::backend` 的内部端点注册表维护可见性。
 4. **前端契约只暴露 `external_path`。** 不把 `bridge_path`、CNCA/CNCB 或 bus 编号泄漏到 UI。状态栏示例：`VPort: COM21`。
 5. **删除授权来自 endpoint ownership，不来自驱动枚举。** `setupc list` 可以在特权服务或显式管理员诊断中用于端口/bus 冲突检测和状态核对，但绝不能因为“驱动里存在某个 bus”就推断它属于 TauTerm，也不能为了普通启动诊断而触发提权失败。
 6. **严格定义 `orphan = owned_endpoints - active_endpoints`。** active 端点永远不是残留；外部程序关闭 external endpoint 也不会改变父 Serial Session 的 ownership。
 7. **第三方 com0com 端口对不可被 TauTerm 清理。** 手动“清理残留端口”只能处理 TauTerm 有 ownership 证据且当前无 active owner 的资源。
-8. **服务与 direct-UAC 共用受保护的机器级 endpoint ownership。** 唯一 ledger 位于 `%ProgramData%\TauTerm\virtual-port\com0com_state.json`；Authenticated Users 只读，SYSTEM/Administrators 可写。普通 GUI 不能修改该文件，删除授权只能由特权服务/helper 创建的记录产生。
+8. **服务与 direct-UAC 共用受保护的机器级 endpoint ownership。** 唯一 ledger 位于 `%ProgramData%\TauTerm\virtual-port\com0com_state.json`；同目录的 `temporary-driver-pair.json` 与服务日志也是同一活动特权状态面。目录由 SYSTEM/Administrators 控制、Authenticated Users 只读；这四个活动状态文件都必须是 SYSTEM/Administrators 所有、无重解析点且可读取到单硬链接的常规文件。首次接管时不可信活动文件会被删除或改名隔离，之后每次读取仍 fail closed；普通 GUI 不能修改。时间戳账本备份与原子写临时文件不作为信任证据。删除授权只能由特权服务/helper 创建的完整记录产生。
 9. **ownership 记录带 owner PID。** 另一个仍在运行的 TauTerm 实例创建的 endpoint 不能被当前服务/helper 当作 orphan；服务崩溃、App 异常退出后才允许按 protected ledger 恢复。
-10. **在线升级保留 endpoint ownership；正式卸载在服务确认停止后删除 TauTerm 自己的机器级状态。** NSIS hook 负责服务生命周期以及 `%ProgramData%\TauTerm\virtual-port`（账本、备份、服务日志）与 driver 归属值清理；服务未停止时不改变驱动或账本。
+10. **在线升级保留 endpoint ownership；正式卸载只在服务确认停止且驱动归属已释放后删除 TauTerm 自己的机器级状态。** NSIS hook 负责服务生命周期以及 `%ProgramData%\TauTerm\virtual-port`（账本、备份、原子写临时文件、pending 临时对标记及其临时文件、服务日志与轮转日志）和 driver 归属值清理；服务未停止、端口仍存在或驱动归属未确认释放时，驱动、marker、账本与日志都保留供后续重试，不能提前清空归属证据。
 11. **当前 endpoint ownership schema 唯一，不做旧 bus-only 兼容迁移。** 预稳定阶段遇到旧/损坏 schema，只允许特权边界做诊断备份并重置；普通 GUI 不修写机器级状态。
 12. **com0com 驱动是系统级共享资源，driver ownership 与 endpoint ownership 完全分离。** 只有安装前确认系统没有 com0com、且本次由 TauTerm 成功安装时，才写 `HKLM\SYSTEM\CurrentControlSet\Services\com0com\TauTermInstalled (DWORD 1)`。卸载时必须同时满足“driver 归属值为 1”和“`setupc list` 已确认没有任何端口对”，才允许全局 `setupc uninstall`；否则保留共享驱动与 marker，待后续卸载重试，不能提前清除归属。驱动服务是否注册、是否正在运行由 SCM 真实状态区分；只注册但已停止时必须显式尝试启动，失败不能报告为已就绪。
 13. **DataPlane pump 不做 external COM 阻塞 I/O。** 物理 → 虚拟 fan-out 只向每个 endpoint 的独立有界 egress 入队；一个已打开但停止读取的 external peer 只能把自己的 endpoint 标记为 backpressured，不能堵塞 DataPlane 或其它 endpoint。Windows 发生数据完整性缺口后必须观察到 close → reopen 才以 fresh stream 恢复，不补发缺口期间的历史数据。
@@ -104,7 +104,7 @@ CNCB<n> -> external_path  -> PortName=COMyy,PlugInMode=yes
 
 产品安装后由 `TauTermService` 承担 endpoint 特权操作与启动期 orphan reconciliation；服务不可用时 GUI 只通过 narrow direct-UAC helper 在用户明确动作中按需提权，普通启动阶段不启动 `setupc.exe` 做全局枚举/清理。direct helper 只接收 typed operation，不允许 `.cmd`、PowerShell 或任意 setupc 参数透传。
 
-NSIS 安装器/卸载器同样不直接拼接 `setupc.exe` 命令行：它们调用随包的 `tauterm-setupc.exe` 包装器（`src-tauri/src/setupc_runner.rs`），只接受固定命令（`install 0 - -`、`remove 0`、`list`、`uninstall`），由包装器自行以 `--silent` 从资源目录启动 `setupc.exe`，强制 90 s 超时（退出码 124）、缺失 127、参数拒绝 2，并转发 stdout/stderr。任何非零退出或诊断输出都不能被当作“驱动不存在”。该 runner 也是特权服务所有 setupc 调用的唯一实现：stdin=null、kill-on-close Job Object、有界 `try_wait`、验证后的进程树终止与输出收集；一次超时会打开当前服务进程的失败断路器并写 `virtual-port/tauterm-service.log`，不能继续反复拉起新 setupc。普通启动/`hello` 仅在 owned ledger 非空时对账，空账本不运行 `setupc list`。
+NSIS 安装器/卸载器同样不直接拼接 `setupc.exe` 命令行：它们调用随包的 `tauterm-setupc.exe` 包装器（`src-tauri/src/setupc_runner.rs`），只接受固定命令（`install 0 - -`、`remove 0`、`list`、`uninstall`），由包装器自行以 `--silent` 从资源目录启动 `setupc.exe`，强制 90 s 超时（退出码 124）、缺失 127、参数拒绝 2，并转发 stdout/stderr。任何非零退出或诊断输出都不能被当作“驱动不存在”。该 runner 也是特权服务所有 setupc 调用的唯一实现：stdin=null、kill-on-close Job Object、有界 `try_wait`、验证后的进程树终止与输出收集；一次超时会打开当前服务进程的失败断路器并写 `virtual-port/tauterm-service.log`，不能继续反复拉起新 setupc。普通启动/`hello` 仅在 owned ledger 非空时按账本对账；pending 临时对标记只在服务启动、显式安装/创建重试或手动清理时对账；两者都为空时不运行 `setupc list`。
 
 ### 3.3 setupc 必须在资源目录运行
 

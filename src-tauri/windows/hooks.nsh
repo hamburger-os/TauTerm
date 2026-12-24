@@ -142,8 +142,9 @@ Var TauTermKeepEndpointLedger ; 1 = driver ownership was retained; keep the ledg
   ${EndIf}
 !macroend
 
-; Only remove the ledger, its own backups, the pending temporary-pair marker and the service
-; log/rotated log. Unknown files keep the directory alive. Never traverse a junction at either
+; Only remove the ledger, its own backups and atomic-write temp files, the pending temporary-pair
+; marker and its temp files, and the service log/rotated log. Unknown files (including any
+; quarantined untrusted entry) keep the directory alive. Never traverse a junction at either
 ; TauTerm-owned path component.
 !macro RemoveEndpointLedger ROOT
   StrCpy $R8 "${ROOT}\TauTerm"
@@ -156,7 +157,9 @@ Var TauTermKeepEndpointLedger ; 1 = driver ownership was retained; keep the ledg
     ${If} $1 = 0x10
       Delete "$R9\com0com_state.json"
       Delete "$R9\com0com_state.json.*.bak"
+      Delete "$R9\.com0com_state.json.*"
       Delete "$R9\temporary-driver-pair.json"
+      Delete "$R9\.temporary-driver-pair.json.*"
       Delete "$R9\tauterm-service.log"
       Delete "$R9\tauterm-service.log.1"
       RMDir "$R9"

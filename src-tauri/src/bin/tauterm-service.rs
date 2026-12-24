@@ -42,6 +42,9 @@ mod service {
 
     use tauterm_lib::virtual_port::backend::{VirtualEndpoint, VirtualPortConfig};
     use tauterm_lib::virtual_port::manager::VirtualPortManager;
+    use tauterm_lib::virtual_port::windows_state::{
+        verify_privileged_state_file, SERVICE_LOG_FILE, SERVICE_LOG_ROTATED_FILE,
+    };
 
     // ── Win32 常量（硬编码避免依赖 feature 导出名差异） ──
     const PIPE_ACCESS_DUPLEX: u32 = 0x3;
@@ -75,8 +78,6 @@ mod service {
     const EXPECTED_CLIENT_EXE: &str = "tauterm.exe";
     const SERVICE_PROTOCOL_VERSION: u64 = 2;
     const MAX_FRAME: usize = 1024 * 1024;
-    const SERVICE_LOG_FILE: &str = "tauterm-service.log";
-    const SERVICE_LOG_ROTATED_FILE: &str = "tauterm-service.log.1";
     const SERVICE_LOG_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
 
     /// 收到 STOP/SHUTDOWN 时置位，主循环据此退出。
@@ -320,11 +321,29 @@ mod service {
             Err(_) => return,
         };
         let path = state_dir.join(SERVICE_LOG_FILE);
-        if std::fs::metadata(&path)
-            .map(|meta| meta.len() >= SERVICE_LOG_ROTATE_BYTES)
-            .unwrap_or(false)
-        {
-            let _ = std::fs::rename(&path, state_dir.join(SERVICE_LOG_ROTATED_FILE));
+        let rotated = state_dir.join(SERVICE_LOG_ROTATED_FILE);
+        // Directory bootstrap already quarantined untrusted state files. Re-check the two log
+        // paths immediately before opening/renaming them so a file swap can never redirect the
+        // service's append stream into another target.
+        for candidate in [&path, &rotated] {
+            match std::fs::symlink_metadata(candidate) {
+                Ok(_) => {
+                    if let Err(reason) = verify_privileged_state_file(candidate) {
+                        eprintln!("refusing to use untrusted service log {candidate:?}: {reason}");
+                        return;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    eprintln!(
+                        "refusing to use service log {candidate:?}: cannot inspect it: {error}"
+                    );
+                    return;
+                }
+            }
+        }
+        if let Err(error) = rotate_service_log(&path, &rotated, SERVICE_LOG_ROTATE_BYTES) {
+            eprintln!("failed to rotate service log {path:?}: {error}");
         }
         let file = OpenOptions::new()
             .create(true)
@@ -337,6 +356,27 @@ mod service {
                 .target(env_logger::Target::Pipe(Box::new(file)))
                 .try_init();
         }
+    }
+
+    /// Rotate the active log to the single rotated slot.
+    ///
+    /// `std::fs::rename` replaces an existing destination on both Unix and Windows
+    /// (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` / replace-if-exists), so the previous
+    /// `.log.1` is replaced atomically and must not be deleted first.
+    fn rotate_service_log(
+        path: &std::path::Path,
+        rotated: &std::path::Path,
+        limit: u64,
+    ) -> std::io::Result<()> {
+        let oversized = match std::fs::metadata(path) {
+            Ok(metadata) => metadata.len() >= limit,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if !oversized {
+            return Ok(());
+        }
+        std::fs::rename(path, rotated)
     }
 
     fn write_frame(pipe: HANDLE, data: &[u8]) -> bool {
@@ -849,6 +889,29 @@ mod service {
                     "{operation} must not authorize endpoint rollback"
                 );
             }
+        }
+
+        #[test]
+        fn service_log_rotation_replaces_the_previous_rotated_file() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join(SERVICE_LOG_FILE);
+            let rotated = directory.path().join(SERVICE_LOG_ROTATED_FILE);
+
+            std::fs::write(&path, b"first generation").unwrap();
+            std::fs::write(&rotated, b"older generation").unwrap();
+            rotate_service_log(&path, &rotated, 3).unwrap();
+            assert!(!path.exists());
+            assert_eq!(std::fs::read(&rotated).unwrap(), b"first generation");
+
+            std::fs::write(&path, b"second generation").unwrap();
+            rotate_service_log(&path, &rotated, 3).unwrap();
+            assert!(!path.exists());
+            assert_eq!(std::fs::read(&rotated).unwrap(), b"second generation");
+
+            std::fs::write(&path, b"ok").unwrap();
+            rotate_service_log(&path, &rotated, 3).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"ok");
+            assert_eq!(std::fs::read(&rotated).unwrap(), b"second generation");
         }
     }
 }

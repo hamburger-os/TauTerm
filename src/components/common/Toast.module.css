@@ -7,19 +7,26 @@
   z-index: var(--z-toast);
   width: max-content;
   max-width: min(420px, calc(100vw - 48px));
+  /* Keep every notification reachable in a short window when several subsystems degrade at
+     once. Fall back to vh for WebViews without dynamic-viewport support. */
+  max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: var(--spacing-sm);
-  /* Let pointer input reach the workspace between cards; each card re-enables it. */
-  pointer-events: none;
+  /* The stack is a real scroll region: its scrollbar and gaps must receive pointer input when
+     cards overflow the viewport. */
+  pointer-events: auto;
 }
 
 .toast {
   width: auto;
   min-width: 280px;
   max-width: 100%;
-  pointer-events: auto;
   display: flex;
   align-items: flex-start;
   gap: var(--spacing-sm);
