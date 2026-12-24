@@ -73,6 +73,8 @@ const TerminalInstance = ({
     const sentSizeRef = useRef<string | null>(null);
     const runtimeIdRef = useRef(runtimeId);
     runtimeIdRef.current = runtimeId;
+    const isConnectedRef = useRef(isConnected);
+    isConnectedRef.current = isConnected;
 
     // 回调 refs：surface 只构造一次，不能持有过期的会话闭包。
     const onDataRef = useRef(onData);
@@ -106,15 +108,23 @@ const TerminalInstance = ({
         // A connected session can legitimately have no primary data plane yet (a Local Shell
         // parent renders its terminal through the child channel). There is no geometry to
         // update in that case, so a resize is a no-op rather than a user-visible failure.
-        // Real resize failures (session_resize_failed / session_not_connected / ...) still
-        // reach the diagnostics bridge.
-        if (toAppError(error).code === "session_io_unavailable") return;
+        // A real resize failure while the terminal is still connected
+        // (session_resize_failed / session_not_connected / ...) still reaches the diagnostics
+        // bridge. The just-disconnected `session_not_connected` case is handled below.
+        const code = toAppError(error).code;
+        if (code === "session_io_unavailable") return;
+        // A retained/closed terminal may debounce a fit just after disconnect. Its old runtime
+        // is intentionally gone; reporting that as a resize failure produced dozens of
+        // `session_not_connected` ERROR diagnostics on every normal close. If the terminal is
+        // still marked connected while its runtime rejects a resize, that remains a real error.
+        if (code === "session_not_connected" && !isConnectedRef.current) return;
         reportFrontendError("terminal.resize", error, `${sessionId} ${cols}x${rows}`);
       });
     }, [sessionId]);
 
     const handleFit = useCallback((cols: number, rows: number) => {
       pendingSizeRef.current = { cols, rows };
+      if (!isConnectedRef.current) return;
       const identity = runtimeIdRef.current;
       if (!identity) return;
       if (resizeTimerRef.current) {
@@ -130,20 +140,30 @@ const TerminalInstance = ({
         resizeTimerRef.current = null;
         const size = pendingSizeRef.current;
         const currentIdentity = runtimeIdRef.current;
-        if (!size || !currentIdentity) return;
+        if (!size || !currentIdentity || !isConnectedRef.current) return;
         flushSize(size.cols, size.rows, currentIdentity);
       }, RESIZE_DEBOUNCE_MS);
     }, [flushSize]);
+
+    // Disconnect cancels a pending debounce; retained/read-only terminals and the close path
+    // must not send a stale geometry to their old runtime. The latest measured size stays
+    // pending so a later reconnect can apply it when its new runtime becomes ready.
+    useEffect(() => {
+      if (!isConnected && resizeTimerRef.current) {
+        clearTimeout(resizeTimerRef.current);
+        resizeTimerRef.current = null;
+      }
+    }, [isConnected]);
 
     // 新的运行时有自己独立的 PTY 尺寸，重新允许首个尺寸立即发送，并在就绪后补发
     // 挂载期间量到的尺寸。
     useEffect(() => {
       sentSizeRef.current = null;
       hasSentFirstSizeRef.current = false;
-      if (!runtimeId) return;
+      if (!runtimeId || !isConnected) return;
       const size = pendingSizeRef.current;
       if (size) flushSize(size.cols, size.rows, runtimeId);
-    }, [runtimeId, flushSize]);
+    }, [runtimeId, isConnected, flushSize]);
 
     useEffect(() => () => {
       if (resizeTimerRef.current) {

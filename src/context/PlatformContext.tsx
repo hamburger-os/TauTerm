@@ -2,7 +2,6 @@ import { useEffect, useState, type ReactNode } from "react";
 import { loadPlatformProfile, type PlatformProfile } from "../platform/platform-profile";
 import { loadStartupHealth, type StartupHealth } from "../platform/startup-health";
 import { reportFrontendError } from "../utils/runtimeDiagnostics";
-import StartupHealthBanner from "../components/common/StartupHealthBanner";
 import { PlatformContext, StartupHealthContext } from "./platform-context";
 
 /**
@@ -42,7 +41,6 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
     <PlatformContext.Provider value={profile}>
       <StartupHealthContext.Provider value={health}>
         {children}
-        <StartupHealthBanner />
       </StartupHealthContext.Provider>
     </PlatformContext.Provider>
   );

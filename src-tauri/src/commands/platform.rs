@@ -10,8 +10,18 @@ fn driver_installed(_backend: &dyn VirtualPortBackend) -> bool {
     crate::virtual_port::windows_driver::is_com0com_driver_installed()
 }
 
+#[cfg(target_os = "windows")]
+fn driver_status() -> crate::virtual_port::windows_driver::DriverServiceStatus {
+    crate::virtual_port::windows_driver::query_com0com_driver()
+}
+
 #[cfg(not(target_os = "windows"))]
 fn driver_installed(backend: &dyn VirtualPortBackend) -> bool {
+    backend.detect_driver()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn driver_running(backend: &dyn VirtualPortBackend) -> bool {
     backend.detect_driver()
 }
 
@@ -41,9 +51,29 @@ where
 #[tauri::command]
 pub async fn check_virtual_port_driver(app: AppHandle) -> Result<serde_json::Value, AppError> {
     with_virtual_port_backend(app, |backend| {
+        #[cfg(target_os = "windows")]
+        let (driver_installed, driver_running, driver_state, driver_exit_code) = {
+            let status = driver_status();
+            (
+                status.registered,
+                status.running(),
+                status.label(),
+                status.win32_exit_code,
+            )
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (driver_installed, driver_running, driver_state, driver_exit_code) = (
+            driver_installed(backend),
+            driver_running(backend),
+            "running",
+            0u32,
+        );
         Ok(serde_json::json!({
             "files_present": backend.are_files_present(),
-            "driver_installed": driver_installed(backend),
+            "driver_installed": driver_installed,
+            "driver_running": driver_running,
+            "driver_state": driver_state,
+            "driver_exit_code": driver_exit_code,
             "orphan_count": backend.pending_orphan_count(),
         }))
     })
@@ -54,15 +84,23 @@ pub async fn check_virtual_port_driver(app: AppHandle) -> Result<serde_json::Val
 #[tauri::command]
 pub async fn install_virtual_port_driver(app: AppHandle) -> Result<String, AppError> {
     let outcome = with_virtual_port_backend(app.clone(), |backend| {
-        if driver_installed(backend) {
-            log::info!("虚拟串口驱动已就绪，无需重复安装");
-            return Ok("already_installed".to_string());
-        }
         if !backend.are_files_present() {
             return Err(AppError::new(
                 "vport_files_missing",
                 "com0com driver files are missing from the installation",
             ));
+        }
+
+        let was_installed = driver_installed(backend);
+        if was_installed {
+            // Registered is not the same as running. Let the backend attempt a start/repair
+            // (Windows SCM start); returning "already_installed" without doing so left a
+            // stopped driver as an unrecoverable dead end in the UI.
+            log::info!("虚拟串口驱动已注册，检查运行状态并按需修复");
+            backend
+                .install_driver()
+                .map_err(|error| AppError::new("vport_install_failed", error))?;
+            return Ok("already_installed".to_string());
         }
 
         log::info!("尝试初始化虚拟串口驱动...");
@@ -79,9 +117,7 @@ pub async fn install_virtual_port_driver(app: AppHandle) -> Result<String, AppEr
     })
     .await?;
 
-    if outcome == "installed" {
-        let _ = app.emit("virtual-port-driver-ready", serde_json::json!({}));
-    }
+    let _ = app.emit("virtual-port-driver-ready", serde_json::json!({}));
     Ok(outcome)
 }
 

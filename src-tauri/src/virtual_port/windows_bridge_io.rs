@@ -8,7 +8,7 @@
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Devices::Communication::{
     BuildCommDCBA, ClearCommError, GetCommModemStatus, GetCommState, SetCommMask, SetCommState,
@@ -28,13 +28,69 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 const READ_BUFFER_BYTES: usize = 4096;
+const ENDPOINT_READY_TIMEOUT: Duration = Duration::from_secs(4);
+const ENDPOINT_READY_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+struct EndpointOpenFailure {
+    message: String,
+    win32_error: u32,
+}
+
+impl EndpointOpenFailure {
+    /// A newly installed com0com pair is published through PnP asynchronously: `setupc install`
+    /// may return (and `setupc list` may already report the mapping) before `\\.\COMn` exists or
+    /// is ready to open. Only these transient Win32 readiness codes are worth a bounded wait;
+    /// other failures (invalid parameters, hardware errors, unsupported configuration) are
+    /// reported immediately. The same codes can surface while the just-created device is still
+    /// settling during `GetCommState`/`SetCommState`, so the retry is not limited to CreateFile.
+    fn is_transient_readiness(&self) -> bool {
+        matches!(self.win32_error, 2 | 5 | 21 | 170)
+    }
+}
 
 pub struct WindowsBridgeHandle {
     handle: OwnedHandle,
 }
 
 impl WindowsBridgeHandle {
-    pub fn open(name: &str, baud_rate: u32) -> Result<Self, String> {
+    /// Open the virtual endpoint once PnP has made it available.
+    ///
+    /// This is a bounded readiness wait for a just-created com0com pair (at most 4 s), not a
+    /// data-plane retry: it happens before any Endpoint Actor starts. Once the handle is open,
+    /// read/write failures are handled by the actor without reopening or silently continuing.
+    pub fn open_when_ready(name: &str, baud_rate: u32) -> Result<Self, String> {
+        let deadline = Instant::now() + ENDPOINT_READY_TIMEOUT;
+        let mut attempts = 0_u32;
+        loop {
+            match Self::open_once(name, baud_rate) {
+                Ok(handle) => {
+                    if attempts > 0 {
+                        log::info!(
+                            "virtual endpoint {name} became ready after {attempts} readiness attempt(s)"
+                        );
+                    }
+                    return Ok(handle);
+                }
+                Err(failure) => {
+                    if !failure.is_transient_readiness() || Instant::now() >= deadline {
+                        return Err(if attempts > 0 {
+                            format!(
+                                "{} (still not ready after {} readiness attempt(s))",
+                                failure.message, attempts
+                            )
+                        } else {
+                            failure.message
+                        });
+                    }
+                    attempts = attempts.saturating_add(1);
+                    std::thread::sleep(ENDPOINT_READY_INTERVAL);
+                }
+            }
+        }
+    }
+
+    fn open_once(name: &str, baud_rate: u32) -> Result<Self, EndpointOpenFailure> {
         let path = format!(r"\\.\{name}");
         let wide = std::ffi::OsStr::new(&path)
             .encode_wide()
@@ -52,15 +108,25 @@ impl WindowsBridgeHandle {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return Err(format!(
-                "failed to open virtual endpoint {name} for overlapped I/O (Win32 {})",
-                unsafe { GetLastError() }
-            ));
+            let win32_error = unsafe { GetLastError() };
+            return Err(EndpointOpenFailure {
+                message: format!(
+                    "failed to open virtual endpoint {name} for overlapped I/O (Win32 {win32_error})"
+                ),
+                win32_error,
+            });
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(handle as _) };
 
-        configure_serial(handle.as_raw_handle() as _, baud_rate)
-            .map_err(|error| format!("failed to configure virtual endpoint {name}: {error}"))?;
+        configure_serial(handle.as_raw_handle() as _, baud_rate).map_err(|failure| {
+            EndpointOpenFailure {
+                message: format!(
+                    "failed to configure virtual endpoint {name}: {}",
+                    failure.message
+                ),
+                win32_error: failure.win32_error,
+            }
+        })?;
 
         Ok(Self { handle })
     }
@@ -73,26 +139,35 @@ impl WindowsBridgeHandle {
 fn configure_serial(
     handle: windows_sys::Win32::Foundation::HANDLE,
     baud_rate: u32,
-) -> Result<(), String> {
+) -> Result<(), EndpointOpenFailure> {
     let mut dcb: DCB = unsafe { std::mem::zeroed() };
     dcb.DCBlength = std::mem::size_of::<DCB>() as u32;
     if unsafe { GetCommState(handle, &mut dcb) } == 0 {
-        return Err(format!("GetCommState failed (Win32 {})", unsafe {
-            GetLastError()
-        }));
+        let win32_error = unsafe { GetLastError() };
+        return Err(EndpointOpenFailure {
+            message: format!("GetCommState failed (Win32 {win32_error})"),
+            win32_error,
+        });
     }
 
     let definition = std::ffi::CString::new(format!("baud={baud_rate} parity=N data=8 stop=1"))
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| EndpointOpenFailure {
+            message: error.to_string(),
+            win32_error: 0,
+        })?;
     if unsafe { BuildCommDCBA(definition.as_ptr() as _, &mut dcb) } == 0 {
-        return Err(format!("BuildCommDCBA failed (Win32 {})", unsafe {
-            GetLastError()
-        }));
+        let win32_error = unsafe { GetLastError() };
+        return Err(EndpointOpenFailure {
+            message: format!("BuildCommDCBA failed (Win32 {win32_error})"),
+            win32_error,
+        });
     }
     if unsafe { SetCommState(handle, &dcb) } == 0 {
-        return Err(format!("SetCommState failed (Win32 {})", unsafe {
-            GetLastError()
-        }));
+        let win32_error = unsafe { GetLastError() };
+        return Err(EndpointOpenFailure {
+            message: format!("SetCommState failed (Win32 {win32_error})"),
+            win32_error,
+        });
     }
     Ok(())
 }
@@ -514,5 +589,37 @@ fn cancel_and_drain(
         Err(format!(
             "{kind} cancellation completion failed (Win32 {error})"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_wait_only_retries_transient_endpoint_open_errors() {
+        let transient = |win32_error| {
+            EndpointOpenFailure {
+                message: String::new(),
+                win32_error,
+            }
+            .is_transient_readiness()
+        };
+
+        assert!(
+            transient(2),
+            "ERROR_FILE_NOT_FOUND while PnP publishes the COM node"
+        );
+        assert!(
+            transient(5),
+            "ERROR_ACCESS_DENIED while the virtual node is still settling"
+        );
+        assert!(transient(21), "ERROR_NOT_READY");
+        assert!(transient(170), "ERROR_BUSY");
+        assert!(!transient(0), "no Win32 error is not a readiness signal");
+        assert!(
+            !transient(87),
+            "invalid parameter is a real configuration failure"
+        );
     }
 }

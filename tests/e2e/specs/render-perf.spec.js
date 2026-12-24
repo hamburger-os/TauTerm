@@ -35,6 +35,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 
+import { dismissStartupHealthNotifications } from "../helpers/notifications.mjs";
 import {
   MEASUREMENT_KIND,
   SCHEMA_VERSION,
@@ -762,8 +763,13 @@ describe("TauTerm render/throughput performance", () => {
     prefsPinned = false;
     try {
       await waitForAppInteractive();
+      await dismissStartupHealthNotifications();
       await installErrorCollectors();
       originals = await pinPreferences();
+      // pinPreferences refreshes the WebView to apply the pinned settings; startup health is
+      // loaded again on that fresh page, so dismiss the persistent notice once more before the
+      // benchmark clicks the SendBar.
+      await dismissStartupHealthNotifications();
       prefsPinned = true;
       fixture = createRenderPerfFixture();
       fixture.port = await fixture.listen();

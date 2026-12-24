@@ -33,20 +33,52 @@ describe("TauTerm startup health fault injection", () => {
     expect(privilege).toBeDefined();
     expect(privilege.level).toBe("degraded");
     expect(privilege.detail).toContain("fault injection");
-    // The injected state must not fake a fatal failure: the app is usable and shows a banner.
+    // The injected state must not fake a fatal failure: the app is usable and shows a notification.
     expect(health.items.some(item => item.level === "fatal")).toBe(false);
   });
 
-  it("shows the persistent, click-through startup health banner", async () => {
-    const banner = $('[data-testid="startup-health-banner"]');
-    await banner.waitForDisplayed();
-    const text = await banner.getText();
+  it("shows the degradation as a persistent, closable notification in the shared stack", async () => {
+    const persistentSelector = '[data-testid="notification"][data-persistent="true"]';
+    const stack = $('[data-testid="notification-stack"]');
+    await stack.waitForDisplayed();
+    expect(await stack.getAttribute("role")).toBe("region");
+
+    const notice = $(persistentSelector);
+    await notice.waitForDisplayed();
+    expect(await notice.getAttribute("data-persistent")).toBe("true");
+    const text = (await notice.getText()).trim();
     expect(text.length).toBeGreaterThan(0);
-    expect(await banner.getAttribute("role")).toBe("status");
+
+    // The old left-bottom click-through startup-health banner is gone for good.
+    expect(await $('[data-testid="startup-health-banner"]').isExisting()).toBe(false);
+
+    // The close control is keyboard-focusable, clickable, and has a message-specific name.
+    const close = await notice.$("button");
+    expect(await close.isExisting()).toBe(true);
+    expect(await close.isEnabled()).toBe(true);
+    const closeLabel = await close.getAttribute("aria-label");
+    expect(closeLabel).toBeTruthy();
+    expect(closeLabel).not.toBe("关闭");
+    expect(closeLabel).not.toBe("Close");
+    expect(closeLabel).toContain(text);
+
+    // The stack itself is click-through between cards, but the card and its close control are not.
     const pointerEvents = await browser.execute(() => {
-      const element = document.querySelector('[data-testid="startup-health-banner"]');
-      return element ? getComputedStyle(element).pointerEvents : "missing";
+      const card = document.querySelector('[data-testid="notification"][data-persistent="true"]');
+      return card ? getComputedStyle(card).pointerEvents : "missing";
     });
-    expect(pointerEvents).toBe("none");
+    expect(pointerEvents).not.toBe("none");
+
+    // Persistent health notices must outlive the 5 s transient-toast timer.
+    await browser.pause(5_500);
+    expect(await $(persistentSelector).isDisplayed()).toBe(true);
+
+    const before = (await $$(persistentSelector)).length;
+    expect(before).toBeGreaterThan(0);
+    await close.click();
+    await browser.waitUntil(
+      async () => (await $$(persistentSelector)).length < before,
+      { timeout: 5_000, timeoutMsg: "Persistent startup health notification did not close" },
+    );
   });
 });

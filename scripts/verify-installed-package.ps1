@@ -15,8 +15,8 @@ installed lifecycle and records evidence under -EvidenceDir:
 
   Scenario 2 - TauTerm-owned driver with a remaining port pair
     After a clean install (driver installed and marked owned, temporary installer pair removed) a
-    port pair is created with the installed setupc.exe. Uninstall must keep the shared driver and
-    the pair, and clear only the ownership marker.
+    port pair is created with the installed setupc.exe. Uninstall must keep the shared driver,
+    the ownership marker, the pair and the endpoint ownership ledger for a later cleanup attempt.
 
   Scenario 3 - upgrade from the previous published release + full uninstall cleanup
     Install the previous release, launch it and assert its startup banner; install the current
@@ -1352,7 +1352,7 @@ function Invoke-AppLaunchChecks {
 }
 
 function Assert-UninstallCleanup {
-    param([string]$Label, [string]$InstallDir)
+    param([string]$Label, [string]$InstallDir, [switch]$ExpectProgramDataLedgerRetained)
     # The uninstaller copies itself to %TEMP% and the original process can exit before the real
     # cleanup finishes; the tree walk over WebView2 profile data also takes time on Server images.
     $installDirGone = Wait-Until { if (Test-Path -LiteralPath $InstallDir) { $null } else { $true } } -TimeoutSeconds 300
@@ -1380,13 +1380,23 @@ function Assert-UninstallCleanup {
     Assert-That ($appProcesses.Count -eq 0) "no tauterm.exe process remains after uninstall ($Label)" (($appProcesses | ForEach-Object { $_.Id }) -join ',')
     $vaultGone = Wait-Until { if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'TauTerm')) { $null } else { $true } } -TimeoutSeconds 30
     Assert-That ([bool]$vaultGone) "%LOCALAPPDATA%\TauTerm (credential vault and crash artifacts) is removed by uninstall ($Label)" (Join-Path $env:LOCALAPPDATA 'TauTerm')
-    foreach ($pathProbe in @(
-        @{ Path = (Join-Path $env:ProgramData 'TauTerm'); TimeoutSeconds = 90; Message = "%ProgramData%\TauTerm is removed after the service exited ($Label)" },
+    $pathProbes = @(
         @{ Path = $script:DesktopShortcut; TimeoutSeconds = 60; Message = "desktop shortcut is removed after uninstall ($Label)" },
         @{ Path = (Join-Path $env:APPDATA 'com.tauterm.desktop'); TimeoutSeconds = 120; Message = "bundle-id application data is removed by silent uninstall ($Label)" },
         @{ Path = (Join-Path $env:LOCALAPPDATA 'com.tauterm.desktop'); TimeoutSeconds = 120; Message = "bundle-id application data is removed by silent uninstall ($Label)" },
         @{ Path = $script:InstallLocationKey; TimeoutSeconds = 90; Message = "HKLM\Software\TauTerm install-location key is removed by silent uninstall ($Label)" }
-    )) {
+    )
+    if ($ExpectProgramDataLedgerRetained) {
+        # Scenario 2 retains the driver/marker because a port pair remains; the endpoint ledger is
+        # part of that ownership evidence and must survive until ownership-driven cleanup runs.
+        $retainedLedger = Join-Path $env:ProgramData 'TauTerm\virtual-port\com0com_state.json'
+        Assert-That (Test-Path -LiteralPath $retainedLedger) "uninstall keeps the endpoint ownership ledger while the owned driver and pair remain ($Label)" $retainedLedger
+    } else {
+        $pathProbes = @(
+            @{ Path = (Join-Path $env:ProgramData 'TauTerm'); TimeoutSeconds = 90; Message = "%ProgramData%\TauTerm is removed after the service exited ($Label)" }
+        ) + $pathProbes
+    }
+    foreach ($pathProbe in $pathProbes) {
         $removed = Wait-Until {
             if (Test-Path -LiteralPath $pathProbe.Path) { $null } else { $true }
         } -TimeoutSeconds $pathProbe.TimeoutSeconds
@@ -1479,15 +1489,23 @@ function Invoke-ScenarioOwnedPair {
     $pairEndpoints = Get-Com0comPairEndpoints -Pairs $withPair.Pairs
     $script:Details['owned-pair'] = @{ endpoints = @($pairEndpoints); pairLines = @($withPair.Pairs) }
 
+    # This scenario creates its pair with setupc directly, so TauTerm never writes the ledger
+    # itself. Plant a valid empty-ledger canary so the post-uninstall assertion proves the
+    # uninstaller preserved the protected state directory while the driver/pair/marker remain.
+    $retainedLedgerPath = Join-Path $env:ProgramData 'TauTerm\virtual-port\com0com_state.json'
+    Assert-That (Test-Path -LiteralPath (Split-Path -Parent $retainedLedgerPath)) 'staging: protected virtual-port state directory exists before owned-pair uninstall' $retainedLedgerPath
+    Set-Content -LiteralPath $retainedLedgerPath -Value '{"schema_version":2,"owned_endpoints":[]}' -Encoding utf8
+    Assert-That (Test-Path -LiteralPath $retainedLedgerPath) 'staging: endpoint ownership ledger canary exists before owned-pair uninstall' $retainedLedgerPath
+
     # Keep a private copy of the installed com0com toolset: uninstall removes the install directory,
     # but the driver and pair must survive and this harness has to clean them up afterwards.
     Copy-VerifyInstalledCom0comTools -InstallDir $installed.InstallDir
 
     Invoke-UninstallTauTerm -Label 'owned-pair-uninstall' -InstallDir $installed.InstallDir
-    Assert-UninstallCleanup -Label 'owned-pair-uninstall' -InstallDir $installed.InstallDir
+    Assert-UninstallCleanup -Label 'owned-pair-uninstall' -InstallDir $installed.InstallDir -ExpectProgramDataLedgerRetained
     $left = Get-Com0comState
     Assert-That ($left.ServiceExists) 'uninstall keeps the TauTerm-owned com0com driver while a port pair remains'
-    Assert-That ($null -eq $left.OwnerValue) 'uninstall clears the TauTermInstalled ownership marker when keeping the driver' "TauTermInstalled=$($left.OwnerValue)"
+    Assert-That ($left.OwnerValue -eq 1) 'uninstall keeps the TauTermInstalled ownership marker while a port pair keeps the shared driver installed' "TauTermInstalled=$($left.OwnerValue)"
     $leftEndpoints = Get-Com0comPairEndpoints -Pairs $left.Pairs
     Assert-That (($leftEndpoints -join ',') -eq ($pairEndpoints -join ',')) 'uninstall keeps the existing port pair' "before=$($pairEndpoints -join ',') after=$($leftEndpoints -join ',')"
 
@@ -1496,6 +1514,7 @@ function Invoke-ScenarioOwnedPair {
     $pairRemovedOp = @($cleanup.Operations | Where-Object { $_.CleanupType -eq 'remove-pair' -and $_.Outcome -eq 'removed' })
     $driverRemovedOp = @($cleanup.Operations | Where-Object { $_.CleanupType -eq 'uninstall-driver' -and $_.Outcome -eq 'removed' })
     Assert-That ($pairRemovedOp.Count -ge 1 -and $driverRemovedOp.Count -eq 1) 'cleanup (owned-pair): the owned pair and kept driver were removed via ownership-driven cleanup' ("pairOps=$($pairRemovedOp.Count) driverOps=$($driverRemovedOp.Count)")
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path $env:ProgramData 'TauTerm'))) 'cleanup (owned-pair): the retained endpoint ledger is removed after the kept pair/driver cleanup'
     Write-Log 'Scenario 2 passed.'
 }
 

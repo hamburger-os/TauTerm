@@ -74,6 +74,7 @@
 | `npm run check:engineering-tools` | 检查 CRC 标准向量、严格数值/位运算转换以及 Modbus/AT 协议解析合同 |
 | `npm run check:sendbar` | 检查发送 payload、循环发送背压、SendBar 会话态/工程资产边界、运行快照与统一确认弹窗合同 |
 | `npm run check:status-bar` | 检查底部状态栏字节/速率格式化、会话切换生命周期与传输状态本地化合同 |
+| `npm run check:startup-health` | 检查启动健康 id ↔ 中英文文案映射、Info/Degraded 通知分流、旧会话须知持久确认、右下通知栈状态机（稳定截止时间/去重/暂停/上限），以及可访问关闭名合同 |
 | `npm run check:file-transfer` | 检查文件传输 transfer_id、事件完成顺序、SFTP 测速/100% 语义以及窄栏状态条可达性合同 |
 | `npm run check:file-manager` | 检查文件管理器符号链接契约：`entry_type` 单一真源、链接解析只在激活路径、远程文档绑定 `resolvedPath` 与拒绝重指向保存 |
 | `npm run check:journald` | 检查 journald 历史分页方向、精确 `hasMore`、实时批量事件、搜索语义、任务取消与紧凑列表窗口化合同 |

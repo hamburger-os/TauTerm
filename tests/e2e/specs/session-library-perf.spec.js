@@ -10,6 +10,7 @@ import {
   LIBRARY_PERF_WORKLOAD,
   summarizeSamples,
 } from "../perf/session-library-policy.mjs";
+import { dismissStartupHealthNotifications } from "../helpers/notifications.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../../..");
@@ -169,6 +170,7 @@ describe("Session Library 10k real-WebView benchmark", () => {
     });
     if (identifier !== "com.tauterm.e2e") throw new Error(`benchmark must run in com.tauterm.e2e, got ${identifier}`);
     await waitApp();
+    await dismissStartupHealthNotifications();
     const seeded = await invoke("session_library_e2e_seed", { count: LIBRARY_PERF_WORKLOAD.assets });
     if (!seeded || seeded.__error || seeded.count !== LIBRARY_PERF_WORKLOAD.assets) {
       throw new Error(`could not seed deterministic 10k library: ${JSON.stringify(seeded)}`);

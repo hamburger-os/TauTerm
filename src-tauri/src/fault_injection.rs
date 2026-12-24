@@ -88,7 +88,7 @@ impl Faults {
         }
     }
 
-    /// Simulate the privileged service being unavailable for the health banner. The debug build
+    /// Simulate the privileged service being unavailable for startup health. The debug build
     /// normally records its development backend as Ok; the real service path is release-only.
     pub fn apply_health_overrides(&self, health: &mut StartupHealth) {
         if !self.contains(Fault::ServiceDown) {

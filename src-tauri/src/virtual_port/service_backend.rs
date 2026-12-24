@@ -30,7 +30,12 @@ const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
 const WAIT_OBJECT_0: u32 = 0;
 const WAIT_TIMEOUT: u32 = 258;
 const WAIT_FAILED: u32 = 0xFFFF_FFFF;
-const PIPE_IO_TIMEOUT_MS: u32 = 60_000;
+// A setupc transaction may perform driver queries, driver installation, allocation and
+// post-install verification, each bounded by the service's per-setupc timeout. 120 s covers
+// typical slow-but-successful operations, but an aggregate of many setupc calls can still exceed
+// this client wait; the service therefore rolls back endpoints created by an unanswered request.
+// It still bounds each setupc call and opens its failure circuit after the first timeout.
+const PIPE_IO_TIMEOUT_MS: u32 = 120_000;
 
 fn wide(value: &str) -> Vec<u16> {
     std::ffi::OsStr::new(value)

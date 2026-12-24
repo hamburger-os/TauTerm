@@ -7,18 +7,20 @@
 //! or an occupied `list` look empty (and authorize removal of a shared driver).
 //!
 //! `tauterm-setupc.exe` is bundled next to `setupc.exe`. It accepts only the fixed command set
-//! below, starts `setupc.exe --silent ...` itself, enforces the 90 s bound, forwards stdout and
-//! stderr, and exits with setupc's exit code. `nsExec::ExecToStack` captures the output and the
-//! exit code without a temporary file. Exit codes: 124 timeout, 127 setupc missing or failed to
-//! start, 2 rejected command line, otherwise setupc's own code.
+//! below, starts `setupc.exe --silent ...` itself, bounds child execution to 90 s plus a fixed
+//! termination/drain grace, forwards stdout and stderr, and exits with setupc's exit code.
+//! `nsExec::ExecToStack` captures the output and the exit code without a temporary file.
+//! Exit codes: 124 timeout, 127 setupc missing or failed to start, 2 rejected command line,
+//! otherwise setupc's own code.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::thread;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// Hard upper bound for one `setupc` invocation (driver retries can legitimately take ~30 s).
+/// Deadline for one `setupc` invocation to finish on its own (driver retries can take ~30 s).
+/// Timed-out children then get a bounded termination/drain grace before the runner returns.
 pub const SETUPC_TIMEOUT: Duration = Duration::from_secs(90);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SETUPC_EXE: &str = "setupc.exe";
@@ -68,10 +70,29 @@ impl SetupcCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Completion {
+pub(crate) enum Completion {
     Exited(i32),
     TimedOut,
     WaitFailed,
+    SpawnFailed,
+}
+
+/// Outcome of one bounded child-process invocation.
+///
+/// `still_running` is deliberately explicit: a timeout is only useful to the caller if it can
+/// tell whether the process was actually reaped or is still alive (and possibly holding a driver
+/// mutation lock). Pipe readers are never allowed to keep the caller blocked after the deadline.
+/// The timing/PID/exit diagnostics are consumed by the Windows virtual-port manager; the shared
+/// return shape is retained on other targets for the runner contract tests and future consumers.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct BoundedRun {
+    pub(crate) completion: Completion,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) elapsed: Duration,
+    pub(crate) pid: u32,
+    pub(crate) still_running: bool,
 }
 
 /// `setupc list` prints nothing when no port pair exists. Treat whitespace-only output as empty
@@ -86,33 +107,62 @@ pub fn normalize_list_output(command: SetupcCommand, output: Vec<u8>) -> Vec<u8>
     }
 }
 
-fn drain(mut stream: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
+fn drain(mut stream: impl Read + Send + 'static, tag: u8, tx: mpsc::Sender<(u8, Vec<u8>)>) {
+    std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = stream.read_to_end(&mut bytes);
-        bytes
-    })
+        let _ = tx.send((tag, bytes));
+    });
 }
 
-fn run_bounded(program: &Path, args: &[&str], timeout: Duration) -> (Completion, Vec<u8>, Vec<u8>) {
-    let mut child: Child = match crate::kernel::process::hidden_command(program)
+/// Spawn a background process in a private kill-on-close job object, bound its lifetime, and
+/// collect its output without ever waiting past the deadline for pipe EOF.
+///
+/// This is the single implementation shared by the NSIS `tauterm-setupc` wrapper and the
+/// TauTermService / direct-UAC virtual-port manager. The manager previously used a different
+/// runner that relied on a shelled-out `taskkill` and joined `wait_with_output`; a timed-out
+/// `setupc install` could therefore keep its pipes, handles and process alive indefinitely.
+pub(crate) fn run_bounded_command(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+    current_dir: Option<&Path>,
+) -> BoundedRun {
+    let mut command = crate::kernel::process::hidden_command(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    if let Some(directory) = current_dir {
+        command.current_dir(directory);
+    }
+    let mut child: Child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            eprintln!(
-                "tauterm-setupc: failed to start {}: {error}",
-                program.display()
-            );
-            return (Completion::Exited(127), Vec::new(), Vec::new());
+            let message = format!("failed to start {}: {error}", program.display());
+            return BoundedRun {
+                completion: Completion::SpawnFailed,
+                stdout: Vec::new(),
+                stderr: message.into_bytes(),
+                elapsed: Duration::ZERO,
+                pid: 0,
+                still_running: false,
+            };
         }
     };
-    let stdout_reader = child.stdout.take().map(drain);
-    let stderr_reader = child.stderr.take().map(drain);
+    let pid = child.id();
+    #[cfg(windows)]
+    let job = windows_job::JobGuard::attach(&child);
+
+    let (tx, rx) = mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        drain(stdout, 1, tx.clone());
+    }
+    if let Some(stderr) = child.stderr.take() {
+        drain(stderr, 2, tx.clone());
+    }
+    drop(tx);
 
     let started = Instant::now();
     let completion = loop {
@@ -122,41 +172,96 @@ fn run_bounded(program: &Path, args: &[&str], timeout: Duration) -> (Completion,
             }
             Ok(None) => {
                 if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
                     break Completion::TimedOut;
                 }
-                thread::sleep(POLL_INTERVAL);
+                std::thread::sleep(POLL_INTERVAL);
             }
-            Err(error) => {
-                eprintln!("tauterm-setupc: waiting for setupc failed: {error}");
+            Err(_) => {
                 let _ = child.kill();
-                let _ = child.wait();
                 break Completion::WaitFailed;
             }
         }
     };
 
-    // Only join the output readers when the direct child exited on its own. After a timeout (or
-    // a wait failure) a grandchild may still hold the inherited pipe handles: joining there would
-    // block past the bound we promise the installer. The helper process exits immediately after
-    // this function returns, so detached readers cannot outlive it.
-    let (stdout, stderr) = match completion {
-        Completion::Exited(_) => (
-            stdout_reader
-                .and_then(|reader| reader.join().ok())
-                .unwrap_or_default(),
-            stderr_reader
-                .and_then(|reader| reader.join().ok())
-                .unwrap_or_default(),
-        ),
-        Completion::TimedOut | Completion::WaitFailed => {
-            drop(stdout_reader);
-            drop(stderr_reader);
-            (Vec::new(), Vec::new())
+    let mut still_running = false;
+    if matches!(completion, Completion::TimedOut | Completion::WaitFailed) {
+        #[cfg(windows)]
+        {
+            windows_job::terminate_child_tree(&mut child, job.as_ref());
         }
+        #[cfg(not(windows))]
+        {
+            let _ = child.kill();
+            // `Child::kill` is asynchronous; reap within a bound before reporting whether the
+            // process is still alive, otherwise `try_wait` races SIGKILL delivery.
+            let _ = wait_for_exit(&mut child, Duration::from_secs(2));
+        }
+        still_running = !matches!(child.try_wait(), Ok(Some(_)));
+    }
+
+    // Readers are detached workers sending into a channel. After a normal exit they normally
+    // finish immediately; after a kill, a grandchild may keep an inherited pipe open. Bound this
+    // wait so the caller's timeout remains a real upper bound.
+    let drain_deadline = if matches!(completion, Completion::Exited(_)) {
+        Instant::now() + Duration::from_secs(2)
+    } else {
+        Instant::now() + Duration::from_millis(250)
     };
-    (completion, stdout, stderr)
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut received = 0u8;
+    while received != 0b11 {
+        let now = Instant::now();
+        if now >= drain_deadline {
+            break;
+        }
+        let remaining = drain_deadline.saturating_duration_since(now);
+        match rx.recv_timeout(remaining) {
+            Ok((1, bytes)) => {
+                stdout = bytes;
+                received |= 1;
+            }
+            Ok((2, bytes)) => {
+                stderr = bytes;
+                received |= 2;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    BoundedRun {
+        completion,
+        stdout,
+        stderr,
+        elapsed: started.elapsed(),
+        pid,
+        still_running,
+    }
+}
+
+fn wait_for_exit(child: &mut Child, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn run_bounded(program: &Path, args: &[&str], timeout: Duration) -> (Completion, Vec<u8>, Vec<u8>) {
+    let run = run_bounded_command(program, args, timeout, None);
+    if matches!(run.completion, Completion::SpawnFailed) {
+        eprintln!(
+            "tauterm-setupc: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        );
+    }
+    (run.completion, run.stdout, run.stderr)
 }
 
 /// Result classification for the NSIS caller: exit code plus captured output.
@@ -166,6 +271,7 @@ pub fn run_setupc_at(setupc: &Path, command: SetupcCommand, timeout: Duration) -
     output.extend_from_slice(&stderr);
     let code = match completion {
         Completion::Exited(code) => code,
+        Completion::SpawnFailed => 127,
         Completion::TimedOut => {
             output.extend_from_slice(
                 format!(
@@ -180,6 +286,129 @@ pub fn run_setupc_at(setupc: &Path, command: SetupcCommand, timeout: Duration) -
         Completion::WaitFailed => 1,
     };
     (code, output)
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use std::cell::Cell;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::PathBuf;
+    use std::process::Child;
+    use std::time::Duration;
+
+    use super::wait_for_exit;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub(super) struct JobGuard(HANDLE);
+
+    thread_local! {
+        /// Guards against a hung, job-less `taskkill` recursing through its own fallback.
+        static TASKKILL_FALLBACK_DEPTH: Cell<u32> = const { Cell::new(0) };
+    }
+
+    struct TaskkillFallbackGuard;
+
+    impl Drop for TaskkillFallbackGuard {
+        fn drop(&mut self) {
+            TASKKILL_FALLBACK_DEPTH.with(|depth| {
+                depth.set(depth.get().saturating_sub(1));
+            });
+        }
+    }
+
+    impl JobGuard {
+        pub(super) fn attach(child: &Child) -> Option<Self> {
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let configured = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            let assigned = configured != 0
+                && unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) != 0 };
+            if !assigned {
+                log::warn!("setupc runner could not assign child to a kill-on-close Job Object; using process-tree fallback");
+                unsafe { CloseHandle(job) };
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Kill the process and every descendant, then verify death within a short bound. Direct
+    /// termination through the job/process handle is authoritative; `taskkill` is only a
+    /// last-resort fallback with an absolute path, and its result is not trusted blindly.
+    pub(super) fn terminate_child_tree(child: &mut Child, job: Option<&JobGuard>) {
+        let pid = child.id().to_string();
+        if let Some(job) = job {
+            unsafe { TerminateJobObject(job.0, 124) };
+            let _ = child.kill();
+            if wait_for_exit(child, Duration::from_secs(2)) {
+                return;
+            }
+        } else {
+            // Without job containment the parent PID is the only tree anchor. Run taskkill /T
+            // while the parent still exists; killing the direct child first would orphan
+            // grandchildren and make the fallback unable to find them.
+            taskkill_tree(&pid);
+            if wait_for_exit(child, Duration::from_secs(2)) {
+                return;
+            }
+            let _ = child.kill();
+        }
+        taskkill_tree(&pid);
+        let _ = wait_for_exit(child, Duration::from_secs(2));
+    }
+
+    fn taskkill_tree(pid: &str) {
+        if TASKKILL_FALLBACK_DEPTH.with(|depth| depth.get()) > 0 {
+            return;
+        }
+        TASKKILL_FALLBACK_DEPTH.with(|depth| depth.set(1));
+        let _fallback_guard = TaskkillFallbackGuard;
+        let taskkill = trusted_system32().join("taskkill.exe");
+        let _ = super::run_bounded_command(
+            &taskkill,
+            &["/T", "/F", "/PID", pid],
+            Duration::from_secs(2),
+            None,
+        );
+    }
+
+    /// Resolve `System32` from the OS rather than a user-overridable `SystemRoot` environment
+    /// variable: this helper may run elevated through the direct-UAC execution path.
+    fn trusted_system32() -> PathBuf {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+        let mut buffer = vec![0u16; 260];
+        let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        if len > 0 && (len as usize) < buffer.len() {
+            buffer.truncate(len as usize);
+            PathBuf::from(std::ffi::OsString::from_wide(&buffer))
+        } else {
+            PathBuf::from(r"C:\Windows\System32")
+        }
+    }
 }
 
 /// Entry point for the `tauterm-setupc` binary. Returns the process exit code.
@@ -285,6 +514,43 @@ mod tests {
         };
         assert_eq!(code, 124);
         assert!(output.len() < 4096, "unexpected output: {output:?}");
+    }
+
+    #[test]
+    fn a_timed_out_child_is_reaped_and_partial_output_is_kept() {
+        #[cfg(windows)]
+        let (program, args) = (
+            "cmd.exe",
+            &[
+                "/D",
+                "/Q",
+                "/C",
+                "echo setupc-before-hang & ping -n 8 127.0.0.1 >NUL",
+            ][..],
+        );
+        #[cfg(not(windows))]
+        let (program, args) = (
+            "/bin/sh",
+            &["-c", "echo setupc-before-hang; exec sleep 8"][..],
+        );
+
+        let started = Instant::now();
+        let run = run_bounded_command(Path::new(program), args, Duration::from_millis(200), None);
+        assert_eq!(run.completion, Completion::TimedOut);
+        assert!(
+            !run.still_running,
+            "timed-out child must be terminated and reaped"
+        );
+        assert!(
+            String::from_utf8_lossy(&run.stdout).contains("setupc-before-hang"),
+            "partial output before timeout should be captured: {:?}",
+            run.stdout
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "timeout path must remain bounded, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

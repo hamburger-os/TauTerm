@@ -1,59 +1,171 @@
 import {
   createContext,
-  useContext,
-  useState,
   useCallback,
+  useContext,
+  useEffect,
+  useMemo,
   useRef,
+  useState,
   type ReactNode,
 } from "react";
-import Toast from "../components/common/Toast";
+import { useTranslation } from "react-i18next";
+import Toast, { type ToastType } from "../components/common/Toast";
+import styles from "../components/common/Toast.module.css";
+import {
+  addNotification,
+  pauseNotification as pauseTimedNotification,
+  removeNotification,
+  resumeNotification as resumeTimedNotification,
+  type TimedNotification,
+} from "../core/notification-state";
+import {
+  degradedStartupHealthItems,
+  startupHealthMessageKey,
+} from "../core/startup-notices";
+import { useStartupHealth } from "./platform-context";
 
-export type ToastType = "success" | "error" | "warning" | "info";
+export type { ToastType };
 
-interface ToastMessage {
-  id: number;
-  type: ToastType;
-  message: string;
+export interface ToastOptions {
+  /** Stable deduplication key; a later toast with the same key refreshes the existing card. */
+  key?: string;
+  /** Auto-dismiss delay in ms. `null` keeps the notification until the user closes it. */
+  durationMs?: number | null;
 }
 
 interface ToastContextValue {
-  /** 弹出一条 toast 通知（右下角，5 秒后自动消失） */
-  showToast: (type: ToastType, message: string) => void;
+  showToast: (type: ToastType, message: string, options?: ToastOptions) => void;
 }
 
 const ToastContext = createContext<ToastContextValue | null>(null);
 
+const DEFAULT_TOAST_DURATION_MS = 5000;
+const TOAST_ID_PREFIX = "toast:";
+const HEALTH_ID_PREFIX = "health:";
+
 /**
- * 全局 Toast 通知 Provider。
+ * Global notification provider: one bottom-right stack owns both transient
+ * operation toasts and persistent, closable startup-health notifications.
  *
- * 集中管理 toast 状态并在右下角堆叠渲染，使任意组件（App 顶层错误、
- * SendBar 子树等）都能通过 useToast() 弹出提示，避免错误被静默吞掉。
+ * Timers are provider-owned and use absolute deadlines, so adding/removing a
+ * sibling toast or re-rendering never extends an existing notification. Timed
+ * toasts pause on hover/focus; deduplication is by stable key.
+ *
+ * Startup Info items are not global alerts: only Degraded items enter this
+ * stack, and the legacy-library notice is rendered inline by the Session Library.
  */
 export function ToastProvider({ children }: { children: ReactNode }) {
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const { t } = useTranslation();
+  const startupHealth = useStartupHealth();
+  const [toasts, setToasts] = useState<TimedNotification[]>([]);
+  const [dismissedHealthIds, setDismissedHealthIds] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
   const toastIdRef = useRef(0);
 
-  const showToast = useCallback((type: ToastType, message: string) => {
-    const id = ++toastIdRef.current;
-    setToasts(prev => [...prev, { id, type, message }]);
+  const showToast = useCallback((type: ToastType, message: string, options?: ToastOptions) => {
+    const key = options?.key ?? `${type}:${message}`;
+    const durationMs = options?.durationMs === undefined
+      ? DEFAULT_TOAST_DURATION_MS
+      : options.durationMs;
+    const newId = ++toastIdRef.current;
+    const now = Date.now();
+
+    setToasts(prev => addNotification(prev, { id: newId, type, message, key, durationMs, now }));
   }, []);
 
-  const removeToast = useCallback((id: number) => {
-    setToasts(prev => prev.filter(t => t.id !== id));
+  const dismissNotification = useCallback((id: string) => {
+    if (id.startsWith(HEALTH_ID_PREFIX)) {
+      const healthId = id.slice(HEALTH_ID_PREFIX.length);
+      setDismissedHealthIds(prev => {
+        if (prev.has(healthId)) return prev;
+        const next = new Set(prev);
+        next.add(healthId);
+        return next;
+      });
+      return;
+    }
+    const numericId = Number(id.slice(TOAST_ID_PREFIX.length));
+    setToasts(prev => removeNotification(prev, numericId));
   }, []);
+
+  const pauseNotification = useCallback((id: string) => {
+    if (!id.startsWith(TOAST_ID_PREFIX)) return;
+    const numericId = Number(id.slice(TOAST_ID_PREFIX.length));
+    setToasts(prev => pauseTimedNotification(prev, numericId, Date.now()));
+  }, []);
+
+  const resumeNotification = useCallback((id: string) => {
+    if (!id.startsWith(TOAST_ID_PREFIX)) return;
+    const numericId = Number(id.slice(TOAST_ID_PREFIX.length));
+    setToasts(prev => resumeTimedNotification(prev, numericId, Date.now()));
+  }, []);
+
+  // One scheduler for every timed toast. Each timeout is derived from the toast's
+  // absolute deadline, so re-running this effect never restarts a sibling's countdown.
+  useEffect(() => {
+    const timers = toasts.flatMap(toast => {
+      if (toast.expiresAt === null) return [];
+      const delay = Math.max(0, toast.expiresAt - Date.now());
+      return [setTimeout(() => {
+        setToasts(prev => removeNotification(prev, toast.id));
+      }, delay)];
+    });
+    return () => {
+      for (const timer of timers) clearTimeout(timer);
+    };
+  }, [toasts]);
+
+  const contextValue = useMemo<ToastContextValue>(() => ({ showToast }), [showToast]);
+  const healthNotifications = useMemo(
+    () => degradedStartupHealthItems(startupHealth)
+      .filter(item => !dismissedHealthIds.has(item.id)),
+    [startupHealth, dismissedHealthIds],
+  );
 
   return (
-    <ToastContext.Provider value={{ showToast }}>
+    <ToastContext.Provider value={contextValue}>
       {children}
-      {toasts.map((toast, index) => (
-        <Toast
-          key={toast.id}
-          type={toast.type}
-          message={toast.message}
-          index={index}
-          onClose={() => removeToast(toast.id)}
-        />
-      ))}
+      {(healthNotifications.length > 0 || toasts.length > 0) && (
+        <div
+          className={styles.stack}
+          data-testid="notification-stack"
+          role="region"
+          aria-label={t("notifications.regionLabel")}
+        >
+          {healthNotifications.map(item => {
+            const message = t(startupHealthMessageKey(item.id), {
+              defaultValue: t("startupHealth.unknown"),
+            });
+            return (
+              <Toast
+                key={`${HEALTH_ID_PREFIX}${item.id}`}
+                id={`${HEALTH_ID_PREFIX}${item.id}`}
+                type="warning"
+                message={message}
+                persistent
+                closeLabel={t("notifications.dismissStartupHealth", { message })}
+                onClose={dismissNotification}
+                onPause={pauseNotification}
+                onResume={resumeNotification}
+              />
+            );
+          })}
+          {toasts.map(toast => (
+            <Toast
+              key={`${TOAST_ID_PREFIX}${toast.id}`}
+              id={`${TOAST_ID_PREFIX}${toast.id}`}
+              type={toast.type}
+              message={toast.message}
+              persistent={toast.persistent}
+              closeLabel={t("notifications.dismissToast", { message: toast.message })}
+              onClose={dismissNotification}
+              onPause={pauseNotification}
+              onResume={resumeNotification}
+            />
+          ))}
+        </div>
+      )}
     </ToastContext.Provider>
   );
 }
