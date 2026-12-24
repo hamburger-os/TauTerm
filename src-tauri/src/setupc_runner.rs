@@ -82,6 +82,9 @@ pub(crate) enum Completion {
 /// `still_running` is deliberately explicit: a timeout is only useful to the caller if it can
 /// tell whether the process was actually reaped or is still alive (and possibly holding a driver
 /// mutation lock). Pipe readers are never allowed to keep the caller blocked after the deadline.
+/// The timing/PID/exit diagnostics are consumed by the Windows virtual-port manager; the shared
+/// return shape is retained on other targets for the runner contract tests and future consumers.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct BoundedRun {
     pub(crate) completion: Completion,
