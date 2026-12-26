@@ -6,6 +6,7 @@ import TransmissionPanel from "../Transmission/TransmissionPanel";
 import RightSidebarPanel from "./RightSidebarPanel";
 
 const ProtocolTool = lazy(() => import("../Tools/ProtocolTool"));
+const SignalPlotterPanel = lazy(() => import("../Tools/SignalPlotterPanel"));
 const CalculatorTool = lazy(() => import("../Tools/CalculatorTool"));
 
 export interface SessionRightSidebarProps {
@@ -48,6 +49,7 @@ export default function SessionRightSidebar({
         </RightSidebarPanel>
       )}
       <Suspense fallback={null}>
+        <SignalPlotterPanel sessionId={sessionId} isConnected={isConnected} />
         <ProtocolTool sessionId={sessionId} />
         <CalculatorTool visible={visible} />
       </Suspense>

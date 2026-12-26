@@ -5,6 +5,15 @@ import { useTranslation } from "react-i18next";
 import type { ReplayEventItem } from "../../core/generated/ReplayEventItem";
 import type { ReplayEventsPage } from "../../core/generated/ReplayEventsPage";
 import type { ReplayOpenResult } from "../../core/generated/ReplayOpenResult";
+import type { SignalBatchPayload } from "../../core/generated/SignalBatchPayload";
+import {
+  BUILTIN_EXTRACTOR_PROFILES,
+  EXTRACTOR_PROFILES_CONFIG_KEY,
+  mergeExtractorProfiles,
+  sanitizeStoredProfiles,
+  type ExtractorProfile,
+} from "../../core/signal-plotter";
+import SignalPlotterCanvas from "../Tools/SignalPlotterCanvas";
 import {
   buildProtocolInspectPayload,
   bytesToHexPreview,
@@ -73,6 +82,76 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
   const [tableOffset, setTableOffset] = useState(0);
   const [tablePage, setTablePage] = useState<ReplayEventsPage | null>(null);
   const [previewMode, setPreviewMode] = useState<"text" | "hex">("text");
+
+  // ── Offline Signal Plotter state ─────────────────────────────────
+  const [rightTab, setRightTab] = useState<"events" | "plot">("events");
+  const [personalProfiles, setPersonalProfiles] = useState<ExtractorProfile[]>([]);
+  const [plotProfileId, setPlotProfileId] = useState<string>(BUILTIN_EXTRACTOR_PROFILES[0].id);
+  const [plotBatch, setPlotBatch] = useState<SignalBatchPayload | null>(null);
+  const [plotBusy, setPlotBusy] = useState(false);
+
+  const allProfiles = useMemo(
+    () => mergeExtractorProfiles(personalProfiles),
+    [personalProfiles],
+  );
+  const activePlotProfile = useMemo(
+    () => allProfiles.find(p => p.id === plotProfileId) ?? allProfiles[0],
+    [allProfiles, plotProfileId],
+  );
+
+  // Load personal ExtractorProfiles when switching to the Signal Plot tab.
+  useEffect(() => {
+    if (rightTab !== "plot") return;
+    let cancelled = false;
+    void invoke<unknown>("get_config", { key: EXTRACTOR_PROFILES_CONFIG_KEY })
+      .then(raw => {
+        if (!cancelled) setPersonalProfiles(sanitizeStoredProfiles(raw));
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [rightTab]);
+
+  // Run Rust offline framing + extraction whenever Plot tab or profile changes.
+  useEffect(() => {
+    if (rightTab !== "plot") return;
+    let cancelled = false;
+    setPlotBusy(true);
+    void invoke<SignalBatchPayload>("signal_pipeline_analyze_replay", {
+      replayId: replay.replayId,
+      framing: activePlotProfile.framing,
+      extractor: activePlotProfile.extractor,
+      maxPoints: 1000,
+    })
+      .then(result => {
+        if (!cancelled) setPlotBatch(result);
+      })
+      .catch(error => {
+        if (!cancelled) showToast("error", formatAppError(error));
+      })
+      .finally(() => {
+        if (!cancelled) setPlotBusy(false);
+      });
+    return () => { cancelled = true; };
+  }, [rightTab, replay.replayId, activePlotProfile, showToast]);
+
+  const handleExportReplayCsv = useCallback(async () => {
+    setPlotBusy(true);
+    try {
+      const rows = await invoke<number | null>("signal_pipeline_export_csv", {
+        sessionId: null,
+        replayId: replay.replayId,
+        framing: activePlotProfile.framing,
+        extractor: activePlotProfile.extractor,
+      });
+      if (rows !== null) {
+        showToast("success", t("plotter.csvExportedToast", { count: rows }));
+      }
+    } catch (error) {
+      showToast("error", formatAppError(error));
+    } finally {
+      setPlotBusy(false);
+    }
+  }, [replay.replayId, activePlotProfile, showToast, t]);
 
   // Reset pagination when archive changes.
   useEffect(() => {
@@ -506,6 +585,59 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
           </section>
 
           <section className={`${styles.eventsPane} liquid-glass-content`}>
+            <div className={styles.paneTitleBar}>
+              <div className="liquid-selector-strip">
+                <button
+                  type="button"
+                  className={`liquid-glass-button liquid-selector-button ${rightTab === "events" ? "active" : ""}`}
+                  onClick={() => setRightTab("events")}
+                >
+                  {t("capture.eventsTab")}
+                </button>
+                <button
+                  type="button"
+                  className={`liquid-glass-button liquid-selector-button ${rightTab === "plot" ? "active" : ""}`}
+                  onClick={() => setRightTab("plot")}
+                >
+                  {t("capture.signalPlotTab")}
+                </button>
+              </div>
+              {rightTab === "plot" && (
+                <GlassButton
+                  size="sm"
+                  variant="ghost"
+                  disabled={plotBusy || !plotBatch || plotBatch.channels.length === 0}
+                  onClick={() => void handleExportReplayCsv()}
+                >
+                  CSV
+                </GlassButton>
+              )}
+            </div>
+
+            {rightTab === "plot" ? (
+              <div className={styles.offlinePlotWrap}>
+                <div className={styles.offlinePlotToolbar}>
+                  <select
+                    className={`${styles.offlineProfileSelect} liquid-glass-input liquid-glass-select`}
+                    value={activePlotProfile.id}
+                    aria-label={t("plotter.profile")}
+                    onChange={event => setPlotProfileId(event.target.value)}
+                  >
+                    {allProfiles.map(profile => (
+                      <option key={profile.id} value={profile.id}>
+                        {profile.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <SignalPlotterCanvas
+                  batch={plotBatch}
+                  height={280}
+                  emptyMessage={plotBusy ? t("plotter.analyzingHint") : t("plotter.noOfflineSignals")}
+                />
+              </div>
+            ) : (
+            <>
             <div className={styles.eventsToolbar}>
               <div className={styles.kindChips}>
                 {REPLAY_FILTER_KINDS.map(kind => {
@@ -667,6 +799,8 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                 </GlassButton>
               </div>
             </footer>
+            </>
+            )}
           </section>
         </div>
       </div>

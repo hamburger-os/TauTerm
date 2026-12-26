@@ -101,6 +101,7 @@ export const ERROR_CODE_PREFIXES = [
   "scheduler_",
   "operation_",
   "capture_",
+  "signal_",
 ];
 
 /** Backend codes without a module prefix (base envelope + RTT enums). */

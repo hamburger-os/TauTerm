@@ -32,4 +32,5 @@ pub mod process;
 pub mod script_engine;
 pub mod session_library;
 pub mod session_store;
+pub mod signal_pipeline;
 pub mod theme_engine;
