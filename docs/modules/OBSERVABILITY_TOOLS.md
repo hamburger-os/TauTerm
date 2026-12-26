@@ -75,6 +75,15 @@ Session Data Log 与 System Log 的安全边界不同：Session Data Log 的用�
 - **有损工作保护**：运行中的抓包以 `evidence_capture` 活动租约向 `SessionStore` 注册，参与断开前与退出前的统一 WorkGuard 确认；排空或断开时会停止写线程、flush 并同步写入 `end` 尾记录后释放租约。
 - **独立只读回放器**：`CaptureReplayOverlay` 以受控只读模式打开抓包档案（打开/导出副本均由 Rust 原生文件对话框完成，WebView 不提交任意磁盘路径），可容错跳过崩溃导致的残缺尾行并显式告警；提供时间轴播放/暂停/倍速/步进/拖动、Marker 与 Gap 快捷跳转、复用 `TerminalSurface`（`inputEnabled={false}`）的只读终端重放、按类型与关键词过滤分页的事件表，以及单帧一键送入右侧 `Protocol Inspector` 的数据桥。
 
+### 共享信号提取管线与快捷波形图（Signal Pipeline & Quick Plotter）
+
+作为 Data Foundation 首切片，Rust 内核新增协议无关的 `SignalPipelineManager`（`src-tauri/src/kernel/signal_pipeline/`），供实时会话与离线抓包回放复用同一套 Framing 与 Extractor 语义：
+
+- **4 种有界成帧模式（`FramingMode`）**：`Line`（自定义分隔符 + 最大行长上限）、`Delimiter`（可选 `startHex` + `endHex` 定界）、`FixedLength`（可选 `syncHeaderHex` 同步头 + 固定字节长）、`PassThrough`（整包直通）。缓冲超限显式丢弃并计入 `droppedFrames`，防止无终止流耗尽内存。
+- **5 种确定性数值提取器（`ExtractorConfig`）**：`KeyValue`（支持自动发现 `k=v` / `k:v` 或白名单键）、`Csv`（按列索引 + 线性缩放/偏移）、`Json`（点分嵌套路径 + 缩放/偏移）、`Regex`（Rust `regex` 线性时间捕获组，零 ReDoS 风险）、`BinaryOffset`（`I8/U8/I16/U16/I32/U32/F32/F64` × `Big/Little` 端序 + 缩放/偏移）。单管线上限 8 通道，解析失败或非有限数显式计入 `parseErrors`。
+- **有界环形缓冲、包络降采样与多源接入**：每通道维护 10,000 点 `VecDeque` 环形缓冲并计算实时 `latest / min / max / avg / hz`；实时采集线程以 20 Hz（50 ms）推送 Min-Max 包络降采样批次（保留波峰/波谷不截断，同时避免万点高频跨 IPC 阻塞）。`DataPlane` 会话经 `SubscriptionFilter::presentation()` 接入；RTT 多路 RX 经侧通道接入；Modbus Watch 轮询数值/布尔点位跳过成帧直接注入结构化样本；`.tauterm-capture.jsonl` 回放档案可复用同一管线执行离线全量提取。
+- **高 DPI Canvas 2D 快捷波形图与资产持久化**：内置 + 个人 `ExtractorProfile` 统一存于 Rust `ConfigStore`（`assets.v2.extractor_profiles`）。右侧栏 `SignalPlotterPanel` 懒加载且默认折叠（折叠或未启动时零后端订阅开销），与 `CaptureReplayOverlay` 离线波形页签共用零第三方依赖的高 DPI Canvas 2D `SignalPlotterCanvas`（1–8 曲线显隐、暂停、滚轮缩放、拖拽平移、悬停十字游标与统计读数）；CSV 导出由 Rust 原生保存对话框写出全量 10k 缓冲样本。
+
 ### 诊断与性能合同
 
 前端未捕获异常通过受限诊断桥进入 System Log。Settings/About 可以导出版本化、脱敏的诊断 JSON（当前 schema 3），包含构建/平台信息（`platform`：OS/WebView 版本与平台能力）、启动健康报告（`startupHealth`，含 Ok/Info/Degraded/Fatal 项）、更新器安装身份（`updater`）、日志目录路径（`logDir`）、ConfigStore/凭据后端健康、日志丢失计数、插件元数据与按插件聚合的 Session 状态；健康状态锁或更新器/日志状态无法读取时，对应字段必须表达“不可用”而不是伪装为健康或空对象。凭据、端点、Session 名称、raw payload、System Log 内容、Session Data Log 与 crash dump 正文不进入诊断包。保存路径由 Rust 发起的 native dialog 决定，WebView 不接收任意目标路径。
@@ -146,6 +155,9 @@ flowchart TB
   Log --> LogLoss["显式分类 loss counters"]
   IO --> Evidence["Recorder / Evidence Path (.tauterm-capture.jsonl)"]
   Evidence --> Replay["只读离线回放 (CaptureReplayOverlay)"]
+  IO --> Signal["Rust Signal Pipeline (Framing + Extractor + 10k Ring)"]
+  Replay --> Signal
+  Signal --> Plotter["Canvas 2D Quick Plotter (Live & Offline)"]
   Tools["工程工具"] --> Local["本地纯计算/轻量解析"]
 ```
 
@@ -166,11 +178,14 @@ flowchart TB
 - `src-tauri/src/kernel/data_batcher.rs`
 - `src-tauri/src/kernel/evidence_capture.rs`
 - `src-tauri/src/commands/capture.rs`
+- `src-tauri/src/kernel/signal_pipeline/`
+- `src-tauri/src/commands/signal.rs`
 - `src-tauri/src/kernel/log_engine.rs`
 - `src-tauri/src/kernel/log_writer.rs`
 - `src-tauri/src/security/log_sanitizer.rs`
 - `src-tauri/src/ipc_transport.rs`
 - `src/core/evidence-capture.ts`
+- `src/core/signal-plotter.ts`
 - `src/context/CaptureContext.tsx`
 - `src/components/Layout/CaptureControl.tsx`
 - `src/components/Capture/CaptureReplayOverlay.tsx`

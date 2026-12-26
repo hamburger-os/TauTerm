@@ -230,15 +230,17 @@ pub(super) fn run(
         let had_reads = !reads.is_empty();
         for read in reads {
             let chunk = shared.record_rx(read.channel_index, read.data);
-            app.state::<AppState>()
-                .evidence_capture
-                .record_external_bytes_if_active(
-                    &session_id,
-                    false,
-                    chunk.data.clone(),
-                    Some(format!("RTT:{}", chunk.channel_index)),
-                    None,
-                );
+            let app_state = app.state::<AppState>();
+            app_state.evidence_capture.record_external_bytes_if_active(
+                &session_id,
+                false,
+                chunk.data.clone(),
+                Some(format!("RTT:{}", chunk.channel_index)),
+                None,
+            );
+            app_state
+                .signal_pipeline
+                .push_external_bytes_if_active(&session_id, &chunk.data);
             if let Some(sender) = log_tx.as_ref() {
                 log_rtt_data(
                     sender,

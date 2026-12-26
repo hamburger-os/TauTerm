@@ -40,6 +40,8 @@ pub struct WatchValue {
     pub updated_at_ms: u64,
 }
 
+pub type WatchSampleSink = Arc<dyn Fn(&str, f64) + Send + Sync>;
+
 pub struct WatchScheduler {
     client: Arc<ModbusClient>,
     rows: Arc<Mutex<Vec<WatchRow>>>,
@@ -148,7 +150,7 @@ impl WatchScheduler {
         self.running.load(Ordering::Acquire)
     }
 
-    pub fn start(&self) {
+    pub fn start_with_sink(&self, sample_sink: Option<WatchSampleSink>) {
         if self.running.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -171,6 +173,16 @@ impl WatchScheduler {
                     }
                     let result = client.execute(row.unit_id, row.request.clone());
                     let value = watch_value(&row, &result);
+                    if let Some(sink) = sample_sink.as_ref() {
+                        if let Some(num) = watch_numeric_sample(&value) {
+                            let label = if row.name.trim().is_empty() {
+                                row.id.as_str()
+                            } else {
+                                row.name.as_str()
+                            };
+                            sink(label, num);
+                        }
+                    }
                     values
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -268,6 +280,18 @@ fn watch_value(row: &WatchRow, result: &TransactionResult) -> WatchValue {
         latency_ms: result.latency_ms,
         message: result.message.clone(),
         updated_at_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+    }
+}
+
+fn watch_numeric_sample(watch: &WatchValue) -> Option<f64> {
+    if watch.status != TransactionStatus::Success {
+        return None;
+    }
+    match watch.value.as_ref()? {
+        serde_json::Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
+        serde_json::Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
     }
 }
 
@@ -424,7 +448,7 @@ mod tests {
         let client = client();
         let scheduler = WatchScheduler::new(client.clone());
         scheduler.set_rows(vec![row("live", 20)]).unwrap();
-        scheduler.start();
+        scheduler.start_with_sink(None);
         std::thread::sleep(Duration::from_millis(30));
         assert!(scheduler.is_running());
         scheduler.stop();

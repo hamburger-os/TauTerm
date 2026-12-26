@@ -104,7 +104,7 @@ canonical address 始终为 PDU 0-based `0..65535`。传统 `00001 / 10001 / 300
 
 Watch row 保存：稳定 id、enabled、name、目标 `unit_id`、semantic read request、period 与可选 ValueFormat。Scheduler 属于 Session Runtime，不属于 React Monitor 组件生命周期。因此切换 Read/Write、Transactions 或 Advanced 页面不会停止轮询；只有显式 Stop、断连或 Session shutdown 才停止。
 
-Scheduler 按每行完成时刻重新安排下一次执行，不补偿错过 tick，不产生 backlog/reentry。所有行仍共享 Client 单事务引擎，因此不同 Unit 的轮询也保持确定性串行执行。
+Scheduler 按每行完成时刻重新安排下一次执行，不补偿错过 tick，不产生 backlog/reentry。所有行仍共享 Client 单事务引擎，因此不同 Unit 的轮询也保持确定性串行执行。当该会话显式启动了信号波形采集时，Watch 轮询产生的有效数值与布尔结果通过无耦合回调直接向共享 `SignalPipelineManager` 发布结构化点位，无需再经字节成帧与正则反解析。
 
 Bit 区不保存 register ValueFormat；寄存器区必须有明确 ValueFormat。固定宽度与 quantity 不一致时拒绝保存。Watch 校验直接复用 Rust request encoder 和 target Unit 规则。
 
