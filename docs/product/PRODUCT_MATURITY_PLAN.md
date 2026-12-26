@@ -109,7 +109,7 @@ Product Integrity 完成且 0.6.x 收敛达到预期后，下一阶段优先提�
 
 ### Session Library
 
-本阶段已按[会话库升级设计](SESSION_LIBRARY.md)落地 Phase 1–5，并在 v0.7.0/v0.7.1 完成发布安全实现；后续在 `0.7.2` 聚焦架构清理、零兼容收敛、Rust↔TS 单一事实源与传输/性能底座加固，在 `0.7.3` 推进 Daily Driver（Serial 控制线/热插拔、SSH Agent/OpenSSH config/ProxyJump、Terminal Regex/Highlight）与 Data Foundation（统一录制/证据流与解码器接入）。大量保存资产、少量独立运行实例和多个工作视图现各自拥有清晰的生命周期。D01–D60 产品决策与验收状态保留在产品文档（[会话库产品决策](SESSION_LIBRARY.md)），当前实现契约由 [会话库模块设计](../modules/SESSION_LIBRARY.md) 拥有，已执行测试计数、证据与未覆盖边界统一见[测试指南](../community/TESTING.md)，不在本文或产品文档中重复。建议的版本节奏仍按发布计划与实际验收结果确定，本工作树保持 `0.7.1` 开发态。
+本阶段已按[会话库升级设计](SESSION_LIBRARY.md)落地 Phase 1–5，并在 v0.7.0/v0.7.1 完成发布安全实现；在 `0.7.2` 交付架构清理、零兼容收敛、Rust↔TS 单一事实源、Daily Driver（Terminal Regex/Highlight & Trigger、分屏广播输入、Serial 控制线与 BasicSend 持久化历史）以及 Data Foundation 首切片（证据级 `.tauterm-capture.jsonl` 抓包与只读离线回放、共享 Rust Framing/Extractor 信号管线与 Canvas 2D 快捷波形图）。大量保存资产、少量独立运行实例和多个工作视图现各自拥有清晰的生命周期。D01–D60 产品决策与验收状态保留在产品文档（[会话库产品决策](SESSION_LIBRARY.md)），当前实现契约由 [会话库模块设计](../modules/SESSION_LIBRARY.md) 拥有，已执行测试计数、证据与未覆盖边界统一见[测试指南](../community/TESTING.md)，不在本文或产品文档中重复。建议的版本节奏仍按发布计划与实际验收结果确定，本工作树保持 `0.7.1` 开发态。
 
 ### Serial Maturity
 

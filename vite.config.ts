@@ -143,6 +143,7 @@ export default defineConfig(async () => ({
           }
           if (
             /\/src\/components\/Tools\//.test(normalized)
+            || /\/src\/core\/signal-plotter\.ts$/.test(normalized)
             || /\/src\/protocols\//.test(normalized)
             || /\/src\/hooks\/useToolInputHistory\.ts$/.test(normalized)
             || /\/src\/utils\/(bitops|byteInput|checksum|dataInspector|encoding|engineering|protocolParsing|toolResult)\.ts$/.test(normalized)

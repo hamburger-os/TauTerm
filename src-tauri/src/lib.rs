@@ -88,6 +88,7 @@ pub struct AppState {
     pub staged_import_path: Mutex<Option<(String, std::path::PathBuf)>>,
     pub log_engine: Mutex<LogEngine>,
     pub evidence_capture: Arc<kernel::evidence_capture::EvidenceCaptureManager>,
+    pub signal_pipeline: Arc<kernel::signal_pipeline::SignalPipelineManager>,
     pub(crate) embedded_debug: Arc<EmbeddedDebugManager>,
     pub virtual_port_manager: Mutex<Box<dyn VirtualPortBackend>>,
     /// Startup four-state report (ok / info / degraded / fatal); see `runtime_health`.
@@ -745,6 +746,7 @@ pub fn run() {
             staged_import_path: Mutex::new(None),
             log_engine: Mutex::new(LogEngine::new(LogConfig::default())),
             evidence_capture: Arc::new(kernel::evidence_capture::EvidenceCaptureManager::new()),
+            signal_pipeline: Arc::new(kernel::signal_pipeline::SignalPipelineManager::new()),
             embedded_debug: Arc::new(EmbeddedDebugManager::new()),
             #[cfg(target_os = "windows")]
             virtual_port_manager: Mutex::new(Box::new(VirtualPortManager::new_direct_uac(
@@ -838,6 +840,12 @@ pub fn run() {
             commands::capture::evidence_capture_read_events,
             commands::capture::evidence_capture_close_replay,
             commands::capture::evidence_capture_export_copy,
+            commands::signal::signal_pipeline_start,
+            commands::signal::signal_pipeline_stop,
+            commands::signal::signal_pipeline_clear,
+            commands::signal::signal_pipeline_snapshot,
+            commands::signal::signal_pipeline_analyze_replay,
+            commands::signal::signal_pipeline_export_csv,
             commands::platform::install_virtual_port_driver,
             commands::platform::check_virtual_port_driver,
             commands::platform::cleanup_virtual_ports,

@@ -58,7 +58,7 @@ React 应用由全局上下文和通用组件组成：
 - 多项互斥业务决策（例如文件冲突 Replace / Keep Both / Skip Existing）仍使用自己的业务选项标签与独立 Cancel，不伪装成二元确认；
 - 通用组件与图标系统供协议模块复用。图标语义、家族与键以 [图标清单](../../src/assets/icons/style-contract.json) 为准，运行时加载同名 PNG，素材生成与校验也读取该清单；互斥 Tab / 模式 / 筛选器只消费主题 SSOT 定义的共享 selector 类，业务组件不再各自维护按钮高度、padding 与切换位移动画。连接配置中的普通 text / number / select 控件统一消费共享 `--select-height` / `--select-padding` 几何，协议表单不得依赖浏览器原生控件高度形成偶然对齐；
 - 原生 checkbox、radio 和开关的几何与交互状态由共享控件样式统一，协议页面只负责布局位置；
-- 右侧可折叠工具面板使用 CSS 布局状态完成展开/收起，不为装饰性高度动画持续挂载 ResizeObserver；
+- 右侧可折叠工具面板使用 CSS 布局状态完成展开/收起，不为装饰性高度动画持续挂载 ResizeObserver；右侧栏的 `SignalPlotterPanel` 默认折叠且懒加载至 `ui-engineering` chunk，未显式启动采集前不订阅后端信号流；
 - ErrorBoundary、`window.error` 与 `unhandledrejection` 通过统一诊断桥进入 Rust System Log，并进行重复错误节流；公共错误页只消费 i18n key；
 - Windows/Linux 的真实 TauTerm WebView 使用稳定 `data-testid` 合同通过外部 `tauri-driver` 执行最小运行时 smoke，测试自动化不进入生产运行时插件边界；
 - 全局通知只有一个渲染落点：右下通知栈同时承载临时 Toast 与可关闭、持久的启动健康通知；到期计时、去重、hover/focus 暂停与消息专属的关闭按钮可访问名由 `ToastProvider` 统一拥有，展示组件不自行计时。通知栈受视口高度约束并可滚动，多子系统同时降级时所有卡片与关闭动作仍可到达。启动健康的等级归类、状态判定与各能力入口的呈现责任由 [PLATFORM_SECURITY.md](PLATFORM_SECURITY.md) 及所属能力模块拥有；本模块只定义呈现路由：Degraded 项进入通知栈并保持到用户关闭；Info 项不进入全局告警，由所属能力入口或诊断按需呈现；不存在通用通知中心；

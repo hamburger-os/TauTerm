@@ -10,6 +10,7 @@ pub(crate) mod logging;
 pub(crate) mod platform;
 pub(crate) mod scripting;
 pub(crate) mod session_library;
+pub(crate) mod signal;
 pub(crate) mod transfer;
 
 use crate::app_error::AppError;

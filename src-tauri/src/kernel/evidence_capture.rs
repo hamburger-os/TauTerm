@@ -745,6 +745,32 @@ impl EvidenceCaptureManager {
             .is_some()
     }
 
+    /// Decode all `rx` frames from a loaded replay into `(mono_ns, raw_bytes)` for offline
+    /// signal extraction.
+    pub fn replay_rx_frames(&self, replay_id: &str) -> Result<Vec<(u64, Vec<u8>)>, String> {
+        let replays = self
+            .replays
+            .lock()
+            .map_err(|error| format!("replay store lock poisoned: {error}"))?;
+        let loaded = replays
+            .get(replay_id)
+            .ok_or_else(|| format!("replay session not found: {replay_id}"))?;
+        let mut frames = Vec::new();
+        for item in &loaded.events {
+            if item.kind != "rx" {
+                continue;
+            }
+            if let Some(b64) = item.payload_b64.as_deref() {
+                if let Ok(bytes) = STANDARD.decode(b64.as_bytes()) {
+                    if !bytes.is_empty() {
+                        frames.push((item.mono_ns, bytes));
+                    }
+                }
+            }
+        }
+        Ok(frames)
+    }
+
     pub fn read_replay_events(
         &self,
         replay_id: &str,

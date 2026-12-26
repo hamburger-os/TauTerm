@@ -399,3 +399,25 @@
   align-items: center;
   gap: 4px;
 }
+
+.offlinePlotWrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.offlinePlotToolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.offlineProfileSelect {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-xs);
+}
