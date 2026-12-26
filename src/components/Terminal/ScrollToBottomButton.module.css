@@ -13,8 +13,8 @@
   justify-content: center;
   cursor: pointer;
   color: var(--text-secondary);
+  overflow: hidden;
   transition:
-    background-color var(--transition-fast),
     border-color var(--transition-fast),
     color var(--transition-fast),
     transform var(--transition-fast);
@@ -22,11 +22,24 @@
   outline-offset: 2px;
 }
 
+.button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: transparent;
+  pointer-events: none;
+  transition: background-color var(--transition-fast);
+}
+
 .button:hover {
   color: var(--text-primary);
   border-color: var(--glass-border-hover);
-  background: var(--control-hover-overlay);
   transform: translateY(-1px);
+}
+
+.button:hover::after {
+  background: var(--control-hover-overlay);
 }
 
 .button:active {

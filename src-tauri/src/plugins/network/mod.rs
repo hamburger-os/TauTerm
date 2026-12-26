@@ -22,10 +22,8 @@ use serde_json::Value;
 use tauri::{Emitter, Manager};
 
 use crate::kernel::data_batcher::{base64_encode, DataBatcher};
-use crate::kernel::log_engine::{DataDirection, DataLogEntry, LogEntry};
-use crate::kernel::plugin_adapter::{
-    ProtocolAdapter, ProtocolConnection, SessionAttach, SessionService,
-};
+use crate::kernel::log_engine::{DataDirection, DataLogEntry};
+use crate::kernel::plugin_adapter::{ProtocolAdapter, ProtocolConnection, SessionService};
 use crate::kernel::plugin_runtime::SessionRuntimeRegistry;
 use crate::kernel::session_store::{SessionState, SessionStore, SubConnection};
 use crate::session::{DisconnectInfo, SessionDataPlane, SessionError, SessionIo};
@@ -305,36 +303,37 @@ impl BlockingByteStream for NetworkMuxDriver {
     }
 }
 
+const NETWORK_AGGREGATE_QUEUE_CAPACITY: usize = 1024;
+static NETWORK_AGGREGATE_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn try_send_aggregate(tx: &mpsc::SyncSender<Vec<u8>>, payload: Vec<u8>) {
+    if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(payload) {
+        let total = NETWORK_AGGREGATE_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
+        if total == 1 || total.is_power_of_two() {
+            log::warn!(
+                "Network: aggregate mirror queue full; dropped {total} packet(s) to bound memory"
+            );
+        }
+    }
+}
+
 /// Protocol-specific service for listener lifecycle, UDP addressing and TCP peer registry.
 pub struct NetworkRuntime {
     running: Arc<AtomicBool>,
     max_clients: usize,
     tcp_client: Mutex<Option<TcpDriver>>,
     tcp_listener: Mutex<Option<TcpListenerTransport>>,
-    aggregate_tx: mpsc::Sender<Vec<u8>>,
+    aggregate_tx: mpsc::SyncSender<Vec<u8>>,
     core: Arc<NetworkCore>,
     encoding: String,
     data_mode: String,
     udp_client_local_addr: Mutex<Option<SocketAddr>>,
 }
 
-struct RuntimeAttach {
-    runtime: Arc<NetworkRuntime>,
-    runtimes: SessionRuntimeRegistry<NetworkRuntime>,
-}
-impl SessionAttach for RuntimeAttach {
-    fn on_attached(&self, session_id: &str) {
-        self.runtimes.attach(session_id, &self.runtime);
-    }
-    fn on_detached(&self, session_id: &str) {
-        self.runtimes.detach(session_id, &self.runtime);
-    }
-}
-
 impl NetworkRuntime {
     fn new(
         max_clients: usize,
-        aggregate_tx: mpsc::Sender<Vec<u8>>,
+        aggregate_tx: mpsc::SyncSender<Vec<u8>>,
         core: Arc<NetworkCore>,
         encoding: String,
         data_mode: String,
@@ -457,7 +456,7 @@ impl NetworkRuntime {
                                 source,
                                 &buf[..n],
                             );
-                            let _ = aggregate_tx.send(buf[..n].to_vec());
+                            try_send_aggregate(&aggregate_tx, buf[..n].to_vec());
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -524,7 +523,7 @@ fn register_tcp_peer(
     encoding: String,
     data_mode: String,
     core: Arc<NetworkCore>,
-    mirror_tx: mpsc::Sender<Vec<u8>>,
+    mirror_tx: mpsc::SyncSender<Vec<u8>>,
 ) -> Result<String, String> {
     let parent_id = parent_identity.session_id.as_str();
     let peer_addr = driver
@@ -570,19 +569,25 @@ fn register_tcp_peer(
     let encoding_log = encoding.clone();
     let data_mode_log = data_mode.clone();
     let on_data: Box<dyn Fn(RuntimeIdentity, Vec<u8>) + Send> = Box::new(move |identity, data| {
-        let payload = data.clone();
         let mirror_payload = data.clone();
+        let should_log = crate::kernel::log_engine::session_log_is_active(&identity.session_id);
+        let log_payload = if should_log { Some(data.clone()) } else { None };
         batcher.push(identity.clone(), data);
-        let _ = mirror_tx.send(mirror_payload);
-        let _ = log_tx.try_send(LogEntry::SessionData(DataLogEntry {
-            session_id: identity.session_id,
-            direction: DataDirection::RX,
-            stream: None,
-            data_mode: data_mode_log.clone(),
-            encoding: encoding_log.clone(),
-            payload,
-            timestamp: chrono::Local::now(),
-        }));
+        try_send_aggregate(&mirror_tx, mirror_payload);
+        if let Some(payload) = log_payload {
+            crate::kernel::log_engine::try_send_session_log(
+                &log_tx,
+                DataLogEntry {
+                    session_id: identity.session_id,
+                    direction: DataDirection::RX,
+                    stream: None,
+                    data_mode: data_mode_log.clone(),
+                    encoding: encoding_log.clone(),
+                    payload,
+                    timestamp: chrono::Local::now(),
+                },
+            );
+        }
     });
 
     let app_disconnect = app.clone();
@@ -729,18 +734,23 @@ fn emit_udp_datagram(
             "source_addr": source.to_string(),
         }),
     );
-    if let Ok(engine) = app.state::<crate::AppState>().log_engine.lock() {
-        let _ = engine
-            .sender()
-            .try_send(LogEntry::SessionData(DataLogEntry {
-                session_id: identity.session_id.clone(),
-                direction: DataDirection::RX,
-                stream: None,
-                data_mode: data_mode.to_string(),
-                encoding: encoding.to_string(),
-                payload: datagram.to_vec(),
-                timestamp: chrono::Local::now(),
-            }));
+    if crate::kernel::log_engine::session_log_is_active(&identity.session_id) {
+        if let Ok(engine) = app.state::<crate::AppState>().log_engine.lock() {
+            let log_tx = engine.sender();
+            drop(engine);
+            crate::kernel::log_engine::try_send_session_log(
+                &log_tx,
+                DataLogEntry {
+                    session_id: identity.session_id.clone(),
+                    direction: DataDirection::RX,
+                    stream: None,
+                    data_mode: data_mode.to_string(),
+                    encoding: encoding.to_string(),
+                    payload: datagram.to_vec(),
+                    timestamp: chrono::Local::now(),
+                },
+            );
+        }
     }
 }
 
@@ -808,7 +818,7 @@ impl ProtocolAdapter for NetworkAdapter {
             .unwrap_or("dual")
             .to_string();
 
-        let (aggregate_tx, aggregate_rx) = mpsc::channel();
+        let (aggregate_tx, aggregate_rx) = mpsc::sync_channel(NETWORK_AGGREGATE_QUEUE_CAPACITY);
         let core = Arc::new(NetworkCore::new(transport.clone(), role.clone()));
         let side = Arc::new(NetworkRuntime::new(
             max_clients,
@@ -965,10 +975,7 @@ impl ProtocolAdapter for NetworkAdapter {
             service: Some(side.clone()),
             file_transfer: None,
             channel_factory: None,
-            on_attached: Some(Arc::new(RuntimeAttach {
-                runtime: side,
-                runtimes: self.runtimes.clone(),
-            })),
+            on_attached: Some(self.runtimes.attach_hook(side)),
             teardown_delay: Duration::ZERO,
         })
     }

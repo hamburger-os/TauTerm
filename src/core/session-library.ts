@@ -33,6 +33,7 @@ export type { ImportPreview } from "./generated/ImportPreview";
 export type { ImportPreviewSession } from "./generated/ImportPreviewSession";
 export type { LibraryResetResult } from "./generated/LibraryResetResult";
 export type { SessionDefinitionState } from "./generated/SessionDefinitionState";
+export type { TemplateDeleteResult } from "./generated/TemplateDeleteResult";
 export type { TemplateRecord } from "./generated/TemplateRecord";
 export type { SessionDraftRequest as SessionDraft } from "./generated/SessionDraftRequest";
 export type { SessionUpdateDraftRequest as SessionUpdateDraft } from "./generated/SessionUpdateDraftRequest";

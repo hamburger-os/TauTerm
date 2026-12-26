@@ -72,17 +72,13 @@ const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf
   assert.match(batch, /computeLibraryTagPatch/);
 }
 
-/* 8. Legacy plugin fields no longer persisted; saved params are sanitized. */
+/* 8. Engineering definitions live outside connection params (no legacy in-params fallback). */
 {
   const modbus = read("src/plugins/modbus/model.ts");
-  assert.match(modbus, /stripLegacyModbusParams/);
-  assert.match(modbus, /delete clean\.server_fault/);
-  assert.match(modbus, /delete clean\.watch_rows/);
-  assert.match(modbus, /delete clean\.server_model/);
+  assert.doesNotMatch(modbus, /stripLegacyModbusParams/);
   assert.doesNotMatch(modbus, /server_fault:\s*\{[\s\S]*?no_response/);
   const trdp = read("src/plugins/trdp/model.ts");
-  assert.match(trdp, /stripLegacyTrdpParams/);
-  assert.match(trdp, /delete clean\.trdp_workspace/);
+  assert.doesNotMatch(trdp, /stripLegacyTrdpParams/);
   const trdpView = read("src/plugins/trdp/TrdpSessionView.tsx");
   assert.doesNotMatch(trdpView, /params\?\.trdp_workspace/);
   assert.doesNotMatch(trdpView, /configuredWorkspace/);

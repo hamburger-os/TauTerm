@@ -1,7 +1,8 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useId, useRef } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import Icon from "../common/Icon";
+import { useModalFocus } from "../common/useModalFocus";
 import styles from "./LuaHelpModal.module.css";
 
 interface LuaHelpModalProps {
@@ -321,15 +322,9 @@ export default function LuaHelpModal({ isOpen, onClose }: LuaHelpModalProps) {
   const { t, i18n } = useTranslation();
   const [activeCategory, setActiveCategory] = useState<HelpCategory>("functions");
 
-  // Esc 关闭
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", handleKey);
-    return () => document.removeEventListener("keydown", handleKey);
-  }, [isOpen, onClose]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useModalFocus(dialogRef, { open: isOpen, busy: false, onDismiss: onClose });
 
   // 重置分类
   useEffect(() => {
@@ -416,12 +411,25 @@ export default function LuaHelpModal({ isOpen, onClose }: LuaHelpModalProps) {
   if (!isOpen) return null;
 
   return createPortal(
-    <div className={`${styles.overlay} glass-overlay`} onClick={handleOverlayClick}>
-      <div className={`${styles.container} liquid-glass`}>
+    <div className={`${styles.overlay} glass-overlay`} onMouseDown={handleOverlayClick}>
+      <div
+        ref={dialogRef}
+        className={`${styles.container} liquid-glass`}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
         {/* 标题栏 */}
         <div className={styles.header}>
-          <span className={styles.headerTitle}>{t("sendBar.helpTitle")}</span>
-          <button className={`${styles.closeBtn} liquid-glass-ghost-button`} onClick={onClose}>
+          <span id={titleId} className={styles.headerTitle}>{t("sendBar.helpTitle")}</span>
+          <button
+            type="button"
+            className={`${styles.closeBtn} liquid-glass-ghost-button`}
+            aria-label={t("common.close")}
+            onClick={onClose}
+            data-modal-focus
+          >
             <Icon name="close" size="md" />
           </button>
         </div>

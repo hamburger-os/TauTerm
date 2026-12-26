@@ -24,49 +24,6 @@
   line-height: 1.35;
 }
 
-.legacyNotice {
-  margin: 4px 6px;
-  padding: 8px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  flex-shrink: 0;
-  border-radius: var(--radius-sm);
-  border: 1px solid color-mix(in srgb, var(--color-info) 32%, transparent);
-  background: color-mix(in srgb, var(--color-info) 9%, transparent);
-  font-size: var(--text-xs);
-  line-height: 1.4;
-}
-
-.legacyNoticeHeader {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-primary);
-}
-
-.legacyNoticeIcon {
-  flex-shrink: 0;
-  color: var(--color-info);
-}
-
-.legacyNoticeTitle {
-  min-width: 0;
-  font-size: var(--text-xs);
-  font-weight: 600;
-}
-
-.legacyNoticeText {
-  margin: 0;
-  color: var(--text-secondary);
-  overflow-wrap: anywhere;
-}
-
-.legacyNoticeActions {
-  display: flex;
-  justify-content: flex-end;
-}
-
 .toolbar {
   display: flex;
   flex-direction: column;

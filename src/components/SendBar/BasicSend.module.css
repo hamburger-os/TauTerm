@@ -75,7 +75,7 @@
 /* 模式切换按钮 */
 .modeBtn {
   flex-shrink: 0;
-  color: var(--text-secondary);
+  --button-ink: var(--text-secondary);
   font-family: var(--font-mono);
 }
 

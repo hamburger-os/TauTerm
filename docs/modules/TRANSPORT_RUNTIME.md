@@ -40,9 +40,10 @@ Transport 不使用一个万能接口硬塞所有能力。基础语义分为：
 单个 transport runtime 是真实底层资源的唯一生命周期 owner。共享模式下资源由 DataPlane actor 持有；进入 Exclusive lease 后，同一个通用 byte-stream driver 临时移动到 lease owner，释放 lease 后再归还 actor。外部不能直接取得具体 `serialport`、socket 或 PTY handle，只能通过 cloneable DataPlane handle：
 
 - `write`
-- `subscribe` 接收数据事件
+- `subscribe` / `subscribe_with_filter` 接收带时间戳（`EventTimestamp`：`wall_unix_ns` + `mono_ns` + `ClockDomain`）的数据事件（`Data` / `Tx` / `Gap` / `Closed`），支持 `SubscriptionFilter::presentation()` 与 `SubscriptionFilter::evidence()` 区分展示流与证据流；
+- `control` 通用控制命令挂钩（`TransportControlRequest` / `TransportControlResponse`，预留给串口 DTR/RTS/BREAK、线路状态读取与端口重配等驱动控制，未实现的驱动返回 `Unsupported` 且不关闭活动连接）；
 - `shutdown`
-- 可选能力句柄，例如 TerminalControl
+- 可选能力句柄，例如 TerminalControl（非致命 resize 错误仅返回给调用方，不关闭活动会话；仅真实远端断开/重置/设备移除才转入 `Closed`）
 - `acquire_exclusive` 获取独占数据面
 
 消费者（终端、脚本、日志、虚拟端口、协议解析器）通过订阅/运行时分发协作，禁止 `Mutex<Vec<callback>>` 回调树。
@@ -83,7 +84,7 @@ Exclusive 期间 actor 不持有 byte-stream driver，不进行后台 read-ahead
 
 ## 阻塞驱动
 
-“上层统一异步/事件化契约”不意味着强迫底层全部换成异步库。`serialport`、部分 PTY 等阻塞 API 可以由专用 worker 驱动；差异只存在于 transport 内部。
+“上层统一异步/事件化契约”不意味着强迫底层全部换成异步库。`serialport`、部分 PTY 等阻塞 API 可以由专用 worker 驱动；异步驱动通过 `AsyncBridgeDriver` 优先复用宿主 `tokio::runtime::Handle::try_current()` 共享运行时（仅同步单元测试路径回退私有单线程 runtime），不再为每个异步会话额外分配独立 Tokio runtime；差异只存在于 transport 内部。
 
 Raw Serial 的 read deadline 是 transport actor 的调度切片，不是协议数据包的 write deadline。Windows `COMMTIMEOUTS` 必须在端口打开时一次性配置为**读写非对称**：读取保持短总超时，使共享 actor 能及时处理 write、exclusive 和 shutdown；写入使用按 baud rate 与帧位数推导的每字节预算，再叠加固定调度裕量，使实际 deadline 随单次 `WriteFile` payload 长度增长。这样 128 B / 1 KiB X/YModem 块以及更大的串口写入不会继承短 read slice，同时也不需要在每个协议块前后反复调用 `SetCommTimeouts`。POSIX 串口继续使用平台原生阻塞语义。协议层不得为了绕过 transport deadline 自行修改底层串口 timeout。
 

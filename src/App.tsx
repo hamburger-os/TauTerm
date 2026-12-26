@@ -27,6 +27,7 @@ import ConnectDialog, { type ConnectDialogMode } from "./components/Layout/Conne
 import WorkGuardDialog from "./components/Layout/WorkGuardDialog";
 import DeleteAssetsDialog, { type AssetDeleteMode, type DeleteAssetAffectedInstance } from "./components/SessionLibrary/DeleteAssetsDialog";
 import { useToast } from "./context/ToastContext";
+import { useUnsavedDraftRegistry } from "./context/UnsavedDraftContext";
 import { useSession } from "./context/SessionContext";
 import { useSessionLibrary } from "./context/SessionLibraryContext";
 import { useSplitLayout } from "./context/SplitLayoutContext";
@@ -301,14 +302,19 @@ function AppInner() {
     if (!editorState) setEditorDirty(false);
   }, [editorState]);
 
+  const { collectDrafts } = useUnsavedDraftRegistry();
+
   const collectUnsavedEditors = useCallback((): UnsavedEditorInfo[] => {
-    if (!editorState || !editorDirty) return [];
-    return [{
-      id: "shared-session-editor",
-      title: t("workGuard.unsavedEditorTitle"),
-      detail: t("workGuard.unsavedEditorDetail"),
-    }];
-  }, [editorState, editorDirty, t]);
+    const editors = collectDrafts();
+    if (editorState && editorDirty) {
+      editors.unshift({
+        id: "shared-session-editor",
+        title: t("workGuard.unsavedEditorTitle"),
+        detail: t("workGuard.unsavedEditorDetail"),
+      });
+    }
+    return editors;
+  }, [collectDrafts, editorState, editorDirty, t]);
 
   const exitFailureText = useCallback((failed: ShutdownFailure[], decision: ExitGuardDecision): string => {
     const names = new Map<string, string>();

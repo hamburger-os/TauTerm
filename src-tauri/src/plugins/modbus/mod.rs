@@ -18,9 +18,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
 use crate::app_error::AppError;
-use crate::kernel::plugin_adapter::{
-    ProtocolAdapter, ProtocolConnection, SessionAttach, SessionService,
-};
+use crate::kernel::plugin_adapter::{ProtocolAdapter, ProtocolConnection, SessionService};
 use crate::kernel::plugin_runtime::SessionRuntimeRegistry;
 use crate::kernel::session_store::ContainerSessionCreateOptions;
 use crate::plugin_application::{
@@ -48,21 +46,6 @@ fn coded_session_error(code: &'static str, detail: impl Into<String>) -> Session
     SessionError::Io(crate::plugin_application::session_io_error(AppError::new(
         code, detail,
     )))
-}
-
-struct RuntimeAttach {
-    runtime: Arc<ModbusRuntime>,
-    runtimes: SessionRuntimeRegistry<ModbusRuntime>,
-}
-
-impl SessionAttach for RuntimeAttach {
-    fn on_attached(&self, session_id: &str) {
-        self.runtimes.attach(session_id, &self.runtime);
-    }
-
-    fn on_detached(&self, session_id: &str) {
-        self.runtimes.detach(session_id, &self.runtime);
-    }
 }
 
 pub struct ModbusRuntime {
@@ -194,10 +177,7 @@ impl ProtocolAdapter for ModbusAdapter {
             service: Some(runtime.clone()),
             file_transfer: None,
             channel_factory: None,
-            on_attached: Some(Arc::new(RuntimeAttach {
-                runtime,
-                runtimes: self.runtimes.clone(),
-            })),
+            on_attached: Some(self.runtimes.attach_hook(runtime)),
             teardown_delay: std::time::Duration::ZERO,
         })
     }

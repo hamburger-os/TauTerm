@@ -8,7 +8,7 @@
 
 ## 当前方案
 
-连接状态类型与纯 reducer 由 `core/session-lifecycle.ts`、`core/session-state.ts` 单一拥有；SessionContext 只负责运行实例的 IPC、事件和同步状态快照，renderer、profile 与状态栏复用这些合同。目录摘要、目录选择、增量定序与目录操作由 `SessionLibraryContext` 和 `core/session-library*.ts` 单独拥有，工作区视图/恢复由 SplitLayoutContext 拥有；目录选择、搜索、右键与多选不得改写运行实例 active 或发送目标。连接身份规则见 [CORE.md](CORE.md)，资产/目录合同见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md)，传输活动规则见 [TRANSFER.md](TRANSFER.md)。断开命令失败后的查询只允许校正仍在 Disconnecting 的同一实例，不能覆盖已收到的断开终态。
+连接状态类型与纯 reducer 由 `core/session-lifecycle.ts`、`core/session-state.ts` 单一拥有；`SessionContext` 按更新频率拆分：低频会话生命周期与操作保留在 `SessionContext`（Provider value 经 `useMemo` 稳定化），高频 1Hz I/O 字节统计与 5s 日志状态隔离到 `SessionTelemetryContext`（仅 `StatusBar` 与网络包计数等遥测组件订阅，避免每秒触发整棵应用树重渲染）。目录摘要、目录选择、增量定序与目录操作由 `SessionLibraryContext` 和 `core/session-library*.ts` 单独拥有，目录虚拟滚动由独立的 `LibraryVirtualList` 组件持有本地 `scrollTop`；工作区视图/恢复由 SplitLayoutContext 拥有；未保存编辑器草稿（共享会话编辑器、远程文档、Lua 草稿、冲突工作台定义）通过 `UnsavedDraftProvider` 零重渲染汇聚至退出保护。目录选择、搜索、右键与多选不得改写运行实例 active 或发送目标。连接身份规则见 [CORE.md](CORE.md)，资产/目录合同见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md)，传输活动规则见 [TRANSFER.md](TRANSFER.md)。断开命令失败后的查询只允许校正仍在 Disconnecting 的同一实例，不能覆盖已收到的断开终态。
 
 会话库与运行实例统一由左栏上下两区组织：活动区只定位运行实例/通道，库区每份资产一行。目录行使用固定行高虚拟列表和共享选择模型（Ctrl/Shift 范围、Space、Ctrl+A、roving tabindex、菜单键/Shift+F10），上下文菜单在目录焦点范围内操作；只有打开资产或显式聚焦实例才改变 Pane 与发送目标。快速连接、新建、编辑、另存和从模板创建共用一个编辑器，协议字段、规范化、默认名与校验由插件 contribution 提供，提交意图与冲突处理由公共层决定。Quick Open 与命令面板共用浮层/焦点/快捷键机制但分别查询会话摘要和命令；Ctrl+Tab 视图切换只遍历已打开视图并按最近激活顺序按住确认。批量编辑/连接、模板与导入导出均由公共弹窗和同一目录摘要投影驱动，具体规则见 [SESSION_LIBRARY.md](SESSION_LIBRARY.md)。
 
@@ -47,7 +47,10 @@ React 应用由全局上下文和通用组件组成：
 - 终端渲染器优先使用 xterm 的 WebGL 渲染器（`@xterm/addon-webgl`），由 `customGlyphs` 把 block / quadrant / box-drawing 字符绘制成精确的单元格四边形：DOM 渲染器把每个单元格当作独立文本段，在分数单元格宽度（例如 8.1875px）下相邻单元格的字形与底色会各自按设备像素取整，半块像素画 logo、TUI 边框和字符滚动条因此出现 1px 网格缝。GPU 渲染器只在真正显示的 Pane 终端上加载，池中隐藏的终端保持 DOM 渲染，活跃 WebGL 上下文数量由可见 Pane 数（≤4）而非标签页数决定；WebGL2 不可用、上下文创建失败或运行中上下文丢失时自动回退到 DOM 渲染器，终端功能不中断，但 `customGlyphs` 只存在于 WebGL 路径：回退后 block / box-drawing 字符改由字体字形绘制，半块像素画可能因此失去精确的单元格几何。回退不得静默——`src/core/terminal-renderer.ts` 记录实际渲染器，加载失败与上下文丢失都输出一次 console 警告，右键菜单的只读状态摘要按原因显示 `terminal.rendererCpu`（用户选择 CPU 档）或 `terminal.rendererFallback`（WebGL 不可用或上下文丢失），避免把「修复没有生效」误判为终端仿真缺陷。玻璃透明由 `allowTransparency` 与 `rgba(0, 0, 0, 0)` 主题背景共同保持；
 - xterm 6 的 DOM 渲染器按整数设备像素单元格计算行高，再除以设备像素比得到 CSS 行高；在 200% 等分数缩放下会出现半像素行界，逐行裁剪会把框线字符和 TUI 字符滚动条切成虚线。宿主在字体就绪后把 CSS 行高向上对齐到设备像素网格（仅调整 `lineHeight`，不改字号/字距），并据此重新 fit；该处理只影响渲染呈现，不改变 PTY 语义；
 - 终端「字节 → 单元格」契约由 `npm run check:terminal-screen` 锁定：用与宿主一致的 xterm 选项回放抓取到的真实半块像素画输出（`tests/fixtures/agy-half-block-logo.bin`），断言字符、行首缩进与逐格 24 位前景/背景色，并直接断言宿主源码中的 `convertEol` 接线（PTY 插件关闭、`TerminalInstance` 读取该 prop），因此宿主配置本身变化也会让门禁失败。它覆盖「宿主配置是否把字节解析成正确的单元格」，不覆盖 WebGL 光栅化本身；
-- 宿主不得为 PTY 会话开启 xterm `convertEol`。引擎行重绘行为与原因见 [LOCAL_SHELL.md](LOCAL_SHELL.md)；`TerminalView` 只对**非** PTY 插件（Serial / RTT / 网络调试）传 `convertEol`，Local Shell 与 SSH 的行结束翻译交给各自 PTY 宿主；
+- 宿主不得为 PTY 会话开启 xterm `convertEol`：各插件通过 `PluginRegistration.terminalBehavior`（`convertEol` / `allowProtocolInspect`）声明终端行结束与协议检查能力，Local Shell 与 SSH 显式声明 `convertEol: false`（Local Shell 同时声明 `allowProtocolInspect: false`），`TerminalView` 只读取插件声明而不再硬编码插件 ID；
+- SendBar 模态框（重命名、导入确认、Lua 帮助、自动回复规则编辑）统一经 `useModalFocus` / `SendBarModal` 提供 ARIA、Escape、焦点陷阱与焦点恢复；导入覆盖等破坏性选项使用 danger 按钮并与 Cancel 分离；
+- `AppShell` 顶层包裹 `<MotionConfig reducedMotion="user">`，配合各 CSS Module 的 `prefers-reduced-motion` 规则统一响应系统减少动态效果偏好；
+- 前端生产包 chunk 图（`vite.config.ts`）保持严格单向 DAG，CI 门禁拒绝任意 `Circular chunk:` 或超预算块警告；
 - 终端滚动条使用 xterm 自绘的 4px 极窄滚动条：xterm 6 的 `Viewport` 没有独立宽度选项，几何来自内联样式且右对齐，宿主按固定版本覆盖宽度，并用主题 `scrollbarSlider*` 颜色把滑块降为半透明玻璃提示；滚动条默认由 xterm 自动隐藏，只在滚动/悬停时出现，`.xterm-viewport` 不再绘制常驻原生滚动条；
 - 所有二元确认流程统一使用 `src/components/common/ConfirmDialog.tsx`：Portal、主题外壳、动画、ARIA、焦点陷阱、焦点恢复与动作布局只维护一份，动作文案固定消费 `common.cancel` / `common.confirm`（中文“取消 / 确认”）；文件删除、会话删除、清空日志、终端安全粘贴与 SSH 首次主机密钥均不得自行创建另一套二元确认弹窗；
 - 可理解且可撤销的专业配置风险优先使用就地非阻塞提示与就地确认；例如 TFTP 的“非回环监听 + 允许写入 + 允许覆盖”显示行内 warning，并要求在同一配置表单中显式确认风险后才允许提交，不占用 `ConfirmDialog`；
@@ -57,7 +60,7 @@ React 应用由全局上下文和通用组件组成：
 - 右侧可折叠工具面板使用 CSS 布局状态完成展开/收起，不为装饰性高度动画持续挂载 ResizeObserver；
 - ErrorBoundary、`window.error` 与 `unhandledrejection` 通过统一诊断桥进入 Rust System Log，并进行重复错误节流；公共错误页只消费 i18n key；
 - Windows/Linux 的真实 TauTerm WebView 使用稳定 `data-testid` 合同通过外部 `tauri-driver` 执行最小运行时 smoke，测试自动化不进入生产运行时插件边界；
-- 全局通知只有一个渲染落点：右下通知栈同时承载临时 Toast 与可关闭、持久的启动健康通知；到期计时、去重、hover/focus 暂停与消息专属的关闭按钮可访问名由 `ToastProvider` 统一拥有，展示组件不自行计时。通知栈受视口高度约束并可滚动，多子系统同时降级时所有卡片与关闭动作仍可到达。启动健康的等级归类、状态判定与各能力入口的呈现责任由 [PLATFORM_SECURITY.md](PLATFORM_SECURITY.md) 及所属能力模块拥有；本模块只定义呈现路由：Degraded 项进入通知栈并保持到用户关闭；Info 项不进入全局告警，旧库须知由会话库面板内联呈现并持久确认，其余 Info 由所属能力入口或诊断按需呈现；不存在通用通知中心；
+- 全局通知只有一个渲染落点：右下通知栈同时承载临时 Toast 与可关闭、持久的启动健康通知；到期计时、去重、hover/focus 暂停与消息专属的关闭按钮可访问名由 `ToastProvider` 统一拥有，展示组件不自行计时。通知栈受视口高度约束并可滚动，多子系统同时降级时所有卡片与关闭动作仍可到达。启动健康的等级归类、状态判定与各能力入口的呈现责任由 [PLATFORM_SECURITY.md](PLATFORM_SECURITY.md) 及所属能力模块拥有；本模块只定义呈现路由：Degraded 项进入通知栈并保持到用户关闭；Info 项不进入全局告警，由所属能力入口或诊断按需呈现；不存在通用通知中心；
 - 底边 `StatusBar` 是应用唯一常驻状态带：全局组件只负责 surface、左右区域、排序与响应式收缩，不解释 Serial/SSH/Modbus/TRDP 等协议字段；左侧表达当前活跃 Session 的运行上下文，右侧由应用壳独占，保留版本、更新器等应用级状态；
 - 协议专属运行信息统一通过 `PluginRegistration.statusBarItems` 注入左侧。状态项 ID 在插件注册时校验唯一，宿主渲染 key 自动加入 plugin namespace；插件 API 不提供右侧对齐入口，避免协议模块把应用级区域变成第二套状态栏；
 - 状态项视觉统一复用 `StatusBarPrimitives` 提供的 Text / Badge / Indicator / Action / Group。插件可以组合运行态内容，但不各自复制 padding、badge、action、focus 与颜色规则；复杂编辑仍回到 Session 工作区；

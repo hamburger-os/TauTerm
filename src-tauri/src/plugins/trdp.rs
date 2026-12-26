@@ -12,7 +12,7 @@ pub mod xml;
 pub const PLUGIN_ID: &str = "trdp";
 
 use crate::app_error::AppError;
-use crate::kernel::plugin_adapter::{SessionAttach, SessionService};
+use crate::kernel::plugin_adapter::SessionService;
 use crate::kernel::plugin_runtime::SessionRuntimeRegistry;
 use crate::kernel::session_store::ContainerSessionCreateOptions;
 use crate::plugin_application::{
@@ -109,19 +109,6 @@ impl TrdpPlugin {
 
     pub fn runtime(&self, session_id: &str) -> Option<Arc<TrdpRuntime>> {
         self.runtimes.get(session_id)
-    }
-}
-
-struct RuntimeAttach {
-    runtime: Arc<TrdpRuntime>,
-    runtimes: SessionRuntimeRegistry<TrdpRuntime>,
-}
-impl SessionAttach for RuntimeAttach {
-    fn on_attached(&self, session_id: &str) {
-        self.runtimes.attach(session_id, &self.runtime);
-    }
-    fn on_detached(&self, session_id: &str) {
-        self.runtimes.detach(session_id, &self.runtime);
     }
 }
 
@@ -866,10 +853,7 @@ async fn connect_session(
                     channel_factory: None,
                     io: None,
                     automation_io: None,
-                    attachment: Some(Arc::new(RuntimeAttach {
-                        runtime: runtime.clone(),
-                        runtimes: plugin.runtimes.clone(),
-                    })),
+                    attachment: Some(plugin.runtimes.attach_hook(runtime.clone())),
                     teardown_delay: std::time::Duration::ZERO,
                 },
             )

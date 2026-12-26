@@ -3,10 +3,7 @@
 //! Tauri commands return `Result<T, AppError>`. `code` is stable and language-independent — the
 //! UI maps it to localized text, interpolating the optional `params` map. `detail` is technical
 //! context for logs, diagnostics and tooltips and is never presented as the primary message.
-//!
-//! Migration note: `From<String>` exists so a command that still returns a bare string can be
-//! adopted without rewriting its internals; it reports `unknown`. Commands should assign a
-//! specific code at the site that knows what failed.
+//! Commands must construct an explicit `AppError` with a specific stable code at the failure site.
 
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -63,18 +60,6 @@ impl std::fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
-impl From<String> for AppError {
-    fn from(detail: String) -> Self {
-        Self::new(UNKNOWN, detail)
-    }
-}
-
-impl From<&str> for AppError {
-    fn from(detail: &str) -> Self {
-        Self::new(UNKNOWN, detail.to_string())
-    }
-}
-
 impl From<std::io::Error> for AppError {
     fn from(error: std::io::Error) -> Self {
         let code = match error.kind() {
@@ -94,13 +79,6 @@ impl From<serde_json::Error> for AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn string_errors_keep_their_detail_and_report_unknown() {
-        let error: AppError = "driver not ready".to_string().into();
-        assert_eq!(error.code, UNKNOWN);
-        assert_eq!(error.detail, "driver not ready");
-    }
 
     #[test]
     fn the_wire_shape_is_code_plus_detail() {

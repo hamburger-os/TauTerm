@@ -1,0 +1,124 @@
+import {
+  forwardRef,
+  memo,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+  type UIEvent as ReactUIEvent,
+} from "react";
+import type { LibraryRow } from "../../core/session-library-query";
+import styles from "./SessionLibrary.module.css";
+
+export const LIBRARY_ROW_HEIGHT = 46;
+const VIRTUAL_THRESHOLD = 160;
+const OVERSCAN = 8;
+
+export interface LibraryVirtualListHandle {
+  scrollToRowIndex: (index: number) => void;
+  querySelector: <E extends HTMLElement = HTMLElement>(selector: string) => E | null;
+}
+
+interface LibraryVirtualListProps {
+  rows: readonly LibraryRow[];
+  ariaLabel: string;
+  filterResetKey: string;
+  emptyContent: ReactNode | null;
+  renderRow: (row: LibraryRow, index: number) => ReactNode;
+  onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
+}
+
+/**
+ * Isolated virtualized viewport for the Session Library catalog.
+ *
+ * Owns `scrollTop` and `viewportHeight` locally so high-frequency wheel/thumb scrolling
+ * across 10k+ sessions only re-renders the ~20 visible rows and never cascades through
+ * SessionLibraryPanel's toolbar, query memos, selection bar, or dialog trees.
+ */
+const LibraryVirtualList = memo(forwardRef<LibraryVirtualListHandle, LibraryVirtualListProps>(
+  function LibraryVirtualList(
+    { rows, ariaLabel, filterResetKey, emptyContent, renderRow, onKeyDown },
+    ref,
+  ) {
+    const containerRef = useRef<HTMLDivElement>(null);
+    const [scrollTop, setScrollTop] = useState(0);
+    const [viewportHeight, setViewportHeight] = useState(480);
+
+    useEffect(() => {
+      const element = containerRef.current;
+      if (!element) return;
+      const update = () => setViewportHeight(element.clientHeight || 480);
+      update();
+      const observer = new ResizeObserver(update);
+      observer.observe(element);
+      return () => observer.disconnect();
+    }, []);
+
+    useEffect(() => {
+      setScrollTop(0);
+      const element = containerRef.current;
+      if (element) element.scrollTop = 0;
+    }, [filterResetKey]);
+
+    useImperativeHandle(ref, () => ({
+      scrollToRowIndex(index: number) {
+        const container = containerRef.current;
+        if (!container) return;
+        const top = index * LIBRARY_ROW_HEIGHT;
+        const bottom = top + LIBRARY_ROW_HEIGHT;
+        if (top < container.scrollTop) container.scrollTop = top;
+        else if (bottom > container.scrollTop + container.clientHeight) {
+          container.scrollTop = bottom - container.clientHeight;
+        }
+        setScrollTop(container.scrollTop);
+      },
+      querySelector<E extends HTMLElement = HTMLElement>(selector: string) {
+        return containerRef.current?.querySelector<E>(selector) ?? null;
+      },
+    }), []);
+
+    const handleScroll = useCallback((event: ReactUIEvent<HTMLDivElement>) => {
+      const next = event.currentTarget.scrollTop;
+      setScrollTop(prev => (prev === next ? prev : next));
+    }, []);
+
+    const virtual = rows.length >= VIRTUAL_THRESHOLD;
+    const start = virtual ? Math.max(0, Math.floor(scrollTop / LIBRARY_ROW_HEIGHT) - OVERSCAN) : 0;
+    const visibleCount = Math.max(1, Math.ceil(viewportHeight / LIBRARY_ROW_HEIGHT));
+    const end = virtual ? Math.min(rows.length, start + visibleCount + OVERSCAN * 2) : rows.length;
+    const visibleRows = virtual ? rows.slice(start, end) : rows;
+
+    return (
+      <div
+        ref={containerRef}
+        data-testid="library-rows"
+        className={styles.list}
+        aria-label={ariaLabel}
+        onScroll={handleScroll}
+        onKeyDown={onKeyDown}
+      >
+        {emptyContent !== null ? (
+          emptyContent
+        ) : (
+          <div
+            className={styles.rowsCanvas}
+            style={virtual ? { height: rows.length * LIBRARY_ROW_HEIGHT, position: "relative" } : undefined}
+          >
+            {virtual ? (
+              <div style={{ position: "absolute", top: start * LIBRARY_ROW_HEIGHT, left: 0, right: 0 }}>
+                {visibleRows.map((row, offset) => renderRow(row, start + offset))}
+              </div>
+            ) : (
+              visibleRows.map((row, index) => renderRow(row, index))
+            )}
+          </div>
+        )}
+      </div>
+    );
+  },
+));
+
+export default LibraryVirtualList;

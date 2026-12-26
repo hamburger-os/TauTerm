@@ -50,7 +50,6 @@ export function buildPlaceholderTabs(
             index: (channelIndex ?? 0) + 1,
             defaultValue: `Channel ${(channelIndex ?? 0) + 1}`,
           }),
-      connection_type: summary?.pluginId ?? "",
       endpoint: summary?.endpoint ?? "",
       state: "disconnected",
       pluginId: summary?.pluginId ?? "",

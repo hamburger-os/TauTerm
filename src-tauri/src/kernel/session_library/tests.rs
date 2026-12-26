@@ -22,18 +22,12 @@ fn db_file(dir: &Path) -> PathBuf {
     dir.join(SESSION_LIBRARY_DB_FILE_NAME)
 }
 
-fn legacy_file(dir: &Path) -> PathBuf {
-    dir.join(LEGACY_SESSION_LIBRARY_FILE_NAME)
-}
-
-fn new_library() -> (TempDir, PathBuf, PathBuf, SessionLibrary) {
+fn new_library() -> (TempDir, PathBuf, SessionLibrary) {
     let dir = tempfile::tempdir().unwrap();
     let db = db_file(dir.path());
-    let legacy = legacy_file(dir.path());
-    let (library, init) = SessionLibrary::open(&db, &legacy).unwrap();
+    let (library, init) = SessionLibrary::open(&db).unwrap();
     assert_eq!(init.status, LibraryInitStatus::FirstRun);
-    assert!(!init.legacy_present);
-    (dir, db, legacy, library)
+    (dir, db, library)
 }
 
 fn base_input(name: &str) -> SessionInput {
@@ -62,34 +56,6 @@ fn create_in_folder(
 
 fn assert_code(error: &SessionLibraryError, code: &str) {
     assert_eq!(error.code(), code, "unexpected error: {error}");
-}
-
-fn legacy_v2_bytes() -> Vec<u8> {
-    serde_json::to_vec(&json!({
-        "version": 2,
-        "sessions": [
-            {
-                "id": "legacy-session-1",
-                "name": "Legacy serial",
-                "plugin_id": "serial",
-                "endpoint": "COM1",
-                "params": {"baud": 9600},
-                "timestamp": 1_700_000_000_000u64,
-                "transfer_enabled": false,
-                "transfer_protocol": null,
-                "send_bar_enabled": false
-            },
-            {
-                "id": "legacy-session-2",
-                "name": "Legacy ssh",
-                "plugin_id": "ssh",
-                "endpoint": "user@example:22",
-                "params": {},
-                "timestamp": 1_700_000_000_001u64
-            }
-        ]
-    }))
-    .unwrap()
 }
 
 /// 用原生 rusqlite 构造一个测试用数据库文件，再关闭连接让字节落盘。
@@ -154,17 +120,15 @@ fn import_spec(
 }
 
 // ---------------------------------------------------------------------------
-// 初始化、PRAGMA 与 D14
+// 初始化与 PRAGMA 校验
 // ---------------------------------------------------------------------------
 
 #[test]
 fn first_run_initializes_empty_library_and_reopens_as_opened() {
     let dir = tempfile::tempdir().unwrap();
     let db = db_file(dir.path());
-    let legacy = legacy_file(dir.path());
-    let (library, init) = SessionLibrary::open(&db, &legacy).unwrap();
+    let (library, init) = SessionLibrary::open(&db).unwrap();
     assert_eq!(init.status, LibraryInitStatus::FirstRun);
-    assert!(!init.legacy_present);
     assert_eq!(init.db_path, db);
     assert!(db.is_file());
     assert_eq!(library.db_path().as_deref(), Some(db.as_path()));
@@ -229,15 +193,13 @@ fn first_run_initializes_empty_library_and_reopens_as_opened() {
     drop(raw);
 
     // 重开为 Opened；同路径重复 configure 幂等；其它路径冲突。
-    let (library, init) = SessionLibrary::open(&db, &legacy).unwrap();
+    let (library, init) = SessionLibrary::open(&db).unwrap();
     assert_eq!(init.status, LibraryInitStatus::Opened);
-    assert!(!init.legacy_present);
     assert_eq!(library.snapshot().unwrap().sequence, 0);
-    let again = library.configure(&db, &legacy).unwrap();
+    let again = library.configure(&db).unwrap();
     assert_eq!(again.status, LibraryInitStatus::Opened);
-    assert!(!again.legacy_present);
     let other = dir.path().join("other.sqlite3");
-    let err = library.configure(&other, &legacy).unwrap_err();
+    let err = library.configure(&other).unwrap_err();
     assert_code(&err, "session_library_conflict");
     assert!(!other.exists());
     assert_eq!(library.snapshot().unwrap().sequence, 0);
@@ -256,213 +218,18 @@ fn first_run_initializes_empty_library_and_reopens_as_opened() {
 }
 
 #[test]
-fn recognized_v2_legacy_library_is_preserved_without_backup_or_migration() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = db_file(dir.path());
-    let legacy = legacy_file(dir.path());
-    let legacy_bytes = legacy_v2_bytes();
-    fs::write(&legacy, &legacy_bytes).unwrap();
-    fs::write(dir.path().join("credentials.json"), b"{\"keep\":true}").unwrap();
-    fs::write(dir.path().join("known_hosts"), b"host key keep").unwrap();
-    let unrelated_before = fs::read(dir.path().join("credentials.json")).unwrap();
-
-    let (library, init) = SessionLibrary::open(&db, &legacy).unwrap();
-    assert_eq!(init.status, LibraryInitStatus::InitializedFromLegacy);
-    assert!(init.legacy_present);
-    assert_eq!(
-        fs::read(&legacy).unwrap(),
-        legacy_bytes,
-        "recognized legacy file must be preserved byte for byte"
-    );
-    assert!(db.is_file());
-
-    // D14: 不迁移旧数据；只建立空库，旧库原样留住。
-    let snapshot = library.snapshot().unwrap();
-    assert_eq!(snapshot.sequence, 0);
-    assert!(snapshot.sessions.is_empty());
-    assert!(snapshot.folders.is_empty());
-    assert!(snapshot.tags.is_empty());
-
-    // 新库正常可用，不因旧库存在而阻塞写入。
-    create_named(&library, "New library asset");
-    assert_eq!(library.snapshot().unwrap().sessions.len(), 1);
-
-    // 不生成旧库备份、不碰无关文件。
-    let names: Vec<String> = fs::read_dir(dir.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
-        .collect();
-    assert!(
-        !names
-            .iter()
-            .any(|name| name.contains("bak") || name.contains("backup")),
-        "D14 requires no backup; directory: {names:?}"
-    );
-    assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes);
-    assert_eq!(
-        fs::read(dir.path().join("credentials.json")).unwrap(),
-        unrelated_before
-    );
-    assert_eq!(
-        fs::read(dir.path().join("known_hosts")).unwrap(),
-        b"host key keep"
-    );
-
-    drop(library);
-    let (_, init) = SessionLibrary::open(&db, &legacy).unwrap();
-    assert_eq!(init.status, LibraryInitStatus::Opened);
-    assert!(init.legacy_present);
-    assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes);
-}
-
-#[test]
-fn recognized_v1_object_and_bare_array_legacy_libraries_are_preserved() {
-    let payloads = [
-        (
-            "v1 object",
-            json!({
-                "version": 1,
-                "sessions": [{"id": "a", "name": "A", "plugin_id": "serial"}]
-            }),
-        ),
-        (
-            "bare array",
-            json!([
-                {"id": "b", "name": "B", "plugin_id": "tcp", "endpoint": "127.0.0.1:1"},
-                {"id": "c", "name": "C", "plugin_id": "serial", "params": {"baud": 9600}}
-            ]),
-        ),
-    ];
-    for (label, payload) in payloads {
-        let dir = tempfile::tempdir().unwrap();
-        let db = db_file(dir.path());
-        let legacy = legacy_file(dir.path());
-        let legacy_bytes = serde_json::to_vec(&payload).unwrap();
-        fs::write(&legacy, &legacy_bytes).unwrap();
-        let (library, init) =
-            SessionLibrary::open(&db, &legacy).unwrap_or_else(|error| panic!("{label}: {error}"));
-        assert_eq!(
-            init.status,
-            LibraryInitStatus::InitializedFromLegacy,
-            "{label}"
-        );
-        assert!(init.legacy_present, "{label}");
-        assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes, "{label}");
-        assert!(db.is_file(), "{label}");
-        assert_eq!(library.snapshot().unwrap().sessions.len(), 0, "{label}");
-    }
-}
-
-#[test]
-fn unrecognized_or_broken_legacy_files_block_initialization_and_are_preserved() {
-    let invalid_json = b"{ this is not json".to_vec();
-    let empty_file = Vec::new();
-    let payloads: Vec<(&str, Vec<u8>)> = vec![
-        ("invalid json", invalid_json),
-        ("empty file", empty_file),
-        (
-            "unknown version",
-            br#"{"version":3,"sessions":[]}"#.to_vec(),
-        ),
-        (
-            "string version",
-            br#"{"version":"2","sessions":[]}"#.to_vec(),
-        ),
-        ("missing sessions", br#"{"version":2}"#.to_vec()),
-        (
-            "sessions not array",
-            br#"{"version":2,"sessions":{}}"#.to_vec(),
-        ),
-        (
-            "entry not object",
-            br#"{"version":2,"sessions":[42]}"#.to_vec(),
-        ),
-        (
-            "entry missing plugin_id",
-            br#"[{"id":"a","name":"A"}]"#.to_vec(),
-        ),
-        (
-            "entry with empty name",
-            br#"[{"id":"a","name":" ","plugin_id":"serial"}]"#.to_vec(),
-        ),
-        ("empty bare array", b"[]".to_vec()),
-        ("unrelated object", br#"{"hello":"world"}"#.to_vec()),
-        ("json null", b"null".to_vec()),
-        ("json string", br#""sessions""#.to_vec()),
-    ];
-    for (label, bytes) in payloads {
-        let dir = tempfile::tempdir().unwrap();
-        let db = db_file(dir.path());
-        let legacy = legacy_file(dir.path());
-        fs::write(&legacy, &bytes).unwrap();
-        fs::write(dir.path().join("unrelated.txt"), b"leave me alone").unwrap();
-
-        let err = SessionLibrary::open(&db, &legacy)
-            .err()
-            .unwrap_or_else(|| panic!("{label}: unexpectedly accepted legacy file"));
-        assert_eq!(
-            err.code(),
-            "session_library_legacy_unrecognized",
-            "{label}: {err}"
-        );
-        assert_eq!(err.path(), Some(legacy.as_path()), "{label}");
-        assert_eq!(
-            fs::read(&legacy).unwrap(),
-            bytes,
-            "{label}: legacy bytes changed"
-        );
-        assert!(!db.exists(), "{label}: DB must not be created");
-        assert_eq!(
-            fs::read(dir.path().join("unrelated.txt")).unwrap(),
-            b"leave me alone",
-            "{label}"
-        );
-        // 失败后不残留半配置状态：同一实例仍可重试。
-        let library = SessionLibrary::new();
-        assert_code(
-            &library.configure(&db, &legacy).unwrap_err(),
-            "session_library_legacy_unrecognized",
-        );
-        assert!(!library.is_configured());
-        assert!(!db.exists());
-    }
-}
-
-#[test]
-fn non_regular_legacy_path_is_not_removed() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = db_file(dir.path());
-    let legacy = legacy_file(dir.path());
-    fs::create_dir(&legacy).unwrap();
-    fs::write(legacy.join("inside.txt"), b"directory contents").unwrap();
-
-    let err = SessionLibrary::open(&db, &legacy).unwrap_err();
-    assert_code(&err, "session_library_legacy_unrecognized");
-    assert_eq!(err.path(), Some(legacy.as_path()));
-    assert!(legacy.is_dir());
-    assert_eq!(
-        fs::read(legacy.join("inside.txt")).unwrap(),
-        b"directory contents"
-    );
-    assert!(!db.exists());
-}
-
-#[test]
 fn corrupt_database_is_reported_and_left_byte_for_byte_intact() {
     let dir = tempfile::tempdir().unwrap();
     let db = db_file(dir.path());
-    let legacy = legacy_file(dir.path());
     {
-        let (library, _) = SessionLibrary::open(&db, &legacy).unwrap();
+        let (library, _) = SessionLibrary::open(&db).unwrap();
         create_named(&library, "Survivor");
     }
 
     // 非 SQLite 内容。
     let garbage = b"this is definitely not a SQLite database \x00\x01\x02".to_vec();
     fs::write(&db, &garbage).unwrap();
-    let recognized_legacy = legacy_v2_bytes();
-    fs::write(&legacy, &recognized_legacy).unwrap();
-    let err = SessionLibrary::open(&db, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&db).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     assert_eq!(err.path(), Some(db.as_path()));
     assert_eq!(
@@ -470,23 +237,17 @@ fn corrupt_database_is_reported_and_left_byte_for_byte_intact() {
         garbage,
         "corrupt DB bytes must be preserved"
     );
-    assert_eq!(
-        fs::read(&legacy).unwrap(),
-        recognized_legacy,
-        "legacy file must not be touched when the current database fails validation"
-    );
 
     // 零字节文件：视为损坏，绝不当成新库覆盖。
     fs::write(&db, b"").unwrap();
-    let err = SessionLibrary::open(&db, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&db).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     assert_eq!(fs::metadata(&db).unwrap().len(), 0);
-    assert_eq!(fs::read(&legacy).unwrap(), recognized_legacy);
 }
 
 #[test]
 fn truncated_database_is_corrupt_and_preserved() {
-    let (_dir, db, legacy, library) = new_library();
+    let (_dir, db, library) = new_library();
     create_named(&library, "Survivor");
     drop(library);
     let bytes = fs::read(&db).unwrap();
@@ -494,7 +255,7 @@ fn truncated_database_is_corrupt_and_preserved() {
     let truncated = bytes[..bytes.len() / 2].to_vec();
     fs::write(&db, &truncated).unwrap();
 
-    let err = SessionLibrary::open(&db, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&db).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     assert_eq!(
         fs::read(&db).unwrap(),
@@ -506,7 +267,6 @@ fn truncated_database_is_corrupt_and_preserved() {
 #[test]
 fn foreign_or_future_sqlite_databases_are_unsupported_and_untouched() {
     let dir = tempfile::tempdir().unwrap();
-    let legacy = legacy_file(dir.path());
 
     // 其它应用的 SQLite 文件（application_id 不符）。
     let foreign = dir.path().join("foreign.sqlite3");
@@ -515,12 +275,12 @@ fn foreign_or_future_sqlite_databases_are_unsupported_and_untouched() {
             .unwrap();
     });
     let before = fs::read(&foreign).unwrap();
-    let err = SessionLibrary::open(&foreign, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&foreign).unwrap_err();
     assert_code(&err, "session_library_unsupported");
     assert_eq!(err.path(), Some(foreign.as_path()));
     assert_eq!(fs::read(&foreign).unwrap(), before);
 
-    // 本应用的 application_id，但 schema 版本是未来版本。
+    // 本应用的 application_id，但 schema 版本不匹配。
     let future = dir.path().join("future.sqlite3");
     write_raw_database(&future, |conn| {
         conn.execute_batch(&format!(
@@ -529,7 +289,7 @@ fn foreign_or_future_sqlite_databases_are_unsupported_and_untouched() {
         .unwrap();
     });
     let before = fs::read(&future).unwrap();
-    let err = SessionLibrary::open(&future, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&future).unwrap_err();
     assert_code(&err, "session_library_unsupported");
     assert_eq!(fs::read(&future).unwrap(), before);
 
@@ -539,7 +299,7 @@ fn foreign_or_future_sqlite_databases_are_unsupported_and_untouched() {
         conn.execute_batch("CREATE TABLE t (x TEXT);").unwrap();
     });
     let before = fs::read(&blank).unwrap();
-    let err = SessionLibrary::open(&blank, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&blank).unwrap_err();
     assert_code(&err, "session_library_unsupported");
     assert_eq!(fs::read(&blank).unwrap(), before);
 }
@@ -547,7 +307,6 @@ fn foreign_or_future_sqlite_databases_are_unsupported_and_untouched() {
 #[test]
 fn incomplete_schema_is_corrupt_and_untouched() {
     let dir = tempfile::tempdir().unwrap();
-    let legacy = legacy_file(dir.path());
 
     // 只有 meta 表。
     let missing_tables = dir.path().join("missing-tables.sqlite3");
@@ -560,7 +319,7 @@ fn incomplete_schema_is_corrupt_and_untouched() {
         .unwrap();
     });
     let before = fs::read(&missing_tables).unwrap();
-    let err = SessionLibrary::open(&missing_tables, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&missing_tables).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     let detail = err.detail().to_string();
     assert!(detail.contains("schema differs"), "detail: {detail}");
@@ -577,7 +336,7 @@ fn incomplete_schema_is_corrupt_and_untouched() {
         .unwrap();
     });
     let before = fs::read(&missing_column).unwrap();
-    let err = SessionLibrary::open(&missing_column, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&missing_column).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     assert!(
         err.detail().contains("schema differs"),
@@ -594,34 +353,24 @@ fn incomplete_schema_is_corrupt_and_untouched() {
         stamp_library_identity(conn);
     });
     let before = fs::read(&missing_sequence).unwrap();
-    let err = SessionLibrary::open(&missing_sequence, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&missing_sequence).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     assert_eq!(fs::read(&missing_sequence).unwrap(), before);
 }
 
 #[test]
-fn valid_library_preserves_recognized_legacy_and_rejects_unknown_legacy() {
+fn valid_library_reopens_with_full_data() {
     let dir = tempfile::tempdir().unwrap();
     let db = db_file(dir.path());
-    let legacy = legacy_file(dir.path());
-    let (library, _) = SessionLibrary::open(&db, &legacy).unwrap();
+    let (library, _) = SessionLibrary::open(&db).unwrap();
     let mut input = base_input("Keep me");
     input.options.tag_names = vec!["prod".to_string()];
     let created = library.create_session(input).unwrap().value;
     let folder = library.create_folder("Work", None).unwrap().value;
     drop(library);
 
-    // 当前库有效 + 残留已识别旧库 -> 旧库原样保留，当前库照常打开且数据完整。
-    let legacy_bytes = legacy_v2_bytes();
-    fs::write(&legacy, &legacy_bytes).unwrap();
-    let (reopened, init) = SessionLibrary::open(&db, &legacy).unwrap();
+    let (reopened, init) = SessionLibrary::open(&db).unwrap();
     assert_eq!(init.status, LibraryInitStatus::Opened);
-    assert!(init.legacy_present);
-    assert_eq!(
-        fs::read(&legacy).unwrap(),
-        legacy_bytes,
-        "recognized legacy file must survive opening a valid current library"
-    );
     let snapshot = reopened.snapshot().unwrap();
     assert_eq!(snapshot.sessions.len(), 1);
     assert_eq!(snapshot.sessions[0].id, created.summary.id);
@@ -636,63 +385,37 @@ fn valid_library_preserves_recognized_legacy_and_rejects_unknown_legacy() {
         created.params
     );
     assert_eq!(reopened.snapshot().unwrap().sequence, snapshot.sequence);
-
-    // 当前库有效 + 未知旧库 -> 报错、两者保留、数据仍可读。
-    let unknown = br#"{"not":"a session library"}"#.to_vec();
-    fs::write(&legacy, &unknown).unwrap();
-    let err = SessionLibrary::open(&db, &legacy).unwrap_err();
-    assert_code(&err, "session_library_legacy_unrecognized");
-    assert_eq!(err.path(), Some(legacy.as_path()));
-    assert_eq!(fs::read(&legacy).unwrap(), unknown);
-    let after = reopened.snapshot().unwrap();
-    assert_eq!(after.sequence, snapshot.sequence);
-    assert_eq!(after.sessions.len(), 1);
-    drop(reopened);
-
-    // 已识别的旧库仍在时重开：继续报告 legacy_present 且当前库数据不变。
-    fs::write(&legacy, &legacy_bytes).unwrap();
-    let (library, init) = SessionLibrary::open(&db, &legacy).unwrap();
-    assert_eq!(init.status, LibraryInitStatus::Opened);
-    assert!(init.legacy_present);
-    assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes);
-    assert_eq!(library.snapshot().unwrap().sessions.len(), 1);
 }
 
 #[test]
 fn inaccessible_or_occupied_database_fails_closed_without_losing_the_scene() {
-    // 无效 parent：父路径是普通文件 -> unavailable；已识别旧库也保持原样。
+    // 无效 parent：父路径是普通文件 -> unavailable。
     let dir = tempfile::tempdir().unwrap();
     let blocker = dir.path().join("blocker");
     fs::write(&blocker, b"not a directory").unwrap();
     let db = blocker.join("nested").join(SESSION_LIBRARY_DB_FILE_NAME);
-    let legacy = legacy_file(dir.path());
-    fs::write(&legacy, legacy_v2_bytes()).unwrap();
-    let err = SessionLibrary::open(&db, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&db).unwrap_err();
     assert_code(&err, "session_library_unavailable");
     assert!(err.path().is_some());
-    assert_eq!(fs::read(&legacy).unwrap(), legacy_v2_bytes());
     assert!(!db.exists());
 
-    // 数据库路径是目录 -> unavailable，旧库不动。
+    // 数据库路径是目录 -> unavailable。
     let dir = tempfile::tempdir().unwrap();
     let db = db_file(dir.path());
-    let legacy = legacy_file(dir.path());
     fs::create_dir(&db).unwrap();
-    fs::write(&legacy, legacy_v2_bytes()).unwrap();
-    let err = SessionLibrary::open(&db, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&db).unwrap_err();
     assert_code(&err, "session_library_unavailable");
     assert!(db.is_dir());
-    assert_eq!(fs::read(&legacy).unwrap(), legacy_v2_bytes());
 
     // 被其它连接以 EXCLUSIVE 事务占用 -> busy_timeout 之后 fail closed，字节不变。
-    let (_dir, db, legacy, library) = new_library();
+    let (_dir, db, library) = new_library();
     let created = create_named(&library, "Occupied");
     drop(library);
     let before = fs::read(&db).unwrap();
     let holder = Connection::open(&db).unwrap();
     holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
     let started = Instant::now();
-    let err = SessionLibrary::open(&db, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&db).unwrap_err();
     let elapsed = started.elapsed();
     assert_code(&err, "session_library_unavailable");
     assert!(
@@ -707,7 +430,7 @@ fn inaccessible_or_occupied_database_fails_closed_without_losing_the_scene() {
     holder.execute_batch("ROLLBACK;").unwrap();
     drop(holder);
     // 占用解除后可以正常打开，数据仍在。
-    let (reopened, init) = SessionLibrary::open(&db, &legacy).unwrap();
+    let (reopened, init) = SessionLibrary::open(&db).unwrap();
     assert_eq!(init.status, LibraryInitStatus::Opened);
     assert_eq!(
         reopened
@@ -725,7 +448,7 @@ fn inaccessible_or_occupied_database_fails_closed_without_losing_the_scene() {
 
 #[test]
 fn snapshot_excludes_params_and_detail_includes_them() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let mut input = base_input("Leaky?");
     input.params = json!({
         "baud": 57600,
@@ -832,7 +555,7 @@ fn snapshot_excludes_params_and_detail_includes_them() {
 
 #[test]
 fn summaries_never_parse_or_expose_params_or_definition() {
-    let (_dir, db, _legacy, library) = new_library();
+    let (_dir, db, library) = new_library();
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute(
@@ -883,7 +606,7 @@ fn summaries_never_parse_or_expose_params_or_definition() {
 
 #[test]
 fn create_session_trims_validates_and_never_creates_references() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let mut input = base_input("  Trimmed name  ");
     input.plugin_id = "  serial ".to_string();
     input.endpoint = "  COM7  ".to_string();
@@ -958,7 +681,7 @@ fn create_session_trims_validates_and_never_creates_references() {
 
 #[test]
 fn create_session_with_id_validates_uuid_normalizes_and_rejects_duplicates() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let uppercase = "550E8400-E29B-41D4-A716-446655440000";
     let commit = library
         .create_session_with_id(uppercase, base_input("Predetermined"))
@@ -1031,7 +754,7 @@ fn create_session_with_id_validates_uuid_normalizes_and_rejects_duplicates() {
 
 #[test]
 fn config_update_requires_matching_revision_and_preserves_other_fields() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let folder = library.create_folder("Work", None).unwrap().value;
     let mut input = base_input("Original");
     input.params = json!({"baud": 9600});
@@ -1171,7 +894,7 @@ fn config_update_requires_matching_revision_and_preserves_other_fields() {
 
 #[test]
 fn definition_revision_is_independent_from_config_revision() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let created = create_named(&library, "Defs");
     let id = created.summary.id.as_str().to_string();
     let initial = library.get_definition(&id).unwrap();
@@ -1249,7 +972,7 @@ fn definition_revision_is_independent_from_config_revision() {
 
 #[test]
 fn mark_session_used_updates_recency_without_touching_config_revision() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let created = create_named(&library, "Used");
     let id = created.summary.id.as_str().to_string();
     let before = library.snapshot().unwrap();
@@ -1285,7 +1008,7 @@ fn mark_session_used_updates_recency_without_touching_config_revision() {
 
 #[test]
 fn favorite_move_and_tags_do_not_bump_config_revision() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let folder = library.create_folder("Work", None).unwrap().value;
     let created = create_named(&library, "Organized");
     let id = created.summary.id.as_str().to_string();
@@ -1396,7 +1119,7 @@ fn favorite_move_and_tags_do_not_bump_config_revision() {
 
 #[test]
 fn delete_session_removes_only_that_asset_and_late_writes_cannot_resurrect_it() {
-    let (_dir, db, _db_legacy, library) = new_library();
+    let (_dir, db, library) = new_library();
     let first = create_named(&library, "First");
     let second = create_named(&library, "Second");
     let first_id = first.summary.id.as_str().to_string();
@@ -1521,7 +1244,7 @@ fn raw_count(db: &Path, sql: &str, args: &[&dyn rusqlite::ToSql]) -> i64 {
 
 #[test]
 fn batch_update_validates_before_writing_and_rolls_back_on_failure() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let created: Vec<SessionDetail> = (0..3)
         .map(|index| create_named(&library, &format!("S{index}")))
         .collect();
@@ -1583,7 +1306,7 @@ fn batch_update_validates_before_writing_and_rolls_back_on_failure() {
 
 #[test]
 fn batch_update_applies_only_selected_fields_in_one_change() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let folder = library.create_folder("Batch", None).unwrap().value;
     let created: Vec<SessionDetail> = (0..3)
         .map(|index| create_named(&library, &format!("S{index}")))
@@ -1752,7 +1475,7 @@ fn batch_update_applies_only_selected_fields_in_one_change() {
 
 #[test]
 fn folders_enforce_case_insensitive_sibling_uniqueness_and_validate_names() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let work = library.create_folder("  Work  ", None).unwrap().value;
     assert_eq!(work.name, "Work");
     assert_eq!(work.parent_id, None);
@@ -1840,7 +1563,7 @@ fn folders_enforce_case_insensitive_sibling_uniqueness_and_validate_names() {
 
 #[test]
 fn move_folder_rejects_cycles_and_destination_conflicts() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let a = library.create_folder("A", None).unwrap().value;
     let b = library.create_folder("B", Some(&a.id)).unwrap().value;
     let c = library.create_folder("C", Some(&b.id)).unwrap().value;
@@ -1916,7 +1639,7 @@ fn move_folder_rejects_cycles_and_destination_conflicts() {
 
 #[test]
 fn non_recursive_folder_delete_moves_children_up_and_rolls_back_on_conflict() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let parent = library.create_folder("Parent", None).unwrap().value;
     let child = library
         .create_folder("Child", Some(&parent.id))
@@ -2053,7 +1776,7 @@ fn non_recursive_folder_delete_moves_children_up_and_rolls_back_on_conflict() {
 
 #[test]
 fn recursive_folder_delete_removes_subtree_and_keeps_unrelated_assets() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let root = library.create_folder("RootA", None).unwrap().value;
     let child = library
         .create_folder("ChildA", Some(&root.id))
@@ -2199,7 +1922,7 @@ fn recursive_folder_delete_removes_subtree_and_keeps_unrelated_assets() {
 
 #[test]
 fn tags_are_deduplicated_renamed_and_deleted_without_touching_sessions() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let s1 = create_named(&library, "One");
     let s2 = create_named(&library, "Two");
     let s1_id = s1.summary.id.as_str().to_string();
@@ -2371,7 +2094,7 @@ fn tags_are_deduplicated_renamed_and_deleted_without_touching_sessions() {
 
 #[test]
 fn duplicate_session_gets_new_identity_and_copies_the_declared_projection() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let folder = library.create_folder("Work", None).unwrap().value;
     let mut input = base_input("Source");
     input.endpoint = "ssh://example".to_string();
@@ -2619,7 +2342,7 @@ fn target_digest_is_a_pure_helper() {
 
 #[test]
 fn target_digest_depends_on_endpoint_and_plugin_but_not_params() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let mut first = base_input("Digest one");
     first.params = json!({"baud": 9600});
     let one = library.create_session(first).unwrap().value;
@@ -2646,7 +2369,7 @@ fn library_is_send_sync_and_serializes_concurrent_readers_and_writers() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<SessionLibrary>();
 
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let created = create_named(&library, "Shared");
     let id = created.summary.id.as_str().to_string();
     let library = Arc::new(library);
@@ -2769,7 +2492,7 @@ fn library_is_send_sync_and_serializes_concurrent_readers_and_writers() {
 
 #[test]
 fn ten_thousand_session_summaries_are_complete_and_param_free() {
-    let (_dir, db, _legacy, library) = new_library();
+    let (_dir, db, library) = new_library();
     const SESSION_COUNT: usize = 10_000;
     const FOLDER_COUNT: usize = 100;
     const TAG_COUNT: usize = 200;
@@ -2979,7 +2702,7 @@ fn ten_thousand_session_summaries_are_complete_and_param_free() {
 
 #[test]
 fn templates_are_saved_from_sessions_with_sensitive_params_stripped_and_can_be_deleted() {
-    let (_dir, db, legacy, library) = new_library();
+    let (_dir, db, library) = new_library();
     let folder = library.create_folder("Work", None).unwrap().value;
     let mut input = base_input("Template source");
     input.endpoint = "ssh://example".to_string();
@@ -3179,14 +2902,14 @@ fn templates_are_saved_from_sessions_with_sensitive_params_stripped_and_can_be_d
 
     // 模板持久化在重开后仍可读取（删除后为空）。
     drop(library);
-    let (reopened, _) = SessionLibrary::open(&db, &legacy).unwrap();
+    let (reopened, _) = SessionLibrary::open(&db).unwrap();
     assert!(reopened.list_templates().unwrap().is_empty());
     assert_eq!(reopened.get_session(&source_id).unwrap(), source_before);
 }
 
 #[test]
 fn rewriting_the_same_definition_is_a_sequence_preserving_noop() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let created = create_named(&library, "Noop def");
     let id = created.summary.id.as_str().to_string();
     let first = library
@@ -3211,7 +2934,7 @@ fn rewriting_the_same_definition_is_a_sequence_preserving_noop() {
 
 #[test]
 fn batch_update_checked_pins_revisions_inside_the_write_transaction() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let first = create_named(&library, "One");
     let second = create_named(&library, "Two");
     let first_id = first.summary.id.as_str().to_string();
@@ -3247,7 +2970,6 @@ fn batch_update_checked_pins_revisions_inside_the_write_transaction() {
 #[test]
 fn schema_fingerprint_rejects_dropped_indexes_and_foreign_key_orphans() {
     let dir = tempfile::tempdir().unwrap();
-    let legacy = legacy_file(dir.path());
     let dropped_index = dir.path().join("dropped-index.sqlite3");
     write_raw_database(&dropped_index, |conn| {
         conn.execute_batch(SCHEMA_SQL).unwrap();
@@ -3256,7 +2978,7 @@ fn schema_fingerprint_rejects_dropped_indexes_and_foreign_key_orphans() {
             .unwrap();
     });
     let before = fs::read(&dropped_index).unwrap();
-    let err = SessionLibrary::open(&dropped_index, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&dropped_index).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     assert!(err.detail().contains("schema differs"), "{}", err.detail());
     assert_eq!(fs::read(&dropped_index).unwrap(), before);
@@ -3272,7 +2994,7 @@ fn schema_fingerprint_rejects_dropped_indexes_and_foreign_key_orphans() {
         .unwrap();
     });
     let before = fs::read(&orphan).unwrap();
-    let err = SessionLibrary::open(&orphan, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&orphan).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     assert!(err.detail().contains("foreign key"), "{}", err.detail());
     assert_eq!(fs::read(&orphan).unwrap(), before);
@@ -3281,7 +3003,6 @@ fn schema_fingerprint_rejects_dropped_indexes_and_foreign_key_orphans() {
 #[test]
 fn structural_schema_fingerprint_accepts_equivalent_ddl_and_rejects_constraint_tampering() {
     let dir = tempfile::tempdir().unwrap();
-    let legacy = legacy_file(dir.path());
 
     // Same tables/columns/constraints/indexes/FKs, rewritten with different keyword case,
     // whitespace and no space before CHECK parentheses. Raw DDL text differs; the structural
@@ -3301,7 +3022,7 @@ fn structural_schema_fingerprint_accepts_equivalent_ddl_and_rejects_constraint_t
         conn.execute_batch(&equivalent_sql).unwrap();
         stamp_library_identity(conn);
     });
-    let (library, init) = SessionLibrary::open(&equivalent, &legacy).unwrap();
+    let (library, init) = SessionLibrary::open(&equivalent).unwrap();
     assert_eq!(init.status, LibraryInitStatus::Opened);
     assert_eq!(library.snapshot().unwrap().sequence, 0);
     drop(library);
@@ -3319,7 +3040,7 @@ fn structural_schema_fingerprint_accepts_equivalent_ddl_and_rejects_constraint_t
         .unwrap();
     });
     let before = fs::read(&changed_predicate).unwrap();
-    let err = SessionLibrary::open(&changed_predicate, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&changed_predicate).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     assert!(err.detail().contains("schema differs"), "{}", err.detail());
     assert!(
@@ -3343,7 +3064,7 @@ fn structural_schema_fingerprint_accepts_equivalent_ddl_and_rejects_constraint_t
         .unwrap();
     });
     let before = fs::read(&dropped_check).unwrap();
-    let err = SessionLibrary::open(&dropped_check, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&dropped_check).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     assert!(err.detail().contains("schema differs"), "{}", err.detail());
     assert!(
@@ -3364,7 +3085,7 @@ fn structural_schema_fingerprint_accepts_equivalent_ddl_and_rejects_constraint_t
             .unwrap();
     });
     let before = fs::read(&lookalike).unwrap();
-    let err = SessionLibrary::open(&lookalike, &legacy).unwrap_err();
+    let err = SessionLibrary::open(&lookalike).unwrap_err();
     assert_code(&err, "session_library_corrupt");
     assert!(
         err.detail().contains("unexpected table sqliteXevil"),
@@ -3375,146 +3096,8 @@ fn structural_schema_fingerprint_accepts_equivalent_ddl_and_rejects_constraint_t
 }
 
 #[test]
-fn v1_database_migrates_to_v2_validates_and_reopens() {
-    fn migrate_to_v2(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
-        transaction.execute_batch(
-            "CREATE TABLE migration_probe (value TEXT NOT NULL); \
-             INSERT INTO migration_probe (value) VALUES ('v2');",
-        )
-    }
-
-    let (_dir, db, legacy, library) = new_library();
-    let folder = library.create_folder("Work", None).unwrap().value;
-    let mut input = base_input("Survivor");
-    input.options.folder_id = Some(folder.id.clone());
-    input.options.tag_names = vec!["keep".to_string()];
-    input.options.definition = Some(json!({"format": "probe", "rows": [1]}));
-    let created = library.create_session(input).unwrap().value;
-    let created_id = created.summary.id.as_str().to_string();
-    let before = library.snapshot().unwrap();
-    let before_session = library.get_session(&created_id).unwrap();
-    let before_definition = library.get_definition(&created_id).unwrap();
-    drop(library);
-    let raw = Connection::open(&db).unwrap();
-    let v1_version: u32 = raw
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(v1_version, 1);
-    drop(raw);
-
-    // Test-only v2 target: the production schema version stays untouched; the migration chain,
-    // structural validation and reopen path run exactly as a future v2 bump would.
-    let v2_schema_sql =
-        format!("{SCHEMA_SQL}\nCREATE TABLE migration_probe (value TEXT NOT NULL);");
-    let steps: &[(u32, LibraryMigration)] = &[(2, migrate_to_v2)];
-    let target = SchemaTarget {
-        version: 2,
-        schema_sql: &v2_schema_sql,
-        migrations: steps,
-    };
-    let (migrated_open, init) = open_library_with_schema(&db, &legacy, &target).unwrap();
-    let migrated = SessionLibrary {
-        inner: Mutex::new(Some(migrated_open)),
-    };
-    assert_eq!(init.status, LibraryInitStatus::Opened);
-    assert!(!init.legacy_present);
-    let migrated_snapshot = migrated.snapshot().unwrap();
-    assert_eq!(migrated_snapshot.sessions, before.sessions);
-    assert_eq!(migrated_snapshot.folders, before.folders);
-    assert_eq!(migrated_snapshot.tags, before.tags);
-    assert_eq!(migrated.get_session(&created_id).unwrap(), before_session);
-    assert_eq!(
-        migrated.get_definition(&created_id).unwrap(),
-        before_definition
-    );
-    let (user_version, probe, probe_count): (u32, String, i64) = {
-        let guard = migrated.lock_inner().unwrap();
-        let connection = &guard.as_ref().unwrap().connection;
-        let version: u32 = connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        let probe: String = connection
-            .query_row("SELECT value FROM migration_probe", [], |row| row.get(0))
-            .unwrap();
-        let count: i64 = connection
-            .query_row("SELECT COUNT(*) FROM migration_probe", [], |row| row.get(0))
-            .unwrap();
-        (version, probe, count)
-    };
-    assert_eq!(user_version, 2);
-    assert_eq!(probe, "v2");
-    assert_eq!(probe_count, 1);
-
-    // The pre-migration backup is a complete v1 snapshot and the only retained pre-migration file.
-    let backups: Vec<PathBuf> = fs::read_dir(db.parent().unwrap().join("backups"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(backups.len(), 1, "one pre-migration backup: {backups:?}");
-    assert!(backups[0]
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .starts_with("sessions-pre-v1-"));
-    {
-        let backup = Connection::open(&backups[0]).unwrap();
-        let backup_version: u32 = backup
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(backup_version, 1);
-        let backup_probe: i64 = backup
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'migration_probe'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(backup_probe, 0);
-        let backup_sessions: i64 = backup
-            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(backup_sessions, 1);
-    }
-    drop(migrated);
-
-    // Reopen the migrated database through the same v2 target: validation passes, no migration
-    // is replayed and data plus the single v2 probe row are intact.
-    let (reopened_open, init) = open_library_with_schema(&db, &legacy, &target).unwrap();
-    let reopened = SessionLibrary {
-        inner: Mutex::new(Some(reopened_open)),
-    };
-    assert_eq!(init.status, LibraryInitStatus::Opened);
-    assert_eq!(reopened.snapshot().unwrap(), migrated_snapshot);
-    assert_eq!(
-        reopened.get_session(&created_id).unwrap().summary.name,
-        "Survivor"
-    );
-    assert_eq!(
-        reopened.get_definition(&created_id).unwrap(),
-        before_definition
-    );
-    let probe_count: i64 = {
-        let guard = reopened.lock_inner().unwrap();
-        guard
-            .as_ref()
-            .unwrap()
-            .connection
-            .query_row("SELECT COUNT(*) FROM migration_probe", [], |row| row.get(0))
-            .unwrap()
-    };
-    assert_eq!(probe_count, 1, "reopen must not replay the v2 migration");
-    let backups_after: usize = fs::read_dir(db.parent().unwrap().join("backups"))
-        .unwrap()
-        .count();
-    assert_eq!(
-        backups_after, 1,
-        "reopen at the latest version must not create another backup"
-    );
-}
-
-#[test]
 fn atomic_import_rolls_back_everything_on_revision_conflict() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let existing = create_named(&library, "Existing");
     let target_id = existing.summary.id.as_str().to_string();
     let before = library.snapshot().unwrap();
@@ -3628,7 +3211,7 @@ fn atomic_import_rolls_back_everything_on_revision_conflict() {
 
 #[test]
 fn import_replace_is_same_plugin_content_only_and_pins_both_revisions() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let folder = library.create_folder("Local folder", None).unwrap().value;
     let mut input = base_input("Local name");
     input.endpoint = "COM1".into();
@@ -3832,7 +3415,7 @@ fn import_replace_is_same_plugin_content_only_and_pins_both_revisions() {
 
 #[test]
 fn import_replace_ignores_archive_folder_and_tag_references() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let folder = library.create_folder("Local folder", None).unwrap().value;
     let mut input = base_input("Local");
     input.options.folder_id = Some(folder.id.clone());
@@ -3883,7 +3466,7 @@ fn import_replace_ignores_archive_folder_and_tag_references() {
 
 #[test]
 fn reset_library_backs_up_first_then_clears_everything_atomically() {
-    let (dir, _db, legacy, library) = new_library();
+    let (dir, _db, library) = new_library();
     let folder = library.create_folder("Keep in backup", None).unwrap().value;
     let mut input = base_input("Backed up asset");
     input.options.folder_id = Some(folder.id);
@@ -3926,50 +3509,16 @@ fn reset_library_backs_up_first_then_clears_everything_atomically() {
     assert!(library.list_templates().unwrap().is_empty());
 
     // The backup is a complete, independently openable library snapshot with the old rows.
-    let legacy_unused = dir.path().join("no-legacy.json");
-    let (backup, _) = SessionLibrary::open(&reset.value.backup_path, &legacy_unused).unwrap();
+    let (backup, _) = SessionLibrary::open(&reset.value.backup_path).unwrap();
     assert_eq!(backup.snapshot().unwrap().sessions.len(), 1);
     assert_eq!(backup.snapshot().unwrap().folders.len(), 1);
     assert_eq!(backup.snapshot().unwrap().tags.len(), 1);
     assert_eq!(backup.list_templates().unwrap().len(), 1);
-    assert_eq!(legacy, dir.path().join("sessions.json"));
-}
-
-#[test]
-fn forward_only_migration_chain_runs_steps_transactionally() {
-    fn step_two(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-        tx.execute_batch(
-            "CREATE TABLE migration_probe (value TEXT); INSERT INTO migration_probe VALUES ('v2');",
-        )
-    }
-    fn step_three(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-        tx.execute_batch("INSERT INTO migration_probe VALUES ('v3');")
-    }
-    let steps: &[(u32, LibraryMigration)] = &[(2, step_two), (3, step_three)];
-    assert_eq!(migration_target(1, steps), Some(3));
-    assert_eq!(migration_target(1, &[(3, step_three)]), None);
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE probe_source (x INTEGER);")
-        .unwrap();
-    let version = run_migrations(&mut conn, Path::new("<memory>"), 1, steps).unwrap();
-    assert_eq!(version, 3);
-    let stored: u32 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(stored, 3);
-    let values: Vec<String> = conn
-        .prepare("SELECT value FROM migration_probe ORDER BY rowid")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(values, vec!["v2".to_string(), "v3".to_string()]);
 }
 
 #[test]
 fn labels_are_stored_in_the_shared_nfc_collapsed_space_canonical_form() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     // Decomposed e + combining acute, leading/trailing and repeated whitespace.
     let decomposed = "  Cafe\u{301}   Ops\tLab  ";
     let created = create_named(&library, decomposed);
@@ -3993,7 +3542,7 @@ fn labels_are_stored_in_the_shared_nfc_collapsed_space_canonical_form() {
 
 #[test]
 fn tag_names_through_session_flows_are_stored_as_canonical_display_labels() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let first = create_named(&library, "One");
     let second = create_named(&library, "Two");
     let decomposed = "  Cafe\u{301}   Ops\tLab  ";
@@ -4096,7 +3645,7 @@ fn upsert_tag_stores_canonical_display_name_even_for_direct_raw_names() {
 
 #[test]
 fn export_snapshot_reads_catalog_details_and_definitions_from_one_transaction() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let library = Arc::new(library);
     let mut input = base_input("v0");
     input.params = json!({"n": 0});
@@ -4209,7 +3758,7 @@ fn export_snapshot_reads_catalog_details_and_definitions_from_one_transaction() 
 #[cfg(debug_assertions)]
 #[test]
 fn e2e_seed_is_deterministic_idempotent_and_requires_an_empty_or_matching_library() {
-    let (_dir, _db, _legacy, library) = new_library();
+    let (_dir, _db, library) = new_library();
     let first = library.seed_e2e_benchmark_library(25).unwrap();
     assert_eq!(first.value, 25);
     let snapshot = library.snapshot().unwrap();

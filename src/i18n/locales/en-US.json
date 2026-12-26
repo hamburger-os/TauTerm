@@ -340,10 +340,6 @@
     "title": "Session Library",
     "activityTitle": "Active Sessions",
     "libraryTitle": "Saved Sessions",
-    "legacyNoticeTitle": "Legacy sessions were not migrated",
-    "legacyNoticeDismiss": "Got it",
-    "legacyNoticeDismissAria": "Got it — don't show the legacy sessions notice again",
-    "legacyNoticeAckFailed": "Could not save your dismissal: {{error}}",
     "quickConnect": "Quick Connect",
     "quickConnectHint": "Connect without saving to the library",
     "searchPlaceholder": "Search sessions...",
@@ -549,8 +545,6 @@
     "loadPersistFailed": "Failed to load saved sessions: {{error}}. The on-disk library was left untouched.",
     "workspaceLoadFailed": "Failed to load the workspace layout: {{error}}. Automatic layout saving is paused to preserve the on-disk layout. Restart the app to retry.",
     "workspaceLayoutInvalid": "The saved workspace layout is invalid or from an unsupported version. Automatic layout saving is paused to preserve the on-disk layout; this session starts with a default workspace and will not overwrite it.",
-    "workspaceLayoutReset": "The previous workspace layout was backed up and reset to a fresh layout. Backup key: {{key}}.",
-    "workspaceLayoutResetFailed": "Failed to reset the previous workspace layout: {{error}}. The saved layout was left in place and automatic layout saving is paused to preserve it. Restart the app to retry.",
     "renamePersistFailed": "Failed to rename the saved session: {{error}}. The previous name was restored.",
     "createFailed": "Failed to create the session: {{error}}",
     "disconnectFailed": "Failed to disconnect: {{error}}",
@@ -572,6 +566,8 @@
     "placeholder": "Search sessions...",
     "noResults": "No results",
     "caseSensitive": "Case sensitive",
+    "previous": "Previous match",
+    "next": "Next match",
     "terminalPlaceholder": "Find in terminal..."
   },
   "palette": {
@@ -1558,7 +1554,8 @@
     "retry": "Retry",
     "save": "Save",
     "delete": "Delete",
-    "copy": "Copy"
+    "copy": "Copy",
+    "loading": "Loading…"
   },
   "fileManager": {
     "title": "File Manager",
@@ -2221,7 +2218,6 @@
     "config": "The configuration directory is unavailable; settings cannot be saved.",
     "config_persistence": "TauTerm could not persist settings; changes made in this run may not be saved.",
     "logging": "Logs are being written to the temporary directory because the normal log location is not writable.",
-    "legacy_library_preserved": "A legacy sessions.json was preserved without migration; old saved sessions are not shown and must be re-created.",
     "platform": "This platform or its WebView is below the supported minimum.",
     "plugin_persistence": "Plugin storage could not be initialized; plugin settings and saved assets may not persist.",
     "fault_injection": "The debug startup fault-injection configuration is invalid; TauTerm cannot start.",
@@ -2301,7 +2297,6 @@
     "session_library_unavailable": "The session library is not available. Check the data directory or restart TauTerm.",
     "session_library_corrupt": "The session library database is damaged. The file was left untouched for recovery.",
     "session_library_unsupported": "This version of TauTerm does not support the session library database.",
-    "session_library_legacy_unrecognized": "The legacy sessions file could not be recognized, so it was left untouched.",
     "session_library_conflict": "The session was changed elsewhere. Reload it before saving again.",
     "session_library_not_found": "The saved session, folder, or tag no longer exists.",
     "session_library_invalid": "The session library input is invalid.",

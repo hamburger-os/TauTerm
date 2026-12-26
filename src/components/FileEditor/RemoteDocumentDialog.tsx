@@ -11,6 +11,7 @@ import { useRemoteDocument } from "./useRemoteDocument";
 import TextEditor, { countTextLines } from "./views/TextEditor";
 import HexViewer from "./views/HexViewer";
 import SegmentedControl from "../common/SegmentedControl";
+import { useUnsavedDraft } from "../../context/UnsavedDraftContext";
 import styles from "./RemoteDocumentDialog.module.css";
 
 interface RemoteDocumentDialogProps {
@@ -46,6 +47,12 @@ export default function RemoteDocumentDialog({
   // next to the logical path whenever it differs — that pinned path is exactly the
   // object the save transaction writes, so the editor never hides what it writes.
   const doc = useRemoteDocument(sessionId, entry.path, isConnected, onSaved);
+  useUnsavedDraft(
+    `remote-document:${sessionId}:${entry.path}`,
+    visible && doc.dirty,
+    entry.name,
+    entry.path,
+  );
   const lineCount = useMemo(() => countTextLines(doc.text), [doc.text]);
   const resolvedTarget = doc.snapshot?.resolvedPath ?? null;
   const showResolvedTarget = resolvedTarget !== null && resolvedTarget !== entry.path;

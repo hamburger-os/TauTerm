@@ -144,7 +144,7 @@ export default function ConnectDialog({
   const workspaceControlsConnection = selectedPlugin?.workspace?.connectionControls === "workspace";
   const sessionNamePlaceholder = resolvedDefaultSessionName
     || (selectedMode ? pluginRegistry.getSessionDefaultName(selectedMode, pluginParams, endpoint) : t("sessionLibrary.saveAction"));
-  const modeEndpoints = state.endpoints.filter(item => item.connection_type === selectedMode);
+  const modeEndpoints = state.endpoints.filter(item => item.pluginId === selectedMode);
   const pluginConnectionConfigValid = selectedPlugin?.isConnectionConfigValid?.(pluginParams, endpoint, savedParams) !== false;
   const canResolveEndpoint = Boolean(selectedPlugin?.resolveEndpoint || endpoint.trim());
   const hasFixedSource = isSaveAs && Boolean(sourceSessionId);

@@ -1,6 +1,6 @@
 import { type ButtonHTMLAttributes } from "react";
 import Icon from "./Icon";
-import styles from "../Settings/SettingsPage.module.css";
+import styles from "./OptionButton.module.css";
 
 interface OptionButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   /** 当前选项是否被选中（显示 check 图标） */

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Transport `DataPlaneEvent` now carries monotonic + wall-clock `EventTimestamp` metadata, explicit `Tx` and `Gap` events, `SubscriptionFilter` (`presentation` vs `evidence`), and a `TransportControlRequest`/`control()` hook on `BlockingByteStream`/`AsyncByteStream`/`DataPlaneHandle` to support upcoming Serial line controls and Data Foundation evidence streams.
+- Batch Connect now streams live per-item progress and supports cancelling remaining queued connections cleanly.
+- Exit protection now collects unsaved Remote Document edits, SendBar Lua script drafts, and conflicted TRDP workspace drafts via a ref-backed `UnsavedDraftProvider`.
+- Rust-to-TypeScript `ts-rs` DTO generation expanded to 37 wire types (adding `StartupHealth`, `HealthItem`, `HealthLevel`, `RuntimeGuardSummary`, `RuntimeGuardRoot`, `RuntimeGuardActivity`, `RuntimeId`, `ShutdownAllResult`, `ShutdownFailure`, `ConnectionTypeInfo`, `EndpointItem`, and `TemplateDeleteResult`).
+
+### Changed
+
+- Session Library export and import now use Rust-hosted native file dialogs (`session_library_export`, `session_library_import_preview`, `session_library_import_repreview`, `session_library_import_apply`) instead of accepting WebView-supplied filesystem paths; all SQLite, config, and credential commands now run off the Tokio async runtime via `spawn_blocking` without holding `SessionStore` locks across I/O.
+- High-frequency 1 Hz session I/O telemetry and log status updates now live in an isolated `SessionTelemetryContext`, and Session Library 10k-row virtualization now owns local scroll state in `LibraryVirtualList` (removing the per-scroll full-panel re-render and 390 KB `JSON.stringify` scope check).
+- Vite manual chunks now form a strictly acyclic DAG with zero `Circular chunk` warnings (enforced in CI); `AppShell` wraps the app in Framer Motion `<MotionConfig reducedMotion="user">`, SendBar keeps all four mode panels mounted via CSS display toggles and unifies its modals on `useModalFocus`, and terminal `convertEol`/`allowProtocolInspect` policies now live on `PluginRegistration.terminalBehavior`.
+- Decomposed backend monoliths (`commands/{logging,scripting,transfer}.rs`, `commands/session_library/{exchange,tests}.rs`, `kernel/session_library/model.rs`, `kernel/session_store/{stats,tests}.rs`), unified 7 duplicate plugin `RuntimeAttach` structs onto `SessionRuntimeRegistry::attach_hook()`, and replaced per-session stats collector OS threads with a single idle-parked `StatsCollectorHub`.
+
+### Fixed
+
+- Eliminated 500 Hz idle CPU spinning in `DataBatcher`, fixed non-fatal `ResizeTerminal` errors disconnecting live sessions, fixed `AsyncBridgeDriver` spawning a dedicated Tokio runtime per session, fixed `SessionStore` disconnected handle accumulation on tab close (`remove_disconnected_session`), fixed concurrent root exit draining and `RunEvent::Exit` cleanup drainage, fixed `TransferOrchestrator` `PanicGuard` arming on cancelled tasks, fixed bounded network peer RX channels and lock-free `SYSTEM_LOG_MIN_LEVEL`, fixed early Telnet `IAC WILL ECHO` buffering, fixed Windows virtual-port PID exit-code checking and RPC response ID verification, fixed Unix virtual-port bridge backpressure recovery, fixed bounded TRDP capture storage, fixed cancellable YModem handshakes, and fixed `atomic_write` directory rejection leaving stray temporary files on Windows.
+- Fixed `FileManagerPanel` drag-drop/keydown listener churn, `DualPane` rAF drag throttling via `useLayoutResize`, `ScriptEditor` `Cmd+S` on macOS, `ImportPreviewDialog` disabled controls during re-preview, `StatusBar` disabled opacity and `Icon` reduced-motion/box-shadow animations, `TftpSessionView` Safari 15 CSS `color-mix()` compatibility, and `runtime.spec.js` `apply_latest` wait stability.
+
+### Removed
+
+- Removed `0.6.x → 0.7.x` cutover compatibility remnants (`sessions.json` detection/notice/ack, `workspace.layout.v1.backup`, empty SQLite forward-migration scaffolding, `ConfigStore` `.json.invalid.bak`, legacy `session-renamed` event, duplicate `connection_type` / snake_case `TabInfo` shims, `AppError` `From<String>`, legacy Modbus/TRDP param strippers) and 14 dead frontend files (`src/profiles/`, unused `TerminalRenderer`, `GlassInput`, `ProtocolBadge`, and unused CSS tokens).
+
 ## [0.7.1] — 2026-12-24
 
 > **Upgrading from 0.6.x to 0.7.1? Back up your TauTerm app data before installing.** 0.7.1 keeps the 0.7.0 storage cutover unchanged: legacy `sessions.json` is preserved but not imported, and the old workspace layout is reset. Downgrading is not a migration path. Read the [0.7.0 upgrade notes](https://github.com/hamburger-os/TauTerm/blob/master/CHANGELOG.md#070--2026-12-19) before installing.

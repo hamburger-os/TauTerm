@@ -175,9 +175,17 @@ assert.match(rowText(terminal, separator), /^\u2500+$/, "the TUI separator row i
 const terminalViewSource = readFileSync(resolve(ROOT, "src", "components", "Terminal", "TerminalView.tsx"), "utf8");
 assert.match(
   terminalViewSource,
-  /convertEol=\{tab\.pluginId !== "local-shell" && tab\.pluginId !== "ssh"\}/,
-  "TerminalView must keep convertEol disabled for PTY-backed plugins (local-shell, ssh)",
+  /convertEol=\{pluginRegistry\.get\(tab\.pluginId\)\?\.terminalBehavior\?\.convertEol !== false\}/,
+  "TerminalView must derive convertEol from plugin terminalBehavior so PTY-backed plugins stay raw",
 );
+for (const pluginId of ["local-shell", "ssh"]) {
+  const pluginSource = readFileSync(resolve(ROOT, "src", "plugins", pluginId, "index.ts"), "utf8");
+  assert.match(
+    pluginSource,
+    /terminalBehavior:\s*\{[^}]*convertEol:\s*false/s,
+    `PTY-backed plugin ${pluginId} must declare terminalBehavior.convertEol = false`,
+  );
+}
 const terminalSource = readFileSync(resolve(ROOT, "src", "components", "Terminal", "Terminal.tsx"), "utf8");
 assert.match(
   terminalSource,

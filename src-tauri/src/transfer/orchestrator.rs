@@ -611,6 +611,11 @@ impl TransferOrchestrator for AuxiliaryTransferOrchestrator {
         let options = ctx.options;
         let progress_tx = ctx.progress_tx;
         let handle = tokio::spawn(async move {
+            if start_rx.await.is_err() {
+                drop(progress_tx);
+                let _ = broadcaster.await;
+                return;
+            }
             let mut guard = PanicGuard::new(
                 task_app.clone(),
                 task_internal_id,
@@ -619,11 +624,6 @@ impl TransferOrchestrator for AuxiliaryTransferOrchestrator {
                 task_transfer_id.clone(),
                 runtime_id,
             );
-            if start_rx.await.is_err() {
-                drop(progress_tx);
-                let _ = broadcaster.await;
-                return;
-            }
             let result = ft
                 .send(
                     &files,
@@ -722,6 +722,11 @@ impl TransferOrchestrator for AuxiliaryTransferOrchestrator {
         let options = ctx.options;
         let progress_tx = ctx.progress_tx;
         let handle = tokio::spawn(async move {
+            if start_rx.await.is_err() {
+                drop(progress_tx);
+                let _ = broadcaster.await;
+                return;
+            }
             let mut guard = PanicGuard::new(
                 task_app.clone(),
                 task_internal_id,
@@ -730,11 +735,6 @@ impl TransferOrchestrator for AuxiliaryTransferOrchestrator {
                 task_transfer_id.clone(),
                 runtime_id,
             );
-            if start_rx.await.is_err() {
-                drop(progress_tx);
-                let _ = broadcaster.await;
-                return;
-            }
             let result = ft
                 .receive(
                     &download_dir,

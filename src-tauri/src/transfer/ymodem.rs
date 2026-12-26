@@ -213,7 +213,7 @@ fn ymodem_send(
         // 对齐 lrzsz wcsend(): 每文件循环顶部的 getnak() 调用
         // 接收方在 ACK EOT 后发送 'C'，由 wait_for_nak_or_c 直接消费
         if file_idx > 0 {
-            match wait_for_nak_or_c(port, 10000, 5)? {
+            match wait_for_nak_or_c(port, 10000, 5, cancel)? {
                 WaitResult::WantCrc => {
                     log::debug!(
                         "ymodem_send: receiver ready for file {} (received 'C')",
@@ -335,7 +335,7 @@ fn ymodem_send(
         // ── 等待接收方 'C' 请求数据块（对齐 lrzsz wctx getnak()）──
         // 接收方在 ACK 块 0 后会发送 'C' 请求数据块。必须在此等待消费，
         // 否则 send_block(1, ...) 会读到残留的 'C' 并触发重试/报错。
-        match wait_for_nak_or_c(port, 10000, 5)? {
+        match wait_for_nak_or_c(port, 10000, 5, cancel)? {
             WaitResult::WantCrc => {
                 log::debug!("ymodem_send: receiver ready for data blocks (received 'C')");
             }

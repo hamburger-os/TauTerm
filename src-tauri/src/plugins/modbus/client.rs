@@ -264,7 +264,8 @@ impl ModbusClient {
                 remaining.min(quiet)
             };
             match events.recv_timeout(wait) {
-                Ok(DataPlaneEvent::Data(chunk)) => raw_rx.extend_from_slice(&chunk),
+                Ok(DataPlaneEvent::Data { payload: chunk, .. }) => raw_rx.extend_from_slice(&chunk),
+                Ok(DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. }) => {}
                 Ok(DataPlaneEvent::Closed(info)) if raw_rx.is_empty() => {
                     break self.failure(TransactionFailure {
                         status: TransactionStatus::TransportError,
@@ -735,10 +736,11 @@ fn receive_tcp(
         let event = recv_until(events, deadline)?;
         match event {
             DataPlaneEvent::Closed(info) => return Err(ReceiveError::Transport(info.reason)),
-            DataPlaneEvent::Data(data) => {
+            DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. } => continue,
+            DataPlaneEvent::Data { payload: data, .. } => {
                 let frames = framer
                     .push(&data)
-                    .map_err(|error| ReceiveError::Malformed(error, data.clone()))?;
+                    .map_err(|error| ReceiveError::Malformed(error, data.to_vec()))?;
                 for frame in frames {
                     let (tid, unit, pdu) = codec::tcp::decode(&frame)
                         .map_err(|error| ReceiveError::Malformed(error, frame.clone()))?;
@@ -767,7 +769,8 @@ fn receive_ascii(
     loop {
         match recv_until(events, deadline)? {
             DataPlaneEvent::Closed(info) => return Err(ReceiveError::Transport(info.reason)),
-            DataPlaneEvent::Data(data) => {
+            DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. } => continue,
+            DataPlaneEvent::Data { payload: data, .. } => {
                 for frame in framer.push(&data) {
                     let (unit, pdu) = codec::ascii::decode(&frame)
                         .map_err(|error| ReceiveError::Malformed(error, frame.clone()))?;
@@ -801,7 +804,8 @@ fn receive_rtu(
         };
         match events.recv_timeout(wait) {
             Ok(DataPlaneEvent::Closed(info)) => return Err(ReceiveError::Transport(info.reason)),
-            Ok(DataPlaneEvent::Data(data)) => raw.extend_from_slice(&data),
+            Ok(DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. }) => continue,
+            Ok(DataPlaneEvent::Data { payload: data, .. }) => raw.extend_from_slice(&data),
             Err(mpsc::RecvTimeoutError::Timeout) if raw.is_empty() => {
                 return Err(ReceiveError::Timeout)
             }
@@ -816,7 +820,7 @@ fn receive_rtu(
                     ));
                 }
                 match events.recv_timeout(tail) {
-                    Ok(DataPlaneEvent::Data(data)) => {
+                    Ok(DataPlaneEvent::Data { payload: data, .. }) => {
                         raw.extend_from_slice(&data);
                         return Err(ReceiveError::Malformed(
                             "RTU inter-character silence exceeded t1.5 before frame completion"
@@ -824,6 +828,7 @@ fn receive_rtu(
                             raw,
                         ));
                     }
+                    Ok(DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. }) => continue,
                     Ok(DataPlaneEvent::Closed(info)) => {
                         return Err(ReceiveError::Transport(info.reason))
                     }
@@ -1038,7 +1043,11 @@ mod tests {
         let current = codec::tcp::encode(8, 1, &[0x03, 2, 0, 2]).unwrap();
         let mut chunk = stale;
         chunk.extend_from_slice(&current);
-        tx.send(DataPlaneEvent::Data(chunk)).unwrap();
+        tx.send(DataPlaneEvent::Data {
+            payload: Arc::from(chunk),
+            timestamp: crate::transport::EventTimestamp::now_host(),
+        })
+        .unwrap();
         let (raw, pdu) = receive_tcp(&rx, Instant::now() + Duration::from_secs(1), 8, 1).unwrap();
         assert_eq!(raw, current);
         assert_eq!(pdu, vec![0x03, 2, 0, 2]);

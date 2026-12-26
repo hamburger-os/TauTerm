@@ -1,7 +1,6 @@
 import { useTranslation } from "react-i18next";
 import type { ProtocolType, TransferConfig } from "../../../types/transfer";
 import { PROTOCOL_TYPES, PROTOCOL_REGISTRY } from "../../../types/transfer";
-import inputStyles from "../../common/GlassInput.module.css";
 
 interface ProtocolSelectorProps {
   value: TransferConfig;
@@ -22,18 +21,17 @@ export default function ProtocolSelector({
   };
 
   return (
-    <div className={inputStyles.wrapper}>
-      <select
-        value={value.protocol}
-        onChange={handleChange}
-        className={`${inputStyles.input} ${inputStyles.select} ${inputStyles.selectSmall} liquid-glass-input liquid-glass-select`}
-      >
-        {PROTOCOL_TYPES.map((pt) => (
-          <option key={pt} value={pt}>
-            {t(PROTOCOL_REGISTRY[pt].i18nKey)}
-          </option>
-        ))}
-      </select>
-    </div>
+    <select
+      value={value.protocol}
+      onChange={handleChange}
+      className="liquid-glass-input liquid-glass-select"
+      style={{ width: "100%" }}
+    >
+      {PROTOCOL_TYPES.map((pt) => (
+        <option key={pt} value={pt}>
+          {t(PROTOCOL_REGISTRY[pt].i18nKey)}
+        </option>
+      ))}
+    </select>
   );
 }

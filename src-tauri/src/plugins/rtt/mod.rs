@@ -10,7 +10,7 @@ pub mod worker;
 pub const PLUGIN_ID: &str = "rtt";
 
 use crate::app_error::AppError;
-use crate::kernel::plugin_adapter::{SessionAttach, SessionService};
+use crate::kernel::plugin_adapter::SessionService;
 use crate::kernel::plugin_runtime::SessionRuntimeRegistry;
 use crate::kernel::session_store::{ContainerSessionCreateOptions, ContainerSessionRuntime};
 use crate::plugin_application::{
@@ -37,21 +37,6 @@ impl RttPlugin {
 
     pub fn runtime(&self, session_id: &str) -> Option<Arc<RttRuntime>> {
         self.runtimes.get(session_id)
-    }
-}
-
-struct RuntimeAttach {
-    runtime: Arc<RttRuntime>,
-    runtimes: SessionRuntimeRegistry<RttRuntime>,
-}
-
-impl SessionAttach for RuntimeAttach {
-    fn on_attached(&self, session_id: &str) {
-        self.runtimes.attach(session_id, &self.runtime);
-    }
-
-    fn on_detached(&self, session_id: &str) {
-        self.runtimes.detach(session_id, &self.runtime);
     }
 }
 
@@ -139,10 +124,7 @@ async fn connect_session(
                     channel_factory: None,
                     io: None,
                     automation_io: Some(runtime.clone() as Arc<dyn AutomationIo>),
-                    attachment: Some(Arc::new(RuntimeAttach {
-                        runtime: runtime.clone(),
-                        runtimes: plugin.runtimes.clone(),
-                    })),
+                    attachment: Some(plugin.runtimes.attach_hook(runtime.clone())),
                     teardown_delay: std::time::Duration::ZERO,
                 },
             )

@@ -1,17 +1,15 @@
 import type { StartupHealth, StartupHealthItem } from "../platform/startup-health";
 
 /**
- * Startup-health facts shared by the notification stack and the Session Library.
+ * Startup-health facts shared by the notification stack and diagnostics.
  *
  * Rust owns the ids and levels (`runtime_health::HealthLevel`). This module maps every
  * recorded id to its localized message and keeps the notification policy in one place:
- * Info items are never global alerts — only Degraded items enter the notification stack,
- * while the legacy-library notice is rendered inline by the Session Library.
+ * Info items are never global alerts — only Degraded items enter the notification stack.
  */
 export const STARTUP_HEALTH_MESSAGE_KEYS: Record<string, string> = {
   identity: "startupHealth.identity",
   library_storage: "startupHealth.library_storage",
-  legacy_library_preserved: "startupHealth.legacy_library_preserved",
   config: "startupHealth.config",
   config_persistence: "startupHealth.config_persistence",
   plugin_persistence: "startupHealth.plugin_persistence",
@@ -35,22 +33,7 @@ export function startupHealthMessageKey(id: string): string {
   return STARTUP_HEALTH_MESSAGE_KEYS[id] ?? STARTUP_HEALTH_UNKNOWN_MESSAGE_KEY;
 }
 
-export const LEGACY_LIBRARY_NOTICE_ID = "legacy_library_preserved";
-/** Current ConfigStore key for the user's persistent "got it" on the legacy notice. */
-export const LEGACY_LIBRARY_NOTICE_ACK_KEY = "ui.legacySessionLibraryNoticeAcknowledged";
-
 /** Only real Degraded items are global startup alerts; Info/Fatal/Ok are not. */
 export function degradedStartupHealthItems(health: StartupHealth | null): StartupHealthItem[] {
   return health?.items.filter(item => item.level === "degraded") ?? [];
-}
-
-/** The inline legacy notice is an Info item that stays hidden once acknowledged. */
-export function shouldShowLegacyLibraryNotice(
-  health: StartupHealth | null,
-  acknowledged: boolean,
-): boolean {
-  if (acknowledged) return false;
-  return health?.items.some(
-    item => item.id === LEGACY_LIBRARY_NOTICE_ID && item.level === "info",
-  ) ?? false;
 }

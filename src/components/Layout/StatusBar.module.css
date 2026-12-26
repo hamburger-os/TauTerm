@@ -107,7 +107,7 @@
 }
 
 .primitiveAction:disabled {
-  opacity: 0.5;
+  color: var(--control-disabled-text);
   cursor: default;
 }
 

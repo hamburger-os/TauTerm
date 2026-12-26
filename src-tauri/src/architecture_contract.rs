@@ -109,9 +109,10 @@ fn common_session_config_commands_are_plugin_driven() {
     // The common save/update commands live in the Session Library command module; `commands.rs`
     // keeps the connection router and shared helpers. Both are protocol-agnostic.
     let source = format!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         read_source("commands.rs"),
-        read_source("commands/session_library.rs")
+        read_source("commands/session_library.rs"),
+        read_source("commands/session_library/exchange.rs"),
     );
     assert!(source.contains("SessionConfigHandler"));
     for forbidden in [
@@ -265,7 +266,13 @@ fn frontend_app_shell_is_plugin_driven() {
 
 #[test]
 fn common_commands_do_not_own_protocol_application_surfaces() {
-    let source = read_source("commands.rs");
+    let source = [
+        read_source("commands.rs"),
+        read_source("commands/logging.rs"),
+        read_source("commands/scripting.rs"),
+        read_source("commands/transfer.rs"),
+    ]
+    .join("\n");
     for forbidden in [
         "crate::plugins::",
         "connect_session_serial",

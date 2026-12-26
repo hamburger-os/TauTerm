@@ -1,4 +1,4 @@
-import { createContext, useContext, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { pluginRegistry } from "../core/plugin-registry";
@@ -21,7 +21,7 @@ import { getRuntimeGuardSummary } from "../services/runtimeGuardService";
 
 import {
   initialSessionState, sessionReducer,
-  type SessionAction, type SessionState, type TabInfo,
+  type SessionAction, type SessionState, type SessionStats, type TabInfo,
   type DisconnectInfo, type ConnectionTypeInfo, type EndpointInfo,
 } from "../core/session-state";
 import {
@@ -124,17 +124,21 @@ interface SessionContextValue {
   startSessionLog: (sessionId: string) => Promise<string>;
   stopSessionLog: (sessionId: string) => Promise<void>;
   loggingSessions: Set<string>;
-  logStatuses: Map<string, { fileName: string; bytesWritten: number }>;
+}
+
+export interface SessionTelemetryValue {
+  statsBySession: Readonly<Record<string, SessionStats>>;
+  logStatuses: ReadonlyMap<string, { fileName: string; bytesWritten: number }>;
 }
 
 const SessionContext = createContext<SessionContextValue | null>(null);
+const SessionTelemetryContext = createContext<SessionTelemetryValue | null>(null);
 
 interface SessionConnectedPayload {
   session_id: string;
   runtime_id: string;
   saved_session_id?: string | null;
   endpoint: string;
-  connection_type?: string;
   plugin_id: string;
   name?: string;
   params?: Record<string, unknown>;
@@ -147,7 +151,6 @@ interface SessionConnectedPayload {
   elevated?: boolean;
   is_container?: boolean;
   definition_revision?: number | null;
-  savedSessionId?: string | null;
 }
 
 interface SessionDisconnectedPayload {
@@ -254,7 +257,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [state.activeTabId, state.tabs]);
 
   const [loggingSessions, setLoggingSessions] = useState<Set<string>>(new Set());
+  const loggingSessionsRef = useRef<Set<string>>(loggingSessions);
+  loggingSessionsRef.current = loggingSessions;
   const [logStatuses, setLogStatuses] = useState<Map<string, { fileName: string; bytesWritten: number }>>(new Map());
+  const [statsBySession, setStatsBySession] = useState<Record<string, SessionStats>>({});
 
   const startSessionLog = useCallback(async (sessionId: string): Promise<string> => {
     try {
@@ -381,7 +387,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       id: sessionId,
       runtimeId: existingTab?.runtimeId ?? null,
       name,
-      connection_type: pluginId,
       endpoint: request.endpoint,
       state: "connecting",
       pluginId,
@@ -665,19 +670,58 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, [confirmDisconnectGuard]);
 
-  const removeInstanceTabs = useCallback((sessionIds: string[]) => {
-    if (sessionIds.length === 0) return;
-    const idSet = new Set(sessionIds);
-    const affected = tabsRef.current.filter(tab => idSet.has(tab.id) || (tab.parentId && idSet.has(tab.parentId)));
-    dispatch({ type: "REMOVE_TABS", ids: [...idSet] });
+  const cleanupRemovedTabs = useCallback((affected: TabInfo[]) => {
+    if (affected.length === 0) return;
+    const affectedIds = new Set(affected.map(tab => tab.id));
+    setStatsBySession(prev => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of affectedIds) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setLogStatuses(prev => {
+      let changed = false;
+      const next = new Map(prev);
+      for (const id of affectedIds) {
+        if (next.delete(id)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setLoggingSessions(prev => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of affectedIds) {
+        if (next.delete(id)) changed = true;
+      }
+      return changed ? next : prev;
+    });
     for (const tab of affected) {
       try { pluginRegistry.get(tab.pluginId)?.runtimeStore?.release?.(tab.id); } catch { /* best effort */ }
       releaseSessionStore(tab.id);
       operationScopes.current.get(tab.id)?.invalidate();
       operationScopes.current.delete(tab.id);
       pendingOperations.current.delete(tab.id);
+      disconnectConfirmationRef.current.delete(tab.id);
+      txQueuesRef.current.delete(tab.id);
+      lastActiveChildRef.current.delete(tab.id);
+      if (tab.state === "disconnected") {
+        void invoke("remove_disconnected_session", { sessionId: tab.id }).catch(() => {});
+      }
     }
   }, []);
+
+  const removeInstanceTabs = useCallback((sessionIds: string[]) => {
+    if (sessionIds.length === 0) return;
+    const idSet = new Set(sessionIds);
+    const affected = tabsRef.current.filter(tab => idSet.has(tab.id) || (tab.parentId && idSet.has(tab.parentId)));
+    dispatch({ type: "REMOVE_TABS", ids: [...idSet] });
+    cleanupRemovedTabs(affected);
+  }, [cleanupRemovedTabs]);
 
   const removeTab = useCallback((sessionId: string) => {
     removeInstanceTabs([sessionId]);
@@ -690,15 +734,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     const affected = tabsRef.current.filter(tab => tab.savedSessionId && ids.has(tab.savedSessionId));
     dispatch({ type: "DETACH_SAVED_ASSETS", savedSessionIds, removeInstances });
     if (removeInstances) {
-      for (const tab of affected) {
-        try { pluginRegistry.get(tab.pluginId)?.runtimeStore?.release?.(tab.id); } catch { /* best effort */ }
-        releaseSessionStore(tab.id);
-        operationScopes.current.get(tab.id)?.invalidate();
-        operationScopes.current.delete(tab.id);
-        pendingOperations.current.delete(tab.id);
-      }
+      cleanupRemovedTabs(affected);
     }
-  }, []);
+  }, [cleanupRemovedTabs]);
 
   const bindInstanceToAsset = useCallback(async (
     sessionId: string,
@@ -943,12 +981,24 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const updateSessionStats = useCallback((sessionId: string, txBytes: number, rxBytes: number, rxPackets?: number, txPackets?: number) => {
     const tab = tabsRef.current.find(item => item.id === sessionId);
     if (!tab?.runtimeId || tab.state !== "connected") return;
-    dispatch({
-      type: "UPDATE_TAB_STATS",
-      id: sessionId,
-      runtimeId: tab.runtimeId,
-      stats: { txBytes, rxBytes, ...(rxPackets !== undefined ? { rxPackets } : {}), ...(txPackets !== undefined ? { txPackets } : {}) },
-      connectedAt: undefined,
+    setStatsBySession(prev => {
+      const existing = prev[sessionId];
+      const next: SessionStats = {
+        txBytes,
+        rxBytes,
+        ...(rxPackets !== undefined ? { rxPackets } : existing?.rxPackets !== undefined ? { rxPackets: existing.rxPackets } : {}),
+        ...(txPackets !== undefined ? { txPackets } : existing?.txPackets !== undefined ? { txPackets: existing.txPackets } : {}),
+      };
+      if (
+        existing
+        && existing.txBytes === next.txBytes
+        && existing.rxBytes === next.rxBytes
+        && existing.rxPackets === next.rxPackets
+        && existing.txPackets === next.txPackets
+      ) {
+        return prev;
+      }
+      return { ...prev, [sessionId]: next };
     });
   }, []);
   const onSessionDisconnect = useCallback((callback: (sessionId: string, reason?: string) => void) => { disconnectCallbackRef.current = callback; }, []);
@@ -985,9 +1035,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         });
         const savedSessionId = payload.saved_session_id !== undefined
           ? payload.saved_session_id
-          : (payload.savedSessionId !== undefined
-            ? payload.savedSessionId
-            : (existingTab?.savedSessionId ?? parentTab?.savedSessionId ?? null));
+          : (existingTab?.savedSessionId ?? parentTab?.savedSessionId ?? null);
         const instanceGroupId = existingTab?.instanceGroupId ?? parentTab?.instanceGroupId ?? null;
         const eventName = payload.name
           || existingTab?.name
@@ -999,7 +1047,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             id: sid,
             runtimeId: payload.runtime_id,
             name: eventName,
-            connection_type: payload.connection_type ?? eventPluginId,
             endpoint: payload.endpoint,
             state: "connected",
             pluginId: eventPluginId,
@@ -1027,6 +1074,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             definitionRevision: payload.definition_revision ?? existingTab?.definitionRevision ?? parentTab?.definitionRevision ?? null,
           },
         });
+        setStatsBySession(prev => {
+          if (!(sid in prev)) return prev;
+          const next = { ...prev };
+          delete next[sid];
+          return next;
+        });
       });
       if (cancelled) { u2(); return; }
       unlisteners.push(u2);
@@ -1036,17 +1089,25 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         // A removed child tab is no longer a place to stop its session log. Stop it while the
         // channel-closed event is fresh so its `session_log` holder cannot outlive the visible log.
         const closedId = event.payload.channel_id;
-        setLoggingSessions(prev => {
-          if (!prev.has(closedId)) return prev;
-          const next = new Set(prev);
-          next.delete(closedId);
-          invoke("stop_session_log", { sessionId: closedId }).catch(() => {});
-          return next;
-        });
+        if (loggingSessionsRef.current.has(closedId)) {
+          void invoke("stop_session_log", { sessionId: closedId }).catch(() => {});
+          setLoggingSessions(prev => {
+            if (!prev.has(closedId)) return prev;
+            const next = new Set(prev);
+            next.delete(closedId);
+            return next;
+          });
+        }
         setLogStatuses(prev => {
           if (!prev.has(closedId)) return prev;
           const next = new Map(prev);
           next.delete(closedId);
+          return next;
+        });
+        setStatsBySession(prev => {
+          if (!(closedId in prev)) return prev;
+          const next = { ...prev };
+          delete next[closedId];
           return next;
         });
         if (event.payload.disconnect_info?.retain_terminal) dispatch({ type: "SET_TAB_DISCONNECTED", id: event.payload.channel_id, info: event.payload.disconnect_info });
@@ -1060,16 +1121,25 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         if (tabsRef.current.find(tab => tab.id === sid)?.runtimeId !== event.payload.runtime_id) return;
         dispatch({ type: "SESSION_DISCONNECTED", id: sid, runtimeId: event.payload.runtime_id, info: event.payload.disconnect_info });
         disconnectCallbackRef.current?.(sid, event.payload.reason);
-        setLoggingSessions(prev => {
-          if (!prev.has(sid)) return prev;
-          const next = new Set(prev);
-          next.delete(sid);
-          invoke("stop_session_log", { sessionId: sid }).catch(() => {});
-          return next;
-        });
+        if (loggingSessionsRef.current.has(sid)) {
+          void invoke("stop_session_log", { sessionId: sid }).catch(() => {});
+          setLoggingSessions(prev => {
+            if (!prev.has(sid)) return prev;
+            const next = new Set(prev);
+            next.delete(sid);
+            return next;
+          });
+        }
         setLogStatuses(prev => {
+          if (!prev.has(sid)) return prev;
           const next = new Map(prev);
           next.delete(sid);
+          return next;
+        });
+        setStatsBySession(prev => {
+          if (!(sid in prev)) return prev;
+          const next = { ...prev };
+          delete next[sid];
           return next;
         });
       });
@@ -1079,21 +1149,26 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       // `session-switched` is intentionally not consumed: explicit focus (Pane
       // selection / workspace actions) owns activeTabId, never a backend echo that
       // could steal directory selection or the current SendBar target.
-
-      const u8 = await listen<{ session_id?: string; sessionId?: string; runtime_id?: string; runtimeId?: string; name: string }>("session-renamed", event => {
-        const sid = event.payload.session_id ?? event.payload.sessionId;
-        if (!sid) return;
-        const tab = tabsRef.current.find(item => item.id === sid);
-        if (!tab) return;
-        const rid = event.payload.runtime_id ?? event.payload.runtimeId;
-        if (rid && tab.runtimeId && tab.runtimeId !== rid) return;
-        dispatch({ type: "RENAME_TAB", id: sid, name: event.payload.name });
-      });
-      if (cancelled) { u8(); return; }
-      unlisteners.push(u8);
+      // Linked saved-asset renames flow solely through `session-library-changed`.
 
       const u9 = await listen<{ tab_id: string; runtime_id: string; tx_bytes: number; rx_bytes: number; connected_at?: number | null }>("session-stats", event => {
-        dispatch({ type: "UPDATE_TAB_STATS", id: event.payload.tab_id, runtimeId: event.payload.runtime_id, stats: { txBytes: event.payload.tx_bytes, rxBytes: event.payload.rx_bytes }, connectedAt: event.payload.connected_at });
+        const sid = event.payload.tab_id;
+        const tab = tabsRef.current.find(item => item.id === sid);
+        if (!tab || tab.runtimeId !== event.payload.runtime_id || tab.state !== "connected") return;
+        setStatsBySession(prev => {
+          const existing = prev[sid];
+          if (existing && existing.txBytes === event.payload.tx_bytes && existing.rxBytes === event.payload.rx_bytes) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [sid]: {
+              ...existing,
+              txBytes: event.payload.tx_bytes,
+              rxBytes: event.payload.rx_bytes,
+            },
+          };
+        });
       });
       if (cancelled) { u9(); return; }
       unlisteners.push(u9);
@@ -1108,63 +1183,113 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const hasActiveLogs = loggingSessions.size > 0;
   useEffect(() => {
     if (!hasActiveLogs) return;
+    let cancelled = false;
     const interval = setInterval(async () => {
       try {
         const statuses: Array<{ session_id: string; file_name: string; bytes_written: number }> = await invoke("get_log_status");
+        if (cancelled) return;
         setLogStatuses(new Map(statuses.map(s => [s.session_id, { fileName: s.file_name, bytesWritten: s.bytes_written }])));
         setLoggingSessions(new Set(statuses.map(s => s.session_id)));
       } catch (_e) {
         // best-effort status refresh
       }
     }, 5000);
-    return () => clearInterval(interval);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [hasActiveLogs]);
 
   useEffect(() => {
     void fetchConnectionTypes();
   }, [fetchConnectionTypes]);
 
+  const contextValue = useMemo<SessionContextValue>(() => ({
+    state,
+    fetchConnectionTypes,
+    refreshEndpoints,
+    connectInstance,
+    reconnectSession,
+    disconnect,
+    confirmDisconnectGuard,
+    setDisconnectTaskConfirmHandler,
+    removeInstanceTabs,
+    removeTab,
+    detachSavedAssets,
+    bindInstanceToAsset,
+    patchTabMeta,
+    registerOfflineInstance,
+    restoreWorkspaceTabs,
+    syncAssetSummaries,
+    setActiveTab,
+    sendData,
+    switchTab,
+    patchSessionParams,
+    openChannel,
+    closeChannel,
+    onSessionData,
+    onDataSent,
+    subscribeDataSent,
+    isSessionConnected,
+    isSessionRuntimeCurrent,
+    getSessionRuntimeId,
+    sendToTarget,
+    updateSessionStats,
+    onSessionDisconnect,
+    clearError,
+    reportError,
+    startSessionLog,
+    stopSessionLog,
+    loggingSessions,
+  }), [
+    state,
+    fetchConnectionTypes,
+    refreshEndpoints,
+    connectInstance,
+    reconnectSession,
+    disconnect,
+    confirmDisconnectGuard,
+    setDisconnectTaskConfirmHandler,
+    removeInstanceTabs,
+    removeTab,
+    detachSavedAssets,
+    bindInstanceToAsset,
+    patchTabMeta,
+    registerOfflineInstance,
+    restoreWorkspaceTabs,
+    syncAssetSummaries,
+    setActiveTab,
+    sendData,
+    switchTab,
+    patchSessionParams,
+    openChannel,
+    closeChannel,
+    onSessionData,
+    onDataSent,
+    subscribeDataSent,
+    isSessionConnected,
+    isSessionRuntimeCurrent,
+    getSessionRuntimeId,
+    sendToTarget,
+    updateSessionStats,
+    onSessionDisconnect,
+    clearError,
+    reportError,
+    startSessionLog,
+    stopSessionLog,
+    loggingSessions,
+  ]);
+
+  const telemetryValue = useMemo<SessionTelemetryValue>(() => ({
+    statsBySession,
+    logStatuses,
+  }), [statsBySession, logStatuses]);
+
   return (
-    <SessionContext.Provider value={{
-      state,
-      fetchConnectionTypes,
-      refreshEndpoints,
-      connectInstance,
-      reconnectSession,
-      disconnect,
-      confirmDisconnectGuard,
-      setDisconnectTaskConfirmHandler,
-      removeInstanceTabs,
-      removeTab,
-      detachSavedAssets,
-      bindInstanceToAsset,
-      patchTabMeta,
-      registerOfflineInstance,
-      restoreWorkspaceTabs,
-      syncAssetSummaries,
-      setActiveTab,
-      sendData,
-      switchTab,
-      patchSessionParams,
-      openChannel,
-      closeChannel,
-      onSessionData,
-      onDataSent,
-      subscribeDataSent,
-      isSessionConnected,
-      isSessionRuntimeCurrent,
-      getSessionRuntimeId,
-      sendToTarget,
-      updateSessionStats,
-      onSessionDisconnect,
-      clearError,
-      reportError,
-      startSessionLog,
-      stopSessionLog,
-      loggingSessions,
-      logStatuses,
-    }}>
-      {children}
+    <SessionContext.Provider value={contextValue}>
+      <SessionTelemetryContext.Provider value={telemetryValue}>
+        {children}
+      </SessionTelemetryContext.Provider>
     </SessionContext.Provider>
   );
 }
@@ -1172,5 +1297,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 export function useSession() {
   const ctx = useContext(SessionContext);
   if (!ctx) throw new Error("useSession must be used within SessionProvider");
+  return ctx;
+}
+
+export function useSessionTelemetry() {
+  const ctx = useContext(SessionTelemetryContext);
+  if (!ctx) throw new Error("useSessionTelemetry must be used within SessionProvider");
   return ctx;
 }

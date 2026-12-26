@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useCallback, useEffect, type ReactNode } from "react";
+import { createContext, useContext, useState, useCallback, useEffect, useMemo, type ReactNode } from "react";
 import {
   DEFAULT_TERMINAL_RENDERER_POLICY,
   isTerminalRendererPolicy,
@@ -145,20 +145,11 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
     applyMotionState();
     document.addEventListener("visibilitychange", applyMotionState);
-
-    if (typeof media.addEventListener === "function") {
-      media.addEventListener("change", applyMotionState);
-    } else {
-      media.addListener(applyMotionState);
-    }
+    media.addEventListener("change", applyMotionState);
 
     return () => {
       document.removeEventListener("visibilitychange", applyMotionState);
-      if (typeof media.removeEventListener === "function") {
-        media.removeEventListener("change", applyMotionState);
-      } else {
-        media.removeListener(applyMotionState);
-      }
+      media.removeEventListener("change", applyMotionState);
     };
   }, []);
 
@@ -192,22 +183,37 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("storage", handler);
   }, []);
 
+  const contextValue = useMemo(
+    () => ({
+      theme,
+      setTheme,
+      performanceMode,
+      setPerformanceMode,
+      systemReducedMotion,
+      fontSize,
+      setFontSize,
+      bufferLines,
+      setBufferLines,
+      terminalRenderer,
+      setTerminalRenderer,
+    }),
+    [
+      theme,
+      setTheme,
+      performanceMode,
+      setPerformanceMode,
+      systemReducedMotion,
+      fontSize,
+      setFontSize,
+      bufferLines,
+      setBufferLines,
+      terminalRenderer,
+      setTerminalRenderer,
+    ],
+  );
+
   return (
-    <ThemeContext.Provider
-      value={{
-        theme,
-        setTheme,
-        performanceMode,
-        setPerformanceMode,
-        systemReducedMotion,
-        fontSize,
-        setFontSize,
-        bufferLines,
-        setBufferLines,
-        terminalRenderer,
-        setTerminalRenderer,
-      }}
-    >
+    <ThemeContext.Provider value={contextValue}>
       {children}
     </ThemeContext.Provider>
   );

@@ -26,8 +26,7 @@ use tokio::sync::Mutex;
 use zeroize::Zeroize;
 
 use crate::kernel::plugin_adapter::{
-    ChannelOpenMode, ProtocolAdapter, ProtocolConnection, SessionAttach, SessionChannelFactory,
-    SessionService,
+    ChannelOpenMode, ProtocolAdapter, ProtocolConnection, SessionChannelFactory, SessionService,
 };
 use crate::kernel::plugin_runtime::SessionRuntimeRegistry;
 use crate::session::SessionError;
@@ -424,10 +423,7 @@ impl SshAdapter {
             service: Some(shared.clone()),
             file_transfer: Some(file_transfer),
             channel_factory: Some(shared.clone()),
-            on_attached: Some(Arc::new(RuntimeAttach {
-                runtime: shared,
-                runtimes: self.runtimes.clone(),
-            })),
+            on_attached: Some(self.runtimes.attach_hook(shared)),
             teardown_delay: self.teardown_delay(),
         })
     }
@@ -749,19 +745,6 @@ pub struct SftpAvailability {
     /// 可用时省略。前端按 code 取本地化文案。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<&'static str>,
-}
-
-struct RuntimeAttach {
-    runtime: Arc<SshRuntime>,
-    runtimes: SessionRuntimeRegistry<SshRuntime>,
-}
-impl SessionAttach for RuntimeAttach {
-    fn on_attached(&self, session_id: &str) {
-        self.runtimes.attach(session_id, &self.runtime);
-    }
-    fn on_detached(&self, session_id: &str) {
-        self.runtimes.detach(session_id, &self.runtime);
-    }
 }
 
 impl SshRuntime {

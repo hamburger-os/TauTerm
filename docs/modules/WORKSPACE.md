@@ -14,7 +14,7 @@ Workspace 根节点拥有工作区材质，Pane 内容共享这层基底，标�
 
 布局数据和运行时连接严格分离：应用重启后可恢复 Pane 树、分割比例和连接分组引用，但只为仍存在的保存资产生成不连接的占位视图，等待用户显式打开/连接。恢复本身不发起连接、不启动进程、脚本或传输，也不恢复运行期任务。
 
-启动恢复依赖两个明确的读取结果：SessionLibraryContext 单独拥有目录快照、加载状态与增量定序；SplitLayoutContext 只读取 v2 布局并把持久值分类为 absent、valid v2、legacy-v1 与 invalid，等待布局与目录都 ready 后调用 `planWorkspaceRestore` 生成占位。**旧 v1 布局不做 v1→v2 迁移**：结构有效的 v1 payload 在首次启动时，若 `workspace.layout.v1.backup` 尚无内容，先把**原始字符串**写入该备份键（已有备份永不覆盖），再删除活动键 `workspace.layout`，随后以默认 v2 布局启动、恢复自动保存并向用户报告备份键；备份读取/写入或删除失败时活动键保持不变，继续 fail closed 并提示重启重试。损坏或未知（非 v1）布局仍不覆盖磁盘原内容、不自动保存；目录加载失败同样不覆盖。只有布局读取成功、目录 ready 且恢复结束后才允许自动保存；任一读取失败都保留现场，本次进程不以默认单 Pane 覆盖。应用重启后会重新尝试读取。
+启动恢复依赖两个明确的读取结果：SessionLibraryContext 单独拥有目录快照、加载状态与增量定序；SplitLayoutContext 只接受当前 v2 布局并把持久值分类为 absent、valid v2 与 invalid，等待布局与目录都 ready 后调用 `planWorkspaceRestore` 生成占位。损坏或非 v2 布局 fail-closed，不覆盖磁盘原内容、不自动保存；目录加载失败同样不覆盖。只有布局读取成功、目录 ready 且恢复结束后才允许自动保存；任一读取失败都保留现场，本次进程不以默认单 Pane 覆盖。应用重启后会重新尝试读取。
 
 进程内的 Session 视图连续性也与持久化严格分离。非终端 Session 一旦在本次应用运行期间真正打开，Workspace 以稳定 Session ID 保留该视图实例；切换左侧会话、把 Session 从一个 Pane 移到另一个 Pane、清空 Pane 或关闭 Pane，只改变视图的投放位置/可见性，不把“暂时不可见”解释成 Session 结束。这样页面导航、筛选、选中项、临时输入等 React 运行态可以自然保留，运行中的插件任务也不会因为 Pane assignment 改变而收到组件卸载清理。该实例池不是持久化机制：应用重启后不会恢复这些临时 UI 状态，也不会因此自动恢复连接或任务。
 

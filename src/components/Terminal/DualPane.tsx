@@ -4,6 +4,7 @@ import styles from "./DualPane.module.css";
 import ScrollToBottomButton from "./ScrollToBottomButton";
 import ContextMenu, { type ContextMenuItem } from "../common/ContextMenu";
 import type { ContextMenuState } from "../../hooks/useContextMenu";
+import { useLayoutResize } from "../../hooks/useLayoutResize";
 
 // ── 数据类型 ──
 
@@ -141,10 +142,51 @@ export default function DualPane({ lines, sessionId, fontSize = 13 }: DualPanePr
   // 使用 useEffect + dragging state 管理 document 级监听器，
   // 确保组件卸载时自动清理（防止监听器泄漏）。
 
+  const startLayoutResize = useLayoutResize("col-resize");
+  const pendingSplitRef = useRef<number | null>(null);
+  const splitRafRef = useRef<number | null>(null);
+
+  const flushPendingSplit = useCallback(() => {
+    if (splitRafRef.current !== null) {
+      cancelAnimationFrame(splitRafRef.current);
+      splitRafRef.current = null;
+    }
+    if (pendingSplitRef.current !== null) {
+      setSplitPct(pendingSplitRef.current);
+      pendingSplitRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => {
+    if (splitRafRef.current !== null) cancelAnimationFrame(splitRafRef.current);
+  }, []);
+
   const handleDividerDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
     setDragging(true);
-  }, []);
+    startLayoutResize(
+      (ev: MouseEvent) => {
+        if (!containerRef.current) return;
+        const rect = containerRef.current.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const pct = Math.max(MIN_PANEL_PCT, Math.min(MAX_PANEL_PCT, ((ev.clientX - rect.left) / rect.width) * 100));
+        pendingSplitRef.current = pct;
+        if (splitRafRef.current === null) {
+          splitRafRef.current = requestAnimationFrame(() => {
+            splitRafRef.current = null;
+            if (pendingSplitRef.current !== null) {
+              setSplitPct(pendingSplitRef.current);
+              pendingSplitRef.current = null;
+            }
+          });
+        }
+      },
+      () => {
+        flushPendingSplit();
+        setDragging(false);
+      },
+    );
+  }, [startLayoutResize, flushPendingSplit]);
 
   /** 键盘调整分隔条位置（ArrowLeft/ArrowRight，步长 5%） */
   const handleDividerKey = useCallback((e: React.KeyboardEvent) => {
@@ -154,30 +196,6 @@ export default function DualPane({ lines, sessionId, fontSize = 13 }: DualPanePr
       setSplitPct(prev => Math.min(MAX_PANEL_PCT, prev + 5));
     }
   }, []);
-
-  useEffect(() => {
-    if (!dragging) return;
-
-    const onMove = (ev: MouseEvent) => {
-      if (!containerRef.current) return;
-      const rect = containerRef.current.getBoundingClientRect();
-      let pct = ((ev.clientX - rect.left) / rect.width) * 100;
-      pct = Math.max(MIN_PANEL_PCT, Math.min(MAX_PANEL_PCT, pct));
-      setSplitPct(pct);
-    };
-
-    const onUp = () => {
-      setDragging(false);
-    };
-
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-
-    return () => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-    };
-  }, [dragging]);
 
   // ── 渲染 ──
 

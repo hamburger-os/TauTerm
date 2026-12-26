@@ -250,6 +250,7 @@ struct StoredCapture {
 }
 
 const LIVE_FRAME_LIMIT: usize = 50_000;
+const MAX_STORED_CAPTURES: usize = 16;
 const MAX_CAPTURE_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PCAPNG_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 const OPEN_PACKET_PREVIEW_LIMIT: usize = 5_000;
@@ -261,9 +262,26 @@ fn capture_store() -> &'static Mutex<HashMap<String, StoredCapture>> {
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn evict_stale_captures(store: &mut HashMap<String, StoredCapture>) {
+    while store.len() >= MAX_STORED_CAPTURES {
+        let victim = store
+            .iter()
+            .find(|(_, capture)| !capture.live)
+            .or_else(|| store.iter().next())
+            .map(|(id, _)| id.clone());
+        match victim {
+            Some(id) => {
+                store.remove(&id);
+            }
+            None => break,
+        }
+    }
+}
+
 pub fn create_live_capture(expected_cycles: HashMap<u32, u64>) -> String {
     let id = Uuid::new_v4().to_string();
     if let Ok(mut store) = capture_store().lock() {
+        evict_stale_captures(&mut store);
         store.insert(
             id.clone(),
             StoredCapture {
@@ -1310,24 +1328,23 @@ pub fn trdp_open_capture(
         packets: preview.clone(),
         flows: flow_summaries(&flows),
     };
-    capture_store()
-        .lock()
-        .map_err(|error| error.to_string())?
-        .insert(
-            capture_id,
-            StoredCapture {
-                frames: Vec::new(),
-                source_path: Some(path_buf),
-                pd_ports: ports.pd,
-                md_ports: ports.md,
-                packets: preview,
-                flows,
-                expected_cycles,
-                total_packet_count: packet_count,
-                dropped_frames: 0,
-                live: false,
-            },
-        );
+    let mut store = capture_store().lock().map_err(|error| error.to_string())?;
+    evict_stale_captures(&mut store);
+    store.insert(
+        capture_id,
+        StoredCapture {
+            frames: Vec::new(),
+            source_path: Some(path_buf),
+            pd_ports: ports.pd,
+            md_ports: ports.md,
+            packets: preview,
+            flows,
+            expected_cycles,
+            total_packet_count: packet_count,
+            dropped_frames: 0,
+            live: false,
+        },
+    );
     Ok(result)
 }
 

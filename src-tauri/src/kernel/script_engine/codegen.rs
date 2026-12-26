@@ -112,27 +112,18 @@ __cooldowns = {}         -- 规则冷却记录 { [rule_index] = last_match_ms }
 local _crc_presets = {
 	[8] = {
 		[0x07] = { init = 0x00,   refin = false, refout = false, xorout = 0x00 },
-		[0x31] = { init = 0x00,   refin = true,  refout = true,  xorout = 0x00, work_poly = 0x8C, refl_byte = true },
+		[0x31] = { init = 0x00,   refin = false, refout = false, xorout = 0x00 },
 	},
 	[16] = {
-		[0x1021] = { init = 0x0000, refin = true, refout = true,  xorout = 0x0000, work_poly = 0x8408, refl_byte = true },
-		[0x8005] = { init = 0xFFFF, refin = true, refout = false, xorout = 0x0000, swap = true },
+		[0x1021] = { init = 0x0000, refin = false, refout = false, xorout = 0x0000 },
+		[0x8005] = { init = 0xFFFF, refin = true,  refout = false, xorout = 0x0000, swap = true },
 	},
 	[32] = {
-		[0x04C11DB7] = { init = 0xFFFFFFFF, refin = true, refout = false, xorout = 0xFFFFFFFF, work_poly = 0xEDB88320 },
+		[0x04C11DB7] = { init = 0xFFFFFFFF, refin = true, refout = false, xorout = 0xFFFFFFFF },
 	},
 }
 
 -- 反射 value (width-bit)
--- 反射 byte (8-bit)
-local function _reflect8(b)
-	local r = 0
-	for i = 0, 7 do
-		if b & (1 << i) ~= 0 then r = r | (1 << (7 - i)) end
-	end
-	return r
-end
-
 local function _reflect(v, width)
 	local r = 0
 	for i = 0, width - 1 do
@@ -150,7 +141,7 @@ function _crc_compute(data, width, poly)
 		if width == 32 then
 			p = { init = 0xFFFFFFFF, refin = true, refout = false, xorout = 0xFFFFFFFF }
 		elseif width == 16 then
-			p = { init = 0x0000, refin = true, refout = true,  xorout = 0x0000 }
+			p = { init = 0x0000, refin = false, refout = false, xorout = 0x0000 }
 		else
 			p = { init = 0x00, refin = false, refout = false, xorout = 0x00 }
 		end
@@ -163,8 +154,7 @@ function _crc_compute(data, width, poly)
 		-- 反射算法：poly 需反射为运算用多项式，LSB 优先处理
 		local work_poly = _reflect(poly, width)
 		for i = 1, #data do
-			local byte = p.refl_byte and _reflect8(string.byte(data, i)) or string.byte(data, i)
-			crc = crc ~ byte
+			crc = crc ~ string.byte(data, i)
 			for _ = 1, 8 do
 				if crc & 1 ~= 0 then
 					crc = (crc >> 1) ~ work_poly

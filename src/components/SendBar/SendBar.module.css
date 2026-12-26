@@ -38,6 +38,10 @@
   cursor: pointer;
 }
 
+.modeBtn:active {
+  transform: none;
+}
+
 .modeBtn:disabled {
   cursor: not-allowed;
 }

@@ -4,6 +4,12 @@ use crate::transport::error::{TransportError, TransportErrorKind};
 
 const ASYNC_BRIDGE_READ_SLICE: Duration = Duration::from_millis(20);
 
+/// Narrow, protocol-neutral control-plane request/response envelope for transport-owned
+/// operations (e.g., Serial DTR/RTS/BREAK and modem status lines) executed on the driver actor
+/// that owns the live handle without exposing the handle outside the transport layer.
+pub type TransportControlRequest = serde_json::Value;
+pub type TransportControlResponse = serde_json::Value;
+
 /// A read operation must distinguish temporary idleness from a real stream EOF.
 /// This removes the old sync/async ambiguity around `Ok(0)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +50,19 @@ pub trait BlockingByteStream: Send + 'static {
         false
     }
 
+    /// Execute a protocol-neutral control-plane operation on the transport driver owning the
+    /// live handle (for example Serial modem line control). Unsupported transports fail closed.
+    fn control(
+        &mut self,
+        _operation: &str,
+        _payload: TransportControlRequest,
+    ) -> Result<TransportControlResponse, TransportError> {
+        Err(TransportError::unsupported(
+            "control",
+            "transport has no control-plane capability",
+        ))
+    }
+
     fn close_metadata(&self) -> StreamCloseMetadata {
         StreamCloseMetadata::default()
     }
@@ -72,8 +91,36 @@ pub trait AsyncByteStream: Send + 'static {
         false
     }
 
+    async fn control(
+        &mut self,
+        _operation: &str,
+        _payload: TransportControlRequest,
+    ) -> Result<TransportControlResponse, TransportError> {
+        Err(TransportError::unsupported(
+            "control",
+            "transport has no control-plane capability",
+        ))
+    }
+
     fn close_metadata(&self) -> StreamCloseMetadata {
         StreamCloseMetadata::default()
+    }
+}
+
+enum BridgeRuntime {
+    /// Reuse the application's shared Tokio runtime so each SSH channel does not spin up its
+    /// own reactor/runtime instance.
+    Shared(tokio::runtime::Handle),
+    /// Fallback for synchronous unit tests where no Tokio runtime is active.
+    Owned(tokio::runtime::Runtime),
+}
+
+impl BridgeRuntime {
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        match self {
+            Self::Shared(handle) => handle.block_on(future),
+            Self::Owned(runtime) => runtime.block_on(future),
+        }
     }
 }
 
@@ -81,28 +128,34 @@ pub trait AsyncByteStream: Send + 'static {
 /// async/sync transport enum into higher layers. Reads are time-sliced so the actor can continue
 /// servicing writes, resize requests and shutdown while the remote side is idle.
 pub struct AsyncBridgeDriver {
-    runtime: tokio::runtime::Runtime,
+    runtime: BridgeRuntime,
     inner: Box<dyn AsyncByteStream>,
     read_slice: Duration,
 }
 
 impl AsyncBridgeDriver {
     pub fn new(inner: Box<dyn AsyncByteStream>) -> Result<Self, TransportError> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| {
-                TransportError::new(
-                    TransportErrorKind::Io,
-                    "async_bridge_runtime",
-                    error.to_string(),
-                )
-            })?;
+        let runtime = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => BridgeRuntime::Shared(handle),
+            Err(_) => {
+                let owned = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| {
+                        TransportError::new(
+                            TransportErrorKind::Io,
+                            "async_bridge_runtime",
+                            error.to_string(),
+                        )
+                    })?;
+                BridgeRuntime::Owned(owned)
+            }
+        };
         Ok(Self {
             runtime,
             inner,
             // Keep idle SSH command latency aligned with the blocking TCP/serial actor cadence.
-            // The timer is created only after entering this owned runtime (see read()).
+            // The timer is created only after entering the runtime (see read()).
             read_slice: ASYNC_BRIDGE_READ_SLICE,
         })
     }
@@ -147,6 +200,16 @@ impl BlockingByteStream for AsyncBridgeDriver {
 
     fn supports_terminal_control(&self) -> bool {
         self.inner.supports_terminal_control()
+    }
+
+    fn control(
+        &mut self,
+        operation: &str,
+        payload: TransportControlRequest,
+    ) -> Result<TransportControlResponse, TransportError> {
+        let runtime = &self.runtime;
+        let inner = &mut self.inner;
+        runtime.block_on(async { inner.control(operation, payload).await })
     }
 
     fn close_metadata(&self) -> StreamCloseMetadata {

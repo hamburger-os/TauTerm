@@ -1,9 +1,9 @@
 //! Startup health: the four-state model for "did this installation come up intact".
 //!
 //! - `ok`: the subsystem is available.
-//! - `info`: informational state that does not degrade health, such as a one-time migration notice
-//!   or an on-demand/fallback capability (a not-yet-installed driver). It is reported for
-//!   diagnostics and the owning surface, never as a global "capability unavailable" alert.
+//! - `info`: informational state that does not degrade health, such as an on-demand/fallback
+//!   capability (a not-yet-installed driver). It is reported for diagnostics and the owning
+//!   surface, never as a global "capability unavailable" alert.
 //! - `degraded`: the application runs, but a capability is unavailable for a known reason. The UI
 //!   must show this as a persistent, closable notification; related entry points keep their own
 //!   capability state instead of being globally disabled.
@@ -14,9 +14,11 @@
 //! The classification lives here so that every subsystem reports the same way.
 
 use serde::Serialize;
+use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub enum HealthLevel {
     Ok,
     /// Informational only: never counted as degraded or fatal, and never a global alert.
@@ -36,18 +38,21 @@ impl HealthLevel {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct HealthItem {
     /// Stable identifier; the UI localises the message per id.
+    #[ts(type = "string")]
     pub id: &'static str,
     pub level: HealthLevel,
     /// Technical detail for logs and diagnostics (not localised).
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct StartupHealth {
     pub items: Vec<HealthItem>,
 }
@@ -138,7 +143,11 @@ mod tests {
     fn worst_level_wins() {
         let mut health = StartupHealth::default();
         assert_eq!(health.level(), HealthLevel::Ok);
-        health.record("legacy_library_preserved", HealthLevel::Info, "preserved");
+        health.record(
+            "virtual_port_driver",
+            HealthLevel::Info,
+            "installed on first use",
+        );
         assert_eq!(health.level(), HealthLevel::Info);
         assert!(health.fatal_details().is_empty());
         health.record("logging", HealthLevel::Degraded, "using fallback directory");
@@ -151,7 +160,11 @@ mod tests {
     #[test]
     fn info_items_never_count_as_degraded_or_fatal() {
         let mut health = StartupHealth::default();
-        health.record("legacy_library_preserved", HealthLevel::Info, "preserved");
+        health.record(
+            "virtual_port_privilege",
+            HealthLevel::Info,
+            "on-demand elevation",
+        );
         health.record(
             "virtual_port_driver",
             HealthLevel::Info,

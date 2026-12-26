@@ -2,20 +2,100 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::transport::error::{TransportError, TransportErrorKind};
-use crate::transport::stream::{BlockingByteStream, ReadStatus, StreamCloseMetadata};
+use crate::transport::stream::{
+    BlockingByteStream, ReadStatus, StreamCloseMetadata, TransportControlRequest,
+    TransportControlResponse,
+};
 
 const COMMAND_CAPACITY: usize = 256;
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 const STARTUP_BUFFER_LIMIT: usize = 64 * 1024;
 const SUBSCRIPTION_CAPACITY: usize = 256;
 
+static MONO_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockDomain {
+    HostMonotonic,
+    TargetCycles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventTimestamp {
+    pub wall_unix_ns: i64,
+    pub mono_ns: u64,
+    pub clock_domain: ClockDomain,
+}
+
+impl EventTimestamp {
+    pub fn now_host() -> Self {
+        let wall_unix_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+            .unwrap_or(0);
+        let mono_ns = MONO_EPOCH.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        Self {
+            wall_unix_ns,
+            mono_ns,
+            clock_domain: ClockDomain::HostMonotonic,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverflowPolicy {
+    /// Presentation path: detach slow consumer on bounded backlog overflow so VT state never corrupts.
+    Detach,
+    /// Evidence/recording path: keep consumer attached and emit an explicit `Gap` event once space clears.
+    EmitGap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubscriptionFilter {
+    pub rx: bool,
+    pub tx: bool,
+    pub overflow: OverflowPolicy,
+}
+
+impl SubscriptionFilter {
+    pub const fn presentation() -> Self {
+        Self {
+            rx: true,
+            tx: false,
+            overflow: OverflowPolicy::Detach,
+        }
+    }
+
+    pub const fn evidence() -> Self {
+        Self {
+            rx: true,
+            tx: true,
+            overflow: OverflowPolicy::EmitGap,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DataPlaneEvent {
-    Data(Vec<u8>),
+    Data {
+        payload: Arc<[u8]>,
+        timestamp: EventTimestamp,
+    },
+    Tx {
+        payload: Arc<[u8]>,
+        timestamp: EventTimestamp,
+    },
+    Gap {
+        dropped_events: u64,
+        dropped_bytes: u64,
+        reason: &'static str,
+        timestamp: EventTimestamp,
+    },
     Closed(TransportCloseInfo),
 }
 
@@ -91,6 +171,9 @@ struct RuntimeSubscriber {
     id: u64,
     consumer: String,
     capacity_messages: usize,
+    filter: SubscriptionFilter,
+    pending_gap_events: u64,
+    pending_gap_bytes: u64,
     sender: mpsc::SyncSender<DataPlaneEvent>,
     disconnect_reason: Arc<Mutex<Option<DataPlaneSubscriptionEnd>>>,
 }
@@ -178,13 +261,30 @@ impl DataPlaneHandle {
         &self,
         consumer: impl Into<String>,
     ) -> Result<DataPlaneSubscription, TransportError> {
-        self.subscribe_with_capacity(consumer, SUBSCRIPTION_CAPACITY)
+        self.subscribe_with_filter(
+            consumer,
+            SUBSCRIPTION_CAPACITY,
+            SubscriptionFilter::presentation(),
+        )
     }
 
     pub fn subscribe_with_capacity(
         &self,
         consumer: impl Into<String>,
         capacity_messages: usize,
+    ) -> Result<DataPlaneSubscription, TransportError> {
+        self.subscribe_with_filter(
+            consumer,
+            capacity_messages,
+            SubscriptionFilter::presentation(),
+        )
+    }
+
+    pub fn subscribe_with_filter(
+        &self,
+        consumer: impl Into<String>,
+        capacity_messages: usize,
+        filter: SubscriptionFilter,
     ) -> Result<DataPlaneSubscription, TransportError> {
         if capacity_messages == 0 {
             return Err(TransportError::new(
@@ -202,6 +302,7 @@ impl DataPlaneHandle {
                 id,
                 consumer,
                 capacity_messages,
+                filter,
                 subscriber: event_tx,
                 disconnect_reason: disconnect_reason.clone(),
             })
@@ -212,6 +313,60 @@ impl DataPlaneHandle {
             receiver: event_rx,
             disconnect_reason,
         })
+    }
+
+    /// Execute a protocol-neutral control-plane operation synchronously on the transport actor.
+    pub fn control(
+        &self,
+        operation: impl Into<String>,
+        payload: TransportControlRequest,
+    ) -> Result<TransportControlResponse, TransportError> {
+        if self.exclusive_active.load(Ordering::Acquire) {
+            return Err(TransportError::busy(
+                "control",
+                "data plane is exclusively owned",
+            ));
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .send(RuntimeCommand::Control {
+                operation: operation.into(),
+                payload,
+                ack: ControlAck::Blocking(ack_tx),
+            })
+            .map_err(|_| runtime_closed("control"))?;
+        ack_rx
+            .recv()
+            .map_err(|_| runtime_closed_before_ack("control"))?
+    }
+
+    /// Execute a protocol-neutral control-plane operation asynchronously on the transport actor.
+    pub async fn control_async(
+        &self,
+        operation: impl Into<String>,
+        payload: TransportControlRequest,
+    ) -> Result<TransportControlResponse, TransportError> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        {
+            let _order = self.async_command_order.lock().await;
+            if self.exclusive_active.load(Ordering::Acquire) {
+                return Err(TransportError::busy(
+                    "control",
+                    "data plane is exclusively owned",
+                ));
+            }
+            self.try_send_async_command(
+                RuntimeCommand::Control {
+                    operation: operation.into(),
+                    payload,
+                    ack: ControlAck::Async(ack_tx),
+                },
+                "control",
+            )?;
+        }
+        ack_rx
+            .await
+            .map_err(|_| runtime_closed_before_ack("control"))?
     }
 
     /// Acquire the physical byte-stream driver for an ownership-sensitive inline protocol.
@@ -586,6 +741,24 @@ impl CommandAck {
     }
 }
 
+enum ControlAck {
+    Blocking(mpsc::SyncSender<Result<TransportControlResponse, TransportError>>),
+    Async(tokio::sync::oneshot::Sender<Result<TransportControlResponse, TransportError>>),
+}
+
+impl ControlAck {
+    fn send(self, result: Result<TransportControlResponse, TransportError>) {
+        match self {
+            Self::Blocking(sender) => {
+                let _ = sender.send(result);
+            }
+            Self::Async(sender) => {
+                let _ = sender.send(result);
+            }
+        }
+    }
+}
+
 enum RuntimeCommand {
     Write {
         data: Vec<u8>,
@@ -595,6 +768,7 @@ enum RuntimeCommand {
         id: u64,
         consumer: String,
         capacity_messages: usize,
+        filter: SubscriptionFilter,
         subscriber: mpsc::SyncSender<DataPlaneEvent>,
         disconnect_reason: Arc<Mutex<Option<DataPlaneSubscriptionEnd>>>,
     },
@@ -617,6 +791,11 @@ enum RuntimeCommand {
         rows: u32,
         ack: CommandAck,
     },
+    Control {
+        operation: String,
+        payload: TransportControlRequest,
+        ack: ControlAck,
+    },
     Shutdown {
         ack: mpsc::SyncSender<Result<(), TransportError>>,
     },
@@ -631,6 +810,8 @@ struct RuntimeLoopState {
     subscribers: Vec<RuntimeSubscriber>,
     startup_buffer: VecDeque<Vec<u8>>,
     startup_buffer_bytes: usize,
+    startup_dropped_events: u64,
+    startup_dropped_bytes: u64,
     /// Bytes physically read while an exclusive acquisition was already requested but before the
     /// actor could process the AcquireExclusive command. They must follow the driver ownership.
     handoff_buffer: VecDeque<u8>,
@@ -691,47 +872,124 @@ fn set_subscription_end(
     }
 }
 
+fn deliver_to_subscriber(
+    subscriber: &mut RuntimeSubscriber,
+    event: DataPlaneEvent,
+    payload_bytes: u64,
+    timestamp: EventTimestamp,
+) -> bool {
+    if subscriber.pending_gap_events > 0 {
+        let gap = DataPlaneEvent::Gap {
+            dropped_events: subscriber.pending_gap_events,
+            dropped_bytes: subscriber.pending_gap_bytes,
+            reason: "subscriber_backlog_overflow",
+            timestamp,
+        };
+        match subscriber.sender.try_send(gap) {
+            Ok(()) => {
+                subscriber.pending_gap_events = 0;
+                subscriber.pending_gap_bytes = 0;
+            }
+            Err(mpsc::TrySendError::Full(_)) => {
+                subscriber.pending_gap_events = subscriber.pending_gap_events.saturating_add(1);
+                subscriber.pending_gap_bytes =
+                    subscriber.pending_gap_bytes.saturating_add(payload_bytes);
+                return true;
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+
+    match subscriber.sender.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::TrySendError::Full(_)) => match subscriber.filter.overflow {
+            OverflowPolicy::Detach => {
+                set_subscription_end(
+                    &subscriber.disconnect_reason,
+                    DataPlaneSubscriptionEnd::BacklogExceeded {
+                        capacity_messages: subscriber.capacity_messages,
+                    },
+                );
+                log::warn!(
+                    "DataPlane subscriber {} ({}) exceeded bounded backlog (capacity_messages={}); detaching consumer",
+                    subscriber.id,
+                    subscriber.consumer,
+                    subscriber.capacity_messages
+                );
+                false
+            }
+            OverflowPolicy::EmitGap => {
+                subscriber.pending_gap_events = subscriber.pending_gap_events.saturating_add(1);
+                subscriber.pending_gap_bytes =
+                    subscriber.pending_gap_bytes.saturating_add(payload_bytes);
+                true
+            }
+        },
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
 fn publish_shared_data(state: &mut RuntimeLoopState, data: Vec<u8>) {
     if data.is_empty() {
         return;
     }
-    if state.subscribers.is_empty() {
+    let timestamp = EventTimestamp::now_host();
+    if !state.subscribers.iter().any(|s| s.filter.rx) {
         state.startup_buffer_bytes += data.len();
         state.startup_buffer.push_back(data);
         while state.startup_buffer_bytes > STARTUP_BUFFER_LIMIT {
             if let Some(dropped) = state.startup_buffer.pop_front() {
                 state.startup_buffer_bytes =
                     state.startup_buffer_bytes.saturating_sub(dropped.len());
+                state.startup_dropped_events = state.startup_dropped_events.saturating_add(1);
+                state.startup_dropped_bytes = state
+                    .startup_dropped_bytes
+                    .saturating_add(dropped.len() as u64);
             } else {
                 break;
             }
         }
     } else {
-        state.subscribers.retain(|subscriber| {
-            match subscriber
-                .sender
-                .try_send(DataPlaneEvent::Data(data.clone()))
-            {
-                Ok(()) => true,
-                Err(mpsc::TrySendError::Full(_)) => {
-                    set_subscription_end(
-                        &subscriber.disconnect_reason,
-                        DataPlaneSubscriptionEnd::BacklogExceeded {
-                            capacity_messages: subscriber.capacity_messages,
-                        },
-                    );
-                    log::warn!(
-                        "DataPlane subscriber {} ({}) exceeded bounded backlog (capacity_messages={}); detaching consumer",
-                        subscriber.id,
-                        subscriber.consumer,
-                        subscriber.capacity_messages
-                    );
-                    false
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => false,
+        let payload: Arc<[u8]> = Arc::from(data);
+        let payload_len = payload.len() as u64;
+        state.subscribers.retain_mut(|subscriber| {
+            if !subscriber.filter.rx {
+                return true;
             }
+            deliver_to_subscriber(
+                subscriber,
+                DataPlaneEvent::Data {
+                    payload: Arc::clone(&payload),
+                    timestamp,
+                },
+                payload_len,
+                timestamp,
+            )
         });
     }
+}
+
+fn publish_tx_data(state: &mut RuntimeLoopState, data: &[u8]) {
+    if data.is_empty() || !state.subscribers.iter().any(|s| s.filter.tx) {
+        return;
+    }
+    let timestamp = EventTimestamp::now_host();
+    let payload: Arc<[u8]> = Arc::from(data);
+    let payload_len = payload.len() as u64;
+    state.subscribers.retain_mut(|subscriber| {
+        if !subscriber.filter.tx {
+            return true;
+        }
+        deliver_to_subscriber(
+            subscriber,
+            DataPlaneEvent::Tx {
+                payload: Arc::clone(&payload),
+                timestamp,
+            },
+            payload_len,
+            timestamp,
+        )
+    });
 }
 
 fn publish_handoff_buffer(state: &mut RuntimeLoopState) {
@@ -770,6 +1028,8 @@ fn run_blocking_runtime(
         subscribers: Vec::new(),
         startup_buffer: VecDeque::new(),
         startup_buffer_bytes: 0,
+        startup_dropped_events: 0,
+        startup_dropped_bytes: 0,
         handoff_buffer: VecDeque::new(),
         exclusive: None,
         shutdown_pending: false,
@@ -949,6 +1209,7 @@ fn handle_command(
                 state
                     .tx_bytes
                     .fetch_add(data.len() as u64, Ordering::Relaxed);
+                publish_tx_data(state, &data);
             }
             let close_info = result.as_ref().err().map(|error| {
                 TransportCloseInfo::from_driver(
@@ -964,44 +1225,56 @@ fn handle_command(
             id,
             consumer,
             capacity_messages,
+            filter,
             subscriber,
             disconnect_reason,
         } => {
-            // A new subscription has an empty bounded queue. Coalesce the bounded startup backlog
-            // into one event so many tiny pre-subscribe reads cannot exhaust queue slots before the
-            // consumer thread starts. The startup byte limit remains the memory bound.
-            let startup = if state.startup_buffer.is_empty() {
-                None
-            } else {
-                let mut data = Vec::with_capacity(state.startup_buffer_bytes);
-                while let Some(chunk) = state.startup_buffer.pop_front() {
-                    data.extend_from_slice(&chunk);
-                }
-                state.startup_buffer_bytes = 0;
-                Some(data)
+            let timestamp = EventTimestamp::now_host();
+            let mut runtime_subscriber = RuntimeSubscriber {
+                id,
+                consumer,
+                capacity_messages,
+                filter,
+                pending_gap_events: 0,
+                pending_gap_bytes: 0,
+                sender: subscriber,
+                disconnect_reason,
             };
-            let alive =
-                startup.is_none_or(
-                    |data| match subscriber.try_send(DataPlaneEvent::Data(data)) {
-                        Ok(()) => true,
-                        Err(mpsc::TrySendError::Full(_)) => {
-                            set_subscription_end(
-                                &disconnect_reason,
-                                DataPlaneSubscriptionEnd::BacklogExceeded { capacity_messages },
-                            );
-                            false
-                        }
-                        Err(mpsc::TrySendError::Disconnected(_)) => false,
-                    },
-                );
+            let mut alive = true;
+            if filter.rx {
+                let dropped_events = std::mem::take(&mut state.startup_dropped_events);
+                let dropped_bytes = std::mem::take(&mut state.startup_dropped_bytes);
+                if filter.overflow == OverflowPolicy::EmitGap && dropped_events > 0 {
+                    alive = deliver_to_subscriber(
+                        &mut runtime_subscriber,
+                        DataPlaneEvent::Gap {
+                            dropped_events,
+                            dropped_bytes,
+                            reason: "startup_buffer_evicted",
+                            timestamp,
+                        },
+                        dropped_bytes,
+                        timestamp,
+                    );
+                }
+                if alive && !state.startup_buffer.is_empty() {
+                    let mut data = Vec::with_capacity(state.startup_buffer_bytes);
+                    while let Some(chunk) = state.startup_buffer.pop_front() {
+                        data.extend_from_slice(&chunk);
+                    }
+                    state.startup_buffer_bytes = 0;
+                    let payload: Arc<[u8]> = Arc::from(data);
+                    let payload_len = payload.len() as u64;
+                    alive = deliver_to_subscriber(
+                        &mut runtime_subscriber,
+                        DataPlaneEvent::Data { payload, timestamp },
+                        payload_len,
+                        timestamp,
+                    );
+                }
+            }
             if alive {
-                state.subscribers.push(RuntimeSubscriber {
-                    id,
-                    consumer,
-                    capacity_messages,
-                    sender: subscriber,
-                    disconnect_reason,
-                });
+                state.subscribers.push(runtime_subscriber);
             }
             CommandOutcome::Continue
         }
@@ -1019,7 +1292,6 @@ fn handle_command(
                     "acquire_exclusive",
                     format!("data plane is already owned by {}", active.owner_name),
                 )));
-                state.exclusive_active.store(false, Ordering::Release);
                 return CommandOutcome::Continue;
             }
 
@@ -1115,15 +1387,49 @@ fn handle_command(
                 return CommandOutcome::Continue;
             };
             let result = active_driver.resize_terminal(cols, rows);
-            let close_info = result.as_ref().err().map(|error| {
-                TransportCloseInfo::from_driver(
+            // Non-fatal resize failures (e.g. transient SSH window-change error or unsupported
+            // geometry) must be reported to the caller without killing the live session.
+            let close_info = result.as_ref().err().and_then(|error| {
+                matches!(
                     error.kind,
-                    error.to_string(),
-                    active_driver.close_metadata(),
+                    TransportErrorKind::RemoteClosed
+                        | TransportErrorKind::ConnectionReset
+                        | TransportErrorKind::DeviceNotFound
                 )
+                .then(|| {
+                    TransportCloseInfo::from_driver(
+                        error.kind,
+                        error.to_string(),
+                        active_driver.close_metadata(),
+                    )
+                })
             });
             ack.send(result);
             close_info.map_or(CommandOutcome::Continue, CommandOutcome::Close)
+        }
+        RuntimeCommand::Control {
+            operation,
+            payload,
+            ack,
+        } => {
+            if let Some(active) = state.exclusive.as_ref() {
+                ack.send(Err(TransportError::busy(
+                    "control",
+                    format!("data plane is exclusively owned by {}", active.owner_name),
+                )));
+                return CommandOutcome::Continue;
+            }
+            let Some(active_driver) = driver.as_mut() else {
+                ack.send(Err(TransportError::new(
+                    TransportErrorKind::Io,
+                    "control",
+                    "transport actor has no active driver",
+                )));
+                return CommandOutcome::Continue;
+            };
+            let result = active_driver.control(&operation, payload);
+            ack.send(result);
+            CommandOutcome::Continue
         }
         RuntimeCommand::Shutdown { ack } => {
             if state.exclusive.is_some() {
@@ -1415,11 +1721,16 @@ mod tests {
                 id: 42,
                 consumer: "slow-test".into(),
                 capacity_messages: 1,
+                filter: SubscriptionFilter::presentation(),
+                pending_gap_events: 0,
+                pending_gap_bytes: 0,
                 sender: subscriber_tx,
                 disconnect_reason: Arc::new(Mutex::new(None)),
             }],
             startup_buffer: VecDeque::new(),
             startup_buffer_bytes: 0,
+            startup_dropped_events: 0,
+            startup_dropped_bytes: 0,
             handoff_buffer: VecDeque::new(),
             exclusive: None,
             shutdown_pending: false,
@@ -1440,8 +1751,8 @@ mod tests {
             })
         );
         match subscriber_rx.try_recv().unwrap() {
-            DataPlaneEvent::Data(data) => assert_eq!(data, vec![1]),
-            DataPlaneEvent::Closed(info) => panic!("unexpected close: {}", info.reason),
+            DataPlaneEvent::Data { payload, .. } => assert_eq!(payload.as_ref(), &[1]),
+            other => panic!("unexpected event: {other:?}"),
         }
     }
 
@@ -1467,8 +1778,8 @@ mod tests {
         drop(lease);
 
         match subscription.recv_timeout(Duration::from_secs(1)).unwrap() {
-            DataPlaneEvent::Data(data) => assert_eq!(data, vec![0x15]),
-            DataPlaneEvent::Closed(info) => panic!("unexpected close: {}", info.reason),
+            DataPlaneEvent::Data { payload, .. } => assert_eq!(payload.as_ref(), &[0x15]),
+            other => panic!("unexpected event: {other:?}"),
         }
         runtime.join();
     }
@@ -1675,7 +1986,7 @@ mod tests {
                 assert_eq!(info.kind, TransportErrorKind::Io);
                 assert!(info.reason.contains("injected write failure"));
             }
-            DataPlaneEvent::Data(data) => panic!("unexpected data: {data:?}"),
+            other => panic!("unexpected event: {other:?}"),
         }
         runtime.join();
     }
@@ -1704,8 +2015,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(10));
         let subscription = runtime.handle.subscribe("test").unwrap();
         match subscription.recv_timeout(Duration::from_secs(1)).unwrap() {
-            DataPlaneEvent::Data(data) => assert_eq!(data, vec![0, 1, 2]),
-            DataPlaneEvent::Closed(info) => panic!("unexpected close: {}", info.reason),
+            DataPlaneEvent::Data { payload, .. } => assert_eq!(payload.as_ref(), &[0, 1, 2]),
+            other => panic!("unexpected event: {other:?}"),
         }
         drop(subscription);
         runtime.join();
@@ -1721,6 +2032,108 @@ mod tests {
         let subscription = runtime.handle.subscribe("test").unwrap();
         drop(subscription);
         runtime.handle.write(b"wake").unwrap();
+        runtime.join();
+    }
+
+    #[test]
+    fn evidence_subscription_receives_tx_and_monotonic_timestamps() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let runtime = DataPlaneRuntime::spawn(Box::new(MockStream {
+            reads: VecDeque::from([ReadStatus::Data(2)]),
+            writes,
+        }));
+        let sub = runtime
+            .handle
+            .subscribe_with_filter("evidence", 16, SubscriptionFilter::evidence())
+            .unwrap();
+        runtime.handle.write(b"hi").unwrap();
+        let mut saw_rx = false;
+        let mut saw_tx = false;
+        for _ in 0..4 {
+            match sub.recv_timeout(Duration::from_millis(500)) {
+                Ok(DataPlaneEvent::Data { payload, timestamp }) => {
+                    assert_eq!(payload.as_ref(), &[0, 1]);
+                    assert!(timestamp.wall_unix_ns > 0);
+                    assert_eq!(timestamp.clock_domain, ClockDomain::HostMonotonic);
+                    saw_rx = true;
+                }
+                Ok(DataPlaneEvent::Tx { payload, timestamp }) => {
+                    assert_eq!(payload.as_ref(), b"hi");
+                    assert!(timestamp.wall_unix_ns > 0);
+                    saw_tx = true;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            if saw_rx && saw_tx {
+                break;
+            }
+        }
+        assert!(saw_rx && saw_tx, "expected both RX and TX events");
+        runtime.join();
+    }
+
+    #[test]
+    fn non_fatal_resize_error_does_not_close_live_runtime() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let runtime = DataPlaneRuntime::spawn(Box::new(MockStream {
+            reads: VecDeque::new(),
+            writes: writes.clone(),
+        }));
+        // Default MockStream returns Unsupported for resize_terminal.
+        let err = runtime.handle.resize_terminal(80, 24).unwrap_err();
+        assert_eq!(err.kind, TransportErrorKind::Unsupported);
+        // Session must remain alive and accept subsequent writes.
+        runtime.handle.write(b"still-alive").unwrap();
+        assert_eq!(
+            writes.lock().unwrap().as_slice(),
+            &[b"still-alive".to_vec()]
+        );
+        runtime.join();
+    }
+
+    #[test]
+    fn control_request_defaults_to_unsupported_without_closing() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let runtime = DataPlaneRuntime::spawn(Box::new(MockStream {
+            reads: VecDeque::new(),
+            writes: writes.clone(),
+        }));
+        let err = runtime
+            .handle
+            .control("set_dtr", serde_json::json!({ "asserted": true }))
+            .unwrap_err();
+        assert_eq!(err.kind, TransportErrorKind::Unsupported);
+        runtime.handle.write(b"ok").unwrap();
+        assert_eq!(writes.lock().unwrap().as_slice(), &[b"ok".to_vec()]);
+        runtime.join();
+    }
+
+    #[test]
+    fn tx_only_subscriber_preserves_startup_rx_for_first_rx_subscriber() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let runtime = DataPlaneRuntime::spawn(Box::new(MockStream {
+            reads: VecDeque::from([ReadStatus::Data(4)]),
+            writes,
+        }));
+        let _tx_only = runtime
+            .handle
+            .subscribe_with_filter(
+                "tx-only",
+                8,
+                SubscriptionFilter {
+                    rx: false,
+                    tx: true,
+                    overflow: OverflowPolicy::EmitGap,
+                },
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        let rx_sub = runtime.handle.subscribe("presentation").unwrap();
+        match rx_sub.recv_timeout(Duration::from_secs(1)).unwrap() {
+            DataPlaneEvent::Data { payload, .. } => assert_eq!(payload.as_ref(), &[0, 1, 2, 3]),
+            other => panic!("expected startup RX payload, got {other:?}"),
+        }
         runtime.join();
     }
 }

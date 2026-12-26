@@ -18,15 +18,11 @@ import {
   splitPaneInLayout,
 } from "../src/core/split-layout.ts";
 import {
-  LEGACY_WORKSPACE_LAYOUT_VERSION,
   WORKSPACE_LAYOUT_KEY,
-  WORKSPACE_LAYOUT_V1_BACKUP_KEY,
   WORKSPACE_LAYOUT_VERSION,
   canPersistWorkspaceLayout,
   classifyPersistedWorkspaceLayout,
-  isLegacyV1WorkspaceLayout,
   parsePersistedWorkspaceLayout,
-  planLegacyV1LayoutReset,
   planWorkspaceRestore,
   serializeWorkspaceLayout,
 } from "../src/core/workspace-layout.ts";
@@ -59,120 +55,28 @@ assert.equal(canPersistWorkspaceLayout("ready", "ready", false), true, "successf
 assert.equal(canPersistWorkspaceLayout("ready", "loading", false), false, "library still loading blocks persistence");
 assert.equal(canPersistWorkspaceLayout("ready", "error", false), false, "library load error blocks persistence even with a retained snapshot");
 
-// Four-way classification: absent / valid v2 / structurally valid legacy v1 / invalid.
-// Only a structurally valid v0.6.18 v1 payload is eligible for the backed-up reset; corrupt
-// v1, malformed v2 and unknown versions stay fail-closed so autosave never overwrites them.
+// Three-way classification: absent / valid v2 / invalid.
+// Any non-v2 or malformed payload stays fail-closed so autosave never overwrites it.
 assert.equal(classifyPersistedWorkspaceLayout(null), "absent");
 assert.equal(classifyPersistedWorkspaceLayout(""), "absent");
 assert.equal(classifyPersistedWorkspaceLayout("{broken"), "invalid");
-assert.equal(classifyPersistedWorkspaceLayout('{"version":1,"root":{}}'), "invalid", "a truncated/corrupt v1 payload is not legacy");
+assert.equal(classifyPersistedWorkspaceLayout('{"version":1,"root":{}}'), "invalid", "non-v2 payload stays fail-closed");
 assert.equal(classifyPersistedWorkspaceLayout('{"version":3,"root":null}'), "invalid", "unknown layout versions stay fail-closed");
 assert.equal(classifyPersistedWorkspaceLayout('{"version":2,"root":{}}'), "invalid", "malformed v2 stays fail-closed");
 assert.equal(WORKSPACE_LAYOUT_VERSION, 2);
-assert.equal(LEGACY_WORKSPACE_LAYOUT_VERSION, 1);
 assert.equal(WORKSPACE_LAYOUT_KEY, "workspace.layout");
-assert.equal(WORKSPACE_LAYOUT_V1_BACKUP_KEY, "workspace.layout.v1.backup");
 
-// Realistic TauTerm v0.6.18 v1 payload: three panes, two splits, runtime SessionIds per
-// Pane (duplicate child channels of one SSH root were collapsed to the selected Pane by
-// v1's serializer) and a selected Pane. Its refs are never migrated; only backed up + reset.
-const legacyV1LayoutV0618 = JSON.stringify({
-  version: 1,
-  root: {
-    type: "split",
-    id: "split-1",
-    direction: "horizontal",
-    ratio: 0.63,
-    first: { type: "pane", id: "pane-1" },
-    second: {
-      type: "split",
-      id: "split-2",
-      direction: "vertical",
-      ratio: 0.5,
-      first: { type: "pane", id: "pane-2" },
-      second: { type: "pane", id: "pane-3" },
-    },
-  },
-  assignments: {
-    "pane-1": "9a7d6c5e-1b2c-4d5e-8f90-1234567890ab",
-    "pane-2": null,
-    "pane-3": "0f1e2d3c-4b5a-4968-8776-655443322110",
-  },
-  selectedPaneId: "pane-3",
-});
 const freshV2 = serializeWorkspaceLayout(createInitialSplitLayout("p1"), () => null);
 assert.equal(classifyPersistedWorkspaceLayout(freshV2), "valid");
-assert.equal(isLegacyV1WorkspaceLayout(legacyV1LayoutV0618), true, "the real v0.6.18 fixture is recognised as legacy v1");
-assert.equal(classifyPersistedWorkspaceLayout(legacyV1LayoutV0618), "legacy-v1");
-assert.equal(isLegacyV1WorkspaceLayout(freshV2), false);
-assert.equal(isLegacyV1WorkspaceLayout(null), false);
-assert.equal(isLegacyV1WorkspaceLayout("{}"), false);
-const corruptV1WithDuplicateSessions = JSON.stringify({
-  version: 1,
-  root: {
-    type: "split",
-    id: "dup-split",
-    direction: "horizontal",
-    ratio: 0.5,
-    first: { type: "pane", id: "dup-p1" },
-    second: { type: "pane", id: "dup-p2" },
-  },
-  assignments: { "dup-p1": "same-session", "dup-p2": "same-session" },
-  selectedPaneId: "dup-p1",
-});
-assert.equal(isLegacyV1WorkspaceLayout(corruptV1WithDuplicateSessions), false, "corrupt v1 with duplicate Sessions is not legacy");
-assert.equal(classifyPersistedWorkspaceLayout(corruptV1WithDuplicateSessions), "invalid", "corrupt v1 stays fail-closed instead of being backed up and reset");
-
-// Pure reset plan: back up the raw original under the dedicated key only when absent, then
-// delete the active key. An existing backup is never overwritten.
-assert.deepEqual(planLegacyV1LayoutReset(legacyV1LayoutV0618, null), {
-  action: "backup-and-delete",
-  backupKey: "workspace.layout.v1.backup",
-  deleteKey: "workspace.layout",
-  raw: legacyV1LayoutV0618,
-});
-assert.deepEqual(planLegacyV1LayoutReset(legacyV1LayoutV0618, '{"earlier":"backup"}'), {
-  action: "delete-only",
-  backupKey: "workspace.layout.v1.backup",
-  deleteKey: "workspace.layout",
-});
-assert.equal(planLegacyV1LayoutReset(freshV2, null), null, "v2 is never backed up/deleted");
-assert.equal(planLegacyV1LayoutReset("{broken", null), null, "corrupt layouts are never backed up/deleted");
-assert.equal(planLegacyV1LayoutReset('{"version":2,"root":{}}', null), null);
 
 const splitLayoutContext = await (await import("node:fs/promises")).readFile("src/context/SplitLayoutContext.tsx", "utf8");
-assert.match(splitLayoutContext, /const kind = classifyPersistedWorkspaceLayout\(rawLayout\);/, "startup classifies absent/valid/legacy-v1/invalid");
+assert.match(splitLayoutContext, /const kind = classifyPersistedWorkspaceLayout\(rawLayout\);/, "startup classifies absent/valid/invalid");
 assert.match(
   splitLayoutContext,
   /if \(kind === "invalid"\)[\s\S]*?setLayoutLoadStatus\("error"\);[\s\S]*?workspaceLayoutInvalid/,
   "unsupported/corrupt layout blocks restore/autosave and reports why",
 );
-assert.match(
-  splitLayoutContext,
-  /if \(kind === "legacy-v1"\)[\s\S]*?invoke<unknown>\("get_config", \{ key: WORKSPACE_LAYOUT_V1_BACKUP_KEY \}\)[\s\S]*?planLegacyV1LayoutReset\(rawLayout, existingBackup\)/,
-  "legacy v1 checks for an existing backup and plans the reset purely",
-);
-assert.match(
-  splitLayoutContext,
-  /if \(reset\.action === "backup-and-delete"\) \{\s*\n\s*await invoke\("set_config", \{ key: reset\.backupKey, value: reset\.raw \}\);/,
-  "the raw v1 original is written under workspace.layout.v1.backup when absent",
-);
-assert.match(
-  splitLayoutContext,
-  /await invoke\("delete_config", \{ key: reset\.deleteKey \}\);/,
-  "the active legacy key is removed with delete_config, never set_config with an empty string",
-);
 assert.doesNotMatch(splitLayoutContext, /set_config", \{ key: [^,]+,\s*value: (?:""|''|``)/, "never write an empty-string layout");
-assert.match(
-  splitLayoutContext,
-  /setLayoutLoadStatus\("ready"\);\s*\n\s*reportError\(i18n\.t\("session\.workspaceLayoutReset", \{\s*\n\s*key: reset\.backupKey,/,
-  "a successful v1 reset starts autosave and reports the backup key once",
-);
-assert.match(
-  splitLayoutContext,
-  /catch \(error\) \{\s*\n\s*if \(cancelled\) return;\s*\n\s*console\.warn\("SplitLayoutContext: 旧版 Workspace Layout 备份\/重置失败[\s\S]*?setLayoutLoadStatus\("error"\);[\s\S]*?workspaceLayoutResetFailed/,
-  "a failed backup/delete keeps the active key and remains fail-closed",
-);
 
 // In-flight coalescing is Pane + intent scoped: two Panes opening the same asset concurrently
 // must not share one promise, while duplicate clicks in the same Pane still coalesce.

@@ -26,11 +26,9 @@ import {
 } from "../core/split-layout";
 import {
   WORKSPACE_LAYOUT_KEY,
-  WORKSPACE_LAYOUT_V1_BACKUP_KEY,
   canPersistWorkspaceLayout,
   classifyPersistedWorkspaceLayout,
   parsePersistedWorkspaceLayout,
-  planLegacyV1LayoutReset,
   planWorkspaceRestore,
   serializeWorkspaceLayout,
   type ParsedWorkspaceLayout,
@@ -78,8 +76,6 @@ export interface SplitLayoutContextValue {
   clearPane: (paneId: PaneId) => void;
   closePane: (paneId: PaneId) => void;
   resizeSplit: (splitId: string, ratio: number) => void;
-  /** Explicit legacy focus: activate a view (assigns to selected Pane if hidden). */
-  activateSession: (sessionId: string) => void;
   /** Focus a running/restored instance; children are focused individually. */
   focusInstance: (instanceId: string) => void;
   /** Focus a view id, selecting its Pane or placing it into the selected Pane. */
@@ -241,48 +237,6 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
           reportError(i18n.t("session.workspaceLayoutInvalid", {
             defaultValue: "The saved workspace layout is invalid or from an unsupported version. Automatic layout saving is paused to preserve the on-disk layout; this session starts with a default workspace and will not overwrite it.",
           }));
-          return;
-        }
-
-        if (kind === "legacy-v1") {
-          // v1 stored runtime SessionIds and its refs are intentionally not
-          // migrated. Preserve the raw payload (without overwriting an existing
-          // backup), then remove the active key and start from a default layout.
-          // A failed backup read/write or delete leaves the active key untouched
-          // and keeps autosave fail-closed.
-          try {
-            const existingBackup = await invoke<unknown>("get_config", { key: WORKSPACE_LAYOUT_V1_BACKUP_KEY });
-            if (cancelled) return;
-            const reset = planLegacyV1LayoutReset(rawLayout, existingBackup);
-            if (!reset) {
-              setLayoutLoadStatus("error");
-              reportError(i18n.t("session.workspaceLayoutInvalid", {
-                defaultValue: "The saved workspace layout is invalid or from an unsupported version. Automatic layout saving is paused to preserve the on-disk layout; this session starts with a default workspace and will not overwrite it.",
-              }));
-              return;
-            }
-            if (reset.action === "backup-and-delete") {
-              await invoke("set_config", { key: reset.backupKey, value: reset.raw });
-              if (cancelled) return;
-            }
-            await invoke("delete_config", { key: reset.deleteKey });
-            if (cancelled) return;
-            parsedRef.current = null;
-            restoreCacheRef.current = null;
-            setLayoutLoadStatus("ready");
-            reportError(i18n.t("session.workspaceLayoutReset", {
-              key: reset.backupKey,
-              defaultValue: "The previous workspace layout was backed up and reset to a fresh layout. Backup key: {{key}}.",
-            }));
-          } catch (error) {
-            if (cancelled) return;
-            console.warn("SplitLayoutContext: 旧版 Workspace Layout 备份/重置失败，保留当前布局并禁止自动保存:", error);
-            setLayoutLoadStatus("error");
-            reportError(i18n.t("session.workspaceLayoutResetFailed", {
-              error: formatAppError(error),
-              defaultValue: "Failed to reset the previous workspace layout: {{error}}. The saved layout was left in place and automatic layout saving is paused to preserve it. Restart the app to retry.",
-            }));
-          }
           return;
         }
 
@@ -554,10 +508,6 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     applyLayout(current => setSplitRatioInLayout(current, splitId, ratio));
   }, [applyLayout]);
 
-  const activateSession = useCallback((sessionId: string) => {
-    focusInstance(sessionId);
-  }, [focusInstance]);
-
   const assignViewToPane = useCallback((viewId: string, paneId?: PaneId) => {
     const current = stateRef.current;
     const targetPane = paneId && Object.prototype.hasOwnProperty.call(current.assignments, paneId)
@@ -743,7 +693,6 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
       name: detail.name,
       endpoint: detail.endpoint,
       pluginId: detail.pluginId,
-      connection_type: detail.pluginId,
       params,
       transferEnabled: instanceOptions.transferEnabled,
       transferProtocol: instanceOptions.transferProtocol,
@@ -841,7 +790,6 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
         id: sessionId,
         runtimeId: null,
         name: detail.name,
-        connection_type: detail.pluginId,
         endpoint: detail.endpoint,
         state: openOffline ? "disconnected" : "connecting",
         pluginId: detail.pluginId,
@@ -1023,7 +971,6 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     clearPane,
     closePane,
     resizeSplit,
-    activateSession,
     focusInstance,
     focusView,
     openAsset,
@@ -1044,7 +991,6 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     clearPane,
     closePane,
     resizeSplit,
-    activateSession,
     focusInstance,
     focusView,
     openAsset,

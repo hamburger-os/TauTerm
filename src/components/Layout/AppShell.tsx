@@ -1,10 +1,12 @@
 import { type ReactNode } from "react";
+import { MotionConfig } from "framer-motion";
 import { SessionProvider } from "../../context/SessionContext";
 import { SessionLibraryProvider } from "../../context/SessionLibraryContext";
 import { ThemeProvider } from "../../context/ThemeContext";
 import { TransferProvider } from "../../context/TransferContext";
 import { ToastProvider } from "../../context/ToastContext";
 import { SplitLayoutProvider } from "../../context/SplitLayoutContext";
+import { UnsavedDraftProvider } from "../../context/UnsavedDraftContext";
 
 interface AppShellProps {
   children: ReactNode;
@@ -17,18 +19,22 @@ interface AppShellProps {
  */
 export default function AppShell({ children }: AppShellProps) {
   return (
-    <ThemeProvider>
-      <SessionLibraryProvider>
-        <SessionProvider>
-          <SplitLayoutProvider>
-            <TransferProvider>
-              <ToastProvider>
-                {children}
-              </ToastProvider>
-            </TransferProvider>
-          </SplitLayoutProvider>
-        </SessionProvider>
-      </SessionLibraryProvider>
-    </ThemeProvider>
+    <MotionConfig reducedMotion="user">
+      <ThemeProvider>
+        <SessionLibraryProvider>
+          <SessionProvider>
+            <SplitLayoutProvider>
+              <TransferProvider>
+                <UnsavedDraftProvider>
+                  <ToastProvider>
+                    {children}
+                  </ToastProvider>
+                </UnsavedDraftProvider>
+              </TransferProvider>
+            </SplitLayoutProvider>
+          </SessionProvider>
+        </SessionLibraryProvider>
+      </ThemeProvider>
+    </MotionConfig>
   );
 }

@@ -219,7 +219,7 @@ export default function SearchBar({ isOpen, onClose, terminal, savedQuery = "", 
         <motion.div
           key="search-bar"
           className={`${styles.bar} liquid-glass-float liquid-glass-sampling`}
-          style={{ position: "fixed", top: barPos.top, right: barPos.right, zIndex: 100 }}
+          style={{ position: "fixed", top: barPos.top, right: barPos.right }}
           initial={{ opacity: 0, y: -10 }}
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: -10 }}
@@ -229,6 +229,7 @@ export default function SearchBar({ isOpen, onClose, terminal, savedQuery = "", 
             className={`${styles.input} liquid-glass-input`}
             type="text"
             placeholder={t("search.terminalPlaceholder") || "Find in terminal..."}
+            aria-label={t("search.terminalPlaceholder") || "Find in terminal..."}
             value={query}
             onChange={(e) => { setQuery(e.target.value); setMatchIndex(1); }}
             onKeyDown={handleKeyDown}
@@ -237,19 +238,39 @@ export default function SearchBar({ isOpen, onClose, terminal, savedQuery = "", 
             {totalMatches > 0 ? `${matchIndex}/${totalMatches}` : query ? "0/0" : ""}
           </span>
           <button
+            type="button"
             className={`${styles.btn} liquid-glass-button ${caseSensitive ? styles.active : ""}`}
             onClick={() => setCaseSensitive(!caseSensitive)}
-            title="Case sensitive"
+            aria-pressed={caseSensitive}
+            aria-label={t("search.caseSensitive", { defaultValue: "Case sensitive" })}
+            title={t("search.caseSensitive", { defaultValue: "Case sensitive" })}
           >
             Aa
           </button>
-          <button className={`${styles.btn} liquid-glass-button`} onClick={() => setMatchIndex(prev => prev > 1 ? prev - 1 : totalMatches)}>
+          <button
+            type="button"
+            className={`${styles.btn} liquid-glass-button`}
+            aria-label={t("search.previous", { defaultValue: "Previous match" })}
+            onClick={() => setMatchIndex(prev => prev > 1 ? prev - 1 : totalMatches)}
+          >
             <Icon name="chevron-up" size="sm" />
           </button>
-          <button className={`${styles.btn} liquid-glass-button`} onClick={() => setMatchIndex(prev => prev < totalMatches ? prev + 1 : 1)}>
+          <button
+            type="button"
+            className={`${styles.btn} liquid-glass-button`}
+            aria-label={t("search.next", { defaultValue: "Next match" })}
+            onClick={() => setMatchIndex(prev => prev < totalMatches ? prev + 1 : 1)}
+          >
             <Icon name="chevron-down" size="sm" />
           </button>
-          <button className={`${styles.btn} liquid-glass-button`} onClick={handleClose}><Icon name="close" size="sm" /></button>
+          <button
+            type="button"
+            className={`${styles.btn} liquid-glass-button`}
+            aria-label={t("common.close")}
+            onClick={handleClose}
+          >
+            <Icon name="close" size="sm" />
+          </button>
         </motion.div>
       )}
     </AnimatePresence>,

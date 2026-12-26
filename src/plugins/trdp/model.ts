@@ -1,16 +1,5 @@
 import type { AppErrorEnvelope } from "../../utils/appError";
 
-/**
- * Engineering workspaces are persisted through the session definition service /
- * workspace commands, never in saved connection parameters. Drop the legacy
- * in-params snapshot if an older asset still carries it.
- */
-export function stripLegacyTrdpParams(params: Record<string, unknown>): Record<string, unknown> {
-  const clean = { ...params };
-  delete clean.trdp_workspace;
-  return clean;
-}
-
 export type Page = "overview" | "pd" | "md" | "analysis";
 export type LinkChoice = "a" | "b" | "both";
 export type RedundancyState = "leader" | "follower";

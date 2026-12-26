@@ -25,6 +25,7 @@ const connected = ({ activeTab }: { activeTab: { state: string } | null }) =>
 
 export const sshPlugin = definePlugin({
   manifest: manifestJson as PluginManifest,
+  terminalBehavior: { convertEol: false },
   connectForm: SshConnectForm,
   defaultConnectionParams: () => ({ ...DEFAULT_SSH_PARAMS }),
   defaultSessionOptions: () => ({ transferEnabled: false, sendBarEnabled: false }),

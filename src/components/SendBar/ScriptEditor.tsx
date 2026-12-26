@@ -1,12 +1,13 @@
 import { useState, useCallback, useEffect, useRef } from "react";
-import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { useScriptRun } from "./useScriptRun";
 import { useSession } from "../../context/SessionContext";
+import { useUnsavedDraft } from "../../context/UnsavedDraftContext";
 import { useToast } from "../../context/ToastContext";
 import { appErrorDetail, formatAppError, toAppError } from "../../utils/appError";
 import ConfirmDialog from "../common/ConfirmDialog";
+import SendBarModal from "./SendBarModal";
 import Icon from "../common/Icon";
 import LuaHelpModal from "./LuaHelpModal";
 import { useSendBar } from "./SendBarContext";
@@ -158,6 +159,12 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
     setScriptDeleteConfirm(false);
   }, [runtimeLocked, activeScriptId, scripts, persistScripts, selectScript, dispatch]);
 
+  useUnsavedDraft(
+    `script-draft:${sessionId}:${activeScriptId ?? "none"}`,
+    Boolean(draft),
+    draft?.base.name ?? activeScript?.name ?? t("sendBar.scriptMode"),
+  );
+
   useEffect(() => {
     setScriptDeleteConfirm(false);
   }, [activeScriptId]);
@@ -210,7 +217,7 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
   useEffect(() => {
     if (!isActive || runtimeLocked || sessions.activeTabId !== sessionId) return;
     const handler = (event: KeyboardEvent) => {
-      if (event.ctrlKey && event.key.toLowerCase() === "s") {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
         void handleSave();
       }
@@ -472,34 +479,34 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
         </div>
       </div>
 
-      {renameOpen && !runtimeLocked && createPortal(
-        <div className={`${styles.modalOverlay} glass-overlay`} onClick={handleCancelRename}>
-          <div className={`${styles.renameModal} liquid-glass`} onClick={event => event.stopPropagation()}>
-            <h3 className={styles.renameTitle}>{t("sendBar.renameTitle")}</h3>
-            <input
-              className={`${styles.renameInput} liquid-glass-input`}
-              type="text"
-              value={renameValue}
-              onChange={event => setRenameValue(event.target.value)}
-              onKeyDown={event => {
-                if (event.key === "Enter") handleConfirmRename();
-                else if (event.key === "Escape") handleCancelRename();
-              }}
-              placeholder={t("sendBar.renamePlaceholder")}
-              autoFocus
-            />
-            <div className={styles.renameBtns}>
-              <button className={`${styles.renameCancelBtn} liquid-glass-button`} onClick={handleCancelRename}>
-                {t("sendBar.cancel")}
-              </button>
-              <button className={`${styles.renameSaveBtn} liquid-primary-button`} onClick={handleConfirmRename} disabled={!renameValue.trim()}>
-                {t("sendBar.save")}
-              </button>
-            </div>
-          </div>
-        </div>,
-        document.body,
-      )}
+      <SendBarModal
+        open={renameOpen && !runtimeLocked}
+        title={t("sendBar.renameTitle")}
+        overlayClassName={styles.modalOverlay}
+        modalClassName={styles.renameModal}
+        titleClassName={styles.renameTitle}
+        onClose={handleCancelRename}
+      >
+        <input
+          className={`${styles.renameInput} liquid-glass-input`}
+          type="text"
+          value={renameValue}
+          onChange={event => setRenameValue(event.target.value)}
+          onKeyDown={event => {
+            if (event.key === "Enter") handleConfirmRename();
+          }}
+          placeholder={t("sendBar.renamePlaceholder")}
+          data-modal-focus
+        />
+        <div className={styles.renameBtns}>
+          <button type="button" className={`${styles.renameCancelBtn} liquid-glass-ghost-button`} onClick={handleCancelRename}>
+            {t("sendBar.cancel")}
+          </button>
+          <button type="button" className={`${styles.renameSaveBtn} liquid-primary-button`} onClick={handleConfirmRename} disabled={!renameValue.trim()}>
+            {t("sendBar.save")}
+          </button>
+        </div>
+      </SendBarModal>
 
       {syntax?.code === code && <div className={styles.syntaxStatus} role="status">
         {syntax.issue ?? t("sendBar.syntaxValid")}
@@ -507,29 +514,36 @@ export default function ScriptEditor({ sessionId, isActive, onRunningChange }: S
 
       <LuaHelpModal isOpen={helpOpen} onClose={() => setHelpOpen(false)} />
 
-      {importOpen && importData && !runtimeLocked && createPortal(
-        <div className={`${styles.modalOverlay} glass-overlay`} onClick={() => { setImportOpen(false); setImportData(null); }}>
-          <div className={`${styles.renameModal} liquid-glass`} onClick={event => event.stopPropagation()}>
-            <h3 className={styles.renameTitle}>{t("sendBar.importScriptConfirmTitle")}</h3>
+      <SendBarModal
+        open={importOpen && Boolean(importData) && !runtimeLocked}
+        title={t("sendBar.importScriptConfirmTitle")}
+        overlayClassName={styles.modalOverlay}
+        modalClassName={styles.renameModal}
+        titleClassName={styles.renameTitle}
+        onClose={() => { setImportOpen(false); setImportData(null); }}
+      >
+        {importData && (
+          <>
             <p className={styles.importInfo}>
               {t("sendBar.importScriptName")}: {importData.name}<br />
               {t("sendBar.importScriptLines")}: {importData.code ? importData.code.split("\n").length : 0}
             </p>
-            <div className={styles.renameBtns}>
-              <button className={`${styles.renameCancelBtn} liquid-glass-button`} onClick={() => { setImportOpen(false); setImportData(null); }}>
-                {t("sendBar.cancel")}
-              </button>
-              <button className={`${styles.renameSaveBtn} liquid-glass-button`} onClick={() => { void handleImportAppend(); }}>
+            <div className={styles.renameBtns} role="group" aria-label={t("sendBar.importScriptConfirmTitle")}>
+              <button type="button" className={`${styles.renameSaveBtn} liquid-glass-button`} onClick={() => { void handleImportAppend(); }} data-modal-focus>
                 {t("sendBar.importScriptAppend")}
               </button>
-              <button className={`${styles.renameSaveBtn} liquid-primary-button`} onClick={() => { void handleImportOverwrite(); }} disabled={!activeScript || Boolean(draft)}>
+              <button type="button" className={`${styles.renameSaveBtn} liquid-glass-danger-button`} onClick={() => { void handleImportOverwrite(); }} disabled={!activeScript || Boolean(draft)}>
                 {t("sendBar.importScriptOverwrite")}
               </button>
             </div>
-          </div>
-        </div>,
-        document.body,
-      )}
+            <div className={styles.renameBtns}>
+              <button type="button" className={`${styles.renameCancelBtn} liquid-glass-ghost-button`} onClick={() => { setImportOpen(false); setImportData(null); }}>
+                {t("sendBar.cancel")}
+              </button>
+            </div>
+          </>
+        )}
+      </SendBarModal>
 
       <ConfirmDialog
         open={scriptDeleteConfirm && !runtimeLocked}
