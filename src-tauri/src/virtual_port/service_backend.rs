@@ -239,7 +239,6 @@ fn read_frame(handle: RawHandle) -> Result<Vec<u8>, String> {
 
 #[derive(serde::Deserialize)]
 struct Response {
-    #[allow(dead_code)]
     id: u64,
     ok: bool,
     #[serde(default)]
@@ -299,6 +298,12 @@ impl ServiceBackend {
         })?;
         let response: Response = serde_json::from_slice(&frame)
             .map_err(|error| format!("invalid virtual port service handshake response: {error}"))?;
+        if response.id != id {
+            return Err(format!(
+                "virtual port service handshake response id mismatch (expected {id}, got {})",
+                response.id
+            ));
+        }
         if !response.ok {
             return Err(response
                 .error
@@ -389,6 +394,13 @@ impl ServiceBackend {
         };
         let response: Response = serde_json::from_slice(&frame)
             .map_err(|error| format!("invalid virtual port service response: {error}"))?;
+        if response.id != id {
+            Self::reset_connection(&mut inner);
+            return Err(format!(
+                "virtual port service response id mismatch (expected {id}, got {})",
+                response.id
+            ));
+        }
         if response.ok {
             Ok(response.data.unwrap_or_else(|| serde_json::json!({})))
         } else {

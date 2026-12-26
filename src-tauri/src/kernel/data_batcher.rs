@@ -24,6 +24,7 @@
 //! 但也不是"一直慢下去"。
 
 use crate::session::RuntimeIdentity;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use std::sync::mpsc;
 use std::thread;
@@ -102,23 +103,25 @@ impl DataBatcher {
             std::collections::HashMap::new();
 
         let window = Duration::from_millis(BATCH_WINDOW_MS);
-        let check_interval = Duration::from_millis(2);
 
         loop {
-            let next_deadline = pending_map
-                .values()
-                .filter_map(|p| p.window_start.map(|s| s + window))
-                .min()
-                .unwrap_or_else(|| Instant::now() + check_interval);
-
-            let now = Instant::now();
-            let timeout = if next_deadline > now {
-                next_deadline - now
+            let received = if pending_map.is_empty() {
+                // Idle: block until the next packet or shutdown (zero idle CPU wakeups).
+                match rx.recv() {
+                    Ok(cmd) => Ok(cmd),
+                    Err(_) => Err(mpsc::RecvTimeoutError::Disconnected),
+                }
             } else {
-                Duration::from_millis(0)
+                let next_deadline = pending_map
+                    .values()
+                    .filter_map(|p| p.window_start.map(|s| s + window))
+                    .min()
+                    .unwrap_or_else(Instant::now);
+                let timeout = next_deadline.saturating_duration_since(Instant::now());
+                rx.recv_timeout(timeout)
             };
 
-            match rx.recv_timeout(timeout) {
+            match received {
                 Ok(BatchCmd::Push(session_id, data)) => {
                     let entry = pending_map
                         .entry(session_id.clone())
@@ -200,46 +203,8 @@ impl Drop for DataBatcher {
     }
 }
 
-const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 pub fn base64_encode(input: &[u8]) -> String {
-    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
-
-    let (chunks, rem) = input.as_chunks::<3>();
-    for chunk in chunks {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk[1] as u32;
-        let b2 = chunk[2] as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-
-        out.push(B64_ALPHABET[((n >> 18) & 0x3F) as usize]);
-        out.push(B64_ALPHABET[((n >> 12) & 0x3F) as usize]);
-        out.push(B64_ALPHABET[((n >> 6) & 0x3F) as usize]);
-        out.push(B64_ALPHABET[(n & 0x3F) as usize]);
-    }
-
-    match rem.len() {
-        1 => {
-            let b0 = rem[0] as u32;
-            let n = b0 << 16;
-            out.push(B64_ALPHABET[((n >> 18) & 0x3F) as usize]);
-            out.push(B64_ALPHABET[((n >> 12) & 0x3F) as usize]);
-            out.push(b'=');
-            out.push(b'=');
-        }
-        2 => {
-            let b0 = rem[0] as u32;
-            let b1 = rem[1] as u32;
-            let n = (b0 << 16) | (b1 << 8);
-            out.push(B64_ALPHABET[((n >> 18) & 0x3F) as usize]);
-            out.push(B64_ALPHABET[((n >> 12) & 0x3F) as usize]);
-            out.push(B64_ALPHABET[((n >> 6) & 0x3F) as usize]);
-            out.push(b'=');
-        }
-        _ => {}
-    }
-
-    String::from_utf8(out).expect("B64 output is always valid UTF-8")
+    STANDARD.encode(input)
 }
 
 #[cfg(test)]

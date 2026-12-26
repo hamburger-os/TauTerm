@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import Icon from "../common/Icon";
+import { useModalFocus } from "../common/useModalFocus";
 import type {
   AutoReplyRule,
   MatchMode,
@@ -36,6 +37,9 @@ function emptyCondition(): MatchCondition {
 
 export default function AutoReplyRuleEditor({ rule, onSave, onCancel }: Props) {
   const { t } = useTranslation();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useModalFocus(dialogRef, { open: true, busy: false, onDismiss: onCancel });
 
   const [activeTab, setActiveTab] = useState<EditorTab>("match");
   const [ruleLabel, setRuleLabel] = useState(rule.label || "");
@@ -128,9 +132,21 @@ export default function AutoReplyRuleEditor({ rule, onSave, onCancel }: Props) {
   };
 
   return createPortal(
-    <div className={`${styles.overlay} glass-overlay`} onClick={onCancel}>
-      <div className={`${styles.modal} liquid-glass`} onClick={e => e.stopPropagation()}>
-        <h3 className={styles.title}>{t("sendBar.editRule")}</h3>
+    <div
+      className={`${styles.overlay} glass-overlay`}
+      onMouseDown={e => {
+        if (e.target === e.currentTarget) onCancel();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        className={`${styles.modal} liquid-glass`}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
+        <h3 id={titleId} className={styles.title}>{t("sendBar.editRule")}</h3>
 
         {/* Tab 导航 */}
         <div className={styles.tabs}>

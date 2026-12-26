@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { useSession } from "../../context/SessionContext";
+import { useSession, useSessionTelemetry } from "../../context/SessionContext";
 import { useTransfer } from "../../context/TransferContext";
 import {
   pluginRegistry,
@@ -83,7 +83,8 @@ export default function StatusBar({
   updateInfo,
   onVersionClick,
 }: StatusBarProps) {
-  const { state, loggingSessions, logStatuses } = useSession();
+  const { state, loggingSessions } = useSession();
+  const { logStatuses } = useSessionTelemetry();
   const { getActiveTaskForSession } = useTransfer();
   const activeTab = state.tabs.find(tab => tab.id === state.activeTabId) ?? null;
   const activePlugin = activeTab ? pluginRegistry.get(activeTab.pluginId) : undefined;

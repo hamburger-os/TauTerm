@@ -318,33 +318,33 @@ pub(crate) fn session_error_to_app_error(
 }
 
 /// One publication boundary for plugin-produced connected metadata and Session-owned identity.
-/// Publish before releasing the root/child data gate; both operations share the store lock.
+/// Publish before releasing the root/child data gate, without holding the store lock across `emit`.
 pub(crate) fn publish_session_connected(
     app: &AppHandle,
     identity: &RuntimeIdentity,
     mut payload: Value,
 ) -> Result<(), AppError> {
     let state = app.state::<AppState>();
-    let mut store = state
-        .session_store
-        .lock()
-        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-    let owner = store.connected_runtime_owner(identity).ok_or_else(|| {
-        AppError::new(
-            "session_runtime_changed",
-            "session runtime is no longer current; refusing to publish a stale connection",
-        )
-    })?;
-    // Children inherit their root instance's saved-asset binding. The value is published as
-    // `null` for temporary instances so the frontend can distinguish "no asset" from a missing
-    // field after this revision.
-    let saved_session_id = owner.saved_session_id.clone();
+    let (plugin_id, saved_session_id) = {
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        let owner = store.connected_runtime_owner(identity).ok_or_else(|| {
+            AppError::new(
+                "session_runtime_changed",
+                "session runtime is no longer current; refusing to publish a stale connection",
+            )
+        })?;
+        // Children inherit their root instance's saved-asset binding. The value is published as
+        // `null` for temporary instances so the frontend can distinguish "no asset" from a missing
+        // field.
+        (owner.plugin_id.clone(), owner.saved_session_id.clone())
+    };
     let object = payload.as_object_mut().ok_or_else(|| {
         AppError::internal("session-connected event payload must be a JSON object")
     })?;
-    let plugin_id = Value::String(owner.plugin_id.clone());
-    object.insert("plugin_id".into(), plugin_id.clone());
-    object.insert("connection_type".into(), plugin_id);
+    object.insert("plugin_id".into(), Value::String(plugin_id));
     object.insert(
         "session_id".into(),
         serde_json::to_value(&identity.session_id)?,
@@ -363,6 +363,10 @@ pub(crate) fn publish_session_connected(
             format!("emit session-connected failed: {error}"),
         )
     })?;
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
     let activation = store.activate_data_plane(identity);
     activation.map_err(|error| AppError::new("session_runtime_changed", error))
 }
@@ -418,20 +422,27 @@ pub(crate) fn create_on_data_callback(
     });
 
     Box::new(move |identity, data| {
-        let data_for_log = data.clone();
+        let data_for_log = if crate::kernel::log_engine::session_log_is_active(&identity.session_id)
+        {
+            Some(data.clone())
+        } else {
+            None
+        };
         batcher.push(identity.clone(), data);
-        try_send_session_log(
-            &log_tx,
-            DataLogEntry {
-                session_id: identity.session_id,
-                direction: DataDirection::RX,
-                stream: None,
-                data_mode: data_mode.clone(),
-                encoding: encoding.clone(),
-                payload: data_for_log,
-                timestamp: Local::now(),
-            },
-        );
+        if let Some(payload) = data_for_log {
+            try_send_session_log(
+                &log_tx,
+                DataLogEntry {
+                    session_id: identity.session_id,
+                    direction: DataDirection::RX,
+                    stream: None,
+                    data_mode: data_mode.clone(),
+                    encoding: encoding.clone(),
+                    payload,
+                    timestamp: Local::now(),
+                },
+            );
+        }
     })
 }
 

@@ -9,13 +9,10 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { invoke } from "@tauri-apps/api/core";
-import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { useSession } from "../../context/SessionContext";
 import { useSessionLibrary } from "../../context/SessionLibraryContext";
 import { useSplitLayout } from "../../context/SplitLayoutContext";
 import { useToast } from "../../context/ToastContext";
-import { useStartupHealth } from "../../context/platform-context";
 import ContextMenu, { type ContextMenuItem } from "../common/ContextMenu";
 import type { ContextMenuState } from "../../hooks/useContextMenu";
 import ConfirmDialog from "../common/ConfirmDialog";
@@ -29,6 +26,7 @@ import {
 } from "./LibraryDialogs";
 import { BatchConnectDialog, BatchEditDialog } from "./BatchDialogs";
 import { ExportDialog, ImportPreviewDialog, TemplateManagerDialog } from "./LibraryPhase5Dialogs";
+import LibraryVirtualList, { LIBRARY_ROW_HEIGHT, type LibraryVirtualListHandle } from "./LibraryVirtualList";
 import {
   buildFolderStructure,
   isFolderOrDescendantOf,
@@ -56,12 +54,6 @@ import { pluginRegistry } from "../../core/plugin-registry";
 import { getConnectionTypeLabel } from "../Layout/sessionPresentation";
 import { formatAppError } from "../../utils/appError";
 import { hasPotentialDragPayload, readDragPayload, writeDragPayload } from "../../core/session-dnd";
-import {
-  LEGACY_LIBRARY_NOTICE_ACK_KEY,
-  LEGACY_LIBRARY_NOTICE_ID,
-  shouldShowLegacyLibraryNotice,
-  startupHealthMessageKey,
-} from "../../core/startup-notices";
 import styles from "./SessionLibrary.module.css";
 
 interface SessionLibraryPanelProps {
@@ -71,9 +63,7 @@ interface SessionLibraryPanelProps {
   onUseTemplate?: (template: TemplateRecord) => void;
 }
 
-const ROW_HEIGHT = 46;
-const VIRTUAL_THRESHOLD = 160;
-const OVERSCAN = 8;
+const ROW_HEIGHT = LIBRARY_ROW_HEIGHT;
 const VIEW_MODE_STORAGE_KEY = "tauterm-session-library-view";
 const SORT_MODE_STORAGE_KEY = "tauterm-session-library-sort";
 const EMPTY_ID_LIST: string[] = [];
@@ -160,11 +150,8 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   } = useSessionLibrary();
   const { openAsset } = useSplitLayout();
   const { showToast } = useToast();
-  const startupHealth = useStartupHealth();
 
   const [query, setQuery] = useState("");
-  const [legacyNoticeAcknowledged, setLegacyNoticeAcknowledged] = useState<boolean | null>(null);
-  const [legacyNoticeAckBusy, setLegacyNoticeAckBusy] = useState(false);
   const [viewMode, setViewMode] = useState<SessionLibraryViewMode>(readStoredViewMode);
   const [sortMode, setSortMode] = useState<LibrarySortMode>(readStoredSortMode);
   const [showFilters, setShowFilters] = useState(false);
@@ -177,8 +164,6 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   const [collapsedGroupKeys, setCollapsedGroupKeys] = useState<Set<string>>(() => new Set());
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [focusedRowKey, setFocusedRowKey] = useState<string | null>(null);
-  const [scrollTop, setScrollTop] = useState(0);
-  const [viewportHeight, setViewportHeight] = useState(480);
   const [menu, setMenu] = useState<LibraryMenuState>({ x: 0, y: 0, visible: false, target: null });
   const [dialog, setDialog] = useState<LibraryDialogState>(null);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
@@ -189,14 +174,22 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   const [exportOpen, setExportOpen] = useState(false);
   const [saveTemplateFor, setSaveTemplateFor] = useState<string | null>(null);
   const [saveTemplateBusy, setSaveTemplateBusy] = useState(false);
-  const [importDialog, setImportDialog] = useState<{ path: string; preview: ImportPreview } | null>(null);
+  const [importDialog, setImportDialog] = useState<ImportPreview | null>(null);
   const [importReviewing, setImportReviewing] = useState(false);
   const [importFileBusy, setImportFileBusy] = useState(false);
   const [dragOverKey, setDragOverKey] = useState<string | null>(null);
-  const listRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<LibraryVirtualListHandle>(null);
+  const focusTimerRef = useRef<number | null>(null);
   // Shift-range anchoring is by visual row key, not asset id: tag view may emit the
   // same asset under several groups, so an asset id cannot identify the anchor row.
   const anchorRowKeyRef = useRef<string | null>(null);
+
+  useEffect(() => () => {
+    if (focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     try { localStorage.setItem(VIEW_MODE_STORAGE_KEY, viewMode); } catch { /* storage unavailable */ }
@@ -205,42 +198,6 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   useEffect(() => {
     try { localStorage.setItem(SORT_MODE_STORAGE_KEY, sortMode); } catch { /* storage unavailable */ }
   }, [sortMode]);
-
-  useEffect(() => {
-    let cancelled = false;
-    invoke<boolean | null>("get_config", { key: LEGACY_LIBRARY_NOTICE_ACK_KEY })
-      .then(value => {
-        if (!cancelled) setLegacyNoticeAcknowledged(value === true);
-      })
-      .catch(() => {
-        // If the acknowledgment cannot be read, keep the notice visible rather than
-        // silently pretending the user already dismissed it.
-        if (!cancelled) setLegacyNoticeAcknowledged(false);
-      });
-    return () => { cancelled = true; };
-  }, []);
-
-  const handleDismissLegacyNotice = useCallback(async () => {
-    setLegacyNoticeAckBusy(true);
-    try {
-      await invoke("set_config", { key: LEGACY_LIBRARY_NOTICE_ACK_KEY, value: true });
-      setLegacyNoticeAcknowledged(true);
-    } catch (cause) {
-      showToast("error", t("sessionLibrary.legacyNoticeAckFailed", { error: formatAppError(cause) }));
-    } finally {
-      setLegacyNoticeAckBusy(false);
-    }
-  }, [showToast, t]);
-
-  useEffect(() => {
-    const element = listRef.current;
-    if (!element) return;
-    const update = () => setViewportHeight(element.clientHeight || 480);
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
 
   // Runtime projection for active counts and status filters (never persisted).
   // Keyed only by lifecycle-relevant tab fields so session-stats ticks do not
@@ -297,15 +254,23 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   const effectiveSelectedSet = useMemo(() => new Set(effectiveSelectedIds), [effectiveSelectedIds]);
   const hiddenSelectedIdSet = useMemo(() => new Set(selectionSummary.hiddenIds), [selectionSummary.hiddenIds]);
   const selectionCount = effectiveSelectedIds.length;
-  const scopeSignature = useMemo(() => JSON.stringify(scopeSessionIds), [scopeSessionIds]);
 
   // Prune selection only when the active query/filter result set changes. Sort,
   // view mode, collapse and selection edits keep the same scope and retain selection.
+  const prevScopeIdsRef = useRef<readonly string[] | null>(null);
   useEffect(() => {
     if (!snapshot || !result) return;
+    const prev = prevScopeIdsRef.current;
+    if (
+      prev
+      && prev.length === scopeSessionIds.length
+      && prev.every((id, idx) => id === scopeSessionIds[idx])
+    ) {
+      return;
+    }
+    prevScopeIdsRef.current = scopeSessionIds;
     pruneSelectionToScope(scopeSessionIds);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scopeSignature]);
+  }, [snapshot, result, scopeSessionIds, pruneSelectionToScope]);
 
   const requestDeleteSelected = useCallback((ids: string[], hiddenCount: number) => {
     if (ids.length === 0) return;
@@ -328,9 +293,6 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   useEffect(() => {
     setFocusedRowKey(null);
     anchorRowKeyRef.current = null;
-    setScrollTop(0);
-    const element = listRef.current;
-    if (element) element.scrollTop = 0;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filterSignature]);
 
@@ -339,27 +301,18 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
     return rows.find(row => row.type === "session")?.key ?? rows[0]?.key ?? null;
   }, [focusedRowKey, rows]);
 
-  const virtual = rows.length >= VIRTUAL_THRESHOLD;
-  const start = virtual ? Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN) : 0;
-  const visibleCount = Math.max(1, Math.ceil(viewportHeight / ROW_HEIGHT));
-  const end = virtual ? Math.min(rows.length, start + visibleCount + OVERSCAN * 2) : rows.length;
-  const visibleRows = virtual ? rows.slice(start, end) : rows;
-
   const focusRow = useCallback((row: LibraryRow, index: number) => {
     setFocusedRowKey(row.key);
-    const container = listRef.current;
-    if (container) {
-      const top = index * ROW_HEIGHT;
-      const bottom = top + ROW_HEIGHT;
-      if (top < container.scrollTop) container.scrollTop = top;
-      else if (bottom > container.scrollTop + container.clientHeight) container.scrollTop = bottom - container.clientHeight;
-      setScrollTop(container.scrollTop);
+    listRef.current?.scrollToRowIndex(index);
+    if (focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
     }
-    window.setTimeout(() => {
+    focusTimerRef.current = window.setTimeout(() => {
+      focusTimerRef.current = null;
       const element = listRef.current?.querySelector<HTMLElement>(`[data-row-key="${escapeAttr(row.key)}"]`);
       element?.focus({ preventScroll: true });
     }, 0);
-  }, [virtual]);
+  }, []);
 
   const toggleFolder = useCallback((folderId: string) => {
     setExpandedFolderIds(previous => {
@@ -461,12 +414,6 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
       expanded: row.expanded,
     });
   }, [openMenuAt]);
-
-  const handleScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
-    // Track scroll position even before virtualization turns on, so crossing the row
-    // threshold renders the window at the real offset instead of a blank top window.
-    setScrollTop(event.currentTarget.scrollTop);
-  }, []);
 
   const handleSearchKeyDown = useCallback((event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.key === "ArrowDown") {
@@ -879,28 +826,22 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
     if (importFileBusy) return;
     setImportFileBusy(true);
     try {
-      const picked = await openFileDialog({
-        title: t("exchange.importChooseFile"),
-        multiple: false,
-        filters: [{ name: "TauTerm Session Library", extensions: ["json"] }],
-      });
-      const path = Array.isArray(picked) ? picked[0] : picked;
-      if (!path) return;
-      const preview = await service.importPreview(path);
-      setImportDialog({ path, preview });
+      const preview = await service.importPreview();
+      if (!preview) return;
+      setImportDialog(preview);
     } catch (cause) {
       showToast("error", formatAppError(cause));
     } finally {
       setImportFileBusy(false);
     }
-  }, [importFileBusy, service, showToast, t]);
+  }, [importFileBusy, service, showToast]);
 
   const handleImportRepreview = useCallback(async () => {
     if (!importDialog || importReviewing) return;
     setImportReviewing(true);
     try {
-      const preview = await service.importPreview(importDialog.path);
-      setImportDialog({ path: importDialog.path, preview });
+      const preview = await service.importRepreview(importDialog.digest);
+      setImportDialog(preview);
     } catch (cause) {
       showToast("error", formatAppError(cause));
     } finally {
@@ -1308,40 +1249,9 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
   const filtering = result?.filtering ?? false;
   const hasExplicitFilters = Boolean(filterType || filterTag || filterFolder || filterFavorite || filterStatus);
   const activeFilterCount = (filterType ? 1 : 0) + (filterTag ? 1 : 0) + (filterFolder ? 1 : 0) + (filterFavorite ? 1 : 0) + (filterStatus ? 1 : 0);
-  const showLegacyNotice = legacyNoticeAcknowledged === false
-    && shouldShowLegacyLibraryNotice(startupHealth, false);
-  const legacyNoticeBody = t(startupHealthMessageKey(LEGACY_LIBRARY_NOTICE_ID), {
-    defaultValue: t("startupHealth.unknown"),
-  });
 
   return (
     <div className={styles.panel} data-testid="session-library-panel">
-      {showLegacyNotice && (
-        <aside
-          className={styles.legacyNotice}
-          data-testid="library-legacy-notice"
-          aria-label={t("sessionLibrary.legacyNoticeTitle")}
-        >
-          <div className={styles.legacyNoticeHeader}>
-            <Icon name="info" size="sm" className={styles.legacyNoticeIcon} aria-hidden="true" />
-            <strong className={styles.legacyNoticeTitle}>{t("sessionLibrary.legacyNoticeTitle")}</strong>
-          </div>
-          <p className={styles.legacyNoticeText}>{legacyNoticeBody}</p>
-          <div className={styles.legacyNoticeActions}>
-            <GlassButton
-              type="button"
-              size="sm"
-              variant="ghost"
-              disabled={legacyNoticeAckBusy}
-              data-testid="library-legacy-notice-dismiss"
-              aria-label={t("sessionLibrary.legacyNoticeDismissAria")}
-              onClick={() => { void handleDismissLegacyNotice(); }}
-            >
-              {t("sessionLibrary.legacyNoticeDismiss")}
-            </GlassButton>
-          </div>
-        </aside>
-      )}
       {status === "error" && (
         <div className={styles.errorBanner} role="alert">
           <span>{t("sessionLibrary.loadFailed", { error: error ?? "" })}</span>
@@ -1538,35 +1448,26 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
         )}
       </div>
 
-      <div
+      <LibraryVirtualList
         ref={listRef}
-        data-testid="library-rows"
-        className={styles.list}
-        aria-label={t("sessionLibrary.libraryTitle")}
-        onScroll={handleScroll}
+        rows={rows}
+        ariaLabel={t("sessionLibrary.libraryTitle")}
+        filterResetKey={filterSignature}
+        emptyContent={
+          status === "loading" && !snapshot ? (
+            <div className={styles.empty}>{t("sessionLibrary.loading")}</div>
+          ) : status === "error" && !snapshot ? (
+            <div className={styles.empty}>{t("sessionLibrary.loadFailed", { error: error ?? "" })}</div>
+          ) : rows.length === 0 ? (
+            <div className={styles.empty}>
+              {filtering || hasExplicitFilters || query.trim() ? t("sessionLibrary.noResults") : t("sessionLibrary.emptyLibrary")}
+              {(filtering || hasExplicitFilters) && <div className={styles.emptyHint}>{t("sessionLibrary.noResultsHint")}</div>}
+            </div>
+          ) : null
+        }
+        renderRow={renderRow}
         onKeyDown={handleListKeyDown}
-      >
-        {status === "loading" && !snapshot ? (
-          <div className={styles.empty}>{t("sessionLibrary.loading")}</div>
-        ) : status === "error" && !snapshot ? (
-          <div className={styles.empty}>{t("sessionLibrary.loadFailed", { error: error ?? "" })}</div>
-        ) : rows.length === 0 ? (
-          <div className={styles.empty}>
-            {filtering || hasExplicitFilters || query.trim() ? t("sessionLibrary.noResults") : t("sessionLibrary.emptyLibrary")}
-            {(filtering || hasExplicitFilters) && <div className={styles.emptyHint}>{t("sessionLibrary.noResultsHint")}</div>}
-          </div>
-        ) : (
-          <div className={styles.rowsCanvas} style={virtual ? { height: rows.length * ROW_HEIGHT, position: "relative" } : undefined}>
-            {virtual ? (
-              <div style={{ position: "absolute", top: start * ROW_HEIGHT, left: 0, right: 0 }}>
-                {visibleRows.map((row, offset) => renderRow(row, start + offset))}
-              </div>
-            ) : (
-              visibleRows.map((row, index) => renderRow(row, index))
-            )}
-          </div>
-        )}
-      </div>
+      />
 
       {selectionCount > 0 && (
         <div className={styles.selectionBar} data-testid="library-selection-bar" role="status">
@@ -1653,8 +1554,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
       {importDialog && (
         <ImportPreviewDialog
           open
-          path={importDialog.path}
-          preview={importDialog.preview}
+          preview={importDialog}
           reviewing={importReviewing}
           onClose={() => setImportDialog(null)}
           onApplied={handleImportApplied}

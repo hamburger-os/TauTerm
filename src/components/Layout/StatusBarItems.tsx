@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useTranslation } from "react-i18next";
 import type { StatusBarTab } from "../../core/plugin-registry";
+import { useSessionTelemetry } from "../../context/SessionContext";
 import { useSessionTrafficRate } from "../../hooks/useSessionTrafficRate";
 import type { UpdateInfo } from "../../types/updater";
 import { charsetLabel } from "../../utils/charsets";
@@ -92,9 +93,11 @@ export function StreamEncodingStatus({ tab }: { tab: StatusBarTab | null }) {
 }
 
 export function SessionTrafficStatus({ tab }: { tab: StatusBarTab | null }) {
+  const { statsBySession } = useSessionTelemetry();
   const connected = isConnected(tab);
-  const txBytes = tab?.stats?.txBytes ?? 0;
-  const rxBytes = tab?.stats?.rxBytes ?? 0;
+  const liveStats = tab ? statsBySession[tab.id] : undefined;
+  const txBytes = liveStats?.txBytes ?? tab?.stats?.txBytes ?? 0;
+  const rxBytes = liveStats?.rxBytes ?? tab?.stats?.rxBytes ?? 0;
   const rate = useSessionTrafficRate(tab?.id, connected, txBytes, rxBytes);
 
   if (!tab || !connected) return null;
@@ -113,7 +116,7 @@ export function SessionTrafficStatus({ tab }: { tab: StatusBarTab | null }) {
 interface LoggingStatusProps {
   activeSessionId: string | null;
   loggingSessions: Set<string>;
-  logStatuses: Map<string, { fileName: string; bytesWritten: number }>;
+  logStatuses: ReadonlyMap<string, { fileName: string; bytesWritten: number }>;
 }
 
 export function LoggingStatus({

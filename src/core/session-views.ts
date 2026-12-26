@@ -83,9 +83,6 @@ export interface WorkspaceRestorePlan {
   readonly warnings: RestoreWarning[];
 }
 
-/** Alias kept for call sites that prefer the shorter domain name. */
-export type RestorePlan = WorkspaceRestorePlan;
-
 /**
  * In-memory view instance for the runtime view registry. `ref` is null for a
  * temporary/unsaved instance (or before any connection is associated); such a

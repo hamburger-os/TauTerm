@@ -48,14 +48,30 @@ impl Default for TelnetConfig {
     }
 }
 
+struct TelnetEchoState {
+    session_id: Option<String>,
+    pending_local_echo: Option<bool>,
+}
+
 struct TelnetSessionAttach {
-    slot: Arc<Mutex<Option<String>>>,
+    state: Arc<Mutex<TelnetEchoState>>,
+    app: AppHandle,
 }
 
 impl SessionAttach for TelnetSessionAttach {
     fn on_attached(&self, session_id: &str) {
-        if let Ok(mut slot) = self.slot.lock() {
-            *slot = Some(session_id.to_string());
+        let pending = self.state.lock().ok().and_then(|mut state| {
+            state.session_id = Some(session_id.to_string());
+            state.pending_local_echo.take()
+        });
+        if let Some(local_echo) = pending {
+            let _ = self.app.emit(
+                "telnet-echo-state",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "local_echo": local_echo,
+                }),
+            );
         }
     }
 }
@@ -167,10 +183,6 @@ impl ProtocolAdapter for TelnetAdapter {
         let config = Self::parse_params(params)?;
         let (telnet, probe) = Self::open_connection(&config)?;
 
-        // 回显状态 → 前端事件。session_id 由 SessionAttach 在会话注册完成后注入；
-        // 回调和 attach hook 共享同一个 slot。
-        // 槽为空（仅测试等非 I/O 循环路径）时记录日志而不 emit。
-        let session_id_slot = Arc::new(Mutex::new(None));
         // setup 在命令处理器就绪前注入 AppHandle，此处缺失仅可能是
         // 启动顺序异常（或测试直连路径），优雅返回错误而非 panic。
         let app = self
@@ -183,22 +195,30 @@ impl ProtocolAdapter for TelnetAdapter {
             .ok_or_else(|| SessionError::ConnectionFailed {
                 reason: "TelnetAdapter 未注入 AppHandle（setup 未执行?）".into(),
             })?;
-        let slot = session_id_slot.clone();
+        let echo_state = Arc::new(Mutex::new(TelnetEchoState {
+            session_id: None,
+            pending_local_echo: None,
+        }));
+        let state_for_cb = echo_state.clone();
+        let app_for_cb = app.clone();
         let on_echo_change: Box<dyn Fn(bool) + Send> = Box::new(move |local_echo| {
-            let sid = slot.lock().ok().and_then(|s| s.clone());
-            match sid {
-                Some(sid) => {
-                    let _ = app.emit(
-                        "telnet-echo-state",
-                        serde_json::json!({
-                            "session_id": sid,
-                            "local_echo": local_echo,
-                        }),
-                    );
+            let sid = state_for_cb.lock().ok().and_then(|mut state| {
+                if let Some(sid) = state.session_id.clone() {
+                    Some(sid)
+                } else {
+                    // Buffer early IAC WILL/WONT ECHO negotiation until SessionAttach binds the id.
+                    state.pending_local_echo = Some(local_echo);
+                    None
                 }
-                None => log::trace!(
-                    "Telnet 回显事件在 session_id 注入前到达，忽略: local_echo={local_echo}"
-                ),
+            });
+            if let Some(sid) = sid {
+                let _ = app_for_cb.emit(
+                    "telnet-echo-state",
+                    serde_json::json!({
+                        "session_id": sid,
+                        "local_echo": local_echo,
+                    }),
+                );
             }
         });
         let driver = TelnetDriver::new(telnet, probe, on_echo_change);
@@ -209,7 +229,8 @@ impl ProtocolAdapter for TelnetAdapter {
             file_transfer: None,
             channel_factory: None,
             on_attached: Some(Arc::new(TelnetSessionAttach {
-                slot: session_id_slot,
+                state: echo_state,
+                app,
             })),
             teardown_delay: self.teardown_delay(),
         })

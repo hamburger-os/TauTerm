@@ -17,12 +17,8 @@
  *   (different `groupId`) or as channels of one connection instance (same
  *   `groupId`, different `channelIndex`);
  * - the same complete triple may appear at most once in a layout;
- * - version 1 payloads are never migrated (`parsePersistedWorkspaceLayout`
- *   returns null): they stored runtime SessionIds, not `ConnectionRef`s. Startup
- *   recognises a structurally valid v1 payload, preserves the raw original
- *   under `workspace.layout.v1.backup` (only when no backup exists yet), deletes
- *   the active key and starts from a default layout. Corrupt or unknown
- *   (non-v1) payloads stay fail-closed and are never overwritten (D14).
+ * - payloads with any version other than `WORKSPACE_LAYOUT_VERSION` or invalid
+ *   structure return `null` / `"invalid"` and stay fail-closed (autosave paused).
  *
  * Parsing/planning are pure. `planWorkspaceRestore` only produces placeholders
  * and assignments; it never connects, spawns, runs scripts or starts transfers
@@ -52,10 +48,6 @@ export type WorkspaceLayoutVersion = 2;
 
 /** ConfigStore key of the active persisted Workspace layout. */
 export const WORKSPACE_LAYOUT_KEY = "workspace.layout";
-/** ConfigStore key that preserves the raw legacy v1 payload before reset. */
-export const WORKSPACE_LAYOUT_V1_BACKUP_KEY = "workspace.layout.v1.backup";
-/** Version marker written by TauTerm <= v0.6.18 (runtime SessionIds per Pane). */
-export const LEGACY_WORKSPACE_LAYOUT_VERSION = 1;
 
 /** Maximum recursion depth that can still yield a valid tree under the Pane cap. */
 const MAX_WORKSPACE_TREE_DEPTH = MAX_WORKSPACE_PANES;
@@ -219,126 +211,16 @@ export function parsePersistedWorkspaceLayout(raw: string | null): ParsedWorkspa
   return { state, refs };
 }
 
-/**
- * Recognise a structurally valid v1 layout written by TauTerm <= v0.6.18.
- *
- * v1 stored runtime SessionIds per Pane, so it cannot become a v2
- * `ConnectionRef` layout without inventing identities. This validator only
- * confirms that the raw payload really is a legacy v1 layout (old tree shape,
- * one Session per Pane, valid selection); its assignments are never migrated or
- * returned to runtime. Truncated/corrupt v1 payloads are NOT legacy: they stay
- * fail-closed so the on-disk evidence is preserved.
- */
-export function isLegacyV1WorkspaceLayout(raw: string | null): boolean {
-  if (typeof raw !== "string" || raw.length === 0) return false;
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return false;
-  }
-  if (!isRecord(parsed) || parsed.version !== LEGACY_WORKSPACE_LAYOUT_VERSION) return false;
-
-  const paneIds = new Set<string>();
-  const splitIds = new Set<string>();
-  const root = parseLayoutNode(parsed.root, paneIds, splitIds, 0);
-  if (
-    !root
-    || paneIds.size < 1
-    || paneIds.size > MAX_WORKSPACE_PANES
-    || countLayoutPanes(root) !== paneIds.size
-  ) {
-    return false;
-  }
-
-  if (typeof parsed.selectedPaneId !== "string" || !paneIds.has(parsed.selectedPaneId)) return false;
-  if (!isRecord(parsed.assignments)) return false;
-
-  const assignedSessionIds = new Set<string>();
-  for (const paneId of collectPaneIds(root)) {
-    const assigned = parsed.assignments[paneId];
-    if (assigned !== null && assigned !== undefined && typeof assigned !== "string") return false;
-    const sessionId = typeof assigned === "string" && assigned.length > 0 ? assigned : null;
-    if (!sessionId) continue;
-    // v1 allowed one runtime Session in at most one Pane; duplicates were rejected
-    // by its parser, so a payload violating that is corrupt rather than legacy.
-    if (assignedSessionIds.has(sessionId)) return false;
-    assignedSessionIds.add(sessionId);
-  }
-  return true;
-}
-
-export type PersistedWorkspaceLayoutKind = "absent" | "valid" | "legacy-v1" | "invalid";
+export type PersistedWorkspaceLayoutKind = "absent" | "valid" | "invalid";
 
 /**
  * Distinguish "no layout has ever been saved" (safe to start fresh), a valid
- * v2 layout, a structurally valid v0.6.18 v1 layout (eligible for a backed-up
- * reset), and a corrupted/unknown payload, which must block autosave so this
- * process never overwrites the on-disk evidence with a default pane.
+ * v2 layout, and a corrupted/unsupported payload, which must block autosave so
+ * this process never overwrites the on-disk evidence with a default pane.
  */
 export function classifyPersistedWorkspaceLayout(raw: string | null): PersistedWorkspaceLayoutKind {
   if (typeof raw !== "string" || raw.length === 0) return "absent";
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return "invalid";
-  }
-  if (!isRecord(parsed)) return "invalid";
-
-  if (parsed.version === WORKSPACE_LAYOUT_VERSION) {
-    return parsePersistedWorkspaceLayout(raw) ? "valid" : "invalid";
-  }
-  if (parsed.version === LEGACY_WORKSPACE_LAYOUT_VERSION) {
-    return isLegacyV1WorkspaceLayout(raw) ? "legacy-v1" : "invalid";
-  }
-  return "invalid";
-}
-
-export type LegacyV1LayoutResetPlan =
-  | {
-    /** Preserve the raw payload under the backup key first, then delete the active key. */
-    action: "backup-and-delete";
-    backupKey: typeof WORKSPACE_LAYOUT_V1_BACKUP_KEY;
-    deleteKey: typeof WORKSPACE_LAYOUT_KEY;
-    raw: string;
-  }
-  | {
-    /** A backup already exists and must not be overwritten; only delete the active key. */
-    action: "delete-only";
-    backupKey: typeof WORKSPACE_LAYOUT_V1_BACKUP_KEY;
-    deleteKey: typeof WORKSPACE_LAYOUT_KEY;
-  };
-
-/**
- * Pure startup plan for a legacy v1 layout.
- *
- * `existingBackup` is whatever is currently stored under
- * `workspace.layout.v1.backup` (`null`/`undefined` when absent). An existing
- * backup is never overwritten. Returns null unless `raw` is a valid legacy v1
- * payload, so non-v1/corrupt input keeps the existing fail-closed handling.
- */
-export function planLegacyV1LayoutReset(
-  raw: string | null,
-  existingBackup: unknown,
-): LegacyV1LayoutResetPlan | null {
-  if (!isLegacyV1WorkspaceLayout(raw)) return null;
-  const backupExists = existingBackup !== null && existingBackup !== undefined;
-  if (backupExists) {
-    return {
-      action: "delete-only",
-      backupKey: WORKSPACE_LAYOUT_V1_BACKUP_KEY,
-      deleteKey: WORKSPACE_LAYOUT_KEY,
-    };
-  }
-  return {
-    action: "backup-and-delete",
-    backupKey: WORKSPACE_LAYOUT_V1_BACKUP_KEY,
-    deleteKey: WORKSPACE_LAYOUT_KEY,
-    raw: raw as string,
-  };
+  return parsePersistedWorkspaceLayout(raw) ? "valid" : "invalid";
 }
 
 /**

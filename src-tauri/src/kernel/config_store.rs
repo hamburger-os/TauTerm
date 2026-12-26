@@ -76,7 +76,6 @@ impl ConfigStore {
         match serde_json::from_str::<PersistedConfigStore>(&raw) {
             Ok(snapshot) if snapshot.version == CONFIG_STORE_VERSION => Ok(snapshot.namespaces),
             Ok(snapshot) => {
-                Self::backup_invalid(path)?;
                 log::warn!(
                     "配置存储版本不受支持: {} (expected {})，已从空配置启动",
                     snapshot.version,
@@ -85,17 +84,10 @@ impl ConfigStore {
                 Ok(HashMap::new())
             }
             Err(error) => {
-                Self::backup_invalid(path)?;
                 log::warn!("配置存储损坏: {}，已从空配置启动", error);
                 Ok(HashMap::new())
             }
         }
-    }
-
-    fn backup_invalid(path: &Path) -> Result<(), ConfigStoreError> {
-        let backup = path.with_extension("json.invalid.bak");
-        std::fs::copy(path, backup).map_err(ConfigStoreError::Io)?;
-        Ok(())
     }
 
     fn persist_snapshot(
@@ -343,7 +335,7 @@ mod tests {
         let store = ConfigStore::new();
         store.configure_persistence(path.clone()).unwrap();
         assert_eq!(store.get::<u64>("test.value"), None);
-        assert!(path.with_extension("json.invalid.bak").exists());
+        assert!(!path.with_extension("json.invalid.bak").exists());
 
         let _ = std::fs::remove_dir_all(dir);
     }

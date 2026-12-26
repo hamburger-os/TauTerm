@@ -975,15 +975,16 @@ assert.deepEqual(favs.rows.filter(r => r.type === "session").map(r => r.summary.
   await service.getTemplate("tpl1");
   await service.saveTemplateFromSession("s1", "Template");
   await service.deleteTemplate("tpl1");
-  await service.exportLibrary("C:/out.json", { kind: "all" });
-  await service.importPreview("C:/in.json");
-  await service.importApply("C:/in.json", "digest", [{ index: 0, action: "create" }]);
+  await service.exportLibrary({ kind: "all" });
+  await service.importPreview();
+  await service.importRepreview("digest");
+  await service.importApply("digest", [{ index: 0, action: "create" }]);
   await service.getDefinition("s1");
   await service.bindInstance("s1", "s2");
   await service.snapshot(); // stateless: each call invokes again
 
   const byCommand = (name) => calls.filter(call => call.command === name);
-  assert.equal(calls.length, 35);
+  assert.equal(calls.length, 36);
   assert.equal(calls[calls.length - 1].command, "session_library_snapshot");
   assert.equal(byCommand("session_library_snapshot").length, 2);
   assert.deepEqual(byCommand("session_library_get")[0].args, { savedSessionId: "s1" });
@@ -1013,9 +1014,10 @@ assert.deepEqual(favs.rows.filter(r => r.type === "session").map(r => r.summary.
   assert.deepEqual(byCommand("session_library_template_get")[0].args, { templateId: "tpl1" });
   assert.deepEqual(byCommand("session_library_template_save_from_session")[0].args, { savedSessionId: "s1", name: "Template" });
   assert.deepEqual(byCommand("session_library_template_delete")[0].args, { templateId: "tpl1" });
-  assert.deepEqual(byCommand("session_library_export")[0].args, { path: "C:/out.json", scope: { kind: "all" } });
-  assert.deepEqual(byCommand("session_library_import_preview")[0].args, { path: "C:/in.json" });
-  assert.deepEqual(byCommand("session_library_import_apply")[0].args, { path: "C:/in.json", expectedDigest: "digest", decisions: [{ index: 0, action: "create" }] });
+  assert.deepEqual(byCommand("session_library_export")[0].args, { scope: { kind: "all" } });
+  assert.equal(byCommand("session_library_import_preview")[0].args, undefined);
+  assert.deepEqual(byCommand("session_library_import_repreview")[0].args, { expectedDigest: "digest" });
+  assert.deepEqual(byCommand("session_library_import_apply")[0].args, { expectedDigest: "digest", decisions: [{ index: 0, action: "create" }] });
   assert.deepEqual(byCommand("session_definition_get")[0].args, { sessionId: "s1" });
   assert.deepEqual(byCommand("session_library_bind_instance")[0].args, { sessionId: "s1", savedSessionId: "s2" });
 
@@ -1030,7 +1032,7 @@ assert.deepEqual(favs.rows.filter(r => r.type === "session").map(r => r.summary.
     "session_library_delete_tag", "session_library_mark_used", "session_library_batch_connect_plan",
     "session_library_templates_list", "session_library_template_get",
     "session_library_template_save_from_session", "session_library_template_delete",
-    "session_library_export", "session_library_reset", "session_library_import_preview", "session_library_import_apply",
+    "session_library_export", "session_library_reset", "session_library_import_preview", "session_library_import_repreview", "session_library_import_apply",
     "session_definition_get", "session_library_bind_instance",
   ];
   assert.deepEqual(Object.values(SESSION_LIBRARY_COMMANDS).sort(), expectedCommands.sort());

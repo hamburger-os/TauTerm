@@ -2,18 +2,14 @@
 //
 // Locks the convergence: Info items never become global alerts; real Degraded items and
 // transient toasts share one bottom-right notification stack whose provider owns stable
-// timers, dedupe, hover/focus pause and message-specific close names; the legacy-library
-// notice lives inline in the Session Library and is acknowledged through ConfigStore.
+// timers, dedupe, hover/focus pause and message-specific close names.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  LEGACY_LIBRARY_NOTICE_ACK_KEY,
-  LEGACY_LIBRARY_NOTICE_ID,
   STARTUP_HEALTH_MESSAGE_KEYS,
   degradedStartupHealthItems,
-  shouldShowLegacyLibraryNotice,
   startupHealthMessageKey,
 } from "../src/core/startup-notices.ts";
 import {
@@ -46,7 +42,6 @@ const runtimeSource = read("src-tauri/src/runtime_health.rs");
 for (const match of runtimeSource.matchAll(/id:\s*"([a-z_]+)"/g)) {
   rustIds.add(match[1]);
 }
-assert.ok(rustIds.has(LEGACY_LIBRARY_NOTICE_ID));
 assert.deepEqual(
   Object.keys(STARTUP_HEALTH_MESSAGE_KEYS).sort(),
   [...rustIds].sort(),
@@ -65,10 +60,6 @@ for (const locale of ["zh-CN", "en-US"]) {
     "notifications.dismissToast",
     "notifications.dismissStartupHealth",
     "startupHealth.unknown",
-    "sessionLibrary.legacyNoticeTitle",
-    "sessionLibrary.legacyNoticeDismiss",
-    "sessionLibrary.legacyNoticeDismissAria",
-    "sessionLibrary.legacyNoticeAckFailed",
   ]) {
     const text = lookup(locale, key);
     assert.equal(typeof text, "string", `${locale} ${key} must exist`);
@@ -78,18 +69,14 @@ for (const locale of ["zh-CN", "en-US"]) {
 assert.equal(startupHealthMessageKey("__missing__"), "startupHealth.unknown");
 
 // Info is informational: only Degraded is a global startup alert.
-const legacyInfo = { id: LEGACY_LIBRARY_NOTICE_ID, level: "info", detail: "preserved" };
-const legacyDegraded = { id: LEGACY_LIBRARY_NOTICE_ID, level: "degraded", detail: "unexpected" };
-assert.deepEqual(degradedStartupHealthItems({ items: [legacyInfo] }), []);
+const driverInfo = { id: "virtual_port_driver", level: "info", detail: "not installed yet" };
+const loggingDegraded = { id: "logging", level: "degraded", detail: "fallback directory" };
+assert.deepEqual(degradedStartupHealthItems({ items: [driverInfo] }), []);
 assert.deepEqual(
-  degradedStartupHealthItems({ items: [legacyInfo, legacyDegraded] }).map(item => item.id),
-  [LEGACY_LIBRARY_NOTICE_ID],
+  degradedStartupHealthItems({ items: [driverInfo, loggingDegraded] }).map(item => item.id),
+  ["logging"],
 );
 assert.deepEqual(degradedStartupHealthItems(null), []);
-assert.equal(shouldShowLegacyLibraryNotice({ items: [legacyInfo] }, false), true);
-assert.equal(shouldShowLegacyLibraryNotice({ items: [legacyInfo] }, true), false);
-assert.equal(shouldShowLegacyLibraryNotice({ items: [legacyDegraded] }, false), false);
-assert.equal(shouldShowLegacyLibraryNotice(null, false), false);
 
 // Provider-independent notification state: adding/removing siblings never moves an
 // existing deadline; hover/focus pause freezes remaining time; duplicates refresh in
@@ -181,7 +168,6 @@ assert.match(
   runtimeSource,
   /enum HealthLevel\s*\{\s*Ok,\s*(?:\/\/\/[^\n]*\n\s*)?Info,\s*Degraded,\s*Fatal,/s,
 );
-assert.match(libSource, /"legacy_library_preserved",\s*runtime_health::HealthLevel::Info,/);
 assert.match(
   libSource,
   /"virtual_port_privilege",\s*runtime_health::HealthLevel::Info,\s*format!\("privileged service unavailable/,
@@ -229,16 +215,10 @@ assert.ok(toastSource.includes("onBlur"));
 assert.ok(toastSource.includes("onPause"));
 assert.ok(toastSource.includes("onResume"));
 
-// Legacy is an inline, persistently acknowledged Session Library notice, never a global alert.
+// Zero-compat policy: legacy sessions.json notice and banner plumbing are removed.
 const panelSource = read("src/components/SessionLibrary/SessionLibraryPanel.tsx");
-assert.ok(panelSource.includes("LEGACY_LIBRARY_NOTICE_ACK_KEY"));
-assert.ok(panelSource.includes('invoke<boolean | null>("get_config"'));
-assert.ok(panelSource.includes('invoke("set_config", { key: LEGACY_LIBRARY_NOTICE_ACK_KEY, value: true })'));
-assert.ok(panelSource.includes('data-testid="library-legacy-notice"'));
-assert.ok(panelSource.includes("library-legacy-notice-dismiss"));
-assert.ok(LEGACY_LIBRARY_NOTICE_ACK_KEY.startsWith("ui."));
+assert.ok(!panelSource.includes("legacy_library_preserved"));
 assert.ok(!toastContext.includes("legacy_library_preserved"));
-assert.ok(!toastContext.includes("shouldShowLegacyLibraryNotice"));
 
 // The E2E contract targets the persistent closable notification and rejects the old banner.
 const e2eSource = read("tests/e2e/specs/fault-injection.spec.js");
@@ -251,5 +231,5 @@ assert.ok(!e2eSource.includes('pointerEvents).toBe("none")'));
 
 console.log(
   `startup-health/notification contract: ${rustIds.size} recorded ids mapped, both locales covered, `
-  + "Info stays non-global, legacy notice acknowledges through ConfigStore, stack owns timers and accessible close names.",
+  + "Info stays non-global, stack owns timers and accessible close names.",
 );

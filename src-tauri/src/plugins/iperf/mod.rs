@@ -26,9 +26,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::app_error::AppError;
-use crate::kernel::plugin_adapter::{
-    ProtocolAdapter, ProtocolConnection, SessionAttach, SessionService,
-};
+use crate::kernel::plugin_adapter::{ProtocolAdapter, ProtocolConnection, SessionService};
 use crate::kernel::plugin_runtime::SessionRuntimeRegistry;
 use crate::session::SessionError;
 
@@ -297,19 +295,6 @@ pub struct IperfRuntime {
     pub lifecycle: tokio::sync::Mutex<()>,
 }
 
-struct RuntimeAttach {
-    runtime: Arc<IperfRuntime>,
-    runtimes: SessionRuntimeRegistry<IperfRuntime>,
-}
-impl SessionAttach for RuntimeAttach {
-    fn on_attached(&self, session_id: &str) {
-        self.runtimes.attach(session_id, &self.runtime);
-    }
-    fn on_detached(&self, session_id: &str) {
-        self.runtimes.detach(session_id, &self.runtime);
-    }
-}
-
 impl IperfRuntime {
     /// 创建新的 iperf 侧通道
     pub fn new(config: IperfConfig) -> Self {
@@ -412,10 +397,7 @@ impl ProtocolAdapter for IperfAdapter {
             service: Some(runtime.clone()),
             file_transfer: None,
             channel_factory: None,
-            on_attached: Some(Arc::new(RuntimeAttach {
-                runtime,
-                runtimes: self.runtimes.clone(),
-            })),
+            on_attached: Some(self.runtimes.attach_hook(runtime)),
             teardown_delay: Duration::from_millis(100),
         })
     }

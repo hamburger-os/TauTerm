@@ -42,7 +42,8 @@ const MAX_RETENTION_DAYS: u64 = 365;
 static LOG_SENDER: Mutex<Option<mpsc::SyncSender<LogEntry>>> = Mutex::new(None);
 static SYSTEM_LOG_ENABLED: AtomicBool = AtomicBool::new(true);
 static SESSION_LOG_ENABLED: AtomicBool = AtomicBool::new(true);
-static SYSTEM_LOG_MIN_LEVEL: Mutex<String> = Mutex::new(String::new());
+/// Encoded `log::Level` (1=Error, 2=Warn, 3=Info, 4=Debug, 5=Trace) for lock-free hot-path checks.
+static SYSTEM_LOG_MIN_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
 static ACTIVE_SESSION_LOGS: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
@@ -125,17 +126,39 @@ fn parse_level(value: &str) -> Option<log::Level> {
     }
 }
 
-fn configured_system_level() -> Result<log::Level, String> {
-    let level = SYSTEM_LOG_MIN_LEVEL
-        .lock()
-        .map_err(|error| format!("system log level lock poisoned: {error}"))?;
-    Ok(parse_level(if level.is_empty() { "info" } else { &level }).unwrap_or(log::Level::Info))
+fn encode_level(level: log::Level) -> u8 {
+    match level {
+        log::Level::Error => 1,
+        log::Level::Warn => 2,
+        log::Level::Info => 3,
+        log::Level::Debug => 4,
+        log::Level::Trace => 5,
+    }
+}
+
+fn decode_level(raw: u8) -> log::Level {
+    match raw {
+        1 => log::Level::Error,
+        2 => log::Level::Warn,
+        3 => log::Level::Info,
+        4 => log::Level::Debug,
+        5 => log::Level::Trace,
+        _ => log::Level::Info,
+    }
+}
+
+fn level_name(level: log::Level) -> &'static str {
+    match level {
+        log::Level::Error => "error",
+        log::Level::Warn => "warn",
+        log::Level::Info => "info",
+        log::Level::Debug => "debug",
+        log::Level::Trace => "trace",
+    }
 }
 
 fn system_level_allows(level: log::Level) -> bool {
-    configured_system_level()
-        .map(|minimum| level <= minimum)
-        .unwrap_or(false)
+    encode_level(level) <= SYSTEM_LOG_MIN_LEVEL.load(Ordering::Relaxed)
 }
 
 pub struct LogBridge;
@@ -170,14 +193,10 @@ impl Log for LogBridge {
 }
 
 pub fn set_system_log_config(enabled: bool, level: &str) -> Result<(), String> {
-    let normalized = level.trim().to_ascii_lowercase();
-    if parse_level(&normalized).is_none() {
+    let Some(parsed) = parse_level(level) else {
         return Err(format!("unsupported system log level: {level}"));
-    }
-    let mut guard = SYSTEM_LOG_MIN_LEVEL
-        .lock()
-        .map_err(|error| format!("system log level lock poisoned: {error}"))?;
-    *guard = normalized;
+    };
+    SYSTEM_LOG_MIN_LEVEL.store(encode_level(parsed), Ordering::Relaxed);
     SYSTEM_LOG_ENABLED.store(enabled, Ordering::Relaxed);
 
     // Runtime filtering belongs to LogBridge. Keeping the global facade ceiling at Trace makes the
@@ -187,16 +206,10 @@ pub fn set_system_log_config(enabled: bool, level: &str) -> Result<(), String> {
 }
 
 pub fn system_log_config_checked() -> Result<(bool, String), String> {
-    let level = SYSTEM_LOG_MIN_LEVEL
-        .lock()
-        .map_err(|error| format!("system log level lock poisoned: {error}"))?;
+    let level = decode_level(SYSTEM_LOG_MIN_LEVEL.load(Ordering::Relaxed));
     Ok((
         SYSTEM_LOG_ENABLED.load(Ordering::Relaxed),
-        if level.is_empty() {
-            "info".to_string()
-        } else {
-            level.clone()
-        },
+        level_name(level).to_string(),
     ))
 }
 

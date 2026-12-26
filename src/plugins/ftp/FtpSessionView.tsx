@@ -1,8 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
-import FileManagerPanel from "../../components/FileManager/FileManagerPanel";
 import GlassButton from "../../components/common/GlassButton";
 import Icon from "../../components/common/Icon";
 import SegmentedControl from "../../components/common/SegmentedControl";
@@ -16,6 +15,8 @@ import {
   type FtpServerStatus, type FtpStatus,
 } from "./runtime";
 import styles from "./FtpSessionView.module.css";
+
+const FileManagerPanel = lazy(() => import("../../components/FileManager/FileManagerPanel"));
 
 export function FtpStatusBar({ sessionId }: { sessionId: string }) {
   const { t } = useTranslation();
@@ -174,7 +175,9 @@ export default function FtpSessionView({ sessionId }: { sessionId: string }) {
                 </div>
                 {side === "client" && status.client_id && (
                   <div className={styles.fileManager}>
-                    <FileManagerPanel key={status.client_id} sessionId={sessionId} isConnected protocol="ftp" ftpClientId={status.client_id} />
+                    <Suspense fallback={<div className={styles.message}>{t("common.loading")}</div>}>
+                      <FileManagerPanel key={status.client_id} sessionId={sessionId} isConnected protocol="ftp" ftpClientId={status.client_id} />
+                    </Suspense>
                   </div>
                 )}
                 {side === "server" && <ServerActivity status={status.server} />}

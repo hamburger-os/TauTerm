@@ -8,6 +8,12 @@ use std::io::{self, Write};
 use std::path::Path;
 
 pub fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
+    if path.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            format!("target path is a directory: {}", path.display()),
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

@@ -50,7 +50,10 @@ impl SessionDataPlane {
                         break;
                     }
                     match subscription.recv() {
-                        Ok(DataPlaneEvent::Data(data)) => on_data(event_identity.clone(), data),
+                        Ok(DataPlaneEvent::Data { payload, .. }) => {
+                            on_data(event_identity.clone(), payload.to_vec())
+                        }
+                        Ok(DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. }) => {}
                         Ok(DataPlaneEvent::Closed(info)) => {
                             if !event_shutdown_requested.load(Ordering::Acquire) {
                                 on_disconnect(event_identity.clone(), info.into());

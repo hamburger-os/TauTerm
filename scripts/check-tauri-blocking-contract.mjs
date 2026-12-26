@@ -59,23 +59,30 @@ const violations = [];
 for (const file of rustFiles(root)) {
   const source = fs.readFileSync(file, "utf8");
   for (const command of commandBlocks(source)) {
-    if (command.isAsync) continue;
     const matched = riskyPatterns.filter(([, pattern]) => pattern.test(command.body)).map(([label]) => label);
-    if (matched.length) {
-      const line = source.slice(0, command.offset).split("\n").length;
-      violations.push(path.relative(".", file) + ":" + line + " " + command.name + ": " + matched.join(", "));
+    if (!matched.length) continue;
+    if (command.isAsync && /\b(?:spawn_blocking|run_library_blocking|with_virtual_port_backend)\b/.test(command.body)) {
+      continue;
     }
+    const line = source.slice(0, command.offset).split("\n").length;
+    const mode = command.isAsync ? "async without spawn_blocking" : "sync";
+    violations.push(`${path.relative(".", file)}:${line} ${command.name} (${mode}): ${matched.join(", ")}`);
   }
 }
 
 // Confirmed transport writes/resizes and child teardown are high-frequency or blocking operations.
-// Their only WebView command definitions live in the dedicated async IPC boundary; commands.rs must
+// Their only WebView command definitions live in the dedicated async IPC boundary; commands must
 // not grow a second synchronous/legacy implementation that can accidentally be registered again.
 const libSource = fs.readFileSync(path.join(root, "lib.rs"), "utf8");
 const ipcSource = fs.readFileSync(path.join(root, "ipc_transport.rs"), "utf8");
-const commandsSource = fs.readFileSync(path.join(root, "commands.rs"), "utf8");
+const commandFiles = rustFiles(root).filter(file => {
+  const rel = path.relative(root, file).replace(/\\/g, "/");
+  return rel === "commands.rs" || rel.startsWith("commands/");
+});
 const ipcCommands = new Map(commandBlocks(ipcSource).map(command => [command.name, command]));
-const legacyCommands = new Set(commandBlocks(commandsSource).map(command => command.name));
+const legacyCommands = new Set(
+  commandFiles.flatMap(file => commandBlocks(fs.readFileSync(file, "utf8")).map(command => command.name)),
+);
 const transportIpcCommands = ["write_data", "resize_pty", "close_channel"];
 
 for (const name of transportIpcCommands) {

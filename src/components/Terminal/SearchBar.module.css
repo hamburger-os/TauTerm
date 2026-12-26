@@ -4,6 +4,7 @@
   gap: 4px;
   padding: 6px 10px;
   border-radius: 0 var(--radius-lg) 0 var(--radius-md);
+  z-index: var(--z-overlay);
 }
 
 .input {

@@ -8,7 +8,7 @@ import * as sessionViews from "../src/core/session-views.ts";
 import { initialTransferState, transferReducer, latestActiveTaskForSession } from "../src/core/transfer-state.ts";
 
 const tab = (runtimeId, extra = {}) => ({
-  id: "saved", runtimeId, name: "Session", connection_type: "dummy", pluginId: "dummy",
+  id: "saved", runtimeId, name: "Session", pluginId: "dummy",
   endpoint: "local", state: "connected", stats: { txBytes: 0, rxBytes: 0 }, connectedAt: 1, ...extra,
 });
 let sessions = sessionReducer(initialSessionState, { type: "SESSION_CONNECTED", tab: tab("1") });
@@ -99,9 +99,9 @@ assert.equal(sessions.tabs.length, 1, "a new root does not inherit children from
 // slots start higher than 0 must not let an auto-created channel 0 steal its selected view.
 {
   const restoredSlots = [
-    { id: "slot-root", runtimeId: null, name: "Slots", connection_type: "dummy", pluginId: "dummy", endpoint: "host:22", state: "disconnected", stats: { txBytes: 0, rxBytes: 0 }, connectedAt: null, savedSessionId: "asset-slots", instanceGroupId: "g-slots", restored: true },
-    { id: "slot-ch2", runtimeId: null, name: "Channel 3", connection_type: "dummy", pluginId: "dummy", endpoint: "host:22", state: "disconnected", stats: { txBytes: 0, rxBytes: 0 }, connectedAt: null, parentId: "slot-root", channelIndex: 2, savedSessionId: "asset-slots", instanceGroupId: "g-slots", restored: true },
-    { id: "slot-ch5", runtimeId: null, name: "Channel 6", connection_type: "dummy", pluginId: "dummy", endpoint: "host:22", state: "disconnected", stats: { txBytes: 0, rxBytes: 0 }, connectedAt: null, parentId: "slot-root", channelIndex: 5, savedSessionId: "asset-slots", instanceGroupId: "g-slots", restored: true },
+    { id: "slot-root", runtimeId: null, name: "Slots", pluginId: "dummy", endpoint: "host:22", state: "disconnected", stats: { txBytes: 0, rxBytes: 0 }, connectedAt: null, savedSessionId: "asset-slots", instanceGroupId: "g-slots", restored: true },
+    { id: "slot-ch2", runtimeId: null, name: "Channel 3", pluginId: "dummy", endpoint: "host:22", state: "disconnected", stats: { txBytes: 0, rxBytes: 0 }, connectedAt: null, parentId: "slot-root", channelIndex: 2, savedSessionId: "asset-slots", instanceGroupId: "g-slots", restored: true },
+    { id: "slot-ch5", runtimeId: null, name: "Channel 6", pluginId: "dummy", endpoint: "host:22", state: "disconnected", stats: { txBytes: 0, rxBytes: 0 }, connectedAt: null, parentId: "slot-root", channelIndex: 5, savedSessionId: "asset-slots", instanceGroupId: "g-slots", restored: true },
   ];
   let slotState = sessionReducer(initialSessionState, { type: "RESTORE_WORKSPACE", tabs: restoredSlots, activeTabId: "slot-ch2" });
   slotState = sessionReducer(slotState, {
@@ -557,7 +557,7 @@ const openChannelOutcomes = [];
 const sessionContext = loadModule("../src/context/SessionContext.tsx", name => {
   if (name === "react") return {
     createContext: () => ({ Provider: "provider" }), useContext: () => null,
-    useCallback: callback => callback, useRef: value => ({ current: value }),
+    useCallback: callback => callback, useMemo: fn => fn(), useRef: value => ({ current: value }),
     useEffect: effect => sessionEffects.push(effect),
     useState: initial => {
       let value = typeof initial === "function" ? initial() : initial;
@@ -635,7 +635,7 @@ const sessionEvent = (name, payload) => {
 };
 const connectedPayload = (id, runtimeId, parentId = null) => ({
   session_id: id, runtime_id: runtimeId, parent_id: parentId,
-  plugin_id: "dummy", connection_type: "dummy", endpoint: "local", params: {},
+  plugin_id: "dummy", endpoint: "local", params: {},
 });
 const delivered = [];
 contextValue.onSessionData((id, bytes) => delivered.push([id, new TextDecoder().decode(bytes)]));
@@ -655,7 +655,6 @@ const eventConnected = (sessionId, runtimeId, extra = {}) => sessionEvent("sessi
   session_id: sessionId,
   runtime_id: runtimeId,
   plugin_id: "dummy",
-  connection_type: "dummy",
   endpoint: "local",
   params: {},
   saved_session_id: null,
@@ -740,13 +739,13 @@ const resetWorkspace = (tabs, activeTabId = null) => {
   contextValue.restoreWorkspaceTabs(tabs, activeTabId);
 };
 const restoredRootTab = (id, groupId, extra = {}) => ({
-  id, runtimeId: null, name: "Saved slots", connection_type: "dummy", pluginId: "dummy", endpoint: "host:22",
+  id, runtimeId: null, name: "Saved slots", pluginId: "dummy", endpoint: "host:22",
   state: "disconnected", params: {}, stats: { txBytes: 0, rxBytes: 0 }, connectedAt: null,
   parentId: null, elevated: false, savedSessionId: "asset-slots", instanceGroupId: groupId,
   restored: true, offlineOpened: false, configRevision: 1, definitionRevision: 0, ...extra,
 });
 const restoredChannelTab = (id, rootId, channelIndex, extra = {}) => ({
-  id, runtimeId: null, name: `Channel ${channelIndex + 1}`, connection_type: "dummy", pluginId: "dummy", endpoint: "host:22",
+  id, runtimeId: null, name: `Channel ${channelIndex + 1}`, pluginId: "dummy", endpoint: "host:22",
   state: "disconnected", stats: { txBytes: 0, rxBytes: 0 }, connectedAt: null,
   parentId: rootId, channelIndex, elevated: false, savedSessionId: "asset-slots",
   instanceGroupId: "group-slots", restored: true, offlineOpened: false, configRevision: 1, definitionRevision: 0, ...extra,
@@ -779,12 +778,12 @@ const restoredChannelTab = (id, rootId, channelIndex, extra = {}) => ({
   eventConnected(rootId, "runtime-30", { saved_session_id: "asset-slots", name: "Saved slots", is_container: true });
   sessionEvent("session-connected", {
     session_id: "live-ch2", runtime_id: "runtime-30", parent_id: rootId, channel_index: 2,
-    plugin_id: "dummy", connection_type: "dummy", endpoint: "host:22", params: {},
+    plugin_id: "dummy", endpoint: "host:22", params: {},
     saved_session_id: "asset-slots",
   });
   sessionEvent("session-connected", {
     session_id: "live-ch5", runtime_id: "runtime-30", parent_id: rootId, channel_index: 5,
-    plugin_id: "dummy", connection_type: "dummy", endpoint: "host:22", params: {},
+    plugin_id: "dummy", endpoint: "host:22", params: {},
     saved_session_id: "asset-slots",
   });
 }
@@ -819,12 +818,12 @@ const restoredChannelTab = (id, rootId, channelIndex, extra = {}) => ({
   eventConnected(rootId, "runtime-31", { saved_session_id: "asset-slots", is_container: true });
   sessionEvent("session-connected", {
     session_id: "direct-live-ch2", runtime_id: "runtime-31", parent_id: rootId, channel_index: 2,
-    plugin_id: "dummy", connection_type: "dummy", endpoint: "host:22", params: {},
+    plugin_id: "dummy", endpoint: "host:22", params: {},
     saved_session_id: "asset-slots",
   });
   sessionEvent("session-connected", {
     session_id: "direct-live-ch5", runtime_id: "runtime-31", parent_id: rootId, channel_index: 5,
-    plugin_id: "dummy", connection_type: "dummy", endpoint: "host:22", params: {},
+    plugin_id: "dummy", endpoint: "host:22", params: {},
     saved_session_id: "asset-slots",
   });
 }

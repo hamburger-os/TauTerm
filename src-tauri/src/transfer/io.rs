@@ -17,17 +17,18 @@ pub const C: u8 = 0x43;
 /// 'G' 字节常量 — YMODEM-g 流模式请求（WANTG）
 pub const G: u8 = 0x47;
 
-/// 从串口读取一个字节（带超时）
-///
-/// 以 10ms 轮询间隔读取，总等待不超过 `timeout_ms`。
-/// 返回 `Ok(Some(byte))` 收到字节，`Ok(None)` 超时，`Err` I/O 错误。
-pub fn read_byte_with_timeout(
+/// 从串口读取一个字节（带超时，支持取消回调）
+pub fn read_byte_with_timeout_cancellable(
     port: &mut Box<dyn crate::transfer::protocol::TransferIo>,
     timeout_ms: u64,
+    cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Option<u8>, Box<dyn std::error::Error>> {
     let mut buf = [0u8; 1];
     let start = Instant::now();
     loop {
+        if cancel() {
+            return Err("传输已取消".into());
+        }
         match port.read(&mut buf) {
             Ok(1) => return Ok(Some(buf[0])),
             Ok(_) => {}
@@ -39,6 +40,17 @@ pub fn read_byte_with_timeout(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// 从串口读取一个字节（带超时）
+///
+/// 以 10ms 轮询间隔读取，总等待不超过 `timeout_ms`。
+/// 返回 `Ok(Some(byte))` 收到字节，`Ok(None)` 超时，`Err` I/O 错误。
+pub fn read_byte_with_timeout(
+    port: &mut Box<dyn crate::transfer::protocol::TransferIo>,
+    timeout_ms: u64,
+) -> Result<Option<u8>, Box<dyn std::error::Error>> {
+    read_byte_with_timeout_cancellable(port, timeout_ms, &mut || false)
 }
 
 /// 清空端口接收缓冲区
@@ -150,12 +162,16 @@ pub fn wait_for_nak_or_c(
     port: &mut Box<dyn crate::transfer::protocol::TransferIo>,
     timeout_ms: u64,
     max_retries: u32,
+    cancel: &mut dyn FnMut() -> bool,
 ) -> Result<WaitResult, Box<dyn std::error::Error>> {
     let start = std::time::Instant::now();
     let mut last_can = false;
     let mut retry_count: u32 = 0;
 
     loop {
+        if cancel() {
+            return Err("传输已取消".into());
+        }
         if start.elapsed() > std::time::Duration::from_millis(timeout_ms) {
             return Err(format!(
                 "等待接收方就绪信号超时（{}ms），已重试 {} 次",
@@ -164,7 +180,7 @@ pub fn wait_for_nak_or_c(
             .into());
         }
 
-        match read_byte_with_timeout(port, 200)? {
+        match read_byte_with_timeout_cancellable(port, 200, cancel)? {
             Some(C) => {
                 log::debug!("wait_for_nak_or_c: received 'C' (WANTCRC)");
                 return Ok(WaitResult::WantCrc);

@@ -5,8 +5,11 @@
 
 pub(crate) mod config;
 pub(crate) mod files;
+pub(crate) mod logging;
 pub(crate) mod platform;
+pub(crate) mod scripting;
 pub(crate) mod session_library;
+pub(crate) mod transfer;
 
 use crate::app_error::AppError;
 use crate::kernel::log_engine::{
@@ -26,12 +29,14 @@ use crate::AppState;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
+use ts_rs::TS;
 
 // ── 数据结构 ────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct ConnectionTypeInfo {
     pub id: String,
     pub label: String,
@@ -41,12 +46,15 @@ pub struct ConnectionTypeInfo {
     pub content_type: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct EndpointItem {
     pub name: String,
     pub description: String,
-    pub connection_type: String,
+    pub plugin_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "Record<string, unknown>")]
     pub params: Option<Value>,
 }
 
@@ -56,7 +64,6 @@ pub struct TabInfo {
     pub runtime_id: crate::session::RuntimeId,
     pub id: String,
     pub name: String,
-    pub connection_type: String,
     pub endpoint: String,
     pub state: String,
     pub plugin_id: String,
@@ -70,12 +77,9 @@ pub struct TabInfo {
     pub elevated: bool,
     #[serde(default)]
     pub is_container: bool,
-    /// Saved Session Library asset this tab is bound to (`null` for temporary instances). New
-    /// fields stay snake_case on the wire while the pre-existing fields above remain camelCase.
-    #[serde(rename = "saved_session_id")]
+    /// Saved Session Library asset this tab is bound to (`null` for temporary instances).
     pub saved_session_id: Option<String>,
     /// Captured engineering-definition revision of the instance (0 when it has none).
-    #[serde(rename = "definition_revision")]
     pub definition_revision: u64,
 }
 
@@ -166,7 +170,7 @@ pub async fn enumerate_endpoints(
         .map(|endpoint| EndpointItem {
             name: endpoint.name,
             description: endpoint.description,
-            connection_type: plugin_id.to_string(),
+            plugin_id: plugin_id.to_string(),
             params: endpoint.params,
         })
         .collect())
@@ -384,18 +388,16 @@ fn close_authorization_for_disconnect(
     }
 }
 
-/// Validate the exit snapshot before any root is closed. A stop confirmation (`true`) always needs
-/// a token; a clean pass (`false`) may omit it for legacy callers, but still re-checks active work.
+/// Validate the exit snapshot before any root is closed. Every exit call must present the
+/// authoritative `guard_revision` observed when inspecting active work.
 fn verify_exit_guard_snapshot(
     store: &crate::kernel::session_store::SessionStore,
-    stop_active_work: bool,
-    guard_revision: Option<u64>,
+    guard_revision: u64,
 ) -> Result<(), AppError> {
-    match guard_revision {
-        Some(expected) if expected != store.guard_revision() => Err(stale_guard_error()),
-        None if stop_active_work => Err(stale_guard_error()),
-        _ => Ok(()),
+    if guard_revision != store.guard_revision() {
+        return Err(stale_guard_error());
     }
+    Ok(())
 }
 
 /// Reject a close whose confirmation token no longer matches the authoritative snapshot.
@@ -597,6 +599,20 @@ pub fn switch_active_session(
     Ok(())
 }
 
+/// Evict a disconnected handle once its workspace view/tab is closed so memory and retired
+/// credential references are not pinned until process exit.
+#[tauri::command]
+pub fn remove_disconnected_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<bool, AppError> {
+    let mut store = state
+        .session_store
+        .lock()
+        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+    Ok(store.remove_disconnected_session(&session_id))
+}
+
 /// 标签页重排序
 #[tauri::command]
 pub fn reorder_tabs(state: State<'_, AppState>, session_ids: Vec<String>) -> Result<(), AppError> {
@@ -625,7 +641,6 @@ pub fn get_tabs(state: State<'_, AppState>) -> Result<Vec<TabInfo>, AppError> {
                 runtime_id: h.runtime_id,
                 id: id.clone(),
                 name: h.name.clone(),
-                connection_type: h.plugin_id.clone(),
                 endpoint: h.endpoint.clone(),
                 state: match h.state {
                     SessionState::Connected => "connected".into(),
@@ -658,7 +673,6 @@ pub fn get_tabs(state: State<'_, AppState>) -> Result<Vec<TabInfo>, AppError> {
                     runtime_id: sub.runtime_id,
                     id: sub.id.clone(),
                     name: sub.name.clone(),
-                    connection_type: h.plugin_id.clone(),
                     endpoint: h.endpoint.clone(),
                     state: match sub.state {
                         SessionState::Connected => "connected".into(),
@@ -736,8 +750,9 @@ pub fn release_usage_holder(state: State<'_, AppState>, holder_id: u64) -> Resul
 
 /// Result of the exit shutdown: number of roots that were successfully closed in the store, and
 /// per-session close/cleanup failures. Failures never abort the remaining teardown.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
 pub struct ShutdownAllResult {
     pub closed_roots: usize,
     pub failed: Vec<ShutdownFailure>,
@@ -795,24 +810,28 @@ async fn finish_shutdown_cleanups(
 /// `RunEvent::Exit` fallback remains in place for exits that bypass the confirmation flow.
 #[tauri::command]
 pub async fn shutdown_all_sessions_for_exit(
+    app: AppHandle,
     state: State<'_, AppState>,
     stop_active_work: Option<bool>,
-    guard_revision: Option<u64>,
+    guard_revision: u64,
 ) -> Result<ShutdownAllResult, AppError> {
     let stop_active_work = stop_active_work.unwrap_or(false);
     // Validate the confirmation snapshot and lock out new work before closing anything.
-    let confirmed_roots: std::collections::HashSet<RuntimeIdentity> = {
+    let (confirmed_roots, initial_cancels) = {
         let mut store = state
             .session_store
             .lock()
             .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        verify_exit_guard_snapshot(&store, stop_active_work, guard_revision)?;
+        verify_exit_guard_snapshot(&store, guard_revision)?;
         let roots = store.live_root_identities();
+        let mut cancels = Vec::new();
         if stop_active_work {
             // Enter draining for every confirmed live root in the same critical section as the
             // revision check: no new transfer/script/lease/child channel is admitted afterwards.
             for identity in &roots {
-                let _ = store.mark_draining(identity);
+                if let Ok(root_cancels) = store.mark_draining(identity) {
+                    cancels.extend(root_cancels);
+                }
             }
         } else {
             for identity in &roots {
@@ -830,8 +849,18 @@ pub async fn shutdown_all_sessions_for_exit(
                 }
             }
         }
-        roots.into_iter().collect()
+        (
+            roots
+                .into_iter()
+                .collect::<std::collections::HashSet<RuntimeIdentity>>(),
+            cancels,
+        )
     };
+    // Trigger every registered plugin activity cancellation immediately after releasing the lock
+    // so roots #2..N stop concurrently instead of waiting for root #1's drain window.
+    for cancel in initial_cancels {
+        cancel();
+    }
     let mut outcome = ShutdownAllOutcome {
         closed_roots: 0,
         cleanups: Vec::new(),
@@ -856,6 +885,7 @@ pub async fn shutdown_all_sessions_for_exit(
             break;
         }
         let mut progressed = false;
+        let mut to_drain: Vec<RuntimeIdentity> = Vec::new();
         for identity in pending_roots {
             if stop_active_work && !confirmed_roots.contains(&identity) {
                 // A root/runtime generation created after the confirmation snapshot must not be
@@ -868,31 +898,61 @@ pub async fn shutdown_all_sessions_for_exit(
                 });
                 continue;
             }
+            to_drain.push(identity);
+        }
+        if !to_drain.is_empty() {
             let authorization = if stop_active_work {
                 CloseAuthorization::ExitDraining
             } else {
                 CloseAuthorization::ExitClean
             };
-            match drain_and_close_root(&state, &identity, authorization, false).await {
-                Ok(root_outcome) => {
-                    if let Some(cleanup) = root_outcome.cleanup {
+            let mut join_set = tokio::task::JoinSet::new();
+            for identity in to_drain {
+                let app_clone = app.clone();
+                join_set.spawn(async move {
+                    let state_ref = app_clone.state::<AppState>();
+                    let result =
+                        drain_and_close_root(&state_ref, &identity, authorization, false).await;
+                    (identity, result)
+                });
+            }
+            let mut results = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok(item) => results.push(item),
+                    Err(error) => {
                         progressed = true;
-                        outcome.closed_roots += 1;
-                        outcome.cleanups.push(cleanup);
+                        outcome.failed.push(ShutdownFailure {
+                            session_id: "exit-drain-worker".to_string(),
+                            message: format!(
+                                "[internal_error] exit drain worker panicked: {error}"
+                            ),
+                        });
                     }
                 }
-                Err(error) if error.code == "session_runtime_changed" => {
-                    // Another close path retired this generation, or a reconnect replaced it.
-                    // Re-scan so a replacement generation is drained before exit reports success.
-                    progressed = true;
-                }
-                Err(error) => {
-                    progressed = true;
-                    failed_sessions.insert(identity.session_id.clone());
-                    outcome.failed.push(ShutdownFailure {
-                        session_id: identity.session_id,
-                        message: format!("[{}] {}", error.code, error.detail),
-                    });
+            }
+            for (identity, result) in results {
+                match result {
+                    Ok(root_outcome) => {
+                        if let Some(cleanup) = root_outcome.cleanup {
+                            progressed = true;
+                            outcome.closed_roots += 1;
+                            outcome.cleanups.push(cleanup);
+                        }
+                    }
+                    Err(error) if error.code == "session_runtime_changed" => {
+                        // Another close path retired this generation, or a reconnect replaced it.
+                        // Re-scan so a replacement generation is drained before exit reports success.
+                        progressed = true;
+                    }
+                    Err(error) => {
+                        progressed = true;
+                        failed_sessions.insert(identity.session_id.clone());
+                        outcome.failed.push(ShutdownFailure {
+                            session_id: identity.session_id,
+                            message: format!("[{}] {}", error.code, error.detail),
+                        });
+                    }
                 }
             }
         }
@@ -1020,904 +1080,54 @@ pub async fn open_channel(
 
 #[tauri::command]
 pub async fn credential_storage_status(
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<crate::security::credential_store::CredentialStorageStatus, AppError> {
-    Ok(state.credential_store.status())
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        Ok(state.credential_store.status())
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("credential status worker panicked: {error}")))?
 }
 
 #[tauri::command]
 pub async fn unlock_credential_vault(
-    state: State<'_, AppState>,
+    app: AppHandle,
     master_password: String,
 ) -> Result<(), AppError> {
-    let master_password = zeroize::Zeroizing::new(master_password);
-    state
-        .credential_store
-        .unlock_fallback(&master_password)
-        .map_err(|error| match error {
-            CredentialStoreError::InvalidMasterPassword => {
-                AppError::new("credential_invalid_password", error.to_string())
-            }
-            CredentialStoreError::LockError => {
-                AppError::internal(format!("credential store lock poisoned: {error}"))
-            }
-            other => AppError::new("credential_unlock_failed", other.to_string()),
-        })?;
-    // Startup reconciliation runs before the fallback vault can be unlocked on headless hosts.
-    // Retry the same idempotent orphan sweep as soon as credentials become readable.
-    crate::commands::session_library::sweep_orphan_credentials(&state);
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn lock_credential_vault(state: State<'_, AppState>) -> Result<(), AppError> {
-    state.credential_store.lock_fallback();
-    Ok(())
-}
-
-// ── 日志引擎命令 ────────────────────────────────────
-
-/// 启动会话数据日志记录
-///
-/// 锁顺序：session_store → log_engine（与 write_data 保持一致，避免死锁）
-#[tauri::command]
-pub async fn start_session_log(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<String, AppError> {
-    // 先锁定 session_store 读取会话信息（锁在块结束时释放）
-    let (identity, session_name, port_name, data_mode) = {
-        let store = state
-            .session_store
-            .lock()
-            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        // 解析子连接 ID → 父会话（子连接不在 HashMap 中）
-        let resolved_id = store
-            .resolve_parent_id(&session_id)
-            .unwrap_or(session_id.clone());
-        let handle = store.get_session(&resolved_id).ok_or_else(|| {
-            AppError::new("session_not_found", store.session_not_found(&resolved_id))
-        })?;
-        let identity = store.runtime_identity(&resolved_id).ok_or_else(|| {
-            AppError::new(
-                "session_not_connected",
-                "the logged session has no live runtime",
-            )
-        })?;
-        (
-            identity,
-            handle.name.clone(),
-            handle.endpoint.clone(),
-            handle
-                .params
-                .get("data_mode")
-                .and_then(|v| v.as_str())
-                .unwrap_or("text")
-                .to_string(),
-        )
-    };
-
-    // 只在短临界区读取配置并克隆 sender；ACK 等待不得持有 LogEngine 锁。
-    let log_sender = {
-        let log_engine = state
-            .log_engine
-            .lock()
-            .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
-        let config = log_engine
-            .get_config()
-            .map_err(|error| AppError::new("log_config_read_failed", error))?;
-        if !config.session_enabled {
-            return Err(AppError::new(
-                "log_session_disabled",
-                "Session Data Log is disabled in Settings",
-            ));
-        }
-        log_engine.sender()
-    };
-
-    let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
-    let cmd = LogEntry::Command(crate::kernel::log_engine::LogCommand::StartSession {
-        session_id: session_id.clone(),
-        session_name,
-        port_name,
-        data_mode,
-        response: response_tx,
-    });
-
-    log_sender.try_send(cmd).map_err(|error| {
-        AppError::new(
-            "log_control_busy",
-            format!("log control queue rejected the start request: {error}"),
-        )
-    })?;
-
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        response_rx
-            .recv_timeout(std::time::Duration::from_secs(3))
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let master_password = zeroize::Zeroizing::new(master_password);
+        state
+            .credential_store
+            .unlock_fallback(&master_password)
             .map_err(|error| match error {
-                std::sync::mpsc::RecvTimeoutError::Timeout => AppError::new(
-                    "log_control_timeout",
-                    "timed out waiting for the log engine to confirm start",
-                )
-                .param("timeout_secs", "3"),
-                std::sync::mpsc::RecvTimeoutError::Disconnected => AppError::new(
-                    "log_control_unavailable",
-                    "log engine dropped the start confirmation channel",
-                ),
-            })
-    })
-    .await
-    .map_err(|error| {
-        AppError::internal(format!(
-            "log start confirmation worker task failed: {error}"
-        ))
-    })??;
-
-    match result {
-        Ok(_status) => {
-            // The session data log is a non-terminal user of the root: keep the connection alive
-            // after the last terminal closes, but do not turn a deliberate disconnect/exit into a
-            // work-loss confirmation. The holder is acquired only after the log engine actually
-            // confirmed the start, so a failed start never pins the root. The identity captured
-            // before the log started keeps a reconnect during the ACK wait from attaching the
-            // holder to the new generation. The active check after acquiring closes the
-            // concurrent-start/stop window: a stop that won the race cannot leave a fresh holder.
-            let registered = (|| -> Result<(), AppError> {
-                let mut store = state.session_store.lock().map_err(|error| {
-                    AppError::internal(format!("session store lock poisoned: {error}"))
-                })?;
-                if !crate::kernel::log_engine::session_log_is_active(&session_id) {
-                    return Err(AppError::new(
-                        "log_start_failed",
-                        "session log stopped before its runtime holder could be registered",
-                    ));
+                CredentialStoreError::InvalidMasterPassword => {
+                    AppError::new("credential_invalid_password", error.to_string())
                 }
-                let holder = store
-                    .acquire_usage_holder(&identity, "session_log", Some(session_id.clone()))
-                    .map_err(|detail| AppError::new("session_busy", detail))?;
-                if !crate::kernel::log_engine::session_log_is_active(&session_id) {
-                    store.release_usage_holder(holder);
-                    return Err(AppError::new(
-                        "log_start_failed",
-                        "session log stopped before its runtime holder could be registered",
-                    ));
+                CredentialStoreError::LockError => {
+                    AppError::internal(format!("credential store lock poisoned: {error}"))
                 }
-                Ok(())
-            })();
-            if let Err(error) = registered {
-                // The log started (or was stopping concurrently) but no holder can be kept.
-                // Queue a best-effort stop so the log does not outlive the session; this path also
-                // covers a poisoned SessionStore lock and a runtime replaced during the ACK wait.
-                let _ = log_sender.try_send(LogEntry::Command(
-                    crate::kernel::log_engine::LogCommand::StopSession {
-                        session_id: session_id.clone(),
-                        response: None,
-                    },
-                ));
-                return Err(error);
-            }
-            Ok(session_id)
-        }
-        Err(error) => Err(AppError::new("log_start_failed", error)),
-    }
+                other => AppError::new("credential_unlock_failed", other.to_string()),
+            })?;
+        // Startup reconciliation runs before the fallback vault can be unlocked on headless hosts.
+        // Retry the same idempotent orphan sweep as soon as credentials become readable.
+        crate::commands::session_library::sweep_orphan_credentials(&state);
+        Ok(())
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("credential unlock worker panicked: {error}")))?
 }
 
-/// 停止会话数据日志记录
 #[tauri::command]
-pub async fn stop_session_log(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<(), AppError> {
-    let log_sender = {
-        let log_engine = state
-            .log_engine
-            .lock()
-            .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
-        log_engine.sender()
-    };
-    let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
-    let cmd = LogEntry::Command(crate::kernel::log_engine::LogCommand::StopSession {
-        session_id: session_id.clone(),
-        response: Some(response_tx),
-    });
-    log_sender.try_send(cmd).map_err(|error| {
-        AppError::new(
-            "log_control_busy",
-            format!("log control queue rejected the stop request: {error}"),
-        )
-    })?;
-
-    // Wait until the engine has flushed and removed the writer before dropping the holder. If
-    // the stop confirmation is lost, keep the holder so the root cannot lose a log that is still
-    // running; the caller can retry or explicitly disconnect.
+pub async fn lock_credential_vault(app: AppHandle) -> Result<(), AppError> {
     tauri::async_runtime::spawn_blocking(move || {
-        response_rx
-            .recv_timeout(std::time::Duration::from_secs(3))
-            .map_err(|error| match error {
-                std::sync::mpsc::RecvTimeoutError::Timeout => AppError::new(
-                    "log_control_timeout",
-                    "timed out waiting for the log engine to confirm stop",
-                )
-                .param("timeout_secs", "3"),
-                std::sync::mpsc::RecvTimeoutError::Disconnected => AppError::new(
-                    "log_control_unavailable",
-                    "log engine dropped the stop confirmation channel",
-                ),
-            })
+        let state = app.state::<AppState>();
+        state.credential_store.lock_fallback();
+        Ok(())
     })
     .await
-    .map_err(|error| {
-        AppError::internal(format!("log stop confirmation worker task failed: {error}"))
-    })??;
-
-    // Release only this log target's holder, after the engine confirmed the stop. If the logged
-    // child was removed before this command ran, the labelled fallback still drops its holder.
-    if let Ok(mut store) = state.session_store.lock() {
-        store.release_usage_holders_of_kind_label(
-            &session_id,
-            "session_log",
-            Some(session_id.as_str()),
-        );
-    }
-
-    Ok(())
-}
-
-/// 前端用户操作/事件日志
-#[tauri::command]
-pub fn log_event(
-    state: State<'_, AppState>,
-    level: String,
-    message: String,
-) -> Result<(), AppError> {
-    let log_engine = state
-        .log_engine
-        .lock()
-        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
-
-    try_send_system_event(&log_engine.sender(), level, message, Local::now());
-
-    Ok(())
-}
-
-/// 获取当前活跃日志状态
-#[tauri::command]
-pub fn get_log_status(state: State<'_, AppState>) -> Result<Vec<LogStatus>, AppError> {
-    let log_engine = state
-        .log_engine
-        .lock()
-        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
-    Ok(log_engine.get_active_logs())
-}
-
-#[tauri::command]
-pub fn get_log_health(state: State<'_, AppState>) -> Result<LogHealth, AppError> {
-    let log_engine = state
-        .log_engine
-        .lock()
-        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
-    Ok(log_engine.get_health())
-}
-
-/// 更新系统日志配置（启用/禁用 + 最低日志级别）
-#[tauri::command]
-pub async fn set_system_log_config(
-    state: State<'_, AppState>,
-    enabled: bool,
-    level: String,
-) -> Result<(), AppError> {
-    let _log_engine = state
-        .log_engine
-        .lock()
-        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
-    let (previous_enabled, previous_level) = crate::kernel::log_engine::system_log_config_checked()
-        .map_err(|error| AppError::internal(format!("system log config lock poisoned: {error}")))?;
-    state
-        .config_store
-        .set_batch(&[
-            ("logging.system_enabled", serde_json::json!(enabled)),
-            ("logging.system_level", serde_json::json!(level.clone())),
-        ])
-        .map_err(|error| config::config_store_error(error, "config_write_failed"))?;
-
-    if let Err(apply_error) = crate::kernel::log_engine::set_system_log_config(enabled, &level) {
-        let rollback = state.config_store.set_batch(&[
-            (
-                "logging.system_enabled",
-                serde_json::json!(previous_enabled),
-            ),
-            ("logging.system_level", serde_json::json!(previous_level)),
-        ]);
-        let detail = match rollback {
-            Ok(()) => apply_error,
-            Err(rollback_error) => format!(
-                "{}; ConfigStore rollback failed: {}",
-                apply_error, rollback_error
-            ),
-        };
-        return Err(AppError::new("log_config_apply_failed", detail));
-    }
-    Ok(())
-}
-
-/// 获取日志目录路径
-#[tauri::command]
-pub fn get_log_dir(state: State<'_, AppState>) -> Result<String, AppError> {
-    let log_engine = state
-        .log_engine
-        .lock()
-        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
-    let config = log_engine
-        .get_config()
-        .map_err(|error| AppError::new("log_config_read_failed", error))?;
-    Ok(config.log_dir.to_string_lossy().to_string())
-}
-
-/// 获取完整日志配置（供前端设置页面初始加载）
-///
-/// 返回前端友好的 `LogConfigResponse`（PathBuf 已转为字符串）。
-/// 前端调用此命令获取 Rust 端的当前配置，确保 UI 显示与后端一致。
-#[tauri::command]
-pub fn get_log_config(state: State<'_, AppState>) -> Result<LogConfigResponse, AppError> {
-    if !state.config_store.persistence_ready() {
-        return Err(AppError::new(
-            "config_store_unavailable",
-            "ConfigStore persistence is unavailable",
-        ));
-    }
-    let log_engine = state
-        .log_engine
-        .lock()
-        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
-    log_engine
-        .get_config_response()
-        .map_err(|error| AppError::new("log_config_read_failed", error))
-}
-
-/// 在系统文件管理器中打开日志目录
-#[tauri::command]
-pub async fn open_log_dir(state: State<'_, AppState>) -> Result<(), AppError> {
-    let path = {
-        let log_engine = state
-            .log_engine
-            .lock()
-            .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
-        log_engine
-            .get_config()
-            .map_err(|error| AppError::new("log_config_read_failed", error))?
-            .log_dir
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        let path_label = path.display().to_string();
-        std::fs::create_dir_all(&path).map_err(|error| {
-            AppError::new(
-                "log_dir_create_failed",
-                format!("create log directory {path_label} failed: {error}"),
-            )
-            .param("path", path_label.clone())
-        })?;
-
-        #[cfg(target_os = "windows")]
-        {
-            std::process::Command::new("explorer") // visible-launcher: the user asked to open a folder in the OS file manager
-                .arg(&path)
-                .spawn()
-                .map_err(|error| {
-                    AppError::new(
-                        "log_dir_open_failed",
-                        format!("open log directory {path_label} failed: {error}"),
-                    )
-                    .param("path", path_label.clone())
-                })?;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            std::process::Command::new("open") // visible-launcher: the user asked to open a folder in the OS file manager
-                .arg(&path)
-                .spawn()
-                .map_err(|error| {
-                    AppError::new(
-                        "log_dir_open_failed",
-                        format!("open log directory {path_label} failed: {error}"),
-                    )
-                    .param("path", path_label.clone())
-                })?;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            std::process::Command::new("xdg-open") // visible-launcher: the user asked to open a folder in the OS file manager
-                .arg(&path)
-                .spawn()
-                .map_err(|error| {
-                    AppError::new(
-                        "log_dir_open_failed",
-                        format!("open log directory {path_label} failed: {error}"),
-                    )
-                    .param("path", path_label.clone())
-                })?;
-        }
-        Ok::<(), AppError>(())
-    })
-    .await
-    .map_err(|error| {
-        AppError::internal(format!("open log directory worker task failed: {error}"))
-    })?
-}
-
-/// 更新日志引擎运行时配置（由前端设置页调用）
-///
-/// 消费者线程下次循环自动读取新配置，无需重启。
-#[tauri::command]
-pub async fn update_log_config(
-    state: State<'_, AppState>,
-    config: LogConfigUpdate,
-) -> Result<(), AppError> {
-    let log_engine = state
-        .log_engine
-        .lock()
-        .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
-    let current = log_engine
-        .get_config()
-        .map_err(|error| AppError::new("log_config_read_failed", error))?;
-    let next_session_enabled = config.session_enabled.unwrap_or(current.session_enabled);
-    let next_file_max_size = config.file_max_size.unwrap_or(current.file_max_size);
-    let next_buffer_size = config.buffer_size.unwrap_or(current.buffer_size);
-    let next_flush_interval_ms = config
-        .flush_interval_ms
-        .unwrap_or(current.flush_interval_ms);
-    let next_retention_days = config.retention_days.unwrap_or(current.retention_days);
-
-    state
-        .config_store
-        .set_batch(&[
-            (
-                "logging.session_enabled",
-                serde_json::json!(next_session_enabled),
-            ),
-            (
-                "logging.file_max_size",
-                serde_json::json!(next_file_max_size),
-            ),
-            ("logging.buffer_size", serde_json::json!(next_buffer_size)),
-            (
-                "logging.flush_interval_ms",
-                serde_json::json!(next_flush_interval_ms),
-            ),
-            (
-                "logging.retention_days",
-                serde_json::json!(next_retention_days),
-            ),
-        ])
-        .map_err(|error| config::config_store_error(error, "config_write_failed"))?;
-
-    if let Err(apply_error) = log_engine.update_config(config) {
-        let rollback = state.config_store.set_batch(&[
-            (
-                "logging.session_enabled",
-                serde_json::json!(current.session_enabled),
-            ),
-            (
-                "logging.file_max_size",
-                serde_json::json!(current.file_max_size),
-            ),
-            (
-                "logging.buffer_size",
-                serde_json::json!(current.buffer_size),
-            ),
-            (
-                "logging.flush_interval_ms",
-                serde_json::json!(current.flush_interval_ms),
-            ),
-            (
-                "logging.retention_days",
-                serde_json::json!(current.retention_days),
-            ),
-        ]);
-        let detail = match rollback {
-            Ok(()) => apply_error,
-            Err(rollback_error) => format!(
-                "{}; ConfigStore rollback failed: {}",
-                apply_error, rollback_error
-            ),
-        };
-        return Err(AppError::new("log_config_apply_failed", detail));
-    }
-    Ok(())
-}
-
-/// 清除所有日志文件
-#[tauri::command]
-pub async fn clear_all_logs(state: State<'_, AppState>) -> Result<(), AppError> {
-    let log_sender = {
-        let log_engine = state
-            .log_engine
-            .lock()
-            .map_err(|error| AppError::internal(format!("log engine lock poisoned: {error}")))?;
-        log_engine.sender()
-    };
-    let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
-    log_sender
-        .try_send(LogEntry::Command(
-            crate::kernel::log_engine::LogCommand::ClearAll {
-                response: response_tx,
-            },
-        ))
-        .map_err(|error| {
-            AppError::new(
-                "log_control_busy",
-                format!("log control queue rejected the clear request: {error}"),
-            )
-        })?;
-
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        response_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|error| match error {
-                std::sync::mpsc::RecvTimeoutError::Timeout => AppError::new(
-                    "log_control_timeout",
-                    "timed out waiting for the log engine to confirm clear",
-                )
-                .param("timeout_secs", "5"),
-                std::sync::mpsc::RecvTimeoutError::Disconnected => AppError::new(
-                    "log_control_unavailable",
-                    "log engine dropped the clear confirmation channel",
-                ),
-            })
-    })
-    .await
-    .map_err(|error| {
-        AppError::internal(format!(
-            "log clear confirmation worker task failed: {error}"
-        ))
-    })??;
-    result.map_err(|error| AppError::new("log_clear_failed", error))
-}
-
-// ── 脚本引擎命令 ────────────────────────────────────
-
-/// 启动会话脚本。Lua 加载结果和终态由 script-run-state 发出。
-#[tauri::command]
-pub fn start_script_engine(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    session_id: String,
-    runtime_id: crate::session::RuntimeId,
-    run_id: String,
-    code: String,
-) -> Result<(), AppError> {
-    let mut store = state
-        .session_store
-        .lock()
-        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-    let identity = crate::session::RuntimeIdentity {
-        session_id,
-        runtime_id,
-    };
-    if !store.runtime_is_connected(&identity) {
-        return Err(AppError::new(
-            "session_not_connected",
-            "session runtime has changed or disconnected",
-        ));
-    }
-    store
-        .start_script(&identity.session_id, run_id, code, app)
-        .map_err(|error| AppError::new("script_start_failed", error))
-}
-
-#[tauri::command]
-pub fn stop_script_engine(
-    state: State<'_, AppState>,
-    session_id: String,
-    run_id: String,
-) -> Result<(), AppError> {
-    let mut store = state
-        .session_store
-        .lock()
-        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-    store
-        .cancel_script(&session_id, &run_id)
-        .map_err(|error| AppError::new("session_not_found", error))
-}
-
-/// 将自动应答规则列表编译为 Lua 脚本代码。
-#[tauri::command]
-pub async fn rules_to_script(
-    rules: Vec<crate::kernel::script_engine::codegen::AutoReplyRule>,
-    name: String,
-    match_strategy: String,
-    framing: String,
-) -> Result<String, AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::kernel::script_engine::codegen::compile_rules(
-            &rules,
-            &name,
-            &match_strategy,
-            &framing,
-        )
-    })
-    .await
-    .map_err(|error| AppError::internal(format!("rule compilation worker task failed: {error}")))?
-    .map_err(|error| AppError::new("script_invalid_rules", error))
-}
-
-#[tauri::command]
-pub async fn preview_auto_reply(
-    rules: Vec<crate::kernel::script_engine::codegen::AutoReplyRule>,
-    match_strategy: String,
-    framing: String,
-    input: String,
-    hex: bool,
-) -> Result<crate::kernel::script_engine::preview::ReplyPreview, AppError> {
-    if input.len() > 65536 {
-        return Err(AppError::new(
-            "script_preview_too_large",
-            format!(
-                "auto-reply preview input is {} bytes; the limit is 65536",
-                input.len()
-            ),
-        )
-        .param("max_bytes", "65536"));
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let bytes = if hex {
-            hex_to_bytes(&input).map_err(|error| AppError::new("script_invalid_input", error))?
-        } else {
-            interpret_escape_sequences(&input).into_bytes()
-        };
-        let code = crate::kernel::script_engine::codegen::compile_rules(
-            &rules,
-            "Preview",
-            &match_strategy,
-            &framing,
-        )
-        .map_err(|error| AppError::new("script_invalid_rules", error))?;
-        crate::kernel::script_engine::preview::preview(&code, &[bytes])
-            .map_err(|error| AppError::new("script_preview_failed", error.to_string()))
-    })
-    .await
-    .map_err(|error| {
-        AppError::internal(format!("auto-reply preview worker task failed: {error}"))
-    })?
-}
-
-#[tauri::command]
-pub async fn check_lua_syntax(code: String) -> Result<(), AppError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let lua = create_sandboxed_lua()
-            .map_err(|error| AppError::new("script_engine_unavailable", error.to_string()))?;
-        lua.load(&code)
-            .set_name("script")
-            .into_function()
-            .map(|_| ())
-            .map_err(|error| AppError::new("script_syntax_error", error.to_string()))
-    })
-    .await
-    .map_err(|error| AppError::internal(format!("Lua syntax check worker task failed: {error}")))?
-}
-
-// ── 统一文件传输命令（协议无关）────────────────────────────
-
-/// 统一文件传输发送命令（协议无关）
-///
-/// 前端统一入口。通过 TransferOrchestrator 策略模式分发到
-/// Inline（串口 X/Y/ZModem）或辅助传输（SSH SFTP）策略。
-#[tauri::command]
-pub async fn file_transfer_send(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    request: FileTransferSendRequest,
-) -> Result<crate::transfer::orchestrator::TransferStartAck, AppError> {
-    let FileTransferSendRequest {
-        session_id,
-        runtime_id,
-        protocol_options,
-        file_paths,
-        remote_dir,
-        overwrite_policy,
-    } = request;
-    protocol_options
-        .validate()
-        .map_err(|error| AppError::new("transfer_invalid_options", error))?;
-    let protocol = protocol_options.protocol().to_string();
-    // 解析子通道 ID → 父会话 ID（SSH 多连接支持）。
-    let internal_id = {
-        let store = state
-            .session_store
-            .lock()
-            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        if !store.runtime_is_connected(&RuntimeIdentity {
-            session_id: session_id.clone(),
-            runtime_id,
-        }) {
-            return Err(AppError::new(
-                "session_not_connected",
-                "the session that owns this transfer has changed runtime or disconnected",
-            ));
-        }
-        store.resolve_parent_id(&session_id).ok_or_else(|| {
-            AppError::new("session_not_found", store.session_not_found(&session_id))
-        })?
-    };
-
-    let pt: TransferProtocolType = protocol.parse().map_err(|error| {
-        AppError::new(
-            "transfer_unsupported_protocol",
-            format!("invalid transfer protocol: {error}"),
-        )
-        .param("protocol", protocol.clone())
-    })?;
-
-    // 构建 FileInfo 列表。任一输入无效就拒绝整个批次，避免用户选择的目录/
-    // 文件被静默丢弃后仍启动“部分上传”。
-    let files: Vec<crate::transfer::types::FileInfo> = file_paths
-        .iter()
-        .map(|path| {
-            crate::transfer::types::FileInfo::from_path(path).map_err(|error| {
-                AppError::new(
-                    "transfer_source_unreadable",
-                    format!("cannot read transfer source '{path}': {error}"),
-                )
-                .param("path", path.clone())
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    if files.is_empty() {
-        return Err(AppError::new(
-            "transfer_no_files",
-            "no readable files were selected for transfer",
-        ));
-    }
-
-    // 创建进度通道
-    let (progress_tx, progress_rx) = mpsc::unbounded_channel();
-
-    log::info!(
-        "文件传输发送: protocol={}, client={}→internal={}, files={}",
-        pt,
-        session_id,
-        internal_id,
-        files.len()
-    );
-
-    let overwrite_policy = crate::kernel::file_transfer::OverwritePolicy::parse(
-        overwrite_policy.as_deref().or(if protocol == "auxiliary" {
-            Some("skip")
-        } else {
-            None
-        }),
-    )
-    .map_err(|error| AppError::new("transfer_invalid_options", error))?;
-    let orch = crate::transfer::orchestrator::create_orchestrator(&pt).map_err(|error| {
-        AppError::new("transfer_unsupported_protocol", error).param("protocol", protocol.clone())
-    })?;
-    orch.execute_send(
-        app,
-        crate::transfer::orchestrator::SendContext {
-            session_id: internal_id,
-            runtime_id,
-            files,
-            remote_dir,
-            options: crate::kernel::file_transfer::FileTransferOptions {
-                overwrite_policy,
-                destination_paths: Vec::new(),
-            },
-            progress_tx,
-            progress_rx,
-            protocol_options,
-        },
-        session_id, // client_session_id — 前端原始 ID，用于事件回传
-    )
-    .await
-    .map_err(|error| AppError::new("transfer_start_failed", error).param("protocol", protocol))
-}
-
-/// 统一文件传输接收命令（协议无关）
-///
-/// 通过 TransferOrchestrator 策略模式分发到
-/// Inline（串口 X/Y/ZModem）或辅助传输（SSH SFTP）策略。
-#[tauri::command]
-pub async fn file_transfer_receive(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    request: FileTransferReceiveRequest,
-) -> Result<crate::transfer::orchestrator::TransferStartAck, AppError> {
-    let FileTransferReceiveRequest {
-        session_id,
-        runtime_id,
-        protocol_options,
-        download_dir,
-        remote_paths,
-        destination_paths,
-        overwrite_policy,
-    } = request;
-    let protocol = protocol_options.protocol().to_string();
-    // 解析子通道 ID → 父会话 ID（SSH 多连接支持）。
-    let internal_id = {
-        let store = state
-            .session_store
-            .lock()
-            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        if !store.runtime_is_connected(&RuntimeIdentity {
-            session_id: session_id.clone(),
-            runtime_id,
-        }) {
-            return Err(AppError::new(
-                "session_not_connected",
-                "the session that owns this transfer has changed runtime or disconnected",
-            ));
-        }
-        store.resolve_parent_id(&session_id).ok_or_else(|| {
-            AppError::new("session_not_found", store.session_not_found(&session_id))
-        })?
-    };
-
-    let pt: TransferProtocolType = protocol.parse().map_err(|error| {
-        AppError::new(
-            "transfer_unsupported_protocol",
-            format!("invalid transfer protocol: {error}"),
-        )
-        .param("protocol", protocol.clone())
-    })?;
-
-    let (progress_tx, progress_rx) = mpsc::unbounded_channel();
-
-    log::info!(
-        "文件传输接收: protocol={}, client={}→internal={}, download_dir={}, remote_paths=[{}]({} files)",
-        pt, session_id, internal_id, download_dir,
-        remote_paths.iter().take(5).map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
-        remote_paths.len()
-    );
-
-    let overwrite_policy =
-        crate::kernel::file_transfer::OverwritePolicy::parse(overwrite_policy.as_deref())
-            .map_err(|error| AppError::new("transfer_invalid_options", error))?;
-    let orch = crate::transfer::orchestrator::create_orchestrator(&pt).map_err(|error| {
-        AppError::new("transfer_unsupported_protocol", error).param("protocol", protocol.clone())
-    })?;
-    orch.execute_receive(
-        app,
-        crate::transfer::orchestrator::ReceiveContext {
-            session_id: internal_id,
-            runtime_id,
-            download_dir,
-            remote_paths,
-            options: crate::kernel::file_transfer::FileTransferOptions {
-                overwrite_policy,
-                destination_paths: destination_paths.unwrap_or_default(),
-            },
-            progress_tx,
-            progress_rx,
-            protocol_options,
-        },
-        session_id, // client_session_id — 前端原始 ID，用于事件回传
-    )
-    .await
-    .map_err(|error| AppError::new("transfer_start_failed", error).param("protocol", protocol))
-}
-
-/// 统一文件传输取消命令（协议无关）
-#[tauri::command]
-pub fn file_transfer_cancel(
-    state: State<'_, AppState>,
-    session_id: String,
-    transfer_id: Option<String>,
-) -> Result<(), AppError> {
-    let mut store = state
-        .session_store
-        .lock()
-        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-    // 解析子通道 ID → 父会话 ID（SSH 多连接支持）
-    let resolved_id = store
-        .resolve_parent_id(&session_id)
-        .ok_or_else(|| AppError::new("session_not_found", store.session_not_found(&session_id)))?;
-
-    log::info!("请求取消传输: session={}", resolved_id);
-    store
-        .cancel_scheduled_transfer(&resolved_id, transfer_id.as_deref())
-        .map(|_| {
-            log::info!("传输取消已接受: session={}", resolved_id);
-        })
-        .map_err(|error| AppError::new("transfer_cancel_failed", error))
+    .map_err(|error| AppError::internal(format!("credential lock worker panicked: {error}")))?
 }
 
 #[cfg(test)]
@@ -2220,17 +1430,14 @@ mod runtime_guard_command_tests {
             }
         ));
 
-        assert!(verify_exit_guard_snapshot(&store, true, None).is_err());
-        assert!(verify_exit_guard_snapshot(&store, true, Some(revision)).is_ok());
-        assert!(verify_exit_guard_snapshot(&store, false, Some(revision)).is_ok());
-        assert!(verify_exit_guard_snapshot(&store, false, None).is_ok());
-        // Any guard-visible change invalidates both confirmed and clean snapshots.
+        assert!(verify_exit_guard_snapshot(&store, revision).is_ok());
+        assert!(verify_exit_guard_snapshot(&store, revision + 99).is_err());
+        // Any guard-visible change invalidates the captured snapshot.
         let lease = store
             .begin_activity(&id, "journald", None, None, None)
             .unwrap();
-        let stale = verify_exit_guard_snapshot(&store, true, Some(revision)).unwrap_err();
+        let stale = verify_exit_guard_snapshot(&store, revision).unwrap_err();
         assert_eq!(stale.code, "session_guard_stale");
-        assert!(verify_exit_guard_snapshot(&store, false, Some(revision)).is_err());
         store.end_activity(lease);
     }
 

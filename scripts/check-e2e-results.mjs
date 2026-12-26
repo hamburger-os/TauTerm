@@ -14,7 +14,12 @@ if (!logPath) {
 
 let log;
 try {
-  log = readFileSync(logPath, "utf8");
+  const raw = readFileSync(logPath);
+  if (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe) {
+    log = raw.subarray(2).toString("utf16le");
+  } else {
+    log = raw.toString("utf8");
+  }
 } catch (error) {
   console.error(`Cannot read E2E log ${logPath}: ${error.message}`);
   process.exit(1);

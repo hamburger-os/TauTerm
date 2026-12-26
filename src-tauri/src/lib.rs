@@ -83,6 +83,9 @@ pub struct AppState {
     /// before the SQLite commit; without this lock a post-unlock orphan sweep could classify a
     /// not-yet-committed generation as an orphan and delete it before its row commits.
     pub credential_coordination: Mutex<()>,
+    /// Rust-owned path selected by the native open picker during Session Library import preview,
+    /// keyed by its preview SHA-256 digest so WebView never passes arbitrary filesystem paths.
+    pub staged_import_path: Mutex<Option<(String, std::path::PathBuf)>>,
     pub log_engine: Mutex<LogEngine>,
     pub(crate) embedded_debug: Arc<EmbeddedDebugManager>,
     pub virtual_port_manager: Mutex<Box<dyn VirtualPortBackend>>,
@@ -165,47 +168,25 @@ pub fn run() {
                 return Ok(());
             }
             // Session Library initialization happens after identity validation and before any
-            // config/plugin persistence: D14 preserves the application's own legacy JSON file at
-            // `<app data>/sessions.json` without migrating or deleting it, and records its
-            // presence as an Info startup item (the Session Library shows it inline as an
-            // acknowledged notice; it is not a capability degradation). A real initialization
-            // failure is reported as a Degraded startup item and leaves the database untouched;
-            // the UI can still open and every library command returns a concrete error code.
+            // config/plugin persistence. A real initialization failure is reported as a Degraded
+            // startup item and leaves the database untouched; the UI can still open and every
+            // library command returns a concrete error code.
             if let Some(state) = app.try_state::<AppState>() {
                 match app.path().app_data_dir() {
                     Ok(data_dir) => {
-                        let (db_path, legacy_path) =
-                            commands::session_library::library_paths(&data_dir);
-                        match state.session_library.configure(&db_path, &legacy_path) {
+                        let db_path = commands::session_library::library_db_path(&data_dir);
+                        match state.session_library.configure(&db_path) {
                             Ok(init) => {
                                 log::info!(
-                                    "会话库已就绪: {} (status={:?}, legacy_present={})",
+                                    "会话库已就绪: {} (status={:?})",
                                     init.db_path.display(),
-                                    init.status,
-                                    init.legacy_present
+                                    init.status
                                 );
                                 startup_health.record(
                                     "library_storage",
                                     runtime_health::HealthLevel::Ok,
                                     format!("session library: {}", init.db_path.display()),
                                 );
-                                if init.legacy_present {
-                                    log::warn!(
-                                        "已识别旧 JSON 会话库并按 D14 原样保留（不迁移、不删除）: {}",
-                                        legacy_path.display()
-                                    );
-                                    // Informational notice only: old sessions are intentionally
-                                    // not migrated; the Session Library owns the inline,
-                                    // persistently acknowledged notice for this fact.
-                                    startup_health.record(
-                                        "legacy_library_preserved",
-                                        runtime_health::HealthLevel::Info,
-                                        format!(
-                                            "legacy session library was preserved without migration: {}",
-                                            legacy_path.display()
-                                        ),
-                                    );
-                                }
                                 commands::session_library::sweep_orphan_credentials(&state);
                             }
                             Err(error) => {
@@ -760,6 +741,7 @@ pub fn run() {
             theme_engine: ThemeEngine::new(),
             credential_store: CredentialStore::new(),
             credential_coordination: Mutex::new(()),
+            staged_import_path: Mutex::new(None),
             log_engine: Mutex::new(LogEngine::new(LogConfig::default())),
             embedded_debug: Arc::new(EmbeddedDebugManager::new()),
             #[cfg(target_os = "windows")]
@@ -776,6 +758,7 @@ pub fn run() {
             commands::enumerate_endpoints,
             commands::connect_session,
             commands::disconnect_session,
+            commands::remove_disconnected_session,
             ipc_transport::write_data,
             commands::switch_active_session,
             commands::reorder_tabs,
@@ -811,16 +794,17 @@ pub fn run() {
             commands::session_library::session_library_template_get,
             commands::session_library::session_library_template_save_from_session,
             commands::session_library::session_library_template_delete,
-            commands::session_library::session_library_export,
-            commands::session_library::session_library_import_preview,
-            commands::session_library::session_library_import_apply,
-            commands::session_library::session_library_reset,
-            commands::session_library::session_library_e2e_seed,
-    commands::session_library::session_definition_get,
-    commands::session_library::session_library_bind_instance,
-            commands::file_transfer_send,
-            commands::file_transfer_receive,
-            commands::file_transfer_cancel,
+            commands::session_library::exchange::session_library_export,
+            commands::session_library::exchange::session_library_import_preview,
+            commands::session_library::exchange::session_library_import_repreview,
+            commands::session_library::exchange::session_library_import_apply,
+            commands::session_library::exchange::session_library_reset,
+            commands::session_library::exchange::session_library_e2e_seed,
+            commands::session_library::session_definition_get,
+            commands::session_library::session_library_bind_instance,
+            commands::transfer::file_transfer_send,
+            commands::transfer::file_transfer_receive,
+            commands::transfer::file_transfer_cancel,
             commands::files::import_command_set_file,
             commands::files::export_command_set_file,
             commands::credential_storage_status,
@@ -832,27 +816,27 @@ pub fn run() {
             commands::config::get_theme_list,
             commands::config::get_active_theme,
             commands::config::set_theme,
-            commands::start_session_log,
-            commands::stop_session_log,
-            commands::log_event,
-            commands::get_log_status,
-            commands::get_log_health,
-            commands::set_system_log_config,
-            commands::get_log_dir,
-            commands::get_log_config,
-            commands::open_log_dir,
-            commands::update_log_config,
-            commands::clear_all_logs,
+            commands::logging::start_session_log,
+            commands::logging::stop_session_log,
+            commands::logging::log_event,
+            commands::logging::get_log_status,
+            commands::logging::get_log_health,
+            commands::logging::set_system_log_config,
+            commands::logging::get_log_dir,
+            commands::logging::get_log_config,
+            commands::logging::open_log_dir,
+            commands::logging::update_log_config,
+            commands::logging::clear_all_logs,
             commands::platform::install_virtual_port_driver,
             commands::platform::check_virtual_port_driver,
             commands::platform::cleanup_virtual_ports,
             platform_profile::get_platform_profile,
             runtime_health::get_startup_health,
-            commands::start_script_engine,
-            commands::stop_script_engine,
-            commands::rules_to_script,
-            commands::preview_auto_reply,
-            commands::check_lua_syntax,
+            commands::scripting::start_script_engine,
+            commands::scripting::stop_script_engine,
+            commands::scripting::rules_to_script,
+            commands::scripting::preview_auto_reply,
+            commands::scripting::check_lua_syntax,
             ipc_transport::resize_pty,
             diagnostics::export_diagnostics,
             updater_policy::get_updater_policy,
@@ -862,19 +846,27 @@ pub fn run() {
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(state) = app_handle.try_state::<AppState>() {
-                    let cleanups = if let Ok(mut store) = state.session_store.lock() {
-                        let mut cleanups = Vec::new();
-                        let ids: Vec<String> = store.tab_ids().to_vec();
-                        for id in &ids {
-                            match store.close_session(id) {
-                                Ok(cleanup) => cleanups.push(cleanup),
-                                Err(error) => log::warn!("退出时关闭会话 {id} 失败: {error}"),
-                            }
+                    let (mut cleanups, parked) = if let Ok(mut store) = state.session_store.lock() {
+                        // Close every connected root (not only tab_order) and drain any cleanup
+                        // handles parked after earlier failed disconnect/exit attempts.
+                        let outcome = store.shutdown_all_sessions();
+                        for failure in outcome.failed {
+                            log::warn!(
+                                "退出时关闭会话 {} 失败: {}",
+                                failure.session_id,
+                                failure.message
+                            );
                         }
+                        let parked = store.take_pending_exit_cleanups();
                         // Saved Session Library is configuration state, not an exit snapshot.
                         // Closing runtime resources must never overwrite it.
-                        cleanups
-                    } else { Vec::new() };
+                        (outcome.cleanups, parked)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    for item in parked {
+                        cleanups.push(item.into_cleanup());
+                    }
                     tauri::async_runtime::block_on(async move {
                         for cleanup in cleanups {
                             if let Err(error) = cleanup.finish().await {

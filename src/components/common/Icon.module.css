@@ -66,11 +66,16 @@
 @keyframes transferPulse {
   0%,
   100% {
-    opacity: 0.72;
-    box-shadow: 0 0 3px color-mix(in srgb, var(--color-info) 55%, transparent);
+    opacity: 0.65;
   }
   50% {
     opacity: 1;
-    box-shadow: 0 0 7px color-mix(in srgb, var(--color-info) 85%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .statusConnecting,
+  .statusTransferring {
+    animation: none;
   }
 }

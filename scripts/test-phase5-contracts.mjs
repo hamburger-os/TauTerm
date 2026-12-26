@@ -277,11 +277,11 @@ assert.match(batch, /outcome: ok \? "success" : "failed"/, "per-item results kee
 const phaseDialogs = await source("src/components/SessionLibrary/LibraryPhase5Dialogs.tsx");
 assert.match(phaseDialogs, /service\.listTemplates\(\)/);
 assert.match(phaseDialogs, /service\.deleteTemplate\(/);
-assert.match(phaseDialogs, /service\.exportLibrary\(path, scope\)/);
+assert.match(phaseDialogs, /service\.exportLibrary\(scope\)/);
 assert.match(phaseDialogs, /scope = \{ kind: "sessions", ids: \[\.\.\.selectedIds\] \}/);
 assert.match(phaseDialogs, /scope = \{ kind: "folder", folderId: selectedFolderId \}/);
 assert.match(phaseDialogs, /scope = \{ kind: "all" \}/);
-assert.match(phaseDialogs, /service\.importApply\(path, preview\.digest, decisions\)/);
+assert.match(phaseDialogs, /service\.importApply\(preview\.digest, decisions\)/);
 assert.match(phaseDialogs, /buildImportDecisions\(preview, actions\)/);
 assert.match(phaseDialogs, /session_library_import_changed/, "file-changed error offers re-preview");
 assert.match(phaseDialogs, /data-testid="template-manager"/);
@@ -294,7 +294,8 @@ for (const testId of ["selection-connect", "selection-edit", "selection-favorite
   assert.ok(panel.includes(`data-testid="${testId}"`), `selection bar exposes ${testId}`);
 }
 assert.match(panel, /service\.saveTemplateFromSession\(saveTemplateFor, name\)/);
-assert.match(panel, /service\.importPreview\(path\)/);
+assert.match(panel, /service\.importPreview\(\)/);
+assert.match(panel, /service\.importRepreview\(importDialog\.digest\)/);
 assert.match(panel, /onUseTemplate/);
 assert.match(panel, /writeDragPayload\(event\.dataTransfer, \{ kind: "assets", ids \}\)/, "library asset rows drag the selected set or the row itself");
 assert.match(panel, /dropAssetsToFolder/, "folder rows accept asset/folder drops");

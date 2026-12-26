@@ -11,10 +11,14 @@ pub mod tcp;
 pub mod udp;
 
 pub use error::{TransportError, TransportErrorKind};
+#[allow(unused_imports)]
 pub use runtime::{
-    DataPlaneEvent, DataPlaneHandle, DataPlaneRuntime, DataPlaneSubscription,
-    DataPlaneSubscriptionEnd, ExclusiveIo, TransportCloseInfo,
+    ClockDomain, DataPlaneEvent, DataPlaneHandle, DataPlaneRuntime, DataPlaneSubscription,
+    DataPlaneSubscriptionEnd, EventTimestamp, ExclusiveIo, OverflowPolicy, SubscriptionFilter,
+    TransportCloseInfo,
 };
+#[allow(unused_imports)]
 pub use stream::{
     AsyncBridgeDriver, AsyncByteStream, BlockingByteStream, ReadStatus, StreamCloseMetadata,
+    TransportControlRequest, TransportControlResponse,
 };

@@ -305,7 +305,7 @@ jobs:
         run: |
           set -euo pipefail
           npm run build 2>&1 | tee /tmp/frontend-build.log
-          if grep -E 'Some chunks are larger than|circular dependency between chunks' /tmp/frontend-build.log; then
+          if grep -E 'Some chunks are larger than|circular dependency between chunks|Circular chunk:' /tmp/frontend-build.log; then
             echo '::error::Vite/Rollup emitted a production-build warning.'
             exit 1
           fi

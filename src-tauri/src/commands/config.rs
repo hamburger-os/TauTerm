@@ -48,23 +48,31 @@ pub fn get_config(state: State<'_, AppState>, key: String) -> Result<Option<Valu
 }
 
 #[tauri::command]
-pub async fn set_config(
-    state: State<'_, AppState>,
-    key: String,
-    value: Value,
-) -> Result<(), AppError> {
-    state
-        .config_store
-        .set(&key, &value)
-        .map_err(|error| config_store_error(error, "config_write_failed"))
+pub async fn set_config(app: tauri::AppHandle, key: String, value: Value) -> Result<(), AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager as _;
+        let state = app.state::<AppState>();
+        state
+            .config_store
+            .set(&key, &value)
+            .map_err(|error| config_store_error(error, "config_write_failed"))
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("config write worker panicked: {error}")))?
 }
 
 #[tauri::command]
-pub async fn delete_config(state: State<'_, AppState>, key: String) -> Result<(), AppError> {
-    state
-        .config_store
-        .delete(&key)
-        .map_err(|error| config_store_error(error, "config_write_failed"))
+pub async fn delete_config(app: tauri::AppHandle, key: String) -> Result<(), AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager as _;
+        let state = app.state::<AppState>();
+        state
+            .config_store
+            .delete(&key)
+            .map_err(|error| config_store_error(error, "config_write_failed"))
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("config delete worker panicked: {error}")))?
 }
 
 // ── ThemeEngine 命令 ────────────────────────────────

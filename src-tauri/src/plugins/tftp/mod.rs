@@ -22,9 +22,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::app_error::AppError;
-use crate::kernel::plugin_adapter::{
-    ProtocolAdapter, ProtocolConnection, SessionAttach, SessionService,
-};
+use crate::kernel::plugin_adapter::{ProtocolAdapter, ProtocolConnection, SessionService};
 use crate::kernel::plugin_runtime::SessionRuntimeRegistry;
 use crate::session::SessionError;
 
@@ -185,19 +183,6 @@ pub struct TftpRuntime {
     pub active_server_transfers: Arc<AtomicU64>,
 }
 
-struct RuntimeAttach {
-    runtime: Arc<TftpRuntime>,
-    runtimes: SessionRuntimeRegistry<TftpRuntime>,
-}
-impl SessionAttach for RuntimeAttach {
-    fn on_attached(&self, session_id: &str) {
-        self.runtimes.attach(session_id, &self.runtime);
-    }
-    fn on_detached(&self, session_id: &str) {
-        self.runtimes.detach(session_id, &self.runtime);
-    }
-}
-
 impl TftpRuntime {
     pub fn new(socket: Arc<std::net::UdpSocket>, config: TftpConfig) -> Self {
         Self {
@@ -336,10 +321,7 @@ impl ProtocolAdapter for TftpAdapter {
             service: Some(runtime.clone()),
             file_transfer: None,
             channel_factory: None,
-            on_attached: Some(Arc::new(RuntimeAttach {
-                runtime,
-                runtimes: self.runtimes.clone(),
-            })),
+            on_attached: Some(self.runtimes.attach_hook(runtime)),
             teardown_delay: Duration::from_millis(100),
         })
     }

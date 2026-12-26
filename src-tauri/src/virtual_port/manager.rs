@@ -25,8 +25,12 @@ use super::backend::{
 
 use super::driver_mutation_lock::DriverMutationGuard;
 use super::windows_state::{verify_privileged_state_file, PENDING_TEMPORARY_PAIR_FILE};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, STILL_ACTIVE,
+};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 const SETUPC_TIMEOUT: Duration = Duration::from_secs(30);
 const COM_PORT_SCAN_START: u32 = 20;
@@ -269,8 +273,11 @@ fn process_is_running(pid: u32) -> bool {
     }
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if !handle.is_null() {
+        let mut exit_code: u32 = 0;
+        let query_ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) } != 0;
         unsafe { CloseHandle(handle) };
-        return true;
+        // Fail safe on query failure; otherwise only treat the process as live while STILL_ACTIVE.
+        return !query_ok || exit_code == STILL_ACTIVE as u32;
     }
     // Access denied/other lookup failures are treated as "possibly alive" so cleanup fails safe.
     (unsafe { GetLastError() }) != ERROR_INVALID_PARAMETER

@@ -261,7 +261,6 @@ impl EndpointShared {
             });
     }
 
-    #[cfg(any(target_os = "windows", test))]
     fn recover_after_reopen(&self) {
         if self
             .state
@@ -536,13 +535,12 @@ fn open_bridge_endpoint(
     }
 }
 
-fn fan_out_physical_chunk(targets: &[EgressTarget], data: Vec<u8>) -> Result<(), String> {
+fn fan_out_physical_chunk(targets: &[EgressTarget], data: Arc<[u8]>) -> Result<(), String> {
     if data.is_empty() {
         return Ok(());
     }
-    let data: Arc<[u8]> = data.into();
     for target in targets {
-        target.enqueue(data.clone())?;
+        target.enqueue(Arc::clone(&data))?;
     }
     Ok(())
 }
@@ -554,7 +552,8 @@ fn physical_subscription_pump(
 ) -> Result<(), String> {
     while !cancel.load(Ordering::SeqCst) {
         match subscription.recv_timeout(Duration::from_millis(WORKER_POLL_MS)) {
-            Ok(DataPlaneEvent::Data(data)) => fan_out_physical_chunk(&targets, data)?,
+            Ok(DataPlaneEvent::Data { payload, .. }) => fan_out_physical_chunk(&targets, payload)?,
+            Ok(DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. }) => {}
             Ok(DataPlaneEvent::Closed(_)) => {
                 cancel.store(true, Ordering::SeqCst);
                 return Ok(());
@@ -889,6 +888,40 @@ fn endpoint_actor_loop(
     while !cancel.load(Ordering::SeqCst) {
         if shared.is_backpressured() {
             drain_egress_queue(&receiver, shared);
+            // Probe whether the Unix peer has started draining or reopened so the endpoint can
+            // recover instead of staying wedged for the lifetime of the session.
+            match endpoint.port.read(&mut read_buf) {
+                Ok(n) if n > 0 => {
+                    shared.recover_after_reopen();
+                    let data = read_buf[..n].to_vec();
+                    if !io.is_exclusive() {
+                        if let Err(error) = io.send(&data) {
+                            if io.is_exclusive() {
+                                pending_writeback = Some(data);
+                            } else {
+                                return Err(format!("virtual endpoint writeback failed: {error}"));
+                            }
+                        }
+                    } else {
+                        pending_writeback = Some(data);
+                    }
+                    continue;
+                }
+                Ok(_) => {
+                    shared.recover_after_reopen();
+                    continue;
+                }
+                Err(ref error)
+                    if error.kind() == std::io::ErrorKind::TimedOut
+                        || error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    if endpoint.port.flush().is_ok() {
+                        shared.recover_after_reopen();
+                        continue;
+                    }
+                }
+                Err(_) => {}
+            }
             std::thread::sleep(Duration::from_millis(PEER_RETRY_DELAY_MS));
             continue;
         }
@@ -1081,8 +1114,8 @@ mod tests {
             },
         ];
 
-        fan_out_physical_chunk(&targets, vec![1, 2, 3, 4]).unwrap();
-        fan_out_physical_chunk(&targets, vec![5]).unwrap();
+        fan_out_physical_chunk(&targets, vec![1, 2, 3, 4].into()).unwrap();
+        fan_out_physical_chunk(&targets, vec![5].into()).unwrap();
 
         assert!(a.is_backpressured());
         assert!(!b.is_backpressured());
@@ -1123,7 +1156,7 @@ mod tests {
 
         for sequence in 0..1_000u16 {
             let value = (sequence % 251) as u8;
-            fan_out_physical_chunk(&targets, vec![value; 4]).unwrap();
+            fan_out_physical_chunk(&targets, vec![value; 4].into()).unwrap();
 
             let delivered = healthy_rx
                 .try_recv()

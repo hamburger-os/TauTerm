@@ -1,8 +1,10 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use ts_rs::TS;
 
 /// Process-local monotonic connection identity, serialized without JavaScript integer loss.
 /// Only SessionStore allocates a fresh value. Children share their root connection's identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, TS)]
+#[ts(as = "String", export, export_to = "../../src/core/generated/")]
 pub struct RuntimeId(pub(crate) u64);
 
 impl Serialize for RuntimeId {

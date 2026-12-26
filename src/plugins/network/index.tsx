@@ -6,7 +6,7 @@ import {
   StatusBarGroup,
   StatusBarText,
 } from "../../components/Layout/StatusBarPrimitives";
-import { useSession } from "../../context/SessionContext";
+import { useSession, useSessionTelemetry } from "../../context/SessionContext";
 import {
   definePlugin,
   type PluginManifest,
@@ -83,9 +83,11 @@ function TcpPeerCount({ sessionId }: { sessionId: string }) {
 function UdpPacketCount({ sessionId }: { sessionId: string }) {
   const { t } = useTranslation();
   const { state } = useSession();
+  const { statsBySession } = useSessionTelemetry();
   const tab = state.tabs.find(item => item.id === sessionId);
-  const rx = tab?.stats.rxPackets ?? 0;
-  const tx = tab?.stats.txPackets ?? 0;
+  const liveStats = statsBySession[sessionId];
+  const rx = liveStats?.rxPackets ?? tab?.stats.rxPackets ?? 0;
+  const tx = liveStats?.txPackets ?? tab?.stats.txPackets ?? 0;
   return (
     <StatusBarGroup>
       <StatusBarText>↑ {tx} {t("network.packets")}</StatusBarText>

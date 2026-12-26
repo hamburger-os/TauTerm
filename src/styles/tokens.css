@@ -162,9 +162,6 @@
   --ambient-b-x4: 18vw;
   --ambient-b-y4: 10vh;
 
-  /* 模糊 */
-  --blur-xs: 4px;
-
   /* 布局常量 */
   /* SendBar：保留用户原始左侧竖排四模式布局。 */
   --sendbar-mode-btn-size: 36px;
@@ -307,9 +304,6 @@ html[data-performance="performance"] {
   --bg-secondary: #111316;
   --glass-border-hover: rgba(255, 255, 255, 0.25);
   --glass-border-focus: color-mix(in srgb, var(--spectrum-blue) 50%, transparent);
-  --blur-light: 8px;
-  --blur-medium: 16px;
-  --blur-heavy: 24px;
   --shadow-glass: 0 8px 32px rgba(0, 0, 0, 0.6);
   --glass-rim-light: 0 1px 0 rgba(255, 255, 255, 0.08), 0 3px 8px rgba(0, 0, 0, 0.08);
   /* 全息主按钮 — 深色主题白色高光边框 */
@@ -317,8 +311,6 @@ html[data-performance="performance"] {
   --primary-button-hover-border: rgba(255, 255, 255, 0.46);
   --primary-button-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30), 0 4px 12px rgba(0, 0, 0, 0.18);
   --primary-button-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
-  /* 弹窗背景 */
-  --dialog-bg: rgba(31, 33, 37, 0.88);
   --dialog-shadow: 0 16px 42px rgba(0, 0, 0, 0.24);
   /* 下拉选项 */
   --select-option-bg: #202329;
@@ -424,16 +416,12 @@ html[data-performance="performance"] {
   --bg-secondary: #0a0a10;
   --glass-border-hover: rgba(255, 255, 255, 0.15);
   --glass-border-focus: color-mix(in srgb, var(--spectrum-blue) 35%, transparent);
-  --blur-medium: 20px;
-  --blur-heavy: 30px;
   --shadow-glass: 0 20px 50px rgba(0, 0, 0, 0.7);
   --glass-rim-light: 0 1px 0 rgba(255, 255, 255, 0.055), 0 3px 8px rgba(0, 0, 0, 0.13);
   --primary-button-border: rgba(148, 163, 184, 0.24);
   --primary-button-hover-border: color-mix(in srgb, var(--spectrum-blue) 42%, transparent);
   --primary-button-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 4px 12px rgba(0, 0, 0, 0.28);
   --primary-button-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.30);
-  /* 弹窗背景 */
-  --dialog-bg: rgba(8, 8, 12, 0.97);
   --dialog-shadow: 0 16px 42px rgba(0, 0, 0, 0.36);
   /* 下拉选项 */
   --select-option-bg: #0a0a12;
@@ -540,9 +528,6 @@ html[data-performance="performance"] {
   --bg-secondary: #f1f5f9;
   --glass-border-hover: rgba(100, 116, 139, 0.5);
   --glass-border-focus: color-mix(in srgb, var(--spectrum-blue) 50%, transparent);
-  --blur-light: 8px;
-  --blur-medium: 20px;
-  --blur-heavy: 35px;
   --shadow-glass: 0 8px 32px rgba(0, 0, 0, 0.06);
   --glass-rim-light: 0 1px 0 rgba(255, 255, 255, 0.66), 0 3px 8px rgba(30, 41, 59, 0.07);
   /* 全息主按钮 — 浅色主题保持相同 四色环境 hue，仅改变 edge / shadow */
@@ -550,8 +535,6 @@ html[data-performance="performance"] {
   --primary-button-hover-border: color-mix(in srgb, var(--spectrum-blue) 60%, transparent);
   --primary-button-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.6), 0 4px 15px color-mix(in srgb, var(--spectrum-blue) 25%, transparent);
   --primary-button-text-shadow: none;
-  /* 弹窗背景 */
-  --dialog-bg: rgba(255, 255, 255, 0.92);
   --dialog-shadow: 0 0 40px rgba(0, 0, 0, 0.06);
   /* 下拉选项 */
   --select-option-bg: #ffffff;

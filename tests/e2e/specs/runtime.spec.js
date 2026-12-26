@@ -905,6 +905,17 @@ describe("TauTerm runtime smoke", () => {
       expect(saved).toEqual({ host: "127.0.0.1", root, hasPassword: false });
 
       await sessionAction(customName, "apply_latest");
+      await browser.waitUntil(
+        async () => {
+          const current = await runtimeSnapshot(customName);
+          return Boolean(current?.runtimeId && current.runtimeId !== clientRuntime?.runtimeId);
+        },
+        {
+          timeout: 15000,
+          interval: 150,
+          timeoutMsg: `apply_latest did not replace runtime ${clientRuntime?.runtimeId} for ${customName}`,
+        },
+      );
       expect((await runtimeSnapshot(customName))?.runtimeId).not.toEqual(clientRuntime?.runtimeId);
       await expect(clientStatus).toHaveAttribute("data-active", "false");
       await expect(serverStatus).toHaveAttribute("data-active", "false");

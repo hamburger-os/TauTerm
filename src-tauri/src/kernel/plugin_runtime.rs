@@ -4,7 +4,7 @@
 //! 类型化 contribution 的唯一注册表。具体插件只在应用 composition root 注册；
 //! Kernel 消费插件 API/capability，不维护协议名分支或平行 adapter 字段。
 
-use crate::kernel::plugin_adapter::{PluginId, PluginManifest, ProtocolAdapter};
+use crate::kernel::plugin_adapter::{PluginId, PluginManifest, ProtocolAdapter, SessionAttach};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -220,6 +220,31 @@ impl<T> SessionRuntimeRegistry<T> {
                 entries.remove(session_id);
             }
         }
+    }
+
+    pub fn attach_hook(&self, runtime: Arc<T>) -> Arc<dyn SessionAttach>
+    where
+        T: Send + Sync + 'static,
+    {
+        Arc::new(RegistrySessionAttach {
+            runtime,
+            runtimes: self.clone(),
+        })
+    }
+}
+
+struct RegistrySessionAttach<T> {
+    runtime: Arc<T>,
+    runtimes: SessionRuntimeRegistry<T>,
+}
+
+impl<T: Send + Sync + 'static> SessionAttach for RegistrySessionAttach<T> {
+    fn on_attached(&self, session_id: &str) {
+        self.runtimes.attach(session_id, &self.runtime);
+    }
+
+    fn on_detached(&self, session_id: &str) {
+        self.runtimes.detach(session_id, &self.runtime);
     }
 }
 

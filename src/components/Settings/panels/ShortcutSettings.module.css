@@ -118,6 +118,13 @@
   cursor: default;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .shortcutRowConflict,
+  .shortcutKeysRecording {
+    animation: none;
+  }
+}
+
 .recordingMode .shortcutRowRecording {
   cursor: pointer;
 }

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { save } from "@tauri-apps/plugin-dialog";
 import { useSessionLibrary } from "../../context/SessionLibraryContext";
 import { useToast } from "../../context/ToastContext";
 import GlassButton from "../common/GlassButton";
@@ -72,21 +71,10 @@ export function ExportDialog({ open, selectedIds, selectedFolderId, onClose }: E
     } else {
       scope = { kind: "all" };
     }
-    let path: string | null = null;
-    try {
-      path = await save({
-        title: t("exchange.exportChoosePath"),
-        defaultPath: "tauterm-sessions.json",
-        filters: [{ name: "TauTerm Session Library", extensions: ["json"] }],
-      });
-    } catch (cause) {
-      setError(formatAppError(cause));
-      return;
-    }
-    if (!path) return;
     setBusy(true);
     try {
-      const exported = await service.exportLibrary(path, scope);
+      const exported = await service.exportLibrary(scope);
+      if (!exported) return;
       setResult(exported);
       showToast("success", t("exchange.exportDone", { sessions: exported.sessionCount, folders: exported.folderCount, tags: exported.tagCount }));
     } catch (cause) {
@@ -302,7 +290,6 @@ export function TemplateManagerDialog({ open, onClose, onUseTemplate }: Template
 
 interface ImportPreviewDialogProps {
   open: boolean;
-  path: string;
   preview: ImportPreview;
   onClose: () => void;
   onApplied: (result: ImportApplyResult) => void;
@@ -312,7 +299,6 @@ interface ImportPreviewDialogProps {
 
 export function ImportPreviewDialog({
   open,
-  path,
   preview,
   onClose,
   onApplied,
@@ -357,7 +343,7 @@ export function ImportPreviewDialog({
     setChanged(false);
     setBusy(true);
     try {
-      const applied = await service.importApply(path, preview.digest, decisions);
+      const applied = await service.importApply(preview.digest, decisions);
       setResult(applied);
       showToast("success", t("exchange.importApplied", { created: applied.created.length, replaced: applied.replaced.length, skipped: applied.skipped.length }));
       onApplied(applied);
@@ -372,7 +358,7 @@ export function ImportPreviewDialog({
     } finally {
       setBusy(false);
     }
-  }, [busy, reviewing, service, path, preview.digest, decisions, showToast, t, onApplied]);
+  }, [busy, reviewing, service, preview.digest, decisions, showToast, t, onApplied]);
 
   if (!open) return null;
   return createPortal(
@@ -418,7 +404,6 @@ export function ImportPreviewDialog({
             <p className={styles.dialogText}>
               {t("exchange.importSummary", { version: preview.formatVersion, sessions: preview.sessions.length, folders: preview.folderCount, tags: preview.tagCount })}
             </p>
-            <div className={styles.dialogHint} title={path}>{path}</div>
             {summary.conflicts > 0 && <div className={styles.dialogHint}>{t("exchange.importConflictSummary", { count: summary.conflicts })}</div>}
             {preview.missingPlugins.length > 0 && (
               <div className={styles.dialogWarning}>{t("exchange.importMissingPlugins", { plugins: preview.missingPlugins.join(", ") })}</div>
@@ -431,13 +416,13 @@ export function ImportPreviewDialog({
             {summary.conflicts > 0 && (
               <div className={styles.importBulkRow}>
                 <span className={styles.dialogSectionTitle}>{t("exchange.importBulkConflicts")}</span>
-                <GlassButton type="button" size="sm" data-testid="import-bulk-create" onClick={() => setActions(previous => setAllConflictActions(preview, previous, "create"))} disabled={busy}>
+                <GlassButton type="button" size="sm" data-testid="import-bulk-create" onClick={() => setActions(previous => setAllConflictActions(preview, previous, "create"))} disabled={busyCombined}>
                   {t("exchange.action.create")}
                 </GlassButton>
-                <GlassButton type="button" size="sm" data-testid="import-bulk-replace" onClick={() => setActions(previous => setAllConflictActions(preview, previous, "replace"))} disabled={busy}>
+                <GlassButton type="button" size="sm" data-testid="import-bulk-replace" onClick={() => setActions(previous => setAllConflictActions(preview, previous, "replace"))} disabled={busyCombined}>
                   {t("exchange.action.replace")}
                 </GlassButton>
-                <GlassButton type="button" size="sm" data-testid="import-bulk-skip" onClick={() => setActions(previous => setAllConflictActions(preview, previous, "skip"))} disabled={busy}>
+                <GlassButton type="button" size="sm" data-testid="import-bulk-skip" onClick={() => setActions(previous => setAllConflictActions(preview, previous, "skip"))} disabled={busyCombined}>
                   {t("exchange.action.skip")}
                 </GlassButton>
               </div>
@@ -469,7 +454,7 @@ export function ImportPreviewDialog({
                         data-testid={`import-decision-${session.index}`}
                         aria-label={t("exchange.decisionLabel", { name: session.name })}
                         value={decision}
-                        disabled={busy}
+                        disabled={busyCombined}
                         onChange={event => setActions(previous => {
                           const next = [...previous];
                           next[session.index] = event.target.value as ImportConflictDecision;

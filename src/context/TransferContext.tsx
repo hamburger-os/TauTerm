@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useReducer,
   useRef,
   type ReactNode,
@@ -341,23 +342,39 @@ export function TransferProvider({ children }: { children: ReactNode }) {
     };
   }, [isSessionRuntimeCurrent]);
 
+  const contextValue = useMemo(
+    () => ({
+      state,
+      startFileTransferAndWait,
+      startTransfer,
+      sendFiles,
+      receiveFiles,
+      cancelTransfer,
+      cancelTask,
+      dismissTask,
+      clearError,
+      clearHistory,
+      getTaskForSession,
+      getActiveTaskForSession,
+    }),
+    [
+      state,
+      startFileTransferAndWait,
+      startTransfer,
+      sendFiles,
+      receiveFiles,
+      cancelTransfer,
+      cancelTask,
+      dismissTask,
+      clearError,
+      clearHistory,
+      getTaskForSession,
+      getActiveTaskForSession,
+    ],
+  );
+
   return (
-    <TransferContext.Provider
-      value={{
-        state,
-        startFileTransferAndWait,
-        startTransfer,
-        sendFiles,
-        receiveFiles,
-        cancelTransfer,
-        cancelTask,
-        dismissTask,
-        clearError,
-        clearHistory,
-        getTaskForSession,
-        getActiveTaskForSession,
-      }}
-    >
+    <TransferContext.Provider value={contextValue}>
       {children}
     </TransferContext.Provider>
   );

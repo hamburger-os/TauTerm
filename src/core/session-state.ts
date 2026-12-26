@@ -1,6 +1,10 @@
 import type { ConnectionStatus } from "./session-lifecycle.ts";
 import { compareRuntimeIds } from "./session-lifecycle.ts";
+import type { ConnectionTypeInfo } from "./generated/ConnectionTypeInfo.ts";
+import type { EndpointItem } from "./generated/EndpointItem.ts";
 export type { ConnectionStatus } from "./session-lifecycle.ts";
+export type { ConnectionTypeInfo };
+export type EndpointInfo = EndpointItem;
 
 export interface DisconnectInfo {
   kind: "user_requested" | "remote_eof" | "io_error" | "device_removed" | "process_exited";
@@ -31,7 +35,6 @@ export interface TabInfo {
   runtimeId: string | null;
   id: string;
   name: string;
-  connection_type: string;
   endpoint: string;
   state: ConnectionStatus;
   /** 插件标识符 */
@@ -92,22 +95,6 @@ export interface ConnectOptions {
   sessionId?: string;
   savedSessionId?: string | null;
   preserveCaptured?: boolean;
-}
-
-export interface ConnectionTypeInfo {
-  id: string;
-  label: string;
-  available: boolean;
-  description: string;
-  icon: string;
-  content_type: string;
-}
-
-export interface EndpointInfo {
-  name: string;
-  description: string;
-  connection_type: string;
-  params?: Record<string, unknown>;
 }
 
 export interface SessionState {
@@ -425,7 +412,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case "REPLACE_ENDPOINTS_FOR_PLUGIN":
       return {
         ...state,
-        endpoints: [...state.endpoints.filter(endpoint => endpoint.connection_type !== action.pluginId), ...action.endpoints],
+        endpoints: [...state.endpoints.filter(endpoint => endpoint.pluginId !== action.pluginId), ...action.endpoints],
       };
     case "SET_ERROR": return { ...state, error: action.error };
     case "SET_TAB_STATE":

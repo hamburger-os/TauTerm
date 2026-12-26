@@ -210,8 +210,16 @@ export interface WorkspaceConnectionContext {
   getSessionRuntimeId: (sessionId: string) => string | null;
 }
 
+export interface PluginTerminalBehavior {
+  /** Whether bare LF should be converted to CR+LF (false for PTY-backed streams). Defaults to true. */
+  convertEol?: boolean;
+  /** Whether terminal context menu allows inspecting selected bytes as a protocol frame. Defaults to true. */
+  allowProtocolInspect?: boolean;
+}
+
 export interface PluginRegistration {
   manifest: PluginManifest;
+  terminalBehavior?: PluginTerminalBehavior;
   connectForm?: ComponentType<ConnectFormProps>;
   defaultConnectionParams?: () => Record<string, unknown>;
   defaultSessionOptions?: () => SessionConnectOptions;

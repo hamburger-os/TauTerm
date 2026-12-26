@@ -11,7 +11,7 @@ import {
 } from "./model";
 import styles from "./Modbus.module.css";
 
-type Endpoint = { name: string; description: string; connection_type: string };
+type Endpoint = { name: string; description: string; pluginId: string };
 
 const defaultTcpHost = (role: ModbusRole) => role === "server" ? "0.0.0.0" : "127.0.0.1";
 const isRoleDefaultTcpHost = (host: string) => !host || host === "127.0.0.1" || host === "0.0.0.0";

@@ -288,7 +288,7 @@ assert.deepEqual(retryPlan.removeRootSessionIds, ["transfer-root", "script-root"
 const service = await source("src/services/runtimeGuardService.ts");
 assert.match(service, /invoke<unknown>\(RUNTIME_GUARD_COMMANDS\.summary\)/);
 assert.match(service, /invoke<unknown>\(RUNTIME_GUARD_COMMANDS\.shutdown, \{ stopActiveWork, guardRevision \}\)/);
-assert.match(service, /guardRevision: number \| null = null/, "the exit wrapper accepts the guard token");
+assert.match(service, /guardRevision: number,/, "the exit wrapper requires the guard token");
 assert.match(service, /sanitizeRuntimeGuardSummary/);
 assert.match(service, /sanitizeShutdownResult/);
 
@@ -354,7 +354,7 @@ assert.match(app, /resolveDisconnectGuard\(false\)/);
 assert.match(app, /resolveDisconnectGuard\(true\)/);
 assert.match(app, /<WorkGuardDialog[\s\S]*?kind: "disconnect"[\s\S]*?<WorkGuardDialog[\s\S]*?kind: "exit"/);
 assert.match(app, /onDirtyChange=\{setEditorDirty\}/);
-assert.match(app, /if \(!editorState \|\| !editorDirty\) return \[\];/, "only dirty shared editors count as unsaved content");
+assert.match(app, /const editors = collectDrafts\(\);[\s\S]*?if \(editorState && editorDirty\)/, "unsaved exit guard merges plugin drafts and only counts dirty shared editors");
 assert.match(app, /const deleteDisconnectOptions = useCallback\(async \(rootId: string\) => \{[\s\S]*?guardRootConfirmationStillCovers\([\s\S]*?confirmedRoot,[\s\S]*?currentRoot,[\s\S]*?deleteGuardRevision,[\s\S]*?fresh\.guardRevision,[\s\S]*?\) \{[\s\S]*?guardRevision: fresh\.guardRevision/, "the delete flow rebinds a fresh revision only with no live work left or the confirmed guard revision still current");
 assert.match(app, /disconnect\(root\.id, await deleteDisconnectOptions\(root\.id\)\)/, "delete dialog already confirmed tasks; its disconnect reuses that confirmation instead of prompting again");
 assert.equal((app.match(/disconnect\(root\.id, await deleteDisconnectOptions\(root\.id\)\)/g) ?? []).length, 2, "both delete disconnect paths (workspace-owned + normal) use the coverage-bound confirmation");
@@ -409,12 +409,13 @@ assert.match(usageHolderHookSource, /invoke<number>\("acquire_usage_holder"/, "t
 assert.match(usageHolderHookSource, /invoke\("release_usage_holder"/, "tab switch/unmount releases the holder");
 
 const commandsSource = await source("src-tauri/src/commands.rs");
+const loggingCommandsSource = await source("src-tauri/src/commands/logging.rs");
 assert.match(commandsSource, /pub fn acquire_usage_holder\(/, "frontend views can register a non-terminal usage holder");
 assert.match(commandsSource, /pub fn release_usage_holder\(/, "usage holders are released explicitly on view unmount");
-assert.match(commandsSource, /acquire_usage_holder\(&identity, "session_log", Some\(session_id\.clone\(\)\)\)/, "a running session data log is a usage holder, not lossy work");
-assert.match(commandsSource, /session_log_is_active\(&session_id\)[\s\S]*?acquire_usage_holder\(&identity, "session_log"/, "start does not install a holder for a log that was stopped concurrently");
-assert.match(commandsSource, /pub async fn stop_session_log\(/, "stopping a log waits for the engine confirmation before releasing the holder");
-assert.match(commandsSource, /release_usage_holders_of_kind_label\(\s*&session_id,\s*"session_log"/, "stopping one log releases only that log target's holder");
+assert.match(loggingCommandsSource, /acquire_usage_holder\(&identity, "session_log", Some\(session_id\.clone\(\)\)\)/, "a running session data log is a usage holder, not lossy work");
+assert.match(loggingCommandsSource, /session_log_is_active\(&session_id\)[\s\S]*?acquire_usage_holder\(&identity, "session_log"/, "start does not install a holder for a log that was stopped concurrently");
+assert.match(loggingCommandsSource, /pub async fn stop_session_log\(/, "stopping a log waits for the engine confirmation before releasing the holder");
+assert.match(loggingCommandsSource, /release_usage_holders_of_kind_label\(\s*&session_id,\s*"session_log"/, "stopping one log releases only that log target's holder");
 assert.match(commandsSource, /enum CloseAuthorization \{/, "closes are authorized by a bound snapshot, not a bare boolean");
 assert.match(commandsSource, /Confirmed \{\s*guard_revision: u64,?\s*\}/);
 assert.match(commandsSource, /fn verify_close_authorization\(/);
@@ -428,7 +429,7 @@ assert.match(commandsSource, /last_terminal_close_blockers\(identity\)/, "the la
 assert.match(commandsSource, /every confirmed live root in the same critical section as the/, "exit validation and draining share one critical section");
 assert.match(commandsSource, /if stop_active_work && !confirmed_roots\.contains\(&identity\) \{/, "a root created after the exit confirmation is not silently drained");
 assert.match(commandsSource, /let mut pending = \{[\s\S]*?store\.take_pending_exit_cleanups\(\)[\s\S]*?\};[\s\S]*?finish_shutdown_cleanups\(&mut pending, outcome\)\.await;[\s\S]*?store\.restore_pending_exit_cleanups\(pending\);/, "the exit command retries parked cleanups and restores unfinished ones");
-assert.match(commandsSource, /pub async fn shutdown_all_sessions_for_exit\([\s\S]*?guard_revision: Option<u64>,/);
+assert.match(commandsSource, /pub async fn shutdown_all_sessions_for_exit\([\s\S]*?guard_revision: u64,/);
 assert.match(commandsSource, /if !stop_active_work \{[\s\S]*?active_work_count\(identity\)[\s\S]*?session_work_active/, "clean exit is still refused when active work exists");
 assert.match(commandsSource, /still_pending\.push\(item\);/, "an unfinished cleanup is kept pending instead of being dropped after its attempt");
 assert.match(commandsSource, /cleanup pending after attempt \{\}: \{message\}/, "pending cleanup failures are reported per attempt");

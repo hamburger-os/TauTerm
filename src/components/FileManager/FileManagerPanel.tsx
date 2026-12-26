@@ -376,6 +376,9 @@ export default function FileManagerPanel({
     }
   }, [protocol, showToast, t, uploadPaths]);
 
+  const handleDroppedPathsRef = useRef(handleDroppedPaths);
+  handleDroppedPathsRef.current = handleDroppedPaths;
+
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -414,7 +417,7 @@ export default function FileManagerPanel({
           dropInsideRef.current = false;
           setDropActive(false);
           if (inside && isConnected && payload.paths.length > 0) {
-            void handleDroppedPaths(payload.paths);
+            void handleDroppedPathsRef.current(payload.paths);
           }
           return;
         }
@@ -433,7 +436,7 @@ export default function FileManagerPanel({
       dropInsideRef.current = false;
       unlisten?.();
     };
-  }, [handleDroppedPaths, isConnected]);
+  }, [isConnected]);
 
   const handleNewFile = useCallback(() => {
     if (!isConnected) {
@@ -721,48 +724,7 @@ export default function FileManagerPanel({
   }, [fm]);
 
   // ── Keyboard shortcuts ──────────────────────────────
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      // 仅在面板聚焦或其子元素聚焦时响应
-      if (!panelRef.current?.contains(document.activeElement)) return;
-
-      if (e.key === "Escape") {
-        if (ctxVisible) {
-          closeContextMenu();
-          return;
-        }
-        if (fm.promptMode) {
-          handlePromptCancel();
-          return;
-        }
-        ms.clearSelection();
-        return;
-      }
-
-      // 输入框激活时不处理快捷键
-      const tag = (e.target as HTMLElement).tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
-
-      if (e.key === "Delete" && ms.selectedEntries.length > 0) {
-        e.preventDefault();
-        handleDelete();
-      } else if (e.key === "F2" && ms.selectedEntries.length === 1) {
-        e.preventDefault();
-        handleRename();
-      } else if (e.key === "c" && (e.ctrlKey || e.metaKey)) {
-        if (ms.selectedEntries.length === 1) {
-          e.preventDefault();
-          handleCopyPath();
-        }
-      } else if (e.key === "a" && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        ms.selectAll(fm.entries);
-      }
-    };
-
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, [
+  const keydownStateRef = useRef({
     ctxVisible,
     fm,
     ms,
@@ -771,7 +733,61 @@ export default function FileManagerPanel({
     handleDelete,
     handleRename,
     handleCopyPath,
-  ]);
+  });
+  keydownStateRef.current = {
+    ctxVisible,
+    fm,
+    ms,
+    closeContextMenu,
+    handlePromptCancel,
+    handleDelete,
+    handleRename,
+    handleCopyPath,
+  };
+
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      // 仅在面板聚焦或其子元素聚焦时响应
+      if (!panelRef.current?.contains(document.activeElement)) return;
+      const current = keydownStateRef.current;
+
+      if (e.key === "Escape") {
+        if (current.ctxVisible) {
+          current.closeContextMenu();
+          return;
+        }
+        if (current.fm.promptMode) {
+          current.handlePromptCancel();
+          return;
+        }
+        current.ms.clearSelection();
+        return;
+      }
+
+      // 输入框激活时不处理快捷键
+      const tag = (e.target as HTMLElement).tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+
+      if (e.key === "Delete" && current.ms.selectedEntries.length > 0) {
+        e.preventDefault();
+        current.handleDelete();
+      } else if (e.key === "F2" && current.ms.selectedEntries.length === 1) {
+        e.preventDefault();
+        current.handleRename();
+      } else if (e.key === "c" && (e.ctrlKey || e.metaKey)) {
+        if (current.ms.selectedEntries.length === 1) {
+          e.preventDefault();
+          void current.handleCopyPath();
+        }
+      } else if (e.key === "a" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        current.ms.selectAll(current.fm.entries);
+      }
+    };
+
+    document.addEventListener("keydown", handler);
+    return () => document.removeEventListener("keydown", handler);
+  }, []);
 
   // ── Render ───────────────────────────────────────────
   const contextMenuSelectedCount =
@@ -880,18 +896,18 @@ export default function FileManagerPanel({
     (id: string) => {
       closeContextMenu(); // 立即关闭菜单（防御性：CommonContextMenu 也会调 onClose，但原生对话框可能阻塞渲染）
       switch (id) {
-        case "upload": handleUpload(); break;
-        case "uploadFolder": handleUploadFolder(); break;
+        case "upload": void handleUpload(); break;
+        case "uploadFolder": void handleUploadFolder(); break;
         case "newFile": handleNewFile(); break;
         case "newFolder": handleNewFolder(); break;
-        case "refresh": handleRefresh(); break;
-        case "open": handleActivate(); break;
-        case "openLinkTarget": handleOpenLinkTarget(); break;
+        case "refresh": void handleRefresh(); break;
+        case "open": void handleActivate(); break;
+        case "openLinkTarget": void handleOpenLinkTarget(); break;
         case "copyLinkTarget": void handleCopyLinkTarget(); break;
-        case "download": handleDownload(); break;
+        case "download": void handleDownload(); break;
         case "rename": handleRename(); break;
-        case "copyPath": handleCopyPath(); break;
-        case "properties": handleProperties(); break;
+        case "copyPath": void handleCopyPath(); break;
+        case "properties": void handleProperties(); break;
         case "delete": handleDelete(); break;
       }
     },

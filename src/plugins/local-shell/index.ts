@@ -69,6 +69,7 @@ function formatLocalShellError(error: unknown): string {
 
 export const localShellPlugin = definePlugin({
   manifest: manifestJson as PluginManifest,
+  terminalBehavior: { convertEol: false, allowProtocolInspect: false },
   connectForm: LocalShellConnectForm,
   defaultConnectionParams: () => ({ ...DEFAULT_LOCAL_SHELL_PARAMS, args: [], preset_args: [] }),
   defaultSessionOptions: () => ({ transferEnabled: false, sendBarEnabled: false }),

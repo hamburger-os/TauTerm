@@ -290,7 +290,8 @@ fn run_ascii_server(
     while context.running.load(Ordering::Acquire) {
         match events.recv_timeout(Duration::from_millis(50)) {
             Ok(DataPlaneEvent::Closed(_)) => break,
-            Ok(DataPlaneEvent::Data(data)) => {
+            Ok(DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. }) => {}
+            Ok(DataPlaneEvent::Data { payload: data, .. }) => {
                 for frame in framer.push(&data) {
                     process_serial_frame(
                         context.handle,
@@ -325,15 +326,17 @@ fn run_rtu_server(
         };
         match events.recv_timeout(wait) {
             Ok(DataPlaneEvent::Closed(_)) => break,
-            Ok(DataPlaneEvent::Data(data)) => buffer.extend_from_slice(&data),
+            Ok(DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. }) => {}
+            Ok(DataPlaneEvent::Data { payload: data, .. }) => buffer.extend_from_slice(&data),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if buffer.is_empty() => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 match events.recv_timeout(frame_tail) {
-                    Ok(DataPlaneEvent::Data(data)) => {
+                    Ok(DataPlaneEvent::Data { payload: data, .. }) => {
                         buffer.extend_from_slice(&data);
                         log::debug!("Discarding malformed Modbus RTU frame after t1.5 gap");
                         buffer.clear();
                     }
+                    Ok(DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. }) => {}
                     Ok(DataPlaneEvent::Closed(_)) => break,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -526,7 +529,8 @@ fn run_tcp_peer(
     while running.load(Ordering::Acquire) {
         match events.recv_timeout(Duration::from_millis(100)) {
             Ok(DataPlaneEvent::Closed(_)) => break,
-            Ok(DataPlaneEvent::Data(data)) => {
+            Ok(DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. }) => {}
+            Ok(DataPlaneEvent::Data { payload: data, .. }) => {
                 let frames = match framer.push(&data) {
                     Ok(frames) => frames,
                     Err(error) => {

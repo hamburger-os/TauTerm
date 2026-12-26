@@ -240,9 +240,14 @@ struct DataPlaneAutomationRx {
 
 impl AutomationRx for DataPlaneAutomationRx {
     fn try_recv(&mut self) -> Result<AutomationRxEvent, mpsc::TryRecvError> {
-        match self.subscription.try_recv()? {
-            DataPlaneEvent::Data(data) => Ok(AutomationRxEvent::Data(data)),
-            DataPlaneEvent::Closed(_) => Ok(AutomationRxEvent::Closed),
+        loop {
+            match self.subscription.try_recv()? {
+                DataPlaneEvent::Data { payload, .. } => {
+                    return Ok(AutomationRxEvent::Data(payload.to_vec()));
+                }
+                DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. } => continue,
+                DataPlaneEvent::Closed(_) => return Ok(AutomationRxEvent::Closed),
+            }
         }
     }
 }

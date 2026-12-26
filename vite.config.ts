@@ -101,19 +101,20 @@ export default defineConfig(async () => ({
           ) {
             return "ui-session-library";
           }
-          // Pure library state + IPC service are shared by the app shell contexts and the
-          // feature UI. Keeping them in a dependency-free leaf chunk avoids a cycle while
-          // taking their weight out of the daily-driver ui-core chunk.
+          // Pure library state + IPC service + error envelope formatting are shared by
+          // the app shell contexts and feature UI. Keeping them in a dependency-free leaf
+          // chunk avoids a cycle while taking their weight out of daily-driver ui-core.
           if (
-            /\/src\/context\/SessionLibraryContext\.tsx$/.test(normalized)
-            || /\/src\/core\/session-library(-state)?\.ts$/.test(normalized)
+            /\/src\/context\/(SessionLibraryContext\.tsx|sessionLibraryEvent\.ts)$/.test(normalized)
+            || /\/src\/core\/session-library(-state|-selection)?\.ts$/.test(normalized)
             || /\/src\/services\/sessionLibraryService\.ts$/.test(normalized)
+            || /\/src\/utils\/appError\.ts$/.test(normalized)
           ) {
             return "ui-session-library-state";
           }
-          // Locale catalogs are shared by every surface; keep them with the i18n runtime
-          // chunk so growing bilingual feature copy does not inflate ui-core.
-          if (/\/src\/i18n\/locales\//.test(normalized)) {
+          // Locale catalogs and i18n runtime stay together so leaf chunks can format
+          // localized errors without pulling in ui-core.
+          if (/\/src\/i18n\//.test(normalized)) {
             return "i18n";
           }
           // Ctrl+Tab view switcher (pure MRU rules + capture listener + transient overlay)
@@ -129,11 +130,11 @@ export default defineConfig(async () => ({
           // Protocol/data engineering tools are lazy-loaded from SessionRightSidebar and are
           // intentionally isolated from the daily-driver UI chunk. Keep their pure parsers and
           // tool-specific hook with the same chunk so opening the sidebar pays one coherent load.
-          // FileManager is an SSH-side feature and is lazy-loaded from SessionRightSidebar.
-          // Keep its main implementation out of ui-core so non-SSH/daily-driver startup does
-          // not pay for SFTP browsing code. Dialogs remain their own on-demand chunks.
+          // FileManager is an SSH/FTP-side feature and is lazy-loaded. Keep its main
+          // implementation out of ui-core so non-file-manager startup does not pay for it.
+          // Dialogs remain their own on-demand chunks.
           if (
-            /\/src\/components\/FileManager\/(FilePropertiesModal|FilePreviewModal|ConflictResolutionModal|DeleteConfirmationDialog)\.tsx$/.test(normalized)
+            /\/src\/components\/FileManager\/(FilePropertiesModal|ConflictResolutionModal|DeleteConfirmationDialog)\.tsx$/.test(normalized)
           ) {
             return undefined;
           }
@@ -148,7 +149,12 @@ export default defineConfig(async () => ({
           ) {
             return "ui-engineering";
           }
-          if (normalized.includes("/src/context/") || /\/src\/components\/(Common|Layout|Terminal|RightSidebar|JournaldViewer|SendBar)\//.test(normalized)) {
+          if (
+            normalized.includes("/src/context/")
+            || /\/src\/components\/(common|Layout|Terminal|RightSidebar|JournaldViewer|SendBar)\//.test(normalized)
+            || /\/src\/hooks\/(useContextMenu|useLayoutResize)\.ts$/.test(normalized)
+            || /\/src\/core\/session-dnd\.ts$/.test(normalized)
+          ) {
             return "ui-core";
           }
           if (!normalized.includes("node_modules")) return undefined;

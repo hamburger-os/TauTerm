@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../context/SessionContext";
+import { useUnsavedDraft } from "../../context/UnsavedDraftContext";
 import Icon from "../../components/common/Icon";
 import { formatAppError } from "../../utils/appError";
 import { isSessionLibraryConflict } from "../../services/sessionLibraryService";
@@ -1233,10 +1234,17 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
   });
   const selectedPdObject = pdObjects.find(object => object.id === selectedPdObjectId) ?? pdObjects[0];
   const selectedMdObject = mdObjects.find(object => object.id === selectedMdObjectId) ?? mdObjects[0];
-  const subscriberFlows = flows.filter(flow => flow.msg.startsWith("P"));
+  const subscriberFlows = useMemo(() => flows.filter(flow => flow.msg.startsWith("P")), [flows]);
+  const livePacketRows = useMemo(() => events.slice().reverse().slice(0, 1000), [events]);
   const packetRows = captureSource === "offline"
     ? pagedPackets
-    : events.slice().reverse().slice(0, 1000);
+    : livePacketRows;
+  useUnsavedDraft(
+    `trdp-definition-conflict:${sessionId}`,
+    workspaceConflict,
+    tab?.name ?? "TRDP",
+    t("appErrors.session_library_conflict"),
+  );
   const packetPageCount = captureSource === "offline"
     ? Math.max(1, Math.ceil(capturePacketCount / PACKET_PAGE_SIZE))
     : 1;

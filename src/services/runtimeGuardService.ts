@@ -31,8 +31,8 @@ export async function getRuntimeGuardSummary(): Promise<RuntimeGuardSummary> {
  * Unfinished cleanups remain pending for the next call, so retry with a freshly read revision.
  */
 export async function shutdownAllSessionsForExit(
-  stopActiveWork = false,
-  guardRevision: number | null = null,
+  stopActiveWork: boolean,
+  guardRevision: number,
 ): Promise<ShutdownAllResult> {
   const raw = await invoke<unknown>(RUNTIME_GUARD_COMMANDS.shutdown, { stopActiveWork, guardRevision });
   return sanitizeShutdownResult(raw);

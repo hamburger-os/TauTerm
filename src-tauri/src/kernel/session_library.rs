@@ -1,7 +1,7 @@
 //! 保存会话库（Session Library）——SQLite 唯一正式存储。
 //!
 //! 本模块拥有已保存会话、文件夹、标签及其修订，不拥有运行实例、凭据、布局或日志。
-//! 调用方决定数据库与旧 JSON 库的位置；模块不读取应用目录常量，也不解释协议参数语义。
+//! 调用方决定数据库位置；模块不读取应用目录常量，也不解释协议参数语义。
 //!
 //! # 存储契约
 //!
@@ -14,15 +14,7 @@
 //!   （删除不存在的会话/标签、空 id 列表删除）不改序列，并返回带当前序列的空 [`LibraryChange`]。
 //! - 所有写方法返回 [`LibraryCommit`]：`value` 是调用方需要的结果，`change` 是可用于前端定序的增量。
 //!   一次批量/递归事务只产生一条变化。
-//!
-//! # D14 旧库处理
-//!
-//! 应用自己的旧 JSON 会话库（`{version: 1|2, sessions: [...]}` 或由会话对象组成的旧裸数组）会被
-//! **保留**：不删除、不备份、不迁移，也绝不读取旧配置。当前 SQLite 库照常创建或打开，并通过
-//! [`LibraryInit::legacy_present`] 报告旧库仍在；调用方据此记录 Degraded 启动健康项。无法识别、损坏
-//! 或非普通文件的旧库会返回 [`SessionLibraryError::LegacyUnrecognized`] 并保留现场；当前库损坏、非
-//! SQLite、不属于本模块或 schema 不完整时返回明确错误并保持文件字节不变；被占用或不可访问时 fail
-//! closed。模块不删除调用方传入的 legacy 路径，也不触碰凭据或其它文件。
+//! - 当前库损坏、非 SQLite、不属于本模块或 schema 不匹配时 fail-closed 返回明确错误并保持文件字节不变。
 //!
 //! # 并发与修订
 //!
@@ -32,18 +24,13 @@
 //!
 //! 本模块不构造 `AppError`；命令层按 [`SessionLibraryError::code`] 映射并本地化。
 
-use rusqlite::{
-    params, Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior,
-};
-use serde::{Deserialize, Serialize};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use ts_rs::TS;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
@@ -51,15 +38,8 @@ use uuid::Uuid;
 pub const LIBRARY_APPLICATION_ID: u32 = 0x5454_4C42;
 /// 当前数据库 schema 版本，写入 `PRAGMA user_version`。
 pub const LIBRARY_SCHEMA_VERSION: u32 = 1;
-type LibraryMigration = fn(&Transaction<'_>) -> Result<(), rusqlite::Error>;
-/// Forward-only migrations, each entry migrates `target - 1` to `target` in order. v1 is the
-/// baseline created by this application version; migrations are added here before a schema
-/// version is bumped. No backward/down migrations exist.
-const LIBRARY_MIGRATIONS: &[(u32, LibraryMigration)] = &[];
 /// 调用方可使用的正式库文件名；模块本身不硬编码应用数据目录。
 pub const SESSION_LIBRARY_DB_FILE_NAME: &str = "sessions.sqlite3";
-/// 调用方可传入 `configure` 的旧 JSON 会话库文件名（D14 保留对象，不迁移、不删除）。
-pub const LEGACY_SESSION_LIBRARY_FILE_NAME: &str = "sessions.json";
 /// 连接上的 SQLite `busy_timeout`。
 pub const SESSION_LIBRARY_BUSY_TIMEOUT_MS: u64 = 5_000;
 
@@ -141,630 +121,8 @@ const SUMMARY_COLUMNS: &str = "s.id, s.name, s.plugin_id, s.endpoint, s.folder_i
 s.transfer_enabled, s.transfer_protocol, s.send_bar_enabled, s.created_at, s.updated_at, \
 s.last_used_at, s.use_count, s.revision, s.definition_revision, s.target_digest";
 
-// ---------------------------------------------------------------------------
-// 错误
-// ---------------------------------------------------------------------------
-
-/// Session Library 的结构化错误。命令层负责映射为 `AppError`，本模块不依赖 `AppError`。
-///
-/// 每个变体的 [`code`](Self::code) 稳定且以 `session_library_` 开头；涉及文件/数据库的错误携带路径，
-/// 所有变体都有说明性 `detail`。错误不包含 `params`/`definition` 内容。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionLibraryError {
-    /// 数据库、其父目录或旧库文件当前不可访问、被占用或处于只读状态。
-    Unavailable {
-        path: Option<PathBuf>,
-        detail: String,
-    },
-    /// 当前数据库文件不是 SQLite、已损坏、schema 不完整或完整性检查失败。
-    Corrupt { path: PathBuf, detail: String },
-    /// 数据库是有效 SQLite，但不属于本模块或 schema 版本不受支持。
-    Unsupported { path: PathBuf, detail: String },
-    /// 旧库文件存在，但内容不是可识别的 TauTerm 旧会话库；文件保持原样。
-    LegacyUnrecognized { path: PathBuf, detail: String },
-    /// 乐观并发冲突（`expected_revision` / `expected_definition_revision`）或重复配置冲突。
-    Conflict {
-        detail: String,
-        expected: Option<u64>,
-        actual: Option<u64>,
-    },
-    /// 操作的会话、文件夹或标签不存在。写操作不会隐式创建它。
-    NotFound { detail: String },
-    /// 输入无效：空名称、`params` 不是 JSON 对象、序列化失败等。
-    Invalid { detail: String },
-    /// 同级文件夹名称冲突（大小写不敏感）。
-    FolderConflict { detail: String },
-    /// 文件夹移动会形成环（移到自身或后代）。
-    FolderCycle { detail: String },
-    /// 标签名称冲突（大小写不敏感）。
-    TagConflict { detail: String },
-}
-
-impl SessionLibraryError {
-    /// 稳定的语言无关错误码。
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Unavailable { .. } => "session_library_unavailable",
-            Self::Corrupt { .. } => "session_library_corrupt",
-            Self::Unsupported { .. } => "session_library_unsupported",
-            Self::LegacyUnrecognized { .. } => "session_library_legacy_unrecognized",
-            Self::Conflict { .. } => "session_library_conflict",
-            Self::NotFound { .. } => "session_library_not_found",
-            Self::Invalid { .. } => "session_library_invalid",
-            Self::FolderConflict { .. } => "session_library_folder_conflict",
-            Self::FolderCycle { .. } => "session_library_folder_cycle",
-            Self::TagConflict { .. } => "session_library_tag_conflict",
-        }
-    }
-
-    /// 与错误相关的数据库/旧库路径（若适用）。
-    pub fn path(&self) -> Option<&Path> {
-        match self {
-            Self::Unavailable { path, .. } => path.as_deref(),
-            Self::Corrupt { path, .. }
-            | Self::Unsupported { path, .. }
-            | Self::LegacyUnrecognized { path, .. } => Some(path),
-            _ => None,
-        }
-    }
-
-    /// 技术细节，供日志与映射使用；不作为面向用户的完整文案。
-    pub fn detail(&self) -> &str {
-        match self {
-            Self::Unavailable { detail, .. }
-            | Self::Corrupt { detail, .. }
-            | Self::Unsupported { detail, .. }
-            | Self::LegacyUnrecognized { detail, .. }
-            | Self::Conflict { detail, .. }
-            | Self::NotFound { detail }
-            | Self::Invalid { detail }
-            | Self::FolderConflict { detail }
-            | Self::FolderCycle { detail }
-            | Self::TagConflict { detail } => detail,
-        }
-    }
-}
-
-impl fmt::Display for SessionLibraryError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "[{}] {}", self.code(), self.detail())?;
-        if let Some(path) = self.path() {
-            write!(formatter, " ({})", path.display())?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for SessionLibraryError {}
-
-fn io_unavailable(path: &Path, context: &str, error: std::io::Error) -> SessionLibraryError {
-    SessionLibraryError::Unavailable {
-        path: Some(path.to_path_buf()),
-        detail: format!("{context}: {error}"),
-    }
-}
-
-fn datastore_error(path: &Path, context: &str, error: rusqlite::Error) -> SessionLibraryError {
-    let detail = format!("{context}: {error}");
-    match &error {
-        rusqlite::Error::SqliteFailure(ffi_error, _) => match ffi_error.code {
-            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => SessionLibraryError::Corrupt {
-                path: path.to_path_buf(),
-                detail,
-            },
-            _ => SessionLibraryError::Unavailable {
-                path: Some(path.to_path_buf()),
-                detail,
-            },
-        },
-        _ => SessionLibraryError::Unavailable {
-            path: Some(path.to_path_buf()),
-            detail,
-        },
-    }
-}
-
-/// 写事务内的约束失败意味着输入违反了 schema 不变量（正常路径已提前校验），按无效输入上报。
-fn write_error(path: &Path, context: &str, error: rusqlite::Error) -> SessionLibraryError {
-    match &error {
-        rusqlite::Error::SqliteFailure(ffi_error, _)
-            if ffi_error.code == ErrorCode::ConstraintViolation =>
-        {
-            SessionLibraryError::Invalid {
-                detail: format!("{context}: {error}"),
-            }
-        }
-        _ => datastore_error(path, context, error),
-    }
-}
-
-fn not_found_session(id: &str) -> SessionLibraryError {
-    SessionLibraryError::NotFound {
-        detail: format!("session not found: {id}"),
-    }
-}
-
-fn not_found_folder(id: &str) -> SessionLibraryError {
-    SessionLibraryError::NotFound {
-        detail: format!("folder not found: {id}"),
-    }
-}
-
-fn not_found_tag(id: &str) -> SessionLibraryError {
-    SessionLibraryError::NotFound {
-        detail: format!("tag not found: {id}"),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 领域模型（serde camelCase 给前端）
-// ---------------------------------------------------------------------------
-
-/// 已保存会话的稳定身份（UUID v4 文本）。重命名不会改变它。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
-#[serde(transparent)]
-#[ts(export, export_to = "../../src/core/generated/")]
-pub struct SavedSessionId(String);
-
-impl SavedSessionId {
-    /// 生成新的随机 UUID v4 身份。
-    pub fn new_random() -> Self {
-        Self(Uuid::new_v4().to_string())
-    }
-
-    /// 以文本形式借用身份。
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for SavedSessionId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for SavedSessionId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<String> for SavedSessionId {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
-impl From<&str> for SavedSessionId {
-    fn from(value: &str) -> Self {
-        Self(value.to_string())
-    }
-}
-
-impl From<SavedSessionId> for String {
-    fn from(value: SavedSessionId) -> Self {
-        value.0
-    }
-}
-
-/// 目录视图使用的会话摘要。**不包含** `params`/`definition`；摘要查询也不读取它们。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../../src/core/generated/")]
-pub struct SessionSummary {
-    pub id: SavedSessionId,
-    pub name: String,
-    pub plugin_id: String,
-    pub endpoint: String,
-    pub folder_id: Option<String>,
-    pub favorite: bool,
-    /// 关联标签的稳定 id；名称见 [`LibrarySnapshot::tags`]。
-    pub tag_ids: Vec<String>,
-    pub transfer_enabled: bool,
-    pub transfer_protocol: Option<String>,
-    pub send_bar_enabled: bool,
-    #[ts(type = "number")]
-    pub created_at: u64,
-    #[ts(type = "number")]
-    pub updated_at: u64,
-    /// 仅由 [`SessionLibrary::mark_session_used`] 更新；`None` 表示从未成功使用。
-    #[ts(type = "number | null")]
-    pub last_used_at: Option<u64>,
-    #[ts(type = "number")]
-    pub use_count: u64,
-    /// 连接配置修订。初值 1；`update_session_config` 成功时 +1。
-    #[ts(type = "number")]
-    pub revision: u64,
-    /// 工程定义修订。初值 1；`update_definition` 成功时 +1；与 `revision` 独立。
-    #[ts(type = "number")]
-    pub definition_revision: u64,
-    /// 从规范化的 `plugin_id + endpoint` 确定性派生的目标摘要；不含 `params`。
-    pub target_digest: String,
-}
-
-/// 单个会话的完整详情。序列化时摘要字段与 `params` 平铺在同一 JSON 对象中。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../src/core/generated/")]
-pub struct SessionDetail {
-    #[serde(flatten)]
-    pub summary: SessionSummary,
-    /// 插件拥有的持久化参数（仅作为 JSON 保存；秘密应由插件 prepare 阶段剥离）。
-    #[ts(type = "Record<string, unknown>")]
-    pub params: Value,
-}
-
-/// 目录节点。根目录以 `parent_id: null` 表示；同级名称大小写不敏感唯一。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../../src/core/generated/")]
-pub struct Folder {
-    pub id: String,
-    pub name: String,
-    pub parent_id: Option<String>,
-    #[ts(type = "number")]
-    pub created_at: u64,
-    #[ts(type = "number")]
-    pub updated_at: u64,
-}
-
-/// 库内标签。名称大小写不敏感唯一；`session_tags` 保存与会话的关联。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../../src/core/generated/")]
-pub struct Tag {
-    pub id: String,
-    pub name: String,
-    #[ts(type = "number")]
-    pub created_at: u64,
-}
-
-/// 新建会话时的显式选项。缺省值由调用方通过 [`SessionOptions::default`] 明确给出，库不猜测协议默认。
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct SessionOptions {
-    pub transfer_enabled: bool,
-    pub transfer_protocol: Option<String>,
-    pub send_bar_enabled: bool,
-    pub favorite: bool,
-    /// 初始所在文件夹；`None` 表示根目录。必须已存在。
-    pub folder_id: Option<String>,
-    /// 初始标签名称；规范化为 [`canonical_label`] 后忽略空项、大小写不敏感去重，不存在的标签
-    /// 以规范显示名自动创建。
-    pub tag_names: Vec<String>,
-    /// 初始工程定义；`None` 等价于 JSON `null`，`definition_revision` 仍从 1 开始。
-    pub definition: Option<Value>,
-}
-
-/// 新建保存会话的输入。`params` 必须是 JSON 对象；所有字段都必填（选项用 `SessionOptions` 显式表达）。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionInput {
-    pub name: String,
-    pub plugin_id: String,
-    pub endpoint: String,
-    pub params: Value,
-    pub options: SessionOptions,
-}
-
-/// 连接配置整体替换的输入。必须命中原有 `id` 且 `expected_revision` 等于当前修订。
-///
-/// 只替换连接配置字段；`folder_id`、`favorite`、标签、`last_used_at`、`use_count` 与工程定义不受影响。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionConfigUpdate {
-    pub id: String,
-    pub expected_revision: u64,
-    pub name: String,
-    pub plugin_id: String,
-    pub endpoint: String,
-    pub params: Value,
-    pub transfer_enabled: bool,
-    pub transfer_protocol: Option<String>,
-    pub send_bar_enabled: bool,
-}
-
-/// 工程定义及其独立修订号。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DefinitionRecord {
-    pub revision: u64,
-    pub definition: Value,
-}
-
-/// 可复用模板记录（D50）。模板只保存可复用配置、选项与工程定义，不保存会话身份、目录、标签、
-/// 收藏、使用历史或运行态。`params` 与 `definition` 均由插件声明投影/校验后传入，内核不猜测秘密字段。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../../src/core/generated/")]
-pub struct TemplateRecord {
-    pub id: String,
-    pub name: String,
-    pub plugin_id: String,
-    pub endpoint: String,
-    #[ts(type = "Record<string, unknown>")]
-    pub params: Value,
-    pub transfer_enabled: bool,
-    pub transfer_protocol: Option<String>,
-    pub send_bar_enabled: bool,
-    #[ts(type = "unknown")]
-    pub definition: Value,
-    #[ts(type = "number")]
-    pub created_at: u64,
-    #[ts(type = "number")]
-    pub updated_at: u64,
-}
-
-/// Plugin-declared reusable projection and display metadata for a template; credentials never
-/// enter this payload.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TemplateSource {
-    pub plugin_id: String,
-    pub endpoint: String,
-    pub params: Value,
-    pub definition: Value,
-    pub transfer_enabled: bool,
-    pub transfer_protocol: Option<String>,
-    pub send_bar_enabled: bool,
-}
-
-/// 复制保存会话的选项（[`SessionLibrary::duplicate_session`]）。默认值即“无 options 参数”的语义。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct DuplicateOptions {
-    /// 新资产名称；`None` 使用 `"{源名称} (copy)"`。
-    pub name: Option<String>,
-    /// 目标文件夹；`to_root` 为真时忽略。两者都未给出时沿用源资产的文件夹。
-    pub folder_id: Option<String>,
-    /// 为真时把副本放到根目录（优先于 `folder_id`）。
-    pub to_root: bool,
-    /// 是否沿用源资产的标签关联（默认 `true`）。
-    pub inherit_tags: bool,
-    /// 是否沿用收藏标记（默认 `false`；D47 不复制使用历史）。
-    pub inherit_favorite: bool,
-    /// 显式覆盖工程定义；`None` 复制源资产当前定义。副本的 `definition_revision` 恒为 1。
-    pub definition_override: Option<Value>,
-    /// Plugin-declared reusable params projection supplied by the application layer.
-    /// `None` copies source params verbatim for internal/test callers; all production copy flows
-    /// must provide this value from the plugin asset policy.
-    pub params_override: Option<Value>,
-}
-
-impl Default for DuplicateOptions {
-    fn default() -> Self {
-        Self {
-            name: None,
-            folder_id: None,
-            to_root: false,
-            inherit_tags: true,
-            inherit_favorite: false,
-            definition_override: None,
-            params_override: None,
-        }
-    }
-}
-
-/// 批量编辑的补丁（D40：只写勾选字段）。所有未给出的字段保持原值。
-///
-/// - `folder_set == false` 时目录不变；为 `true` 时 `folder_id: None` 表示移到根目录。
-/// - `favorite` 不改连接配置修订；`transfer_enabled` / `send_bar_enabled` / `name` 是配置字段，
-///   只要给出（`Some`）就使受影响资产的 `revision` +1。
-/// - `add_tags` / `remove_tags` 是标签**名称**，按 [`canonical_label`] 规范化后大小写不敏感匹配、
-///   自动创建（add）或仅解除关联（remove）；同名同时出现时 remove 优先。标签与收藏不改变配置修订。
-/// - `add_tags`/`remove_tags` 旧标签不会自动删除。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct SessionPatch {
-    pub folder_set: bool,
-    pub folder_id: Option<String>,
-    pub favorite: Option<bool>,
-    /// 批量重命名；给出即视为连接配置变更并 `revision` +1。
-    pub name: Option<String>,
-    pub add_tags: Vec<String>,
-    pub remove_tags: Vec<String>,
-    pub transfer_enabled: Option<bool>,
-    pub send_bar_enabled: Option<bool>,
-}
-
-/// 文件夹删除事务的结果。`session_ids`/`sessions` 只包含真正被删除的会话（仅递归删除）；
-/// 非递归删除时子文件夹与会话被上移，不会出现在这里。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FolderDeletion {
-    /// 被删除的文件夹 id。递归删除时包含整棵子树（目标在前，随后按层序）；非递归时只有目标。
-    pub folder_ids: Vec<String>,
-    /// 被删除会话的 id（仅递归删除）；供命令层清理凭据与运行态引用。
-    pub session_ids: Vec<String>,
-    /// 被删除会话的完整详情（含 `params`，供清理凭据引用；不会发给前端展示）。
-    pub sessions: Vec<SessionDetail>,
-}
-
-/// 数据库初始化结果。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryInit {
-    pub status: LibraryInitStatus,
-    pub db_path: PathBuf,
-    /// 已识别的旧 JSON 会话库是否存在。识别出的旧库始终原样保留，不迁移、不删除。
-    pub legacy_present: bool,
-}
-
-/// 初次运行、从已识别旧库初始化，或打开已有当前库。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LibraryInitStatus {
-    /// 当前库不存在且没有旧库：已创建空库。
-    FirstRun,
-    /// 当前库不存在、已识别旧库被原样保留：已创建空库（不迁移旧数据）。
-    InitializedFromLegacy,
-    /// 当前库已存在并通过校验；已识别的旧库（如有）原样保留。
-    Opened,
-}
-
-/// 目录读取所需的权威快照：全局序列 + 文件夹 + 标签 + 会话摘要。**不含** `params`/`definition`。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../../src/core/generated/")]
-pub struct LibrarySnapshot {
-    #[ts(type = "number")]
-    pub sequence: u64,
-    pub folders: Vec<Folder>,
-    pub tags: Vec<Tag>,
-    pub sessions: Vec<SessionSummary>,
-}
-
-/// 一次已提交写事务的增量。`sequence` 是提交后的全局序列。
-///
-/// 客户端用 `sequence` 对快照/增量定序：发现缺口或乱序时重新取 [`SessionLibrary::snapshot`]。
-/// 内核构造的 `LibraryChange` 中 `resync_required` 恒为 `false`；命令层导入 apply 不逐条广播
-/// 中间事务，而是在提交后发送 `resync_required = true` 并附带权威完整快照的事件（见
-/// `commands/session_library.rs` 的 `emit_resync`）。客户端仍应处理序列缺口与解码失败。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "../../src/core/generated/")]
-pub struct LibraryChange {
-    #[ts(type = "number")]
-    pub sequence: u64,
-    /// 稳定的事件种类，例如 `session_created`、`session_updated`、`sessions_deleted`、
-    /// `folder_deleted`、`tags_updated`。仅作诊断/日志，状态以列表字段为准。
-    pub kind: String,
-    pub upserted_sessions: Vec<SessionSummary>,
-    pub removed_session_ids: Vec<String>,
-    pub upserted_folders: Vec<Folder>,
-    pub removed_folder_ids: Vec<String>,
-    pub upserted_tags: Vec<Tag>,
-    pub removed_tag_ids: Vec<String>,
-    pub resync_required: bool,
-}
-
-/// 写方法返回值：业务结果 + 对应的一条 [`LibraryChange`]。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryCommit<T> {
-    pub value: T,
-    pub change: LibraryChange,
-}
-
-/// One validated exchange folder, in parent-before-child order. `archive_id` is the identifier
-/// from the exchange file; the kernel maps it to an existing local folder (same id or sibling
-/// name) or creates a new one atomically.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImportFolderSpec {
-    pub archive_id: String,
-    pub parent_archive_id: Option<String>,
-    pub name: String,
-}
-
-/// One validated exchange tag reachable from a selected session.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImportTagSpec {
-    pub archive_id: String,
-    pub name: String,
-}
-
-/// What the user chose for one exchange session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImportSessionDecision {
-    Create,
-    /// Replace only the portable content of an existing local asset. The target must have the
-    /// same plugin; its local folder, favorite flag, tags and usage history are preserved. Both
-    /// the config revision and the definition revision must still match the preview values.
-    Replace {
-        target_id: String,
-        expected_revision: u64,
-        expected_definition_revision: u64,
-    },
-    Skip,
-}
-
-/// One normalized exchange session. Plugin-owned validation/sanitization happened before this
-/// point; the kernel transaction still pins local revisions and validates all names/uploads.
-/// `folder_archive_id` and `tag_archive_ids` only apply to `Create`; `Replace` ignores them
-/// together with `favorite` so local placement, favorite and tags stay untouched.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImportSessionSpec {
-    pub archive_id: String,
-    pub decision: ImportSessionDecision,
-    pub name: String,
-    pub plugin_id: String,
-    pub endpoint: String,
-    pub params: Value,
-    pub transfer_enabled: bool,
-    pub transfer_protocol: Option<String>,
-    pub send_bar_enabled: bool,
-    pub favorite: bool,
-    pub definition: Value,
-    pub folder_archive_id: Option<String>,
-    pub tag_archive_ids: Vec<String>,
-}
-
-/// Complete, already-validated import plan (folders parent-first, tags, then sessions).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImportApplyPlan {
-    pub folders: Vec<ImportFolderSpec>,
-    pub tags: Vec<ImportTagSpec>,
-    pub sessions: Vec<ImportSessionSpec>,
-}
-
-/// Result of one atomic import transaction. `replaced_details` holds the previous rows (with
-/// params) so the application layer can retire credentials only after the commit succeeded.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImportApplyOutcome {
-    pub created: Vec<String>,
-    pub replaced: Vec<String>,
-    pub skipped: Vec<String>,
-    pub changed_session_ids: Vec<String>,
-    pub replaced_details: Vec<SessionDetail>,
-}
-
-/// One session's full detail and engineering definition from the same export read transaction.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ExportSessionRecord {
-    pub detail: SessionDetail,
-    pub definition: DefinitionRecord,
-}
-
-/// Transactionally consistent full read for export: catalog snapshot plus every session's full
-/// detail and definition, all read under one SQLite read transaction so a concurrent commit can
-/// never mix rows from two revisions of the library.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LibraryExportSnapshot {
-    pub snapshot: LibrarySnapshot,
-    pub sessions: Vec<ExportSessionRecord>,
-}
-
-/// Result of an explicit, user-confirmed library reset.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LibraryResetOutcome {
-    pub backup_path: PathBuf,
-    pub removed_sessions: Vec<SessionDetail>,
-    pub removed_folder_ids: Vec<String>,
-    pub removed_tag_ids: Vec<String>,
-    pub removed_template_ids: Vec<String>,
-}
-
-/// 由 `plugin_id` + `endpoint` 派生的确定性目标摘要（SHA-256 小写十六进制，64 字符）。
-///
-/// 两端先去首尾空白，再以域分隔、长度前缀的规范编码输入；`params` 不参与摘要。因此仅修改参数不会
-/// 改变摘要，而修改端点或插件会。
-pub fn target_digest(plugin_id: &str, endpoint: &str) -> String {
-    let plugin_id = plugin_id.trim();
-    let endpoint = endpoint.trim();
-    let mut hasher = Sha256::new();
-    hasher.update(TARGET_DIGEST_DOMAIN);
-    hasher.update((plugin_id.len() as u64).to_le_bytes());
-    hasher.update(plugin_id.as_bytes());
-    hasher.update((endpoint.len() as u64).to_le_bytes());
-    hasher.update(endpoint.as_bytes());
-    let digest = hasher.finalize();
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        // 写入 String 不会失败。
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
-}
+mod model;
+pub use model::*;
 
 // ---------------------------------------------------------------------------
 // SessionLibrary 本体与初始化
@@ -806,35 +164,28 @@ impl SessionLibrary {
         }
     }
 
-    /// 一步构造已配置的库。`legacy_path` 指向旧的 `sessions.json`（不存在也可以）。
-    pub fn open(
-        db_path: impl Into<PathBuf>,
-        legacy_path: impl Into<PathBuf>,
-    ) -> Result<(Self, LibraryInit), SessionLibraryError> {
+    /// 一步构造已配置的库。
+    pub fn open(db_path: impl Into<PathBuf>) -> Result<(Self, LibraryInit), SessionLibraryError> {
         let library = Self::new();
-        let init = library.configure(db_path, legacy_path)?;
+        let init = library.configure(db_path)?;
         Ok((library, init))
     }
 
-    /// 绑定数据库路径与旧 JSON 库路径，执行 D14 初始化/校验并打开连接。
+    /// 绑定数据库路径，执行初始化/校验并打开连接。
     ///
-    /// 应用数据目录由调用方决定。同一路径的重复调用是幂等的（返回 `Opened`、当前旧库存在状态）；
+    /// 应用数据目录由调用方决定。同一路径的重复调用是幂等的（返回 `Opened`）；
     /// 已成功配置为其它路径时返回 `session_library_conflict`。失败的调用不会留下半初始化状态。
     pub fn configure(
         &self,
         db_path: impl Into<PathBuf>,
-        legacy_path: impl Into<PathBuf>,
     ) -> Result<LibraryInit, SessionLibraryError> {
         let db_path = db_path.into();
-        let legacy_path = legacy_path.into();
         let mut guard = self.lock_inner()?;
         if let Some(open) = guard.as_ref() {
             if open.db_path == db_path {
-                let legacy_present = inspect_recognized_legacy(&legacy_path)?;
                 return Ok(LibraryInit {
                     status: LibraryInitStatus::Opened,
                     db_path: open.db_path.clone(),
-                    legacy_present,
                 });
             }
             return Err(SessionLibraryError::Conflict {
@@ -846,7 +197,7 @@ impl SessionLibrary {
                 actual: None,
             });
         }
-        let (open, init) = open_library(&db_path, &legacy_path)?;
+        let (open, init) = open_library(&db_path)?;
         *guard = Some(open);
         Ok(init)
     }
@@ -934,35 +285,7 @@ impl SessionLibrary {
     }
 }
 
-/// The schema version, canonical DDL and forward-only migration chain an open targets.
-///
-/// Production always uses [`CURRENT_SCHEMA`]; owning the three pieces in one value lets tests
-/// exercise a real v1 → v2 migration + validation + reopen path without mutating the shipped
-/// schema version.
-struct SchemaTarget<'a> {
-    version: u32,
-    schema_sql: &'a str,
-    migrations: &'a [(u32, LibraryMigration)],
-}
-
-const CURRENT_SCHEMA: SchemaTarget<'static> = SchemaTarget {
-    version: LIBRARY_SCHEMA_VERSION,
-    schema_sql: SCHEMA_SQL,
-    migrations: LIBRARY_MIGRATIONS,
-};
-
-fn open_library(
-    db_path: &Path,
-    legacy_path: &Path,
-) -> Result<(OpenLibrary, LibraryInit), SessionLibraryError> {
-    open_library_with_schema(db_path, legacy_path, &CURRENT_SCHEMA)
-}
-
-fn open_library_with_schema(
-    db_path: &Path,
-    legacy_path: &Path,
-    schema: &SchemaTarget<'_>,
-) -> Result<(OpenLibrary, LibraryInit), SessionLibraryError> {
+fn open_library(db_path: &Path) -> Result<(OpenLibrary, LibraryInit), SessionLibraryError> {
     let db_exists = match std::fs::metadata(db_path) {
         Ok(metadata) => {
             if metadata.is_dir() {
@@ -984,9 +307,7 @@ fn open_library_with_schema(
     };
 
     if db_exists {
-        let connection = validate_existing_database(db_path, schema)?;
-        // D14: 已识别的旧库原样保留（不删除、不迁移）；未知/损坏旧库仍报错并保留两者。
-        let legacy_present = inspect_recognized_legacy(legacy_path)?;
+        let connection = validate_existing_database(db_path)?;
         finalize_connection(&connection, db_path)?;
         let open = OpenLibrary {
             connection,
@@ -995,37 +316,24 @@ fn open_library_with_schema(
         let init = LibraryInit {
             status: LibraryInitStatus::Opened,
             db_path: db_path.to_path_buf(),
-            legacy_present,
         };
         return Ok((open, init));
     }
 
-    // D14: 当前库不存在时先识别旧库（只读）。已识别旧库保持原样；未知/损坏/不可读的旧库
-    // 必须阻止创建数据库，且此时不删除旧库、不创建任何文件。
-    let legacy_present = inspect_recognized_legacy(legacy_path)?;
-    let connection = create_fresh_database(db_path, schema)?;
-    let status = if legacy_present {
-        LibraryInitStatus::InitializedFromLegacy
-    } else {
-        LibraryInitStatus::FirstRun
-    };
+    let connection = create_fresh_database(db_path)?;
     let open = OpenLibrary {
         connection,
         db_path: db_path.to_path_buf(),
     };
     let init = LibraryInit {
-        status,
+        status: LibraryInitStatus::FirstRun,
         db_path: db_path.to_path_buf(),
-        legacy_present,
     };
     Ok((open, init))
 }
 
 /// 校验已有数据库且不改写其字节。失败时连接被丢弃，文件保持原样。
-fn validate_existing_database(
-    db_path: &Path,
-    schema: &SchemaTarget<'_>,
-) -> Result<Connection, SessionLibraryError> {
+fn validate_existing_database(db_path: &Path) -> Result<Connection, SessionLibraryError> {
     let metadata = std::fs::metadata(db_path)
         .map_err(|error| io_unavailable(db_path, "cannot inspect session library", error))?;
     if metadata.len() == 0 {
@@ -1068,7 +376,7 @@ fn validate_existing_database(
             datastore_error(db_path, "cannot enable session library foreign keys", error)
         })?;
 
-    let user_version = {
+    {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| {
@@ -1093,153 +401,22 @@ fn validate_existing_database(
             .map_err(|error| {
                 datastore_error(db_path, "cannot read session library schema version", error)
             })?;
-        if user_version == schema.version {
-            validate_schema(&transaction, db_path, schema)?;
-            transaction.commit().map_err(|error| {
-                datastore_error(db_path, "cannot finish session library validation", error)
-            })?;
-        } else {
-            transaction.rollback().map_err(|error| {
-                datastore_error(db_path, "cannot release validation transaction", error)
-            })?;
-        }
-        user_version
-    };
-
-    if user_version > schema.version {
-        return Err(SessionLibraryError::Unsupported {
-            path: db_path.to_path_buf(),
-            detail: format!(
-                "session library schema version {user_version} is newer than supported version \
-                 {}",
-                schema.version
-            ),
-        });
-    }
-    if user_version < schema.version {
-        if migration_target(user_version, schema.migrations) != Some(schema.version) {
+        if user_version != LIBRARY_SCHEMA_VERSION {
             return Err(SessionLibraryError::Unsupported {
                 path: db_path.to_path_buf(),
                 detail: format!(
-                    "session library schema version {user_version} has no forward migration path \
-                     to {}",
-                    schema.version
+                    "session library schema version {user_version} does not match supported \
+                     version {LIBRARY_SCHEMA_VERSION}"
                 ),
             });
         }
-        backup_before_migration(&connection, db_path, user_version)?;
-        let migrated = run_migrations(&mut connection, db_path, user_version, schema.migrations)?;
-        debug_assert_eq!(migrated, schema.version);
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| {
-                datastore_error(db_path, "cannot validate migrated session library", error)
-            })?;
-        validate_schema(&transaction, db_path, schema)?;
+        validate_schema(&transaction, db_path)?;
         transaction.commit().map_err(|error| {
-            datastore_error(db_path, "cannot finish migrated library validation", error)
+            datastore_error(db_path, "cannot finish session library validation", error)
         })?;
     }
 
     Ok(connection)
-}
-
-fn migration_target(from: u32, steps: &[(u32, LibraryMigration)]) -> Option<u32> {
-    let mut current = from;
-    for (target, _) in steps {
-        if *target <= current {
-            continue;
-        }
-        if *target != current + 1 {
-            return None;
-        }
-        current = *target;
-    }
-    Some(current)
-}
-
-fn run_migrations(
-    conn: &mut Connection,
-    path: &Path,
-    from: u32,
-    steps: &[(u32, LibraryMigration)],
-) -> Result<u32, SessionLibraryError> {
-    let mut current = from;
-    for (target, migrate) in steps {
-        if *target <= current {
-            continue;
-        }
-        if *target != current + 1 {
-            return Err(SessionLibraryError::Unsupported {
-                path: path.to_path_buf(),
-                detail: format!("session library migration gap at version {current}"),
-            });
-        }
-        let transaction = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| {
-                datastore_error(path, "cannot start session library migration", error)
-            })?;
-        migrate(&transaction)
-            .map_err(|error| datastore_error(path, "session library migration failed", error))?;
-        transaction
-            .pragma_update(None, "user_version", *target)
-            .map_err(|error| datastore_error(path, "cannot record schema version", error))?;
-        transaction.commit().map_err(|error| {
-            datastore_error(path, "cannot commit session library migration", error)
-        })?;
-        current = *target;
-    }
-    Ok(current)
-}
-
-fn backup_before_migration(
-    conn: &Connection,
-    db_path: &Path,
-    from_version: u32,
-) -> Result<PathBuf, SessionLibraryError> {
-    let parent = db_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let backup_dir = parent.join("backups");
-    std::fs::create_dir_all(&backup_dir).map_err(|error| {
-        io_unavailable(
-            &backup_dir,
-            "cannot create migration backup directory",
-            error,
-        )
-    })?;
-    // Keep one pre-migration snapshot: remove older ones only after the new backup succeeds.
-    let backup_path = backup_dir.join(format!(
-        "sessions-pre-v{from_version}-{}.sqlite3",
-        Uuid::new_v4().simple()
-    ));
-    if let Err(error) = conn.execute(
-        "VACUUM INTO ?1",
-        params![backup_path.to_string_lossy().to_string()],
-    ) {
-        let _ = std::fs::remove_file(&backup_path);
-        return Err(datastore_error(
-            db_path,
-            "cannot back up before migration",
-            error,
-        ));
-    }
-    if let Ok(entries) = std::fs::read_dir(&backup_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_pre_migration = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("sessions-pre-v"))
-                && path != backup_path;
-            if is_pre_migration {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-    Ok(backup_path)
 }
 
 fn normalize_schema_sql(sql: &str) -> String {
@@ -1745,23 +922,18 @@ fn describe_schema_difference(actual: &SchemaFingerprint, expected: &SchemaFinge
     differences.join("; ")
 }
 
-fn validate_schema(
-    conn: &Connection,
-    path: &Path,
-    schema: &SchemaTarget<'_>,
-) -> Result<(), SessionLibraryError> {
+fn validate_schema(conn: &Connection, path: &Path) -> Result<(), SessionLibraryError> {
     // Structural fingerprint from PRAGMAs (plus CHECK/partial-index expressions) instead of raw
     // DDL text: a restored database missing tables/columns, NOT NULL/default/PK constraints,
     // unique or partial indexes, foreign keys/actions, CHECK constraints or carrying unexpected
-    // objects is rejected, while formatting-equivalent DDL and migrations are accepted.
+    // objects is rejected, while formatting-equivalent DDL is accepted.
     let actual = schema_fingerprint(conn, path)?;
-    let expected = expected_schema_fingerprint(schema.schema_sql)?;
+    let expected = expected_schema_fingerprint(SCHEMA_SQL)?;
     if actual != expected {
         return Err(SessionLibraryError::Corrupt {
             path: path.to_path_buf(),
             detail: format!(
-                "session library schema differs from version {}: {}",
-                schema.version,
+                "session library schema differs from version {LIBRARY_SCHEMA_VERSION}: {}",
                 describe_schema_difference(&actual, &expected)
             ),
         });
@@ -1798,11 +970,8 @@ fn validate_schema(
     Ok(())
 }
 
-fn create_fresh_database(
-    db_path: &Path,
-    schema: &SchemaTarget<'_>,
-) -> Result<Connection, SessionLibraryError> {
-    let result = create_fresh_database_inner(db_path, schema);
+fn create_fresh_database(db_path: &Path) -> Result<Connection, SessionLibraryError> {
+    let result = create_fresh_database_inner(db_path);
     if result.is_err() {
         // 失败时不留下半初始化的新库。
         remove_fresh_database_files(db_path);
@@ -1818,10 +987,7 @@ fn remove_fresh_database_files(db_path: &Path) {
     }
 }
 
-fn create_fresh_database_inner(
-    db_path: &Path,
-    schema: &SchemaTarget<'_>,
-) -> Result<Connection, SessionLibraryError> {
+fn create_fresh_database_inner(db_path: &Path) -> Result<Connection, SessionLibraryError> {
     if let Some(parent) = db_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|error| {
@@ -1859,17 +1025,14 @@ fn create_fresh_database_inner(
                     error,
                 )
             })?;
-        transaction
-            .execute_batch(schema.schema_sql)
-            .map_err(|error| {
-                datastore_error(db_path, "cannot create session library schema", error)
-            })?;
+        transaction.execute_batch(SCHEMA_SQL).map_err(|error| {
+            datastore_error(db_path, "cannot create session library schema", error)
+        })?;
         // application_id / user_version 在回滚日志模式下与 schema 同事务提交，随后再切 WAL；
         // 这样即使初始化后立刻崩溃，WAL 尚未 checkpoint 时主库头也已是可识别的值。
         transaction
             .execute_batch(&format!(
-                "PRAGMA application_id = {LIBRARY_APPLICATION_ID}; PRAGMA user_version = {};",
-                schema.version
+                "PRAGMA application_id = {LIBRARY_APPLICATION_ID}; PRAGMA user_version = {LIBRARY_SCHEMA_VERSION};"
             ))
             .map_err(|error| {
                 datastore_error(db_path, "cannot stamp session library identity", error)
@@ -1916,103 +1079,6 @@ fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut raw = db_path.as_os_str().to_os_string();
     raw.push(suffix);
     PathBuf::from(raw)
-}
-
-/// 只读检查旧 JSON 会话库：不存在返回 `false`；存在且被识别返回 `true`（**不删除、不迁移**）。
-///
-/// 未知内容、非普通文件（目录、符号链接等）返回 `LegacyUnrecognized`；读取失败返回 `Unavailable`。
-/// 识别出的旧库始终原样留在磁盘上，由调用方记录 Degraded 启动健康项。
-fn inspect_recognized_legacy(legacy_path: &Path) -> Result<bool, SessionLibraryError> {
-    let metadata = match std::fs::symlink_metadata(legacy_path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(io_unavailable(
-                legacy_path,
-                "cannot inspect the legacy session library",
-                error,
-            ))
-        }
-    };
-    if !metadata.file_type().is_file() {
-        return Err(SessionLibraryError::LegacyUnrecognized {
-            path: legacy_path.to_path_buf(),
-            detail: "legacy session library path is not a regular file; refusing to touch it"
-                .to_string(),
-        });
-    }
-    let bytes = std::fs::read(legacy_path).map_err(|error| {
-        io_unavailable(legacy_path, "cannot read the legacy session library", error)
-    })?;
-    recognize_legacy_bytes(&bytes).map_err(|detail| SessionLibraryError::LegacyUnrecognized {
-        path: legacy_path.to_path_buf(),
-        detail,
-    })?;
-    Ok(true)
-}
-
-/// 仅识别应用自己的旧会话库：版本化 `{version: 1|2, sessions: [...]}`，或由会话对象组成的
-/// 非空旧裸数组。每个元素必须是对象，且含非空字符串 `id`、`name`、`plugin_id`。
-/// 空裸数组没有足够证据，按未知格式处理（保留、不删除）。识别后的旧库也不会被删除。
-fn recognize_legacy_bytes(bytes: &[u8]) -> Result<(), String> {
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|error| format!("legacy session library is not valid JSON: {error}"))?;
-    match &value {
-        Value::Object(object) => {
-            let version = match object.get("version") {
-                Some(version) => version.as_u64().ok_or_else(|| {
-                    "legacy session library version is not a non-negative integer".to_string()
-                })?,
-                None => {
-                    return Err("legacy session library object has no version field".to_string())
-                }
-            };
-            if version != 1 && version != 2 {
-                return Err(format!(
-                    "legacy session library version {version} is not recognized (expected 1 or 2)"
-                ));
-            }
-            let sessions = object
-                .get("sessions")
-                .ok_or_else(|| "legacy session library object has no sessions field".to_string())?
-                .as_array()
-                .ok_or_else(|| {
-                    "legacy session library sessions field is not an array".to_string()
-                })?;
-            validate_legacy_sessions(sessions)
-        }
-        Value::Array(sessions) => {
-            if sessions.is_empty() {
-                return Err(
-                    "an empty bare JSON array is not a recognizable legacy session library"
-                        .to_string(),
-                );
-            }
-            validate_legacy_sessions(sessions)
-        }
-        _ => Err(
-            "legacy session library is neither a versioned object nor a session array".to_string(),
-        ),
-    }
-}
-
-fn validate_legacy_sessions(sessions: &[Value]) -> Result<(), String> {
-    for (index, entry) in sessions.iter().enumerate() {
-        let Some(object) = entry.as_object() else {
-            return Err(format!("legacy session entry {index} is not an object"));
-        };
-        for field in ["id", "name", "plugin_id"] {
-            match object.get(field).and_then(Value::as_str) {
-                Some(text) if !text.trim().is_empty() => {}
-                _ => {
-                    return Err(format!(
-                        "legacy session entry {index} is missing a non-empty '{field}' string"
-                    ))
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

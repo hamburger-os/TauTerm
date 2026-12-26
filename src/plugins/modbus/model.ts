@@ -69,7 +69,7 @@ const stringParam = (value: unknown, fallback = ""): string =>
 
 export function normalizeModbusSessionParams(params: Record<string, unknown>): ModbusSessionParams {
   const defaults = defaultModbusSessionParams();
-  const source = stripLegacyModbusParams(params);
+  const source = params;
   const serial = typeof source.serial === "object" && source.serial
     ? source.serial as Record<string, unknown>
     : {};
@@ -111,19 +111,6 @@ export function normalizeModbusSessionParams(params: Record<string, unknown>): M
       nodelay: tcp.nodelay !== false,
     },
   };
-}
-
-/**
- * Runtime-only fields (injected server fault, transient watch rows, server model)
- * are never part of saved connection parameters. Strip legacy values defensively
- * so an old saved asset is cleaned the next time its configuration is normalized.
- */
-export function stripLegacyModbusParams(params: Record<string, unknown>): Record<string, unknown> {
-  const clean = { ...params };
-  delete clean.server_fault;
-  delete clean.watch_rows;
-  delete clean.server_model;
-  return clean;
 }
 
 export type BitReadArea = "coils" | "discrete_inputs";

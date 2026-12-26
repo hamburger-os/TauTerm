@@ -12,7 +12,7 @@
 
 Rust 的 `PlatformProfile`（`src-tauri/src/platform_profile.rs`，IPC `get_platform_profile`）是前端唯一允许的平台事实来源：OS、架构、OS 版本、WebView 类型与版本（Windows 读 WebView2 注册表、Linux `dlopen` 读取 WebKitGTK 版本、macOS 取系统版本）、以及每项平台能力的静态可用性与运行时前提。前端通过 `PlatformContext` 消费它，**不得**用 `navigator.platform` / `userAgentData` / `userAgent` 判断行为。能力“未知”按不可用处理（fail-closed）；平台本身已在其上运行而无法测量版本时，profile 记录为未知但不据此判定不支持——只有矩阵中存在且实测低于 OS 地板的组合才判为 Fatal，矩阵中不存在的 OS/架构组合才直接判为不支持。前端构建的 JS 基线（`vite.config.ts` 的 `chrome110` / `safari15`）必须被矩阵声明的 WebView 地板覆盖，矩阵脚本校验两者一致。
 
-启动结果分为 **Ok / Info / Degraded / Fatal** 四级，由 `runtime_health.rs` 收集并暴露为 `get_startup_health`：**Fatal**（配置目录不可用、OS 低于地板或不受支持、WebView 低于地板、故障注入参数非法）→ 写 `startup-fatal.txt`、弹原生错误框并退出；主窗口在配置中初始隐藏，setup 完成前不会显示，因此 Fatal 不会先露出半初始化的主界面。**Degraded**（配置/插件持久化失败、日志落到临时目录、会话库初始化失败、虚拟串口资源文件缺失、启动孤儿清理失败、原生 PTY 后端不可用、特权服务不可用且非 Program Files 安装无法使用 direct-UAC 回退、SCM 驱动状态无法验证等）→ 正常进入主界面，由右下通知栈以持久、可关闭的健康通知列出，与临时 Toast 共用同一种通知落点；受影响入口仍由各自能力状态决定是否可用，不设全局禁用开关，不再使用不可关闭的全局浮层。**Info**（一次性的旧 `sessions.json` 未迁移须知、SCM 明确确认 `ERROR_SERVICE_DOES_NOT_EXIST` 的 com0com 驱动尚未安装、受信任 Program Files 安装中特权服务不可用但可按需直连回退等）→ 不表示能力不可用，不计入降级/致命，不作为全局告警；旧库须知由会话库面板内联呈现并以 ConfigStore 持久确认；驱动未安装/回退状态不进入通知栈，只在 Serial 能力入口的显式安装/修复动作或失败错误中表达（未安装驱动时 Serial 状态栏另提供安装动作）。**Ok** → 无提示。`get_startup_health` / 诊断导出遇到被污染的健康状态锁时返回显式 Degraded 报告（`startup_health`），不得把“读不到报告”呈现为无问题。归类规则只在本模块维护；影响用户能力的启动失败必须记录对应 id，不得只 `log::warn!` 后当作正常继续；`Info` 只用于明确不降低能力的事实，不得用来掩盖真实失败。
+启动结果分为 **Ok / Info / Degraded / Fatal** 四级，由 `runtime_health.rs` 收集并暴露为 `get_startup_health`（DTO 经 ts-rs 导出）：**Fatal**（配置目录不可用、OS 低于地板或不受支持、WebView 低于地板、故障注入参数非法）→ 写 `startup-fatal.txt`、弹原生错误框并退出；主窗口在配置中初始隐藏，setup 完成前不会显示，因此 Fatal 不会先露出半初始化的主界面。**Degraded**（配置/插件持久化失败、日志落到临时目录、会话库初始化失败、虚拟串口资源文件缺失、启动孤儿清理失败、原生 PTY 后端不可用、特权服务不可用且非 Program Files 安装无法使用 direct-UAC 回退、SCM 驱动状态无法验证等）→ 正常进入主界面，由右下通知栈以持久、可关闭的健康通知列出，与临时 Toast 共用同一种通知落点；受影响入口仍由各自能力状态决定是否可用，不设全局禁用开关，不再使用不可关闭的全局浮层。**Info**（SCM 明确确认 `ERROR_SERVICE_DOES_NOT_EXIST` 的 com0com 驱动尚未安装、受信任 Program Files 安装中特权服务不可用但可按需直连回退等）→ 不表示能力不可用，不计入降级/致命，不作为全局告警；驱动未安装/回退状态不进入通知栈，只在 Serial 能力入口的显式安装/修复动作或失败错误中表达（未安装驱动时 Serial 状态栏另提供安装动作）。**Ok** → 无提示。`get_startup_health` / 诊断导出遇到被污染的健康状态锁时返回显式 Degraded 报告（`startup_health`），不得把“读不到报告”呈现为无问题。归类规则只在本模块维护；影响用户能力的启动失败必须记录对应 id，不得只 `log::warn!` 后当作正常继续；`Info` 只用于明确不降低能力的事实，不得用来掩盖真实失败。
 
 ### 开发与 E2E 数据隔离
 
@@ -38,7 +38,7 @@ FTPS 自测时，客户端连接同一会话中正在监听的回环端点，并
 
 ### WebView 文件访问边界
 
-主 WebView 不拥有通用文件系统读写 capability，也不注册 `tauri-plugin-fs` 作为前端直接文件通道。文件/目录选择使用系统 dialog 获取用户明确选择的路径，实际 SFTP、Serial transfer、Command Set 导入导出、配置、日志和诊断文件读写继续由 Rust 后端的受控命令/服务完成。这样文件选择能力与任意路径读写能力保持分离。
+主 WebView 不拥有通用文件系统读写 capability，也不注册 `tauri-plugin-fs` 作为前端直接文件通道。Session Library 交换（导出/导入预览/重预览/应用）与 Command Set 导入导出统一由 Rust 后端直接打开系统原生文件对话框并暂存选定路径，WebView 不向后端传入任意本地文件路径；其余 SFTP、Serial transfer、配置、日志和诊断文件读写同样由 Rust 受控命令/服务完成。`scripts/check-tauri-blocking-contract.mjs` 同时阻止同步命令与未包裹 `spawn_blocking` 的 async 命令直接执行阻塞 I/O。
 
 需要新增前端文件访问能力时，必须先证明 Rust 边界无法合理承载，并为实际目录设置最小 scope；禁止恢复全盘通配形式的 WebView 文件权限。
 

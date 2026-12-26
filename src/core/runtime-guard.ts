@@ -9,6 +9,10 @@
  * No runtime state is stored here; callers pass the summary they just read.
  */
 
+import type { ShutdownFailure } from "./generated/ShutdownFailure.ts";
+import type { ShutdownAllResult } from "./generated/ShutdownAllResult.ts";
+export type { ShutdownFailure, ShutdownAllResult };
+
 export type RuntimeGuardRootState = "connected" | "disconnected";
 export const RUNTIME_GUARD_ACTIVITY_KINDS = [
   "transfer",
@@ -52,16 +56,6 @@ export interface RuntimeGuardSummary {
    */
   guardRevision: number;
   roots: RuntimeGuardRoot[];
-}
-
-export interface ShutdownFailure {
-  sessionId: string;
-  message: string;
-}
-
-export interface ShutdownAllResult {
-  closedRoots: number;
-  failed: ShutdownFailure[];
 }
 
 export const RUNTIME_GUARD_COMMANDS = {
