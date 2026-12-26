@@ -3,6 +3,7 @@
 //! 所有面向前端的 Tauri 命令。
 //! 通过协议 Adapter + SessionStore + DataPlane/SessionIo 架构管理会话。
 
+pub(crate) mod capture;
 pub(crate) mod config;
 pub(crate) mod files;
 pub(crate) mod logging;

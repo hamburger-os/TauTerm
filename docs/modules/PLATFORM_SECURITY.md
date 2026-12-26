@@ -38,7 +38,7 @@ FTPS 自测时，客户端连接同一会话中正在监听的回环端点，并
 
 ### WebView 文件访问边界
 
-主 WebView 不拥有通用文件系统读写 capability，也不注册 `tauri-plugin-fs` 作为前端直接文件通道。Session Library 交换（导出/导入预览/重预览/应用）与 Command Set 导入导出统一由 Rust 后端直接打开系统原生文件对话框并暂存选定路径，WebView 不向后端传入任意本地文件路径；其余 SFTP、Serial transfer、配置、日志和诊断文件读写同样由 Rust 受控命令/服务完成。`scripts/check-tauri-blocking-contract.mjs` 同时阻止同步命令与未包裹 `spawn_blocking` 的 async 命令直接执行阻塞 I/O。
+主 WebView 不拥有通用文件系统读写 capability，也不注册 `tauri-plugin-fs` 作为前端直接文件通道。Session Library 交换（导出/导入预览/重预览/应用）、Evidence Capture 抓包保存/回放打开/副本导出与 Command Set 导入导出统一由 Rust 后端直接打开系统原生文件对话框并暂存选定路径，WebView 不向后端传入任意本地文件路径；其余 SFTP、Serial transfer、配置、日志和诊断文件读写同样由 Rust 受控命令/服务完成。`scripts/check-tauri-blocking-contract.mjs` 同时阻止同步命令与未包裹 `spawn_blocking` 的 async 命令直接执行阻塞 I/O。
 
 需要新增前端文件访问能力时，必须先证明 Rust 边界无法合理承载，并为实际目录设置最小 scope；禁止恢复全盘通配形式的 WebView 文件权限。
 

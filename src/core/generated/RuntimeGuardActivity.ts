@@ -6,7 +6,7 @@
 export type RuntimeGuardActivity = { 
 /**
  * Stable kind token: `"transfer"`, `"script"`, `"journald"`, `"modbus_watch"`,
- * `"trdp_capture"`, `"iperf_client"` or `"sftp_save"`. Clients localize the label
- * themselves.
+ * `"trdp_capture"`, `"iperf_client"`, `"sftp_save"` or `"evidence_capture"`. Clients localize
+ * the label themselves.
  */
 kind: string, label?: string, count: number, };

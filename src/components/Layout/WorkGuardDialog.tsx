@@ -44,6 +44,7 @@ export default function WorkGuardDialog({
       case "trdp_capture": return t("workGuard.trdpCaptureCount", { count: activity.count });
       case "iperf_client": return t("workGuard.iperfClientCount", { count: activity.count });
       case "sftp_save": return t("workGuard.sftpSaveCount", { count: activity.count });
+      case "evidence_capture": return t("workGuard.evidenceCaptureCount", { count: activity.count });
     }
   };
 

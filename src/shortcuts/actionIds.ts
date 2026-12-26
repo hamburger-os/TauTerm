@@ -29,6 +29,7 @@ export const ACTION_IDS = {
   SIDEBAR_TOGGLE: "sidebar.toggle",
   RIGHT_SIDEBAR_TOGGLE: "rightSidebar.toggle",
   SERIAL_REFRESH: "serial.refresh",
+  CAPTURE_OPEN_REPLAY: "capture.openReplay",
 } as const;
 
 export type ShortcutActionId = (typeof ACTION_IDS)[keyof typeof ACTION_IDS];

@@ -87,6 +87,7 @@ pub struct AppState {
     /// keyed by its preview SHA-256 digest so WebView never passes arbitrary filesystem paths.
     pub staged_import_path: Mutex<Option<(String, std::path::PathBuf)>>,
     pub log_engine: Mutex<LogEngine>,
+    pub evidence_capture: Arc<kernel::evidence_capture::EvidenceCaptureManager>,
     pub(crate) embedded_debug: Arc<EmbeddedDebugManager>,
     pub virtual_port_manager: Mutex<Box<dyn VirtualPortBackend>>,
     /// Startup four-state report (ok / info / degraded / fatal); see `runtime_health`.
@@ -743,6 +744,7 @@ pub fn run() {
             credential_coordination: Mutex::new(()),
             staged_import_path: Mutex::new(None),
             log_engine: Mutex::new(LogEngine::new(LogConfig::default())),
+            evidence_capture: Arc::new(kernel::evidence_capture::EvidenceCaptureManager::new()),
             embedded_debug: Arc::new(EmbeddedDebugManager::new()),
             #[cfg(target_os = "windows")]
             virtual_port_manager: Mutex::new(Box::new(VirtualPortManager::new_direct_uac(
@@ -827,6 +829,15 @@ pub fn run() {
             commands::logging::open_log_dir,
             commands::logging::update_log_config,
             commands::logging::clear_all_logs,
+            commands::capture::evidence_capture_start,
+            commands::capture::evidence_capture_stop,
+            commands::capture::evidence_capture_marker,
+            commands::capture::evidence_capture_status,
+            commands::capture::evidence_capture_open_replay_dialog,
+            commands::capture::evidence_capture_open_replay_by_id,
+            commands::capture::evidence_capture_read_events,
+            commands::capture::evidence_capture_close_replay,
+            commands::capture::evidence_capture_export_copy,
             commands::platform::install_virtual_port_driver,
             commands::platform::check_virtual_port_driver,
             commands::platform::cleanup_virtual_ports,

@@ -359,6 +359,14 @@ fn udp_send_impl(
             .udp_send(&out)
             .map_err(|detail| AppError::new("network_udp_send_failed", detail))?,
     }
+    // TX 证据抓包（若该会话正在抓包，非阻塞写入 TX 帧）
+    state.evidence_capture.record_external_bytes_if_active(
+        &session_id,
+        true,
+        out.clone(),
+        None,
+        target.map(str::to_string),
+    );
     // TX 数据日志（非阻塞，best-effort：失败不影响主流程），
     // 记录实际写入设备的字节（转码后），与 send_data 命令的 TX 记账保持同一模式
     if let Ok(log_engine) = state.log_engine.lock() {
