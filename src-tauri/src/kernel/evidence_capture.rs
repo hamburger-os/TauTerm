@@ -275,6 +275,12 @@ pub struct CaptureStartMetadata {
     pub max_bytes: u64,
 }
 
+pub struct StartedCapture {
+    pub status: EvidenceCaptureStatus,
+    pub cancel_fn: Arc<dyn Fn() + Send + Sync>,
+    pub done_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
 struct CaptureCounters {
     total_events: AtomicU64,
     total_bytes: AtomicU64,
@@ -443,22 +449,14 @@ impl EvidenceCaptureManager {
         Ok(value)
     }
 
-    /// Start an evidence capture session. Returns `(status, cancel_fn, done_fn)` so the caller
+    /// Start an evidence capture session. Returns [`StartedCapture`] so the caller
     /// can register an `evidence_capture` activity lease with `SessionStore`.
-    #[allow(clippy::type_complexity)]
     pub fn start_capture(
         &self,
         meta: CaptureStartMetadata,
         subscription: Option<DataPlaneSubscription>,
         on_finished: Option<CaptureFinishedHook>,
-    ) -> Result<
-        (
-            EvidenceCaptureStatus,
-            Arc<dyn Fn() + Send + Sync>,
-            Arc<dyn Fn() -> bool + Send + Sync>,
-        ),
-        String,
-    > {
+    ) -> Result<StartedCapture, String> {
         if let Some(parent) = meta.path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("create capture directory failed: {error}"))?;
@@ -529,7 +527,11 @@ impl EvidenceCaptureManager {
         let done_fn: Arc<dyn Fn() -> bool + Send + Sync> =
             Arc::new(move || done_check.load(Ordering::Acquire));
 
-        Ok((entry.snapshot(), cancel_fn, done_fn))
+        Ok(StartedCapture {
+            status: entry.snapshot(),
+            cancel_fn,
+            done_fn,
+        })
     }
 
     /// Attach the SessionStore activity lease. Returns `Some(lease)` back to the caller if the
@@ -1539,7 +1541,7 @@ mod tests {
             .unwrap();
 
         let mgr = EvidenceCaptureManager::new();
-        let (started, _cancel, done) = mgr
+        let started_cap = mgr
             .start_capture(
                 CaptureStartMetadata {
                     session_id: "s-cap-1".into(),
@@ -1556,6 +1558,8 @@ mod tests {
                 None,
             )
             .unwrap();
+        let started = started_cap.status;
+        let done = started_cap.done_fn;
         assert!(started.active);
 
         runtime.handle.write(b"AT\r\n").unwrap();
@@ -1609,7 +1613,7 @@ mod tests {
         let path = dir.join("trunc.tauterm-capture.jsonl");
         let mgr = EvidenceCaptureManager::new();
 
-        let (_started, _cancel, done) = mgr
+        let started_trunc = mgr
             .start_capture(
                 CaptureStartMetadata {
                     session_id: "s-trunc".into(),
@@ -1626,6 +1630,7 @@ mod tests {
                 None,
             )
             .unwrap();
+        let done = started_trunc.done_fn;
 
         for i in 0..20 {
             mgr.record_external_bytes_if_active(

@@ -130,7 +130,7 @@ pub async fn evidence_capture_start(
 
     let app_for_start = app.clone();
     let sid_for_start = session_id.clone();
-    let (status, cancel_fn, done_fn) = tauri::async_runtime::spawn_blocking(move || {
+    let started = tauri::async_runtime::spawn_blocking(move || {
         let state = app_for_start.state::<AppState>();
         state.evidence_capture.start_capture(
             CaptureStartMetadata {
@@ -151,6 +151,9 @@ pub async fn evidence_capture_start(
     .await
     .map_err(|error| AppError::internal(format!("capture start worker panicked: {error}")))?
     .map_err(|detail| capture_error("capture_start_failed", detail))?;
+    let status = started.status;
+    let cancel_fn = started.cancel_fn;
+    let done_fn = started.done_fn;
 
     let lease_result = {
         let state = app.state::<AppState>();
