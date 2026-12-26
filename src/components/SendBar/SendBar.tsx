@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
 import { pluginRegistry } from "../../core/plugin-registry";
 import { useSession } from "../../context/SessionContext";
+import { useOptionalBroadcast } from "../../context/BroadcastContext";
 import { SendBarProvider, useSendBar } from "./SendBarContext";
 import BasicSend from "./BasicSend";
 import CommandPanel from "./CommandPanel";
@@ -30,7 +31,16 @@ function SendBarInner({ containerId, showTargetBar }: SendBarProps) {
   const { t } = useTranslation();
   const { state, dispatch } = useSendBar();
   const { state: sessionState } = useSession();
+  const broadcast = useOptionalBroadcast();
   const { mode, executionMode } = state;
+
+  useEffect(() => {
+    if (!broadcast) return;
+    broadcast.setSessionScriptLock(containerId, executionMode !== null);
+    return () => {
+      broadcast.setSessionScriptLock(containerId, false);
+    };
+  }, [broadcast, containerId, executionMode]);
   const tab = sessionState.tabs.find(item => item.id === containerId);
   const plugin = tab ? pluginRegistry.get(tab.pluginId) : undefined;
   const SendTarget = plugin?.sendTarget;

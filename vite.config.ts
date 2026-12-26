@@ -153,7 +153,7 @@ export default defineConfig(async () => ({
             normalized.includes("/src/context/")
             || /\/src\/components\/(common|Layout|Terminal|RightSidebar|JournaldViewer|SendBar)\//.test(normalized)
             || /\/src\/hooks\/(useContextMenu|useLayoutResize)\.ts$/.test(normalized)
-            || /\/src\/core\/session-dnd\.ts$/.test(normalized)
+            || /\/src\/core\/(session-dnd|broadcast-input|terminal-highlights)\.ts$/.test(normalized)
           ) {
             return "ui-core";
           }

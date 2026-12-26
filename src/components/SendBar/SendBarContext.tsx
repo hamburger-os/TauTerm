@@ -1,6 +1,14 @@
 import { createContext, useContext, useEffect, useReducer, useState, type ReactNode } from "react";
-import type { SendBarMode, NewlineMode, SendMode, AutoReplyConfig, ScriptRecord } from "./types";
+import type {
+  SendBarMode,
+  NewlineMode,
+  SendMode,
+  BasicSendHistoryEntry,
+  AutoReplyConfig,
+  ScriptRecord,
+} from "./types";
 import { ASSET_KEYS, loadAsset, subscribeAsset } from "./assetStore";
+import { normalizeBasicHistory, pushBasicHistory } from "./basicHistory";
 
 // ── State ────────────────────────────────────────────
 
@@ -14,7 +22,7 @@ export interface SendBarState {
     sendMode: SendMode;
     repeatEnabled: boolean;
     repeatInterval: number;
-    sendHistory: string[];
+    sendHistory: BasicSendHistoryEntry[];
   };
   command: {
     /** Per-session selection. The global asset key is only a default for a new SendBar. */
@@ -84,7 +92,8 @@ export type SendBarAction =
   | { type: "SET_SEND_MODE"; mode: SendMode }
   | { type: "SET_REPEAT_ENABLED"; enabled: boolean }
   | { type: "SET_REPEAT_INTERVAL"; ms: number }
-  | { type: "ADD_SEND_HISTORY"; entry: string }
+  | { type: "SET_SEND_HISTORY"; entries: BasicSendHistoryEntry[] }
+  | { type: "ADD_SEND_HISTORY"; entry: Omit<BasicSendHistoryEntry, "updatedAt"> & { updatedAt?: number } }
   | { type: "RESET_BASIC" }
   // Command
   | { type: "SET_ACTIVE_COMMAND_CONFIG"; id: string }
@@ -130,16 +139,26 @@ function sendBarReducer(state: SendBarState, action: SendBarAction): SendBarStat
       return { ...state, basic: { ...state.basic, repeatEnabled: action.enabled } };
     case "SET_REPEAT_INTERVAL":
       return { ...state, basic: { ...state.basic, repeatInterval: action.ms } };
-    case "ADD_SEND_HISTORY": {
-      const entry = action.entry;
-      const next = [entry, ...state.basic.sendHistory.filter(h => h !== entry)];
+    case "SET_SEND_HISTORY":
       return {
         ...state,
-        basic: { ...state.basic, sendHistory: next.slice(0, 50) },
+        basic: { ...state.basic, sendHistory: action.entries },
+      };
+    case "ADD_SEND_HISTORY": {
+      const next = pushBasicHistory(state.basic.sendHistory, action.entry);
+      return {
+        ...state,
+        basic: { ...state.basic, sendHistory: next },
       };
     }
     case "RESET_BASIC":
-      return { ...state, basic: initialBasicState() };
+      return {
+        ...state,
+        basic: {
+          ...initialBasicState(),
+          sendHistory: state.basic.sendHistory,
+        },
+      };
 
     // Command
     case "SET_ACTIVE_COMMAND_CONFIG":
@@ -236,16 +255,19 @@ export function SendBarProvider({ children }: { children: ReactNode }) {
     void Promise.all([
       loadAsset<AutoReplyConfig[]>(ASSET_KEYS.autoReplyConfigs).catch(() => null),
       loadAsset<ScriptRecord[]>(ASSET_KEYS.scripts).catch(() => null),
-    ]).then(([storedConfigs, storedScripts]) => {
+      loadAsset<BasicSendHistoryEntry[]>(ASSET_KEYS.basicHistory).catch(() => null),
+    ]).then(([storedConfigs, storedScripts, storedHistory]) => {
       if (cancelled) return;
 
       const autoReplyConfigs = storedConfigs ?? [];
       const scripts = storedScripts ?? [];
+      const history = normalizeBasicHistory(storedHistory);
 
       dispatch({ type: "SET_AUTO_REPLY_CONFIGS", configs: autoReplyConfigs });
       dispatch({ type: "SET_ACTIVE_AUTO_REPLY_CONFIG", id: autoReplyConfigs[0]?.id ?? "" });
       dispatch({ type: "SET_SCRIPTS", scripts });
       dispatch({ type: "SET_ACTIVE_SCRIPT", id: scripts[0]?.id ?? null });
+      dispatch({ type: "SET_SEND_HISTORY", entries: history });
       setAssetsReady(true);
     });
 
@@ -264,9 +286,15 @@ export function SendBarProvider({ children }: { children: ReactNode }) {
       value => dispatch({ type: "SET_SCRIPTS", scripts: value ?? [] }),
     );
 
+    const unsubscribeHistory = subscribeAsset<BasicSendHistoryEntry[]>(
+      ASSET_KEYS.basicHistory,
+      value => dispatch({ type: "SET_SEND_HISTORY", entries: normalizeBasicHistory(value) }),
+    );
+
     return () => {
       unsubscribeConfigs();
       unsubscribeScripts();
+      unsubscribeHistory();
     };
   }, []);
 

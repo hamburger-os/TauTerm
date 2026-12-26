@@ -30,6 +30,8 @@ import type { ContextMenuState } from "../../hooks/useContextMenu";
 import { reportFrontendError } from "../../utils/runtimeDiagnostics";
 import ScrollToBottomButton from "./ScrollToBottomButton";
 import SearchBar from "./SearchBar";
+import HighlightManagerDialog from "./HighlightManagerDialog";
+import { useTerminalHighlights } from "./useTerminalHighlights";
 import PasteSafetyDialog from "./PasteSafetyDialog";
 import { mountXtermHost, type XtermHostLifecycle } from "./xtermHostLifecycle";
 import {
@@ -101,6 +103,10 @@ export interface TerminalSurfaceSource {
 interface TerminalSurfaceProps {
   /** 会话 ID：只用于 protocol inspector 事件，不参与数据路由 */
   sessionId: string;
+  /** 绑定的保存会话 ID（用于持久化 Session 级高亮覆盖）；临时会话为 null */
+  savedSessionId?: string | null;
+  /** 当该终端处于广播组时，用于多行粘贴安全确认的目标会话名列表 */
+  broadcastTargetNames?: string[];
   source: TerminalSurfaceSource;
   /**
    * 当前是否接受用户输入（断开的会话保持只读现场）。必须是响应式 prop：
@@ -240,6 +246,8 @@ function syncWebglRenderer(
  */
 const TerminalSurface = ({
   sessionId,
+  savedSessionId = null,
+  broadcastTargetNames = [],
   source,
   inputEnabled = true,
   isVisible = true,
@@ -264,6 +272,7 @@ const TerminalSurface = ({
     const [pendingPaste, setPendingPaste] = useState<string | null>(null);
     const [contextMenu, setContextMenu] = useState<ContextMenuState>({ x: 0, y: 0, visible: false, session: null });
     const [searchOpen, setSearchOpen] = useState(false);
+    const [highlightManagerOpen, setHighlightManagerOpen] = useState(false);
     /**
      * xterm 实例代次。解析管线死掉后唯一有效的恢复手段是重建实例本身：RIS/清屏
      * 只是往一个已经不再消费字节的解析器里再塞字节。
@@ -280,7 +289,7 @@ const TerminalSurface = ({
     const [hostMeasurable, setHostMeasurable] = useState(false);
     const hostMeasurableRef = useRef(hostMeasurable);
     hostMeasurableRef.current = hostMeasurable;
-    const [searchState, setSearchState] = useState({ query: "", caseSensitive: false });
+    const [searchState, setSearchState] = useState({ query: "", caseSensitive: false, isRegex: false });
     const isVisibleRef = useRef(isVisible);
     isVisibleRef.current = isVisible;
     const onFitRef = useRef(onFit);
@@ -296,6 +305,7 @@ const TerminalSurface = ({
     const bufferLinesRef = useRef(bufferLines);
     bufferLinesRef.current = bufferLines;
     const [surfaceTerminal, setSurfaceTerminal] = useState<XTerm | null>(null);
+    const highlights = useTerminalHighlights(surfaceTerminal, sessionId, savedSessionId);
     const terminalRendererRef = useRef(terminalRenderer);
     terminalRendererRef.current = terminalRenderer;
 
@@ -822,6 +832,7 @@ const TerminalSurface = ({
         { id: "selectAll", label: t("terminal.selectAll", "Select All"), icon: "edit" },
         { id: "sep2", label: "", type: "separator" },
         { id: "search", label: t("terminal.search", "Search..."), icon: "search" },
+        { id: "highlights", label: t("highlights.title"), icon: "appearance" },
         { id: "clear", label: t("terminal.clear", "Clear"), icon: "trash" },
         { id: "resetTerminal", label: t("terminal.reset", "Reset Terminal"), icon: "refresh" },
       ];
@@ -867,6 +878,9 @@ const TerminalSurface = ({
           break;
         case "search":
           setSearchOpen(true);
+          break;
+        case "highlights":
+          setHighlightManagerOpen(true);
           break;
         case "clear":
           commandTarget.clear();
@@ -976,8 +990,25 @@ const TerminalSurface = ({
           terminal={surfaceTerminal}
           savedQuery={searchState.query}
           savedCaseSensitive={searchState.caseSensitive}
-          onSaveState={(query, caseSensitive) => setSearchState({ query, caseSensitive })}
+          savedIsRegex={searchState.isRegex}
+          onSaveState={(query, caseSensitive, isRegex) => setSearchState({ query, caseSensitive, isRegex })}
+          onOpenHighlights={() => setHighlightManagerOpen(true)}
+          activeHighlightCount={highlights.activeRuleCount}
           viewportRef={wrapperRef}
+        />
+        <HighlightManagerDialog
+          open={highlightManagerOpen}
+          onClose={() => {
+            setHighlightManagerOpen(false);
+            restoreTerminalFocus();
+          }}
+          personalProfiles={highlights.personalProfiles}
+          sessionOverride={highlights.sessionOverride}
+          matchCounts={highlights.matchCounts}
+          isSavedSession={Boolean(savedSessionId)}
+          onSavePersonalProfiles={highlights.savePersonalProfiles}
+          onChangeSessionOverride={highlights.setSessionOverride}
+          onResetCounts={highlights.resetCounts}
         />
         <ContextMenu
           state={contextMenu}
@@ -988,6 +1019,7 @@ const TerminalSurface = ({
         />
         <PasteSafetyDialog
           text={pendingPaste}
+          broadcastTargetNames={broadcastTargetNames}
           onConfirm={handlePasteConfirm}
           onCancel={handlePasteCancel}
         />

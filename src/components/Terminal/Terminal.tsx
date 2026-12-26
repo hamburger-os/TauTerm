@@ -11,6 +11,8 @@ const RESIZE_DEBOUNCE_MS = 150;
 interface TerminalInstanceProps {
   /** 会话 ID，用于数据路由与 PTY resize */
   sessionId: string;
+  savedSessionId?: string | null;
+  broadcastTargetNames?: string[];
   runtimeId: string | null;
   /** 当用户在终端输入时回调 */
   onData?: (data: string) => void;
@@ -45,6 +47,8 @@ interface TerminalInstanceProps {
  */
 const TerminalInstance = ({
   sessionId,
+  savedSessionId = null,
+  broadcastTargetNames = [],
   runtimeId,
   onData,
   isConnected = false,
@@ -175,6 +179,8 @@ const TerminalInstance = ({
     return (
       <TerminalSurface
         sessionId={sessionId}
+        savedSessionId={savedSessionId}
+        broadcastTargetNames={broadcastTargetNames}
         source={source}
         inputEnabled={isConnected}
         isVisible={isVisible}

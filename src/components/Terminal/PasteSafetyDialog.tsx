@@ -6,12 +6,14 @@ import styles from "./PasteSafetyDialog.module.css";
 
 interface PasteSafetyDialogProps {
   text: string | null;
+  broadcastTargetNames?: string[];
   onConfirm: () => void;
   onCancel: () => void;
 }
 
 export default function PasteSafetyDialog({
   text,
+  broadcastTargetNames = [],
   onConfirm,
   onCancel,
 }: PasteSafetyDialogProps) {
@@ -25,18 +27,37 @@ export default function PasteSafetyDialog({
     () => buildTerminalPastePreview(text ?? ""),
     [text],
   );
+  const isBroadcast = broadcastTargetNames.length > 1;
 
   return (
     <ConfirmDialog
       open={text !== null}
-      title={t("terminal.pasteWarningTitle")}
-      message={t("terminal.pasteWarningMessage", {
-        lines: analysis.contentLineCount,
-      })}
+      title={isBroadcast
+        ? t("broadcast.pasteWarningTitle", { count: broadcastTargetNames.length })
+        : t("terminal.pasteWarningTitle")}
+      message={isBroadcast
+        ? t("broadcast.pasteWarningMessage", {
+          count: broadcastTargetNames.length,
+          lines: analysis.contentLineCount,
+        })
+        : t("terminal.pasteWarningMessage", {
+          lines: analysis.contentLineCount,
+        })}
+      intent={isBroadcast ? "danger" : undefined}
       onConfirm={onConfirm}
       onCancel={onCancel}
     >
       <div className={styles.content}>
+        {isBroadcast && (
+          <div className={styles.broadcastTargets} role="alert">
+            <div className={styles.broadcastTargetsLabel}>
+              {t("broadcast.pasteTargetsLabel", { count: broadcastTargetNames.length })}
+            </div>
+            <div className={styles.broadcastTargetsList}>
+              {broadcastTargetNames.join(" · ")}
+            </div>
+          </div>
+        )}
         <div className={styles.meta}>
           {t("terminal.pasteWarningMeta", {
             lines: analysis.contentLineCount,

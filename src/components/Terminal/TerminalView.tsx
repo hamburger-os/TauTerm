@@ -2,6 +2,7 @@ import { useEffect, useRef, useCallback, useState, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { motion } from "framer-motion";
 import { useSession } from "../../context/SessionContext";
+import { useOptionalBroadcast } from "../../context/BroadcastContext";
 import { useTransfer } from "../../context/TransferContext";
 import { useTheme } from "../../context/ThemeContext";
 import { PendingSessionData } from "../../core/pending-session-data";
@@ -139,6 +140,7 @@ export default function TerminalView({
   const { t } = useTranslation();
   const shortcuts = useShortcuts();
   const { state, sendData, disconnect, closeChannel, onSessionData, onDataSent } = useSession();
+  const broadcast = useOptionalBroadcast();
   const { getActiveTaskForSession } = useTransfer();
   const hasActiveTransfer = (tab: (typeof state.tabs)[number] | undefined) => {
     if (tab?.state !== "connected" || !tab.runtimeId) return false;
@@ -530,11 +532,21 @@ export default function TerminalView({
   }, [flushSessionDecoder]);
 
   const handleData = useCallback((sessionId: string, data: string) => {
+    if (broadcast?.isBroadcastingFor(sessionId)) {
+      void broadcast.dispatchBroadcast(data, sessionId);
+      return;
+    }
     sendData(sessionId, data);
-  }, [sendData]);
+  }, [broadcast, sendData]);
+
+  const broadcastTargetNames = useMemo(
+    () => (broadcast?.active ? broadcast.activeTargetTabs.map(item => item.name) : []),
+    [broadcast?.active, broadcast?.activeTargetTabs],
+  );
 
   const renderTerminalBody = (tab: (typeof terminalTabs)[number], isActive: boolean, isVisible: boolean) => {
     const isDual = tab.params?.data_mode === "dual";
+    const tabBroadcastTargets = broadcast?.isBroadcastingFor(tab.id) ? broadcastTargetNames : [];
     return isDual ? (
       <DualPane
         key={tab.id}
@@ -546,6 +558,8 @@ export default function TerminalView({
     ) : (
       <TerminalInstance
         sessionId={tab.id}
+        savedSessionId={tab.savedSessionId ?? null}
+        broadcastTargetNames={tabBroadcastTargets}
         runtimeId={tab.runtimeId}
         onData={(data) => handleData(tab.id, data)}
         isConnected={tab.state === "connected"}

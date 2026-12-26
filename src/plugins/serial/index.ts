@@ -12,6 +12,7 @@ import {
   SerialTypeStatus,
   SerialVirtualPortStatus,
 } from "./SerialStatusItems";
+import SerialControlPanel from "./SerialControlPanel";
 import { serialRuntimeStore } from "./runtime-store";
 
 const SERIAL_DATA_MODE_LABELS = {
@@ -65,6 +66,14 @@ export const serialPlugin = definePlugin({
     subtitle: serialSubtitle,
   },
   runtimeStore: serialRuntimeStore,
+  rightSidebar: {
+    panels: [
+      {
+        id: "serial-control-lines",
+        component: SerialControlPanel,
+      },
+    ],
+  },
   toolbarItems: [],
   statusBarItems: [
     {

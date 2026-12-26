@@ -7,6 +7,7 @@ import { TransferProvider } from "../../context/TransferContext";
 import { ToastProvider } from "../../context/ToastContext";
 import { SplitLayoutProvider } from "../../context/SplitLayoutContext";
 import { UnsavedDraftProvider } from "../../context/UnsavedDraftContext";
+import { BroadcastProvider } from "../../context/BroadcastContext";
 
 interface AppShellProps {
   children: ReactNode;
@@ -27,7 +28,9 @@ export default function AppShell({ children }: AppShellProps) {
               <TransferProvider>
                 <UnsavedDraftProvider>
                   <ToastProvider>
-                    {children}
+                    <BroadcastProvider>
+                      {children}
+                    </BroadcastProvider>
                   </ToastProvider>
                 </UnsavedDraftProvider>
               </TransferProvider>

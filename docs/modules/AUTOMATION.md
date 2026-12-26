@@ -10,7 +10,7 @@ TauTerm 的发送能力既要支持人工调试，也要支持命令面板、自
 
 SendBar 的人工与自动化入口统一依赖协议无关的 `AutomationIo`。普通流式 Session 由 `SessionIo/DataPlane` 直接实现该能力：文本路径按 Session encoding 转码，HEX/raw 原样写入；Network Debug 保留 targeted send；RTT 这类多路 Container Session 则提供自己的 bounded automation source 与 Down target，而不伪造根 `DataPlane`。因此 Basic/Command/Auto Reply/Lua 能复用同一 SendBar，同时协议仍保留自己的真实 I/O 模型。
 
-基础发送和指令面板共享 payload 编码。文本采用会话字符集及所选 CRLF/LF/CR/无换行，HEX 按原始字节发送。指令面板支持单条与有限串行批次，按命令 ID 跟踪进度。重复发送和批次在底层写入返回后才调度下一条。需要根据远端结果继续的流程使用 Lua 或协议专用能力。
+基础发送和指令面板共享 payload 编码。文本采用会话字符集及所选 CRLF/LF/CR/无换行，HEX 按原始字节发送。基础发送历史由 `ConfigStore` 全局持久化最近 50 条去重记录（保留文本/HEX 与换行模式），支持输入框方向键回填并可一键沉淀为 `CommandPanel` 个人指令，不另建平行模板库；当分屏广播开启时，基础发送可显式勾选同步广播至当前广播组，同时 SendBar 的活动执行锁会向广播分发器声明锁定，避免广播打断运行中的自动回复或 Lua 脚本。指令面板支持单条与有限串行批次，按命令 ID 跟踪进度。重复发送和批次在底层写入返回后才调度下一条。需要根据远端结果继续的流程使用 Lua 或协议专用能力。
 
 SendBar 的四个模式不全部常驻 DOM，只挂载当前模式。真正需要跨模式保留的输入、选择和执行所有权由每个 Session 的 `SendBarContext` 保存；Command Set、Auto Reply Config 与 Lua Script 的定义则是跨 Session 复用的工程资产。
 

@@ -20,6 +20,7 @@ macro_rules! tauterm_invoke_handler {
     ($($common:path),* $(,)?) => {
         tauri::generate_handler![
             $($common,)*
+            $crate::plugins::serial::commands::serial_control,
             $crate::plugins::network::commands::list_network_peers,
             $crate::plugins::network::commands::close_network_peer,
             $crate::plugins::network::commands::network_udp_send_to,

@@ -2,11 +2,14 @@ import { useState, useCallback, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../context/SessionContext";
+import { useOptionalBroadcast } from "../../context/BroadcastContext";
 import { useToast } from "../../context/ToastContext";
 import { formatAppError } from "../../utils/appError";
 import Icon from "../common/Icon";
-import type { NewlineMode } from "./types";
+import type { BasicSendHistoryEntry, CommandConfig, NewlineMode } from "./types";
 import { useSendBar } from "./SendBarContext";
+import { ASSET_KEYS, loadAsset, replaceAsset, saveAssetChanges } from "./assetStore";
+import { createCommandItemFromHistory, pushBasicHistory } from "./basicHistory";
 import { buildSendPayload, isHexInputValid } from "./sendPayload";
 import styles from "./BasicSend.module.css";
 
@@ -26,6 +29,7 @@ interface BasicSendProps {
 export default function BasicSend({ sessionId, isActive, onSendingChange }: BasicSendProps) {
   const { t } = useTranslation();
   const { sendToTarget, isSessionConnected } = useSession();
+  const broadcast = useOptionalBroadcast();
   const { showToast } = useToast();
 
   const { state: sendBarState, dispatch } = useSendBar();
@@ -40,32 +44,56 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
 
   const [showOptions, setShowOptions] = useState(false);
   const [dropdownStyle, setDropdownStyle] = useState<React.CSSProperties>({});
+  const [sendToBroadcastGroup, setSendToBroadcastGroup] = useState(true);
+
+  const broadcastAvailable = Boolean(broadcast?.active && broadcast.activeTargetTabs.length > 0);
+  const effectiveBroadcast = broadcastAvailable && sendToBroadcastGroup;
+  const effectiveBroadcastRef = useRef(effectiveBroadcast);
+  effectiveBroadcastRef.current = effectiveBroadcast;
+  const broadcastRef = useRef(broadcast);
+  broadcastRef.current = broadcast;
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const repeatTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const repeatRunIdRef = useRef(0);
   const historyBtnRef = useRef<HTMLButtonElement>(null);
+  const historyIndexRef = useRef<number>(-1);
+  const historyDraftRef = useRef<string>("");
+  const sendHistoryRef = useRef(sendHistory);
+  sendHistoryRef.current = sendHistory;
   const inputRefForRepeat = useRef(inputText);
   inputRefForRepeat.current = inputText;
 
   // 网络调试对端经 peerSessions 注册表判定；普通会话走 tabs
   const isConnected = isSessionConnected(sessionId);
 
+  const recordHistory = useCallback((text: string) => {
+    const entry = { text, sendMode, newlineMode, updatedAt: Date.now() };
+    const next = pushBasicHistory(sendHistoryRef.current, entry);
+    dispatch({ type: "ADD_SEND_HISTORY", entry });
+    historyIndexRef.current = -1;
+    void replaceAsset(ASSET_KEYS.basicHistory, next);
+  }, [dispatch, newlineMode, sendMode]);
+
   const doSend = useCallback(async () => {
-    if (!isConnected) return;
+    if (!isConnected && !effectiveBroadcastRef.current) return;
     const currentInput = inputRefForRepeat.current;
     const data = buildSendPayload(currentInput, sendMode, newlineMode);
     if (data === null) return;
 
     try {
-      await sendToTarget(sessionId, data);
-      dispatch({ type: "ADD_SEND_HISTORY", entry: currentInput });
+      if (effectiveBroadcastRef.current && broadcastRef.current) {
+        await broadcastRef.current.dispatchBroadcast(data, sessionId);
+      } else {
+        await sendToTarget(sessionId, data);
+      }
+      recordHistory(currentInput);
     } catch (e) {
       showToast("error", formatAppError(e));
     } finally {
       inputRef.current?.focus();
     }
-  }, [isConnected, newlineMode, sendMode, sessionId, sendToTarget, showToast, dispatch]);
+  }, [isConnected, newlineMode, sendMode, sessionId, sendToTarget, showToast, recordHistory]);
 
   // 重复发送：使用 self-scheduling timeout 保证背压。底层写入未完成时绝不重叠发送。
   useEffect(() => {
@@ -81,7 +109,7 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
 
     const initialPayload = buildSendPayload(inputRefForRepeat.current, sendMode, newlineMode);
     if (initialPayload !== null) {
-      dispatch({ type: "ADD_SEND_HISTORY", entry: inputRefForRepeat.current });
+      recordHistory(inputRefForRepeat.current);
     }
 
     const scheduleNext = () => {
@@ -96,7 +124,11 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
 
       if (data !== null) {
         try {
-          await sendToTarget(sessionId, data);
+          if (effectiveBroadcastRef.current && broadcastRef.current) {
+            await broadcastRef.current.dispatchBroadcast(data, sessionId);
+          } else {
+            await sendToTarget(sessionId, data);
+          }
         } catch (e) {
           if (repeatRunIdRef.current === runId) {
             repeatRunIdRef.current += 1;
@@ -130,6 +162,7 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
     sendToTarget,
     showToast,
     dispatch,
+    recordHistory,
   ]);
 
   // 断开会话时重置
@@ -153,17 +186,52 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
     }
   }, [repeatEnabled, isConnected, isActive]);
 
-  // 键盘 — Shift+Enter 发送，Enter 换行
+  // 键盘 — Shift+Enter 发送，Alt+↑/↓（或单行时 ↑/↓）翻阅发送历史，Enter 换行
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && e.shiftKey) {
       e.preventDefault();
       void doSend();
+      return;
     }
-  }, [doSend]);
+    const isHistoryNav =
+      (e.key === "ArrowUp" || e.key === "ArrowDown")
+      && (e.altKey || !inputRefForRepeat.current.includes("\n"));
+    if (!isHistoryNav || sendHistoryRef.current.length === 0) return;
+
+    e.preventDefault();
+    const list = sendHistoryRef.current;
+    if (e.key === "ArrowUp") {
+      if (historyIndexRef.current === -1) {
+        historyDraftRef.current = inputRefForRepeat.current;
+      }
+      const nextIdx = Math.min(list.length - 1, historyIndexRef.current + 1);
+      historyIndexRef.current = nextIdx;
+      const entry = list[nextIdx];
+      if (entry) {
+        dispatch({ type: "SET_SEND_MODE", mode: entry.sendMode });
+        dispatch({ type: "SET_NEWLINE_MODE", mode: entry.newlineMode });
+        dispatch({ type: "SET_INPUT_TEXT", text: entry.text });
+      }
+    } else if (e.key === "ArrowDown" && historyIndexRef.current >= 0) {
+      const nextIdx = historyIndexRef.current - 1;
+      historyIndexRef.current = nextIdx;
+      if (nextIdx < 0) {
+        dispatch({ type: "SET_INPUT_TEXT", text: historyDraftRef.current });
+      } else {
+        const entry = list[nextIdx];
+        if (entry) {
+          dispatch({ type: "SET_SEND_MODE", mode: entry.sendMode });
+          dispatch({ type: "SET_NEWLINE_MODE", mode: entry.newlineMode });
+          dispatch({ type: "SET_INPUT_TEXT", text: entry.text });
+        }
+      }
+    }
+  }, [doSend, dispatch]);
 
   // HEX 过滤
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
+    historyIndexRef.current = -1;
     if (sendMode === "hex") {
       dispatch({ type: "SET_INPUT_TEXT", text: val.replace(/[^0-9a-fA-F\s]/g, "") });
     } else {
@@ -171,11 +239,49 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
     }
   }, [sendMode, dispatch]);
 
-  const handleHistoryClick = useCallback((entry: string) => {
-    dispatch({ type: "SET_INPUT_TEXT", text: entry });
+  const handleHistoryClick = useCallback((entry: BasicSendHistoryEntry) => {
+    historyIndexRef.current = -1;
+    dispatch({ type: "SET_SEND_MODE", mode: entry.sendMode });
+    dispatch({ type: "SET_NEWLINE_MODE", mode: entry.newlineMode });
+    dispatch({ type: "SET_INPUT_TEXT", text: entry.text });
     setShowOptions(false);
     inputRef.current?.focus();
   }, [dispatch]);
+
+  const handlePromoteHistoryToCommand = useCallback(async (entry: BasicSendHistoryEntry) => {
+    try {
+      const stored = (await loadAsset<CommandConfig[]>(ASSET_KEYS.commandSets)) ?? [];
+      const newItem = createCommandItemFromHistory(entry, crypto.randomUUID());
+      let updated: CommandConfig[];
+      let targetName: string;
+      const targetId = sendBarState.command.activeConfigId;
+      const existing = stored.find(cfg => cfg.id === targetId) ?? stored[0];
+      if (existing) {
+        targetName = existing.name;
+        updated = stored.map(cfg =>
+          cfg.id === existing.id
+            ? { ...cfg, commands: [...cfg.commands, newItem] }
+            : cfg,
+        );
+      } else {
+        targetName = t("commandPanel.defaultConfigName");
+        const created: CommandConfig = {
+          id: crypto.randomUUID(),
+          version: 2,
+          name: targetName,
+          defaultDelay: 100,
+          commands: [newItem],
+        };
+        updated = [created];
+      }
+      const saved = await saveAssetChanges(ASSET_KEYS.commandSets, stored, updated);
+      if (saved) {
+        showToast("success", t("sendBar.savedToCommandSet", { name: targetName }));
+      }
+    } catch (error) {
+      showToast("error", formatAppError(error));
+    }
+  }, [sendBarState.command.activeConfigId, showToast, t]);
 
   // 历史下拉框 — 计算 viewport 固定定位坐标，含边界检测
   const handleToggleHistory = useCallback(() => {
@@ -312,26 +418,57 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
           <div className={`${styles.historyDropdown} liquid-glass-float`} style={dropdownStyle}>
             <div className={styles.historyTitle}>{t("sendBar.sendHistory")}</div>
             <div className={styles.historyList}>
-              {sendHistory.slice(0, 20).map((entry, i) => (
-                <button
-                  key={i}
-                  className={styles.historyItem}
-                  onClick={() => handleHistoryClick(entry)}
-                  title={entry}
-                >
-                  {entry.length > 40 ? entry.slice(0, 40) + "..." : entry}
-                </button>
+              {sendHistory.map((entry, i) => (
+                <div key={`${entry.sendMode}-${entry.newlineMode}-${entry.text}-${i}`} className={styles.historyRow}>
+                  <button
+                    type="button"
+                    className={styles.historyItem}
+                    onClick={() => handleHistoryClick(entry)}
+                    title={entry.text}
+                  >
+                    <span className={styles.historyModeBadge}>
+                      {entry.sendMode === "hex" ? "HEX" : "TXT"}
+                    </span>
+                    <span className={styles.historyText}>
+                      {entry.text.length > 40 ? `${entry.text.slice(0, 40)}...` : entry.text}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`${styles.historySaveBtn} liquid-glass-ghost-button`}
+                    onClick={() => { void handlePromoteHistoryToCommand(entry); }}
+                    title={t("sendBar.saveToCommandSet")}
+                    aria-label={t("sendBar.saveToCommandSet")}
+                  >
+                    <Icon name="plus" size="xs" />
+                  </button>
+                </div>
               ))}
             </div>
           </div>,
           document.body
         )}
 
+        {broadcastAvailable && broadcast && (
+          <label
+            className={styles.broadcastCheck}
+            data-testid="basic-send-broadcast-toggle"
+            title={t("broadcast.sendBarToggleHint", { count: broadcast.activeTargetTabs.length })}
+          >
+            <input
+              type="checkbox"
+              checked={sendToBroadcastGroup}
+              onChange={event => setSendToBroadcastGroup(event.target.checked)}
+            />
+            <span>{t("broadcast.sendBarToggle", { count: broadcast.activeTargetTabs.length })}</span>
+          </label>
+        )}
+
         <button
           className={`${styles.sendBtn} liquid-primary-button`}
           data-testid="send-button"
           onClick={() => { void doSend(); }}
-          disabled={!isConnected || (sendMode === "text" && !inputText.trim()) || (sendMode === "hex" && !isHexInputValid(inputText))}
+          disabled={(!isConnected && !effectiveBroadcast) || (sendMode === "text" && !inputText.trim()) || (sendMode === "hex" && !isHexInputValid(inputText))}
         >
           {t("sendBar.send")}
         </button>

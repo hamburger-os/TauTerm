@@ -8,6 +8,12 @@ import {
   normalizeHexInput,
 } from "../src/components/SendBar/sendPayload.ts";
 import {
+  MAX_BASIC_HISTORY,
+  createCommandItemFromHistory,
+  normalizeBasicHistory,
+  pushBasicHistory,
+} from "../src/components/SendBar/basicHistory.ts";
+import {
   parseAutoReplyConfig,
   parseCommandConfig,
   parseScriptImport,
@@ -40,6 +46,30 @@ assert.equal(isHexInputValid("A"), false);
 assert.equal(isHexInputValid("GG"), false);
 assert.deepEqual([...buildSendPayload("AA 01 ff", "hex", "none")], [0xaa, 0x01, 0xff]);
 assert.equal(buildSendPayload("AA 0", "hex", "none"), null);
+
+// Persisted BasicSend history deduplicates, preserves mode/newline, caps at 50, and promotes cleanly.
+{
+  let history = normalizeBasicHistory([
+    { text: "AT", sendMode: "text", newlineMode: "crlf", updatedAt: 1 },
+    { text: "AT", sendMode: "text", newlineMode: "crlf", updatedAt: 2 },
+    { text: "", sendMode: "text", newlineMode: "lf", updatedAt: 3 },
+  ]);
+  assert.equal(history.length, 1);
+  for (let i = 0; i < MAX_BASIC_HISTORY + 10; i += 1) {
+    history = pushBasicHistory(history, { text: `CMD_${i}`, sendMode: "text", newlineMode: "lf", updatedAt: i + 10 });
+  }
+  assert.equal(history.length, MAX_BASIC_HISTORY);
+  assert.equal(history[0].text, `CMD_${MAX_BASIC_HISTORY + 9}`);
+  const promoted = createCommandItemFromHistory(history[0], "cmd-1");
+  assert.deepEqual(promoted, {
+    id: "cmd-1",
+    command: `CMD_${MAX_BASIC_HISTORY + 9}`,
+    format: "text",
+    newline: "lf",
+    note: "",
+    delay: 0,
+  });
+}
 
 // Importers accept only the current canonical schema. No legacy compatibility layer is allowed.
 const commandSet = parseCommandConfig({

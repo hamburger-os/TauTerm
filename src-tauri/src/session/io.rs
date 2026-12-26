@@ -2,7 +2,8 @@ use std::sync::{mpsc, Arc};
 
 use crate::kernel::charset::transcode_utf8_to_encoding;
 use crate::transport::{
-    DataPlaneEvent, DataPlaneHandle, DataPlaneSubscription, ExclusiveIo, TransportError,
+    DataPlaneEvent, DataPlaneHandle, DataPlaneSubscription, ExclusiveIo, TransportControlRequest,
+    TransportControlResponse, TransportError,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -190,6 +191,21 @@ impl SessionIo {
             .resize_terminal_async(cols, rows)
             .await
             .map_err(Into::into)
+    }
+
+    /// Execute a protocol-neutral control-plane operation asynchronously on the transport actor.
+    pub async fn control_async(
+        &self,
+        operation: impl Into<String>,
+        payload: TransportControlRequest,
+    ) -> Result<TransportControlResponse, TransportError> {
+        self.primary
+            .as_ref()
+            .ok_or_else(|| {
+                TransportError::unsupported("control", "session has no primary data plane")
+            })?
+            .control_async(operation, payload)
+            .await
     }
 
     pub fn acquire_exclusive(

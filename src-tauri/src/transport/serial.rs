@@ -8,9 +8,15 @@ use std::os::windows::io::AsRawHandle;
 use windows_sys::Win32::Devices::Communication::{SetCommTimeouts, COMMTIMEOUTS};
 
 use crate::transport::error::{TransportError, TransportErrorKind};
-use crate::transport::stream::{BlockingByteStream, ReadStatus};
+use crate::transport::stream::{
+    BlockingByteStream, ReadStatus, TransportControlRequest, TransportControlResponse,
+};
+use ts_rs::TS;
 
 const SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(50);
+const SERIAL_BREAK_MIN_MS: u64 = 10;
+const SERIAL_BREAK_MAX_MS: u64 = 2_000;
+const SERIAL_BREAK_DEFAULT_MS: u64 = 250;
 #[cfg(windows)]
 const SERIAL_WRITE_TIMEOUT_MARGIN_MS: u32 = 100;
 #[cfg(windows)]
@@ -125,7 +131,10 @@ pub fn open_serial(
     let port: Box<dyn serialport::SerialPort> = builder.open().map_err(map_open_error)?;
 
     // Never purge immediately after open: startup/boot bytes are valid input.
-    Ok(SerialDriver { port })
+    Ok(SerialDriver {
+        port,
+        flow_control: config.flow_control,
+    })
 }
 
 fn map_open_error(error: serialport::Error) -> TransportError {
@@ -206,8 +215,182 @@ fn configure_windows_timeouts(
     }
 }
 
+/// Snapshot of serial RS-232 modem input status lines (CTS / DSR / RI / CD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
+pub struct SerialModemStatus {
+    pub cts: bool,
+    pub dsr: bool,
+    pub ri: bool,
+    pub cd: bool,
+}
+
+trait SerialLineControl {
+    fn write_dtr(&mut self, asserted: bool) -> Result<(), serialport::Error>;
+    fn write_rts(&mut self, asserted: bool) -> Result<(), serialport::Error>;
+    fn set_break_line(&mut self) -> Result<(), serialport::Error>;
+    fn clear_break_line(&mut self) -> Result<(), serialport::Error>;
+    fn read_modem_lines(&mut self) -> Result<SerialModemStatus, serialport::Error>;
+}
+
+impl SerialLineControl for Box<dyn serialport::SerialPort> {
+    fn write_dtr(&mut self, asserted: bool) -> Result<(), serialport::Error> {
+        self.write_data_terminal_ready(asserted)
+    }
+
+    fn write_rts(&mut self, asserted: bool) -> Result<(), serialport::Error> {
+        self.write_request_to_send(asserted)
+    }
+
+    fn set_break_line(&mut self) -> Result<(), serialport::Error> {
+        self.set_break()
+    }
+
+    fn clear_break_line(&mut self) -> Result<(), serialport::Error> {
+        self.clear_break()
+    }
+
+    fn read_modem_lines(&mut self) -> Result<SerialModemStatus, serialport::Error> {
+        Ok(SerialModemStatus {
+            cts: self.read_clear_to_send()?,
+            dsr: self.read_data_set_ready()?,
+            ri: self.read_ring_indicator()?,
+            cd: self.read_carrier_detect()?,
+        })
+    }
+}
+
+fn map_control_error(operation: &'static str, error: serialport::Error) -> TransportError {
+    let kind = match error.kind() {
+        serialport::ErrorKind::NoDevice => TransportErrorKind::DeviceNotFound,
+        serialport::ErrorKind::InvalidInput => TransportErrorKind::InvalidConfiguration,
+        serialport::ErrorKind::Io(io_kind) => match io_kind {
+            std::io::ErrorKind::PermissionDenied => TransportErrorKind::PermissionDenied,
+            std::io::ErrorKind::NotFound => TransportErrorKind::DeviceNotFound,
+            std::io::ErrorKind::TimedOut => TransportErrorKind::Timeout,
+            std::io::ErrorKind::WouldBlock => TransportErrorKind::DeviceBusy,
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => {
+                TransportErrorKind::ConnectionReset
+            }
+            _ => TransportErrorKind::Io,
+        },
+        serialport::ErrorKind::Unknown => TransportErrorKind::Io,
+    };
+    TransportError::new(kind, operation, error.to_string())
+}
+
+fn dispatch_serial_control(
+    lines: &mut dyn SerialLineControl,
+    flow_control: SerialFlowControl,
+    operation: &str,
+    payload: TransportControlRequest,
+) -> Result<TransportControlResponse, TransportError> {
+    match operation {
+        "set_dtr" => {
+            let asserted = payload
+                .get("asserted")
+                .and_then(serde_json::Value::as_bool)
+                .ok_or_else(|| {
+                    TransportError::new(
+                        TransportErrorKind::InvalidConfiguration,
+                        "serial_set_dtr",
+                        "missing boolean field 'asserted'",
+                    )
+                })?;
+            lines
+                .write_dtr(asserted)
+                .map_err(|error| map_control_error("serial_set_dtr", error))?;
+            Ok(serde_json::json!({ "dtr": asserted }))
+        }
+        "set_rts" => {
+            if flow_control == SerialFlowControl::RtsCts {
+                return Err(TransportError::new(
+                    TransportErrorKind::InvalidConfiguration,
+                    "serial_set_rts",
+                    "RTS cannot be toggled manually while RTS/CTS hardware flow control is active",
+                ));
+            }
+            let asserted = payload
+                .get("asserted")
+                .and_then(serde_json::Value::as_bool)
+                .ok_or_else(|| {
+                    TransportError::new(
+                        TransportErrorKind::InvalidConfiguration,
+                        "serial_set_rts",
+                        "missing boolean field 'asserted'",
+                    )
+                })?;
+            lines
+                .write_rts(asserted)
+                .map_err(|error| map_control_error("serial_set_rts", error))?;
+            Ok(serde_json::json!({ "rts": asserted }))
+        }
+        "set_break" => {
+            let active = payload
+                .get("active")
+                .and_then(serde_json::Value::as_bool)
+                .ok_or_else(|| {
+                    TransportError::new(
+                        TransportErrorKind::InvalidConfiguration,
+                        "serial_set_break",
+                        "missing boolean field 'active'",
+                    )
+                })?;
+            let result = if active {
+                lines.set_break_line()
+            } else {
+                lines.clear_break_line()
+            };
+            result.map_err(|error| map_control_error("serial_set_break", error))?;
+            Ok(serde_json::json!({ "breakActive": active }))
+        }
+        "pulse_break" => {
+            let duration_ms = payload
+                .get("durationMs")
+                .or_else(|| payload.get("duration_ms"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(SERIAL_BREAK_DEFAULT_MS);
+            if !(SERIAL_BREAK_MIN_MS..=SERIAL_BREAK_MAX_MS).contains(&duration_ms) {
+                return Err(TransportError::new(
+                    TransportErrorKind::InvalidConfiguration,
+                    "serial_pulse_break",
+                    format!(
+                        "BREAK pulse duration must be between {SERIAL_BREAK_MIN_MS} and {SERIAL_BREAK_MAX_MS} ms"
+                    ),
+                ));
+            }
+            lines
+                .set_break_line()
+                .map_err(|error| map_control_error("serial_pulse_break", error))?;
+            std::thread::sleep(Duration::from_millis(duration_ms));
+            lines
+                .clear_break_line()
+                .map_err(|error| map_control_error("serial_pulse_break", error))?;
+            Ok(serde_json::json!({ "durationMs": duration_ms, "breakActive": false }))
+        }
+        "read_modem_status" => {
+            let status = lines
+                .read_modem_lines()
+                .map_err(|error| map_control_error("serial_read_modem_status", error))?;
+            serde_json::to_value(status).map_err(|error| {
+                TransportError::new(
+                    TransportErrorKind::Io,
+                    "serial_read_modem_status",
+                    error.to_string(),
+                )
+            })
+        }
+        _ => Err(TransportError::unsupported(
+            "serial_control",
+            format!("unsupported serial control operation: {operation}"),
+        )),
+    }
+}
+
 pub struct SerialDriver {
     port: Box<dyn serialport::SerialPort>,
+    flow_control: SerialFlowControl,
 }
 
 impl BlockingByteStream for SerialDriver {
@@ -235,6 +418,14 @@ impl BlockingByteStream for SerialDriver {
         self.port
             .flush()
             .map_err(|error| TransportError::io("serial_flush", error))
+    }
+
+    fn control(
+        &mut self,
+        operation: &str,
+        payload: TransportControlRequest,
+    ) -> Result<TransportControlResponse, TransportError> {
+        dispatch_serial_control(&mut self.port, self.flow_control, operation, payload)
     }
 
     fn shutdown(&mut self) -> Result<(), TransportError> {
@@ -327,5 +518,139 @@ mod tests {
         assert!(
             windows_write_timeout_multiplier_ms(&slow) > windows_write_timeout_multiplier_ms(&fast)
         );
+    }
+
+    #[derive(Default)]
+    struct MockSerialLines {
+        dtr: bool,
+        rts: bool,
+        break_active: bool,
+        break_transitions: Vec<bool>,
+        modem: Option<SerialModemStatus>,
+    }
+
+    impl SerialLineControl for MockSerialLines {
+        fn write_dtr(&mut self, asserted: bool) -> Result<(), serialport::Error> {
+            self.dtr = asserted;
+            Ok(())
+        }
+
+        fn write_rts(&mut self, asserted: bool) -> Result<(), serialport::Error> {
+            self.rts = asserted;
+            Ok(())
+        }
+
+        fn set_break_line(&mut self) -> Result<(), serialport::Error> {
+            self.break_active = true;
+            self.break_transitions.push(true);
+            Ok(())
+        }
+
+        fn clear_break_line(&mut self) -> Result<(), serialport::Error> {
+            self.break_active = false;
+            self.break_transitions.push(false);
+            Ok(())
+        }
+
+        fn read_modem_lines(&mut self) -> Result<SerialModemStatus, serialport::Error> {
+            Ok(self.modem.unwrap_or(SerialModemStatus {
+                cts: true,
+                dsr: false,
+                ri: true,
+                cd: false,
+            }))
+        }
+    }
+
+    #[test]
+    fn serial_control_handles_dtr_rts_break_and_modem_status() {
+        let mut lines = MockSerialLines::default();
+        let dtr = dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            "set_dtr",
+            serde_json::json!({ "asserted": true }),
+        )
+        .unwrap();
+        assert_eq!(dtr, serde_json::json!({ "dtr": true }));
+        assert!(lines.dtr);
+
+        let rts = dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            "set_rts",
+            serde_json::json!({ "asserted": true }),
+        )
+        .unwrap();
+        assert_eq!(rts, serde_json::json!({ "rts": true }));
+        assert!(lines.rts);
+
+        let pulse = dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            "pulse_break",
+            serde_json::json!({ "durationMs": 10 }),
+        )
+        .unwrap();
+        assert_eq!(
+            pulse,
+            serde_json::json!({ "durationMs": 10, "breakActive": false })
+        );
+        assert_eq!(lines.break_transitions, vec![true, false]);
+        assert!(!lines.break_active);
+
+        let modem = dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            "read_modem_status",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let parsed: SerialModemStatus = serde_json::from_value(modem).unwrap();
+        assert_eq!(
+            parsed,
+            SerialModemStatus {
+                cts: true,
+                dsr: false,
+                ri: true,
+                cd: false,
+            }
+        );
+    }
+
+    #[test]
+    fn serial_control_rejects_manual_rts_under_hardware_flow_control() {
+        let mut lines = MockSerialLines::default();
+        let err = dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::RtsCts,
+            "set_rts",
+            serde_json::json!({ "asserted": true }),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, TransportErrorKind::InvalidConfiguration);
+        assert!(!lines.rts);
+    }
+
+    #[test]
+    fn serial_control_rejects_out_of_range_break_and_unknown_ops() {
+        let mut lines = MockSerialLines::default();
+        let err = dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            "pulse_break",
+            serde_json::json!({ "durationMs": 5_000 }),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, TransportErrorKind::InvalidConfiguration);
+
+        let unknown = dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            "nonexistent",
+            serde_json::json!({}),
+        )
+        .unwrap_err();
+        assert_eq!(unknown.kind, TransportErrorKind::Unsupported);
     }
 }

@@ -9,10 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Daily Driver enhancements (target `0.7.2`):
+  - Terminal `SearchBar` now supports Regular Expression (`.*`) matching with inline syntax validation and variable-length selection; added lossless xterm v6 decoration Highlights & observation-only Triggers (`HighlightManagerDialog`, built-in + personal `ConfigStore` profiles, saved-session override persistence, 500-decoration cap, and per-rule trigger cooldowns for counts, toast, beep, and capture-marker events).
+  - Added explicit opt-in Split-Pane Broadcast Input (`BroadcastContext`, topbar warning pill/popover, Pane Header badges, dual-entry dispatch from direct terminal typing and SendBar BasicSend, multiline paste confirmation listing all broadcast targets, and explicit skip reporting for transfer-exclusive/script-locked/disconnected sessions; never persisted across restarts).
+  - Implemented `SerialDriver::control()` (`set_dtr`, `set_rts`, `set_break`, `pulse_break`, `read_modem_status` for CTS/DSR/RI/CD) via `DataPlane::control()` and `serial_control` async IPC, paired with an on-demand `SerialControlPanel` in the right sidebar (RTS hardware flow-control lock, timed BREAK pulse + explicit hold, and 250 ms polling only when expanded and connected).
+  - Upgraded SendBar `BasicSend` send history to persist the latest 50 deduplicated entries in `ConfigStore` with arrow-key recall and one-click promotion to `CommandPanel`.
 - Transport `DataPlaneEvent` now carries monotonic + wall-clock `EventTimestamp` metadata, explicit `Tx` and `Gap` events, `SubscriptionFilter` (`presentation` vs `evidence`), and a `TransportControlRequest`/`control()` hook on `BlockingByteStream`/`AsyncByteStream`/`DataPlaneHandle` to support upcoming Serial line controls and Data Foundation evidence streams.
 - Batch Connect now streams live per-item progress and supports cancelling remaining queued connections cleanly.
 - Exit protection now collects unsaved Remote Document edits, SendBar Lua script drafts, and conflicted TRDP workspace drafts via a ref-backed `UnsavedDraftProvider`.
-- Rust-to-TypeScript `ts-rs` DTO generation expanded to 37 wire types (adding `StartupHealth`, `HealthItem`, `HealthLevel`, `RuntimeGuardSummary`, `RuntimeGuardRoot`, `RuntimeGuardActivity`, `RuntimeId`, `ShutdownAllResult`, `ShutdownFailure`, `ConnectionTypeInfo`, `EndpointItem`, and `TemplateDeleteResult`).
+- Rust-to-TypeScript `ts-rs` DTO generation expanded to 40 wire types (including `SerialControlRequest`, `SerialControlResponse`, `SerialModemStatus`, `StartupHealth`, `HealthItem`, `HealthLevel`, `RuntimeGuardSummary`, `RuntimeGuardRoot`, `RuntimeGuardActivity`, `RuntimeId`, `ShutdownAllResult`, `ShutdownFailure`, `ConnectionTypeInfo`, `EndpointItem`, and `TemplateDeleteResult`).
 
 ### Changed
 

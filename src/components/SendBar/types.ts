@@ -7,6 +7,14 @@ export type NewlineMode = "crlf" | "lf" | "cr" | "none";
 /** 基础发送模式中的发送模式 */
 export type SendMode = "text" | "hex";
 
+/** 基础发送历史条目（全局持久化于 Rust ConfigStore，保留最近 50 条） */
+export interface BasicSendHistoryEntry {
+  text: string;
+  sendMode: SendMode;
+  newlineMode: NewlineMode;
+  updatedAt: number;
+}
+
 /** 指令面板中的单条命令 */
 export interface CommandItem {
   id: string;

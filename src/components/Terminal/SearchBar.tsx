@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { motion, AnimatePresence } from "framer-motion";
 import type { Terminal as XTerm } from "@xterm/xterm";
 import Icon from "../common/Icon";
+import { buildSearchRegex } from "../../core/terminal-highlights";
 import styles from "./SearchBar.module.css";
 
 interface SearchBarProps {
@@ -14,8 +15,14 @@ interface SearchBarProps {
   savedQuery?: string;
   /** 上次会话保存的大小写标志 */
   savedCaseSensitive?: boolean;
+  /** 上次会话保存的正则标志 */
+  savedIsRegex?: boolean;
   /** 搜索栏关闭时，父组件保存当前搜索状态 */
-  onSaveState?: (query: string, caseSensitive: boolean) => void;
+  onSaveState?: (query: string, caseSensitive: boolean, isRegex: boolean) => void;
+  /** 打开高亮与触发规则弹窗 */
+  onOpenHighlights?: () => void;
+  /** 当前启用的高亮规则数量 */
+  activeHighlightCount?: number;
   /** 终端视口 DOM ref — 用于计算 portal 定位坐标 */
   viewportRef?: React.RefObject<HTMLDivElement | null>;
 }
@@ -25,6 +32,8 @@ interface Match {
   line: number;
   /** 列起始位置 */
   col: number;
+  /** 匹配字符长度（正则模式下可变） */
+  length: number;
 }
 
 /**
@@ -33,10 +42,22 @@ interface Match {
  * 使用 xterm.js buffer API 扫描终端内容，
  * 实现真实的高亮、导航和滚动到匹配位置。
  */
-export default function SearchBar({ isOpen, onClose, terminal, savedQuery = "", savedCaseSensitive = false, onSaveState, viewportRef }: SearchBarProps) {
+export default function SearchBar({
+  isOpen,
+  onClose,
+  terminal,
+  savedQuery = "",
+  savedCaseSensitive = false,
+  savedIsRegex = false,
+  onSaveState,
+  onOpenHighlights,
+  activeHighlightCount = 0,
+  viewportRef,
+}: SearchBarProps) {
   const { t } = useTranslation();
   const [query, setQuery] = useState(savedQuery);
   const [caseSensitive, setCaseSensitive] = useState(savedCaseSensitive);
+  const [isRegex, setIsRegex] = useState(savedIsRegex);
   const [matchIndex, setMatchIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const markersRef = useRef<ReturnType<XTerm["registerMarker"]>[]>([]);
@@ -71,40 +92,42 @@ export default function SearchBar({ isOpen, onClose, terminal, savedQuery = "", 
       // 搜索栏刚打开：恢复父组件保存的搜索状态并聚焦
       setQuery(savedQuery);
       setCaseSensitive(savedCaseSensitive);
+      setIsRegex(savedIsRegex);
       setMatchIndex(1);
       inputRef.current?.focus();
     }
     prevOpenRef.current = isOpen;
-  }, [isOpen, savedQuery, savedCaseSensitive]);
+  }, [isOpen, savedQuery, savedCaseSensitive, savedIsRegex]);
+
+  const compiledSearch = useMemo(
+    () => (isOpen ? buildSearchRegex(query, { caseSensitive, isRegex }) : { regex: null, error: null }),
+    [isOpen, query, caseSensitive, isRegex],
+  );
 
   // 查找所有匹配位置（仅在搜索栏打开时计算，避免不必要扫描）
   const matches = useMemo(() => {
-    if (!isOpen || !query || !terminal) return [] as Match[];
+    if (!isOpen || !query || !terminal || !compiledSearch.regex) return [] as Match[];
     const results: Match[] = [];
     const buffer = terminal.buffer.active;
-    const flags = caseSensitive ? "" : "i";
-    const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    let regex: RegExp;
-    try {
-      regex = new RegExp(escaped, flags);
-    } catch {
-      return [];
-    }
+    const regex = compiledSearch.regex;
 
     for (let row = 0; row < buffer.length; row++) {
       const line = buffer.getLine(row);
       if (!line) continue;
       const text = line.translateToString();
-      // 重置 lastIndex 后用 exec 循环匹配
       regex.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = regex.exec(text)) !== null) {
-        results.push({ line: row, col: m.index });
-        if (m[0].length === 0) break; // 防止零长度匹配死循环
+        if (m[0].length === 0) {
+          regex.lastIndex += 1;
+          if (regex.lastIndex > text.length) break;
+          continue;
+        }
+        results.push({ line: row, col: m.index, length: m[0].length });
       }
     }
     return results;
-  }, [query, caseSensitive, terminal, isOpen]);
+  }, [query, compiledSearch.regex, terminal, isOpen]);
 
   const totalMatches = matches.length;
 
@@ -140,7 +163,7 @@ export default function SearchBar({ isOpen, onClose, terminal, savedQuery = "", 
 
         if (isActive && marker) {
           try {
-            terminal.select(_m.col, query.length, _m.line - viewportTop);
+            terminal.select(_m.col, _m.length, _m.line - viewportTop);
           } catch {
             // 选择可能因滚动区域外而失败
           }
@@ -168,10 +191,9 @@ export default function SearchBar({ isOpen, onClose, terminal, savedQuery = "", 
       }
 
       // 选中匹配文本以高亮显示
-      const queryLen = query.length;
       const viewportLine = absoluteLine - buffer.viewportY;
       if (viewportLine >= 0 && viewportLine < terminal.rows) {
-        terminal.select(currentMatch.col, queryLen, viewportLine);
+        terminal.select(currentMatch.col, currentMatch.length, viewportLine);
       }
     } catch {
       // 忽略选择错误
@@ -189,11 +211,11 @@ export default function SearchBar({ isOpen, onClose, terminal, savedQuery = "", 
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
     if (e.key === "Escape") {
-      onSaveState?.(query, caseSensitive);
+      onSaveState?.(query, caseSensitive, isRegex);
       onClose();
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
       e.preventDefault();
-      onSaveState?.(query, caseSensitive);
+      onSaveState?.(query, caseSensitive, isRegex);
       onClose();
     } else if (e.key === "Enter") {
       e.preventDefault();
@@ -206,12 +228,12 @@ export default function SearchBar({ isOpen, onClose, terminal, savedQuery = "", 
         setMatchIndex(prev => (prev < totalMatches ? prev + 1 : 1));
       }
     }
-  }, [onClose, onSaveState, query, caseSensitive, totalMatches]);
+  }, [onClose, onSaveState, query, caseSensitive, isRegex, totalMatches]);
 
   const handleClose = useCallback(() => {
-    onSaveState?.(query, caseSensitive);
+    onSaveState?.(query, caseSensitive, isRegex);
     onClose();
-  }, [onClose, onSaveState, query, caseSensitive]);
+  }, [onClose, onSaveState, query, caseSensitive, isRegex]);
 
   return createPortal(
     <AnimatePresence>
@@ -226,27 +248,71 @@ export default function SearchBar({ isOpen, onClose, terminal, savedQuery = "", 
         >
           <input
             ref={inputRef}
-            className={`${styles.input} liquid-glass-input`}
+            className={`${styles.input} liquid-glass-input ${compiledSearch.error ? styles.inputInvalid : ""}`}
             type="text"
             placeholder={t("search.terminalPlaceholder") || "Find in terminal..."}
             aria-label={t("search.terminalPlaceholder") || "Find in terminal..."}
+            aria-invalid={Boolean(compiledSearch.error) || undefined}
+            title={compiledSearch.error === "pattern_too_long"
+              ? t("highlights.patternTooLong")
+              : compiledSearch.error
+                ? t("search.invalidRegex")
+                : undefined}
             value={query}
             onChange={(e) => { setQuery(e.target.value); setMatchIndex(1); }}
             onKeyDown={handleKeyDown}
           />
-          <span className={styles.count}>
-            {totalMatches > 0 ? `${matchIndex}/${totalMatches}` : query ? "0/0" : ""}
+          <span
+            className={`${styles.count} ${compiledSearch.error ? styles.countError : ""}`}
+            title={compiledSearch.error === "pattern_too_long"
+              ? t("highlights.patternTooLong")
+              : compiledSearch.error
+                ? t("search.invalidRegex")
+                : undefined}
+          >
+            {compiledSearch.error === "pattern_too_long"
+              ? t("highlights.patternTooLong")
+              : compiledSearch.error
+                ? t("search.invalidRegex")
+                : totalMatches > 0
+                  ? `${matchIndex}/${totalMatches}`
+                  : query
+                    ? "0/0"
+                    : ""}
           </span>
           <button
             type="button"
             className={`${styles.btn} liquid-glass-button ${caseSensitive ? styles.active : ""}`}
-            onClick={() => setCaseSensitive(!caseSensitive)}
+            onClick={() => { setCaseSensitive(!caseSensitive); setMatchIndex(1); }}
             aria-pressed={caseSensitive}
             aria-label={t("search.caseSensitive", { defaultValue: "Case sensitive" })}
             title={t("search.caseSensitive", { defaultValue: "Case sensitive" })}
           >
             Aa
           </button>
+          <button
+            type="button"
+            data-testid="search-regex-toggle"
+            className={`${styles.btn} liquid-glass-button ${isRegex ? styles.active : ""}`}
+            onClick={() => { setIsRegex(!isRegex); setMatchIndex(1); }}
+            aria-pressed={isRegex}
+            aria-label={t("search.regex")}
+            title={t("search.regex")}
+          >
+            .*
+          </button>
+          {onOpenHighlights && (
+            <button
+              type="button"
+              data-testid="search-highlights-btn"
+              className={`${styles.btn} liquid-glass-button ${activeHighlightCount > 0 ? styles.active : ""}`}
+              onClick={onOpenHighlights}
+              aria-label={t("highlights.title")}
+              title={t("highlights.title")}
+            >
+              <Icon name="appearance" size="xs" />
+            </button>
+          )}
           <button
             type="button"
             className={`${styles.btn} liquid-glass-button`}

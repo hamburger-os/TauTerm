@@ -58,6 +58,8 @@ Pane Header 是 Pane 级操作的正式边界；会话内容区的右键行为�
 
 “清空分屏”和“关闭分屏”必须保持为两个不同状态转换：前者保留 Pane，仅解除 Pane → Session 显示绑定；后者删除 Pane 本身。打开非 selected Pane 的 Pane 菜单不应为了显示菜单而先切换当前 Session，上述动作直接作用于目标 Pane。
 
+分屏广播输入（Broadcast Input）由进程内 `BroadcastContext` 独占管理，**永不持久化、重启绝不自动开启**。广播资格完全由插件清单驱动（`content_type === "terminal"` 或 `send_bar === true` 且处于 `connected` 状态，排除 TFTP/iperf/TRDP/Modbus/FTP 等非交互插件）；用户必须通过顶栏广播控制显式勾选目标会话（支持一键选择当前分屏内可见终端），激活期间顶栏与每个受影响 Pane Header 均显示醒目警示徽标与一键急停；支持在入组终端直接键入（多行粘贴触发带目标清单的危险确认）或经 SendBar 基础发送同步广播；遇到断开、独占传输租约或脚本锁的会话自动跳过并汇总提示，断开或清空目标后自动退出广播态。
+
 ## 交互与数据流
 
 ```mermaid
