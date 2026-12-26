@@ -66,6 +66,15 @@ Session Data Log 与 System Log 的安全边界不同：Session Data Log 的用�
 
 启动 Session Log 与清除日志的 ACK 等待必须运行在 blocking worker，而不是占用同步 Tauri 命令分发路径；日志控制命令使用有界队列的 fail-fast 入队语义，队列过载时向 UI 明确返回错误。
 
+### 证据级会话抓包与只读离线回放（Evidence Capture & Replay）
+
+与 best-effort 的 Session Data Log 不同，Evidence Capture 是面向故障复现与离线取证的独立 **Recorder / Evidence Path**：
+
+- **无损事件流与归档格式**：使用自描述 JSONL 归档（`*.tauterm-capture.jsonl`，`schemaVersion: 1`）。首行写入 `meta`（会话、插件、端点、编码、单调时钟域、版本、容量上限），随后按单调序号记录 `rx`、`tx`（Base64 原始字节 + 可选 channel/peer）、`gap`（订阅背压显式丢弃事件/字节计数与原因）、`marker`（用户手动标注或终端高亮触发器转发的观察标注）、`control`（串口 DTR/RTS/BREAK 等控制线操作），结束时写入 `end`（`user_stopped` / `size_limit_truncated` / `session_closed` / `io_error`）。
+- **与展示路径解耦**：对于拥有主 `DataPlane` 的会话，抓包通过 `SessionIo::subscribe_with_filter(..., SubscriptionFilter::evidence())` 以独立订阅者接入 RX/TX/Gap；对于 Network UDP 直接发送、RTT 多通道和串口控制线事件，通过 `EvidenceCaptureManager` 侧通道非阻塞写入。抓包达到配置的容量上限（64 MB–4 GB，默认 256 MB）时显式写 `end` 并停止，绝不静默截断或回绕覆盖。
+- **有损工作保护**：运行中的抓包以 `evidence_capture` 活动租约向 `SessionStore` 注册，参与断开前与退出前的统一 WorkGuard 确认；排空或断开时会停止写线程、flush 并同步写入 `end` 尾记录后释放租约。
+- **独立只读回放器**：`CaptureReplayOverlay` 以受控只读模式打开抓包档案（打开/导出副本均由 Rust 原生文件对话框完成，WebView 不提交任意磁盘路径），可容错跳过崩溃导致的残缺尾行并显式告警；提供时间轴播放/暂停/倍速/步进/拖动、Marker 与 Gap 快捷跳转、复用 `TerminalSurface`（`inputEnabled={false}`）的只读终端重放、按类型与关键词过滤分页的事件表，以及单帧一键送入右侧 `Protocol Inspector` 的数据桥。
+
 ### 诊断与性能合同
 
 前端未捕获异常通过受限诊断桥进入 System Log。Settings/About 可以导出版本化、脱敏的诊断 JSON（当前 schema 3），包含构建/平台信息（`platform`：OS/WebView 版本与平台能力）、启动健康报告（`startupHealth`，含 Ok/Info/Degraded/Fatal 项）、更新器安装身份（`updater`）、日志目录路径（`logDir`）、ConfigStore/凭据后端健康、日志丢失计数、插件元数据与按插件聚合的 Session 状态；健康状态锁或更新器/日志状态无法读取时，对应字段必须表达“不可用”而不是伪装为健康或空对象。凭据、端点、Session 名称、raw payload、System Log 内容、Session Data Log 与 crash dump 正文不进入诊断包。保存路径由 Rust 发起的 native dialog 决定，WebView 不接收任意目标路径。
@@ -135,7 +144,8 @@ flowchart TB
   Gate --> Log["Best-effort LogEngine"]
   Log --> Files["Append-only Segments"]
   Log --> LogLoss["显式分类 loss counters"]
-  IO -. future .-> Evidence["Recorder / Evidence Path"]
+  IO --> Evidence["Recorder / Evidence Path (.tauterm-capture.jsonl)"]
+  Evidence --> Replay["只读离线回放 (CaptureReplayOverlay)"]
   Tools["工程工具"] --> Local["本地纯计算/轻量解析"]
 ```
 
@@ -154,10 +164,16 @@ flowchart TB
 ## 代码锚点
 
 - `src-tauri/src/kernel/data_batcher.rs`
+- `src-tauri/src/kernel/evidence_capture.rs`
+- `src-tauri/src/commands/capture.rs`
 - `src-tauri/src/kernel/log_engine.rs`
 - `src-tauri/src/kernel/log_writer.rs`
 - `src-tauri/src/security/log_sanitizer.rs`
 - `src-tauri/src/ipc_transport.rs`
+- `src/core/evidence-capture.ts`
+- `src/context/CaptureContext.tsx`
+- `src/components/Layout/CaptureControl.tsx`
+- `src/components/Capture/CaptureReplayOverlay.tsx`
 - `src/components/Tools/`
 - `src/components/Settings/panels/LoggingSettings.tsx`
 

@@ -2,8 +2,8 @@ use std::sync::{mpsc, Arc};
 
 use crate::kernel::charset::transcode_utf8_to_encoding;
 use crate::transport::{
-    DataPlaneEvent, DataPlaneHandle, DataPlaneSubscription, ExclusiveIo, TransportControlRequest,
-    TransportControlResponse, TransportError,
+    DataPlaneEvent, DataPlaneHandle, DataPlaneSubscription, ExclusiveIo, SubscriptionFilter,
+    TransportControlRequest, TransportControlResponse, TransportError,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -114,6 +114,19 @@ impl SessionIo {
             .as_ref()
             .ok_or(SessionIoError::NoPrimaryDataPlane)?
             .subscribe_with_capacity(consumer, capacity_messages)
+            .map_err(Into::into)
+    }
+
+    pub fn subscribe_with_filter(
+        &self,
+        consumer: impl Into<String>,
+        capacity_messages: usize,
+        filter: SubscriptionFilter,
+    ) -> Result<DataPlaneSubscription, SessionIoError> {
+        self.primary
+            .as_ref()
+            .ok_or(SessionIoError::NoPrimaryDataPlane)?
+            .subscribe_with_filter(consumer, capacity_messages, filter)
             .map_err(Into::into)
     }
 

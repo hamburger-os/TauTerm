@@ -9,6 +9,7 @@ import { ACTION_IDS, type ShortcutActionId } from "../../shortcuts/actionIds";
 import Icon from "../common/Icon";
 import TitleBar from "./TitleBar";
 import BroadcastControl from "./BroadcastControl";
+import CaptureControl from "./CaptureControl";
 import { usePlatform } from "../../context/platform-context";
 import { needsCustomWindowControls } from "../../platform/platform-profile";
 import styles from "./Toolbar.module.css";
@@ -135,6 +136,7 @@ export default function Toolbar({ onAction, isMaximized }: ToolbarProps) {
         </button>
 
         <BroadcastControl />
+        <CaptureControl />
 
         {centerItems.map(item => (
           <button

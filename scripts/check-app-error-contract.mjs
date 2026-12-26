@@ -100,6 +100,7 @@ export const ERROR_CODE_PREFIXES = [
   "jlink_",
   "scheduler_",
   "operation_",
+  "capture_",
 ];
 
 /** Backend codes without a module prefix (base envelope + RTT enums). */
@@ -155,6 +156,16 @@ export const NON_CODE_LITERALS = new Set([
   "transfer_protocol",
   "trdp_capture",
   "trdp_workspace",
+  // TRDP bridge capture JSON field/method names & evidence capture archive metadata values (not error codes).
+  "capture_frame",
+  "capture_id",
+  "capture_interfaces",
+  "capture_progress",
+  "capture_release",
+  "capture_start",
+  "capture_stop",
+  "session_closed",
+  "target_cycles",
   // Runtime guard usage-holder/work-lease kind tokens (not error codes).
   "iperf_client",
   "modbus_watch",

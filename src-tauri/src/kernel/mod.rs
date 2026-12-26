@@ -20,6 +20,7 @@
 pub mod charset;
 pub mod config_store;
 pub mod data_batcher;
+pub mod evidence_capture;
 pub mod file_transfer;
 pub mod log_engine;
 pub mod log_filename;

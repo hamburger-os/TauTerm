@@ -230,6 +230,15 @@ pub(super) fn run(
         let had_reads = !reads.is_empty();
         for read in reads {
             let chunk = shared.record_rx(read.channel_index, read.data);
+            app.state::<AppState>()
+                .evidence_capture
+                .record_external_bytes_if_active(
+                    &session_id,
+                    false,
+                    chunk.data.clone(),
+                    Some(format!("RTT:{}", chunk.channel_index)),
+                    None,
+                );
             if let Some(sender) = log_tx.as_ref() {
                 log_rtt_data(
                     sender,
@@ -256,6 +265,7 @@ pub(super) fn run(
             &shared,
             &mut writes,
             log_tx.as_ref(),
+            Some(&app),
             &session_id,
         ) {
             fatal_error = Some(error);
@@ -328,6 +338,7 @@ fn service_one_write(
     shared: &Arc<RttShared>,
     writes: &mut VecDeque<PendingWrite>,
     log_tx: Option<&mpsc::SyncSender<LogEntry>>,
+    app: Option<&AppHandle>,
     session_id: &str,
 ) -> Option<RttError> {
     let mut pending = writes.pop_front()?;
@@ -345,13 +356,26 @@ fn service_one_write(
         Ok(count) => {
             let count = count.min(end.saturating_sub(pending.offset));
             if count > 0 {
+                let written = &pending.data[pending.offset..pending.offset + count];
+                if let Some(app_handle) = app {
+                    app_handle
+                        .state::<AppState>()
+                        .evidence_capture
+                        .record_external_bytes_if_active(
+                            session_id,
+                            true,
+                            written.to_vec(),
+                            Some(format!("RTT:{}", pending.channel_index)),
+                            None,
+                        );
+                }
                 if let Some(sender) = log_tx {
                     log_rtt_data(
                         sender,
                         session_id,
                         DataDirection::TX,
                         pending.channel_index,
-                        &pending.data[pending.offset..pending.offset + count],
+                        written,
                         now_ms(),
                     );
                 }
@@ -572,7 +596,9 @@ mod tests {
         }]);
 
         while !writes.is_empty() {
-            assert!(service_one_write(&mut backend, &shared, &mut writes, None, "test").is_none());
+            assert!(
+                service_one_write(&mut backend, &shared, &mut writes, None, None, "test").is_none()
+            );
         }
 
         assert_eq!(reply_rx.recv().unwrap().unwrap(), payload.len());

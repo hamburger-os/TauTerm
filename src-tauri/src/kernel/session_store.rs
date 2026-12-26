@@ -365,8 +365,8 @@ pub use stats::SessionStats;
 #[ts(export, export_to = "../../src/core/generated/")]
 pub struct RuntimeGuardActivity {
     /// Stable kind token: `"transfer"`, `"script"`, `"journald"`, `"modbus_watch"`,
-    /// `"trdp_capture"`, `"iperf_client"` or `"sftp_save"`. Clients localize the label
-    /// themselves.
+    /// `"trdp_capture"`, `"iperf_client"`, `"sftp_save"` or `"evidence_capture"`. Clients localize
+    /// the label themselves.
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

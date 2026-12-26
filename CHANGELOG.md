@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Evidence Session Capture & Read-Only Replay (target `0.7.2`):
+  - Added Rust `EvidenceCaptureManager` (`src-tauri/src/kernel/evidence_capture.rs`, `src-tauri/src/commands/capture.rs`) recording lossless self-describing `.tauterm-capture.jsonl` (`schemaVersion: 1`) archives with `meta`, `rx`, `tx`, explicit `gap`, `marker` (manual + highlight trigger), `control` (serial DTR/RTS/BREAK), and `end` sentinel records, bounded size limits (64 MB–4 GB, explicit `size_limit_truncated` stop), UDP TX & RTT multi-channel side hooks, Rust-owned native file dialogs, and `evidence_capture` WorkGuard activity leases.
+  - Added topbar `CaptureControl`, `CaptureContext`, and lazy-loaded standalone read-only `CaptureReplayOverlay` with timeline play/pause/speed/step/scrub, marker & gap jump chips, crash-truncated tail tolerance warning, read-only `TerminalSurface` playback, filterable/searchable paginated event table, export copy, and one-click Protocol Inspector handoff.
 - Daily Driver enhancements (target `0.7.2`):
   - Terminal `SearchBar` now supports Regular Expression (`.*`) matching with inline syntax validation and variable-length selection; added lossless xterm v6 decoration Highlights & observation-only Triggers (`HighlightManagerDialog`, built-in + personal `ConfigStore` profiles, saved-session override persistence, 500-decoration cap, and per-rule trigger cooldowns for counts, toast, beep, and capture-marker events).
   - Added explicit opt-in Split-Pane Broadcast Input (`BroadcastContext`, topbar warning pill/popover, Pane Header badges, dual-entry dispatch from direct terminal typing and SendBar BasicSend, multiline paste confirmation listing all broadcast targets, and explicit skip reporting for transfer-exclusive/script-locked/disconnected sessions; never persisted across restarts).
@@ -17,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Transport `DataPlaneEvent` now carries monotonic + wall-clock `EventTimestamp` metadata, explicit `Tx` and `Gap` events, `SubscriptionFilter` (`presentation` vs `evidence`), and a `TransportControlRequest`/`control()` hook on `BlockingByteStream`/`AsyncByteStream`/`DataPlaneHandle` to support upcoming Serial line controls and Data Foundation evidence streams.
 - Batch Connect now streams live per-item progress and supports cancelling remaining queued connections cleanly.
 - Exit protection now collects unsaved Remote Document edits, SendBar Lua script drafts, and conflicted TRDP workspace drafts via a ref-backed `UnsavedDraftProvider`.
-- Rust-to-TypeScript `ts-rs` DTO generation expanded to 40 wire types (including `SerialControlRequest`, `SerialControlResponse`, `SerialModemStatus`, `StartupHealth`, `HealthItem`, `HealthLevel`, `RuntimeGuardSummary`, `RuntimeGuardRoot`, `RuntimeGuardActivity`, `RuntimeId`, `ShutdownAllResult`, `ShutdownFailure`, `ConnectionTypeInfo`, `EndpointItem`, and `TemplateDeleteResult`).
+- Rust-to-TypeScript `ts-rs` DTO generation expanded to 45 wire types (including `EvidenceCaptureStatus`, `ReplayMeta`, `ReplayEventItem`, `ReplayOpenResult`, `ReplayEventsPage`, `SerialControlRequest`, `SerialControlResponse`, `SerialModemStatus`, `StartupHealth`, `HealthItem`, `HealthLevel`, `RuntimeGuardSummary`, `RuntimeGuardRoot`, `RuntimeGuardActivity`, `RuntimeId`, `ShutdownAllResult`, `ShutdownFailure`, `ConnectionTypeInfo`, `EndpointItem`, and `TemplateDeleteResult`).
 
 ### Changed
 

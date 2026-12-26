@@ -22,6 +22,7 @@ export const RUNTIME_GUARD_ACTIVITY_KINDS = [
   "trdp_capture",
   "iperf_client",
   "sftp_save",
+  "evidence_capture",
 ] as const;
 export type RuntimeGuardActivityKind = typeof RUNTIME_GUARD_ACTIVITY_KINDS[number];
 

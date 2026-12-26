@@ -305,6 +305,17 @@ pub async fn serial_control(
         });
     }
 
-    serde_json::from_value(raw)
-        .map_err(|error| AppError::internal(format!("invalid serial control response: {error}")))
+    let parsed: SerialControlResponse = serde_json::from_value(raw)
+        .map_err(|error| AppError::internal(format!("invalid serial control response: {error}")))?;
+    if op != "read_modem_status" {
+        if let Ok(event_payload) = serde_json::to_value(&parsed) {
+            state.evidence_capture.record_control_if_active(
+                &session_id,
+                runtime_id,
+                op,
+                event_payload,
+            );
+        }
+    }
+    Ok(parsed)
 }

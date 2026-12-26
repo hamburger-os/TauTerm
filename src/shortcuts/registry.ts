@@ -46,6 +46,7 @@ export const DEFAULT_SHORTCUTS: ShortcutAction[] = [
   { id: ACTION_IDS.SIDEBAR_TOGGLE, keys: "Ctrl+Shift+B", descriptionKey: "settings.shortcutsAction_toggleSidebar", description: "切换左侧栏", category: "Application" },
   { id: ACTION_IDS.RIGHT_SIDEBAR_TOGGLE, keys: "Ctrl+Shift+E", descriptionKey: "settings.shortcutsAction_toggleRightSidebar", description: "切换右侧栏", category: "Application" },
   { id: ACTION_IDS.SERIAL_REFRESH, keys: "Ctrl+Shift+R", descriptionKey: "settings.shortcutsAction_refreshPorts", description: "刷新端口列表", category: "Application" },
+  { id: ACTION_IDS.CAPTURE_OPEN_REPLAY, keys: "", descriptionKey: "settings.shortcutsAction_openCaptureReplay", description: "打开抓包回放", category: "Application" },
 ];
 
 const STORAGE_KEY = "tauterm-shortcuts";

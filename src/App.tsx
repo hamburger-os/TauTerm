@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useRef, useEffect } from "react";
+import React, { lazy, Suspense, useState, useCallback, useRef, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { getCurrentWindow } from "@tauri-apps/api/window";               // 窗口状态（最大化/还原追踪）
 import { AnimatePresence, motion } from "framer-motion";
@@ -32,6 +32,7 @@ import { useSession } from "./context/SessionContext";
 import { useSessionLibrary } from "./context/SessionLibraryContext";
 import { useSplitLayout } from "./context/SplitLayoutContext";
 import { useTransfer } from "./context/TransferContext";
+import { useCapture } from "./context/CaptureContext";
 import { appErrorDetail, formatAppError } from "./utils/appError";
 import { useKeyboard } from "./hooks/useKeyboard";
 import type { StartLayoutResize } from "./hooks/useLayoutResize";
@@ -64,6 +65,7 @@ const RIGHT_SIDEBAR_MIN = 160;
 const RIGHT_SIDEBAR_MAX_STATIC = 1600; // 静态后备值，实际上限由主内容区宽度动态计算
 const RIGHT_SIDEBAR_DEFAULT = 260;
 const RESIZE_DEBOUNCE_MS = 150;
+const CaptureReplayOverlay = lazy(() => import("./components/Capture/CaptureReplayOverlay"));
 
 function AppInner() {
   const { t } = useTranslation();
@@ -82,6 +84,7 @@ function AppInner() {
   const { snapshot: librarySnapshot, service: libraryService } = useSessionLibrary();
   const { setWorkspacePersistenceSuspended } = useSplitLayout();
   const { state: transferState, getActiveTaskForSession } = useTransfer();
+  const { activeReplay, openReplayDialog, closeReplay } = useCapture();
   const { registerAction, executeAction } = useKeyboard();
   // Terminal commands (copy/paste/search/select-all/clear/reset) are global actions
   // that follow the active terminal surface; see useTerminalActions.
@@ -574,7 +577,8 @@ function AppInner() {
     registerAction(ACTION_IDS.SIDEBAR_TOGGLE, () => setSidebarVisible(v => !v));
     registerAction(ACTION_IDS.RIGHT_SIDEBAR_TOGGLE, () => setRightSidebarVisible(v => !v));
     registerAction(ACTION_IDS.SERIAL_REFRESH, refreshEndpoints);
-  }, [registerAction, refreshEndpoints]);
+    registerAction(ACTION_IDS.CAPTURE_OPEN_REPLAY, () => { void openReplayDialog(); });
+  }, [registerAction, refreshEndpoints, openReplayDialog]);
 
   // Session-dependent actions re-register when the active tab set changes.
   useEffect(() => {
@@ -939,6 +943,12 @@ function AppInner() {
         onCancel={handleExitCancel}
         onConfirm={() => { void handleExitConfirm(); }}
       />
+
+      {activeReplay && (
+        <Suspense fallback={null}>
+          <CaptureReplayOverlay replay={activeReplay} onClose={() => { void closeReplay(); }} />
+        </Suspense>
+      )}
 
       {pluginRegistry.getAll().map(plugin => {
         const Overlay = plugin.appOverlay;
