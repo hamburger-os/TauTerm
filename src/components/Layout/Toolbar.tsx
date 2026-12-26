@@ -8,6 +8,7 @@ import { shortcutTitle, useShortcuts } from "../../shortcuts/useShortcuts";
 import { ACTION_IDS, type ShortcutActionId } from "../../shortcuts/actionIds";
 import Icon from "../common/Icon";
 import TitleBar from "./TitleBar";
+import BroadcastControl from "./BroadcastControl";
 import { usePlatform } from "../../context/platform-context";
 import { needsCustomWindowControls } from "../../platform/platform-profile";
 import styles from "./Toolbar.module.css";
@@ -132,6 +133,8 @@ export default function Toolbar({ onAction, isMaximized }: ToolbarProps) {
         >
           <Icon name="sidebar-right" size="sm" className={styles.icon} />
         </button>
+
+        <BroadcastControl />
 
         {centerItems.map(item => (
           <button

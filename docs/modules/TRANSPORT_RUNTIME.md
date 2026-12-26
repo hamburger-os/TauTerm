@@ -41,7 +41,7 @@ Transport 不使用一个万能接口硬塞所有能力。基础语义分为：
 
 - `write`
 - `subscribe` / `subscribe_with_filter` 接收带时间戳（`EventTimestamp`：`wall_unix_ns` + `mono_ns` + `ClockDomain`）的数据事件（`Data` / `Tx` / `Gap` / `Closed`），支持 `SubscriptionFilter::presentation()` 与 `SubscriptionFilter::evidence()` 区分展示流与证据流；
-- `control` 通用控制命令挂钩（`TransportControlRequest` / `TransportControlResponse`，预留给串口 DTR/RTS/BREAK、线路状态读取与端口重配等驱动控制，未实现的驱动返回 `Unsupported` 且不关闭活动连接）；
+- `control` 通用控制命令挂钩（`TransportControlRequest` / `TransportControlResponse`，经 `SessionIo::control_async` 异步派发至驱动 actor；当前 `SerialDriver` 已实现 `set_dtr`/`set_rts`/`set_break`/`pulse_break`/`read_modem_status`，未实现的驱动返回 `Unsupported` 且不关闭活动连接）；
 - `shutdown`
 - 可选能力句柄，例如 TerminalControl（非致命 resize 错误仅返回给调用方，不关闭活动会话；仅真实远端断开/重置/设备移除才转入 `Closed`）
 - `acquire_exclusive` 获取独占数据面

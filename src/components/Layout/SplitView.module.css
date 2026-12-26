@@ -145,6 +145,23 @@
   opacity: 0.82;
 }
 
+.paneBroadcastBadge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 0 5px;
+  height: 15px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-error);
+  background: color-mix(in srgb, var(--status-error) 18%, transparent);
+  color: var(--status-error);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  line-height: 1;
+}
+
 .paneHeaderState {
   flex: 0 0 auto;
   display: inline-flex;

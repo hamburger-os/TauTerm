@@ -71,7 +71,7 @@ X/Y/ZModem 获得 Exclusive lease 时 Endpoint Actor 不再读取 external endpo
 
 external peer 的存在是独立生命周期：Unix PTY master 在 slave 尚未被外部工具打开、或外部工具关闭时可能返回 EIO；Windows com0com 的内部 bridge 端把 DSR 映射到远端 `ropen`，Endpoint Actor 通过 `WaitCommEvent` 事件而不是固定周期 DSR 轮询区分“external endpoint 尚未打开”和“已打开 peer 长时间不消费”。只有初始状态未知或监测已经 degraded 时才进行低频恢复探测。状态监测与数据完整性是两个不同维度：一次 DSR/presence 查询失败只进入 `degraded`，保留最后一次已确认的 peer 状态；若最后已知 peer 仍打开，Actor 继续串行读写，不能因为监测瞬时失败主动制造丢数据。只有初始状态尚未知、已确认 peer 关闭，或真实队列/I/O 已发生数据缺口时才停止对应镜像。Windows 上已连接 peer 一旦进入 `backpressured`，必须先观察到该 peer 关闭、再重新打开，才能恢复为 fresh stream；缺口期间旧数据不会补发，也不会在同一 peer 连接上偷偷恢复。
 
-桥接只保证字节流转发，不模拟真实 UART 电气特性、调制解调器控制线或所有波特率行为。当前没有 actor-owned 的 DTR/RTS/CTS/DSR 能力，因此状态栏不得显示虚假的 `--` 占位；未来只有在 DataPlane/driver 提供真实控制线 capability 后才能暴露这些状态与控制。
+桥接只保证字节流转发，不模拟真实 UART 电气特性、调制解调器控制线或所有波特率行为。物理串口的 RS-232 控制线能力由 `SerialDriver::control()` 通过 `DataPlane` actor 独占串口句柄串行执行（`set_dtr`、`set_rts`、`set_break`、`pulse_break` 与 `read_modem_status` 读取 `CTS/DSR/RI/CD`），经 `serial_control` async IPC 与右侧栏按需展开的 `SerialControlPanel` 暴露：启用 `RTS/CTS` 硬件流控时自动禁止手动切换 RTS，BREAK 默认采用有界定时脉冲并提供显式保持/释放开关，输入状态仅在面板展开且连接中时按 250 ms 轮询，面板折叠或断连时零 ioctl 开销；X/Y/ZModem 独占租约期间自动返回 `Busy`。
 
 ## 虚拟端口所有权与清理
 

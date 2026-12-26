@@ -5,6 +5,29 @@
   gap: var(--spacing-md);
 }
 
+.broadcastTargets {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--status-error);
+  background: color-mix(in srgb, var(--status-error) 12%, transparent);
+}
+
+.broadcastTargetsLabel {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  color: var(--status-error);
+}
+
+.broadcastTargetsList {
+  font-size: var(--text-xs);
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
 .meta,
 .previewLabel {
   color: var(--text-tertiary);

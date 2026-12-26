@@ -6,6 +6,9 @@ export const ASSET_KEYS = {
   commandSets: "assets.v2.command_sets",
   autoReplyConfigs: "assets.v2.auto_reply_configs",
   scripts: "assets.v2.scripts",
+  basicHistory: "assets.v2.basic_send_history",
+  highlightProfiles: "assets.v2.highlight_profiles",
+  highlightSessionOverrides: "assets.v2.highlight_session_overrides",
 } as const;
 
 export const ASSET_PERSISTENCE_ERROR_EVENT = "tauterm-asset-persistence-error";
@@ -139,6 +142,10 @@ export function saveAssetChanges<T extends { id: string }>(
     }
     return Array.from(latest.values());
   });
+}
+
+export function replaceAsset<T>(key: string, nextValue: T): Promise<boolean> {
+  return writeAsset(key, () => nextValue);
 }
 
 export function subscribeAsset<T>(

@@ -125,8 +125,8 @@
 /* 历史下拉面板 — position:fixed 使用 .liquid-glass-float 全局类 */
 .historyDropdown {
   position: fixed;
-  width: 220px;
-  max-height: 180px;
+  width: 264px;
+  max-height: 220px;
   border-radius: var(--radius-md);
   z-index: var(--z-toast);
   overflow: hidden;
@@ -145,12 +145,26 @@
 
 .historyList {
   overflow-y: auto;
-  max-height: 156px;
+  max-height: 192px;
+}
+
+.historyRow {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+}
+
+.historyRow:hover {
+  background: var(--control-hover-overlay);
 }
 
 .historyItem {
-  display: block;
-  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
   padding: 4px 8px;
   border: none;
   background: transparent;
@@ -159,15 +173,49 @@
   font-family: var(--font-mono);
   text-align: left;
   cursor: pointer;
+}
+
+.historyRow:hover .historyItem {
+  color: var(--text-primary);
+}
+
+.historyModeBadge {
+  flex: 0 0 auto;
+  padding: 1px 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--control-surface-border);
+  font-size: 9px;
+  color: var(--text-muted);
+}
+
+.historyText {
+  flex: 1 1 auto;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  transition: background var(--transition-fast);
 }
 
-.historyItem:hover {
-  background: var(--control-hover-overlay);
-  color: var(--text-primary);
+.historySaveBtn {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+}
+
+.broadcastCheck {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--status-error);
+  cursor: pointer;
+  white-space: nowrap;
 }
 
 .sendBtn {

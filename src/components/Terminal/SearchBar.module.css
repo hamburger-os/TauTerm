@@ -15,12 +15,20 @@
   font-family: var(--font-mono);
 }
 
+.inputInvalid {
+  border-color: var(--status-error);
+}
+
 .count {
   color: var(--text-secondary);
   font-size: var(--text-xs);
   font-family: var(--font-mono);
   min-width: 36px;
   text-align: center;
+}
+
+.countError {
+  color: var(--status-error);
 }
 
 .btn {

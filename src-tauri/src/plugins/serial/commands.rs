@@ -1,7 +1,9 @@
 //! Serial application-layer Session connector.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
+use ts_rs::TS;
 
 use crate::app_error::AppError;
 use crate::kernel::plugin_adapter::ProtocolAdapter;
@@ -9,8 +11,54 @@ use crate::kernel::session_store::SessionCreateOptions;
 use crate::plugin_application::{
     create_on_data_callback, ConnectSessionRequest, SessionConnectFuture,
 };
-use crate::session::{DisconnectInfo, RuntimeIdentity};
+use crate::session::{DisconnectInfo, RuntimeId, RuntimeIdentity};
+use crate::transport::serial::SerialModemStatus;
+use crate::transport::TransportErrorKind;
 use crate::AppState;
+
+/// Serial control-plane command payload executed on the live `SerialDriver` via `DataPlane::control`.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[ts(export, export_to = "../../src/core/generated/")]
+pub enum SerialControlRequest {
+    SetDtr {
+        asserted: bool,
+    },
+    SetRts {
+        asserted: bool,
+    },
+    SetBreak {
+        active: bool,
+    },
+    PulseBreak {
+        #[serde(rename = "durationMs")]
+        #[ts(type = "number")]
+        duration_ms: u64,
+    },
+    ReadModemStatus,
+}
+
+/// Serial control-plane response returned by `serial_control`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
+pub struct SerialControlResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub dtr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub break_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub modem_status: Option<SerialModemStatus>,
+}
 
 pub(crate) fn session_connector(
     app: AppHandle,
@@ -174,4 +222,89 @@ async fn connect_session(
         }),
     )?;
     Ok(sid)
+}
+
+/// Execute an RS-232 control-line operation (DTR / RTS / BREAK / modem status) on a connected
+/// Serial session via the transport actor's `control_async` hook without exposing the raw port.
+#[tauri::command]
+pub async fn serial_control(
+    state: State<'_, AppState>,
+    session_id: String,
+    runtime_id: RuntimeId,
+    request: SerialControlRequest,
+) -> Result<SerialControlResponse, AppError> {
+    let identity = RuntimeIdentity {
+        session_id: session_id.clone(),
+        runtime_id,
+    };
+    let io = {
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        if !store.runtime_is_connected(&identity) {
+            return Err(AppError::new(
+                "session_not_connected",
+                "serial session is not connected or runtime has changed",
+            ));
+        }
+        let is_serial = store
+            .get_session(&session_id)
+            .is_some_and(|handle| handle.plugin_id == crate::plugins::serial::PLUGIN_ID);
+        if !is_serial {
+            return Err(AppError::new(
+                "serial_control_unsupported",
+                "serial control operations require a Serial session",
+            ));
+        }
+        store
+            .io_for_runtime(&identity)
+            .map_err(|error| AppError::new("session_io_unavailable", error))?
+    };
+
+    let (op, payload) = match request {
+        SerialControlRequest::SetDtr { asserted } => {
+            ("set_dtr", serde_json::json!({ "asserted": asserted }))
+        }
+        SerialControlRequest::SetRts { asserted } => {
+            ("set_rts", serde_json::json!({ "asserted": asserted }))
+        }
+        SerialControlRequest::SetBreak { active } => {
+            ("set_break", serde_json::json!({ "active": active }))
+        }
+        SerialControlRequest::PulseBreak { duration_ms } => (
+            "pulse_break",
+            serde_json::json!({ "durationMs": duration_ms }),
+        ),
+        SerialControlRequest::ReadModemStatus => ("read_modem_status", serde_json::json!({})),
+    };
+
+    let raw = io.control_async(op, payload).await.map_err(|error| {
+        let code = match error.kind {
+            TransportErrorKind::Busy => "serial_control_busy",
+            TransportErrorKind::InvalidConfiguration => "serial_control_invalid",
+            TransportErrorKind::Unsupported => "serial_control_unsupported",
+            TransportErrorKind::RemoteClosed
+            | TransportErrorKind::ConnectionReset
+            | TransportErrorKind::DeviceNotFound => "session_not_connected",
+            _ => "serial_control_failed",
+        };
+        AppError::new(code, error.to_string())
+    })?;
+
+    if op == "read_modem_status" {
+        let modem_status: SerialModemStatus = serde_json::from_value(raw).map_err(|error| {
+            AppError::internal(format!("invalid serial modem status response: {error}"))
+        })?;
+        return Ok(SerialControlResponse {
+            dtr: None,
+            rts: None,
+            break_active: None,
+            duration_ms: None,
+            modem_status: Some(modem_status),
+        });
+    }
+
+    serde_json::from_value(raw)
+        .map_err(|error| AppError::internal(format!("invalid serial control response: {error}")))
 }

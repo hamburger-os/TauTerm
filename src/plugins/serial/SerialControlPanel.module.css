@@ -1,0 +1,103 @@
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-family: var(--font-ui);
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sectionLabel {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.outputRow {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.lineBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  font-size: var(--text-xs);
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.breakRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.durationSelect {
+  flex: 0 0 76px;
+  height: var(--select-height);
+  padding: var(--select-padding);
+  font-size: var(--text-xs);
+  font-family: var(--font-mono);
+}
+
+.breakBtn {
+  flex: 1 1 auto;
+  min-width: 64px;
+  padding: 5px 8px;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.inputGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.indicator {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+}
+
+.indicator[data-active="true"] {
+  color: var(--text-primary);
+  border-color: var(--status-connected);
+}
+
+.indicatorName {
+  font-weight: 600;
+}
+
+.stateDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--control-disabled-text);
+  flex-shrink: 0;
+}
+
+.stateDot[data-active="true"] {
+  background: var(--status-connected);
+}
+
+.hint {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}

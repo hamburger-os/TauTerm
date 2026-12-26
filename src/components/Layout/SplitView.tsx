@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useSession, type TabInfo } from "../../context/SessionContext";
+import { useOptionalBroadcast } from "../../context/BroadcastContext";
 import { pluginRegistry } from "../../core/plugin-registry";
 import {
   MAX_WORKSPACE_PANES,
@@ -237,6 +238,7 @@ export default function SplitView({
 }: SplitViewProps) {
   const { t } = useTranslation();
   const { state: sessionState } = useSession();
+  const broadcast = useOptionalBroadcast();
   const { registerAction, unregisterAction } = useKeyboard();
   const viewRef = useRef<HTMLDivElement>(null);
   const [viewSize, setViewSize] = useState({ width: 0, height: 0 });
@@ -751,6 +753,15 @@ export default function SplitView({
                 {tab?.elevated && (
                   <span className={styles.paneHeaderBadge} title={t("localShell.administrator", "管理员")}>
                     <Icon name="shield" size="xs" />
+                  </span>
+                )}
+                {tab && broadcast?.isBroadcastingFor(tab.id) && (
+                  <span
+                    className={styles.paneBroadcastBadge}
+                    data-testid="pane-broadcast-badge"
+                    title={t("broadcast.activeTooltip", { count: broadcast.activeTargetTabs.length })}
+                  >
+                    {t("broadcast.paneBadge")}
                   </span>
                 )}
                 {tab && (
