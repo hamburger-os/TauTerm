@@ -24,7 +24,7 @@ use crate::kernel::session_store::ContainerSessionCreateOptions;
 use crate::plugin_application::{
     ConnectSessionRequest, ProjectedSessionAsset, SessionConnectFuture,
 };
-use crate::session::SessionError;
+use crate::session::{RuntimeId, SessionError};
 use crate::transport::runtime::DataPlaneRuntime;
 use crate::transport::serial::open_serial;
 use crate::transport::tcp::connect_tcp;
@@ -629,10 +629,22 @@ pub fn modbus_watch_start(state: State<'_, AppState>, session_id: String) -> Res
     // Each start creates a new lease generation. Older leases can never become "active" again
     // merely because the scheduler restarted after a normal stop.
     let current_generation = generation.fetch_add(1, Ordering::AcqRel) + 1;
+    let watch_runtime_id = state
+        .session_store
+        .lock()
+        .ok()
+        .and_then(|store| store.runtime_identity(&session_id))
+        .map(|id| id.runtime_id)
+        .unwrap_or(RuntimeId(0));
     let signal_pipeline = Arc::clone(&state.signal_pipeline);
     let sid_for_sink = session_id.clone();
     watch.start_with_sink(Some(Arc::new(move |channel, num| {
-        signal_pipeline.push_structured_sample_if_active(&sid_for_sink, channel, num);
+        signal_pipeline.push_structured_sample_if_active(
+            &sid_for_sink,
+            watch_runtime_id,
+            channel,
+            num,
+        );
     })));
     let lease: Result<_, AppError> = {
         let mut store = state

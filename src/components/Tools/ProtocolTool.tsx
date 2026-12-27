@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import RightSidebarPanel from "../RightSidebar/RightSidebarPanel";
 import ToolInputHistory from "./ToolInputHistory";
 import { useToolInputHistory } from "../../hooks/useToolInputHistory";
+import { consumePendingProtocolInspect } from "../../core/protocol-inspect-bridge";
 import {
   DEFAULT_CUSTOM_SCHEMA,
   parseProtocolInput,
@@ -67,13 +68,20 @@ export default function ProtocolTool({ sessionId }: ProtocolToolProps) {
 
 
   useEffect(() => {
+    const applyInspect = (value: string) => {
+      setTemplate("auto");
+      setDirection("auto");
+      setInput(value);
+      setHighlightedRange(null);
+    };
+    const pending = consumePendingProtocolInspect(sessionId);
+    if (pending !== null) applyInspect(pending);
+
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<{ sessionId?: string; input?: string }>).detail;
       if (detail?.sessionId !== sessionId || typeof detail.input !== "string") return;
-      setTemplate("auto");
-      setDirection("auto");
-      setInput(detail.input);
-      setHighlightedRange(null);
+      consumePendingProtocolInspect(sessionId);
+      applyInspect(detail.input);
     };
     window.addEventListener("tauterm:protocol-inspect", handler);
     return () => window.removeEventListener("tauterm:protocol-inspect", handler);

@@ -262,24 +262,7 @@ pub async fn serial_control(
             .map_err(|error| AppError::new("session_io_unavailable", error))?
     };
 
-    let (op, payload) = match request {
-        SerialControlRequest::SetDtr { asserted } => {
-            ("set_dtr", serde_json::json!({ "asserted": asserted }))
-        }
-        SerialControlRequest::SetRts { asserted } => {
-            ("set_rts", serde_json::json!({ "asserted": asserted }))
-        }
-        SerialControlRequest::SetBreak { active } => {
-            ("set_break", serde_json::json!({ "active": active }))
-        }
-        SerialControlRequest::PulseBreak { duration_ms } => (
-            "pulse_break",
-            serde_json::json!({ "durationMs": duration_ms }),
-        ),
-        SerialControlRequest::ReadModemStatus => ("read_modem_status", serde_json::json!({})),
-    };
-
-    let raw = io.control_async(op, payload).await.map_err(|error| {
+    let map_control_err = |error: crate::transport::TransportError| {
         let code = match error.kind {
             TransportErrorKind::Busy => "serial_control_busy",
             TransportErrorKind::InvalidConfiguration => "serial_control_invalid",
@@ -290,7 +273,63 @@ pub async fn serial_control(
             _ => "serial_control_failed",
         };
         AppError::new(code, error.to_string())
-    })?;
+    };
+
+    // Execute PulseBreak asynchronously off the single-threaded DataPlane actor so RX/TX/shutdown
+    // remain completely responsive during the pulse window.
+    if let SerialControlRequest::PulseBreak { duration_ms } = request {
+        if !(10..=2000).contains(&duration_ms) {
+            return Err(AppError::new(
+                "serial_control_invalid",
+                "BREAK pulse duration must be between 10 and 2000 ms",
+            ));
+        }
+        io.control_async("set_break", serde_json::json!({ "active": true }))
+            .await
+            .map_err(&map_control_err)?;
+        tokio::time::sleep(std::time::Duration::from_millis(duration_ms)).await;
+        let clear_res = io
+            .control_async("set_break", serde_json::json!({ "active": false }))
+            .await;
+        if let Err(error) = clear_res {
+            return Err(map_control_err(error));
+        }
+        let response = SerialControlResponse {
+            dtr: None,
+            rts: None,
+            break_active: Some(false),
+            duration_ms: Some(duration_ms),
+            modem_status: None,
+        };
+        if let Ok(event_payload) = serde_json::to_value(&response) {
+            state.evidence_capture.record_control_if_active(
+                &session_id,
+                runtime_id,
+                "pulse_break",
+                event_payload,
+            );
+        }
+        return Ok(response);
+    }
+
+    let (op, payload) = match request {
+        SerialControlRequest::SetDtr { asserted } => {
+            ("set_dtr", serde_json::json!({ "asserted": asserted }))
+        }
+        SerialControlRequest::SetRts { asserted } => {
+            ("set_rts", serde_json::json!({ "asserted": asserted }))
+        }
+        SerialControlRequest::SetBreak { active } => {
+            ("set_break", serde_json::json!({ "active": active }))
+        }
+        SerialControlRequest::PulseBreak { .. } => unreachable!(),
+        SerialControlRequest::ReadModemStatus => ("read_modem_status", serde_json::json!({})),
+    };
+
+    let raw = io
+        .control_async(op, payload)
+        .await
+        .map_err(map_control_err)?;
 
     if op == "read_modem_status" {
         let modem_status: SerialModemStatus = serde_json::from_value(raw).map_err(|error| {

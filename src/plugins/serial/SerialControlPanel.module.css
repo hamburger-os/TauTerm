@@ -42,8 +42,6 @@
 
 .durationSelect {
   flex: 0 0 76px;
-  height: var(--select-height);
-  padding: var(--select-padding);
   font-size: var(--text-xs);
   font-family: var(--font-mono);
 }
@@ -77,7 +75,7 @@
 
 .indicator[data-active="true"] {
   color: var(--text-primary);
-  border-color: var(--status-connected);
+  border-color: var(--color-success);
 }
 
 .indicatorName {
@@ -93,7 +91,7 @@
 }
 
 .stateDot[data-active="true"] {
-  background: var(--status-connected);
+  background: var(--color-success);
 }
 
 .hint {

@@ -690,7 +690,9 @@
     "prevPage": "Prev",
     "nextPage": "Next",
     "eventsTab": "Events",
-    "signalPlotTab": "Signal Plot"
+    "signalPlotTab": "Signal Plot",
+    "gapJumpChip": "GAP #{{seq}} (-{{dropped}})",
+    "markerJumpChip": "Marker #{{seq}}"
   },
   "plotter": {
     "title": "Quick Plotter",
@@ -717,6 +719,9 @@
     "framingPassThrough": "Pass-Through",
     "frameBytes": "Bytes",
     "extractor": "Extractor",
+    "extractorKeyValue": "Key-Value",
+    "extractorRegex": "Regex",
+    "extractorBinaryOffset": "Binary Offset",
     "kvKeys": "Keys",
     "kvKeysPlaceholder": "Empty = auto-discover",
     "regexPattern": "Regex",

@@ -29,6 +29,9 @@ export const modbusPlugin = definePlugin({
     subtitle: params => modbusEndpointLabel(params),
   },
   customView: ModbusSessionView,
+  rightSidebar: {
+    available: () => true,
+  },
   locales: modbusLocales,
   statusBarItems: [
     {

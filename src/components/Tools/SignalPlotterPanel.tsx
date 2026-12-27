@@ -7,11 +7,11 @@ import type { FramingMode } from "../../core/generated/FramingMode";
 import type { SignalBatchPayload } from "../../core/generated/SignalBatchPayload";
 import {
   BUILTIN_EXTRACTOR_PROFILES,
-  EXTRACTOR_PROFILES_CONFIG_KEY,
   mergeExtractorProfiles,
   sanitizeStoredProfiles,
   type ExtractorProfile,
 } from "../../core/signal-plotter";
+import { ASSET_KEYS, loadAsset, subscribeAsset, updateAsset } from "../SendBar/assetStore";
 import { useSession } from "../../context/SessionContext";
 import { useToast } from "../../context/ToastContext";
 import { formatAppError } from "../../utils/appError";
@@ -23,6 +23,7 @@ import styles from "./SignalPlotterPanel.module.css";
 interface SignalPlotterPanelProps {
   sessionId: string;
   isConnected: boolean;
+  visible?: boolean;
 }
 
 /**
@@ -31,7 +32,11 @@ interface SignalPlotterPanelProps {
  * Defaults to collapsed (`defaultExpanded={false}`) and never subscribes to the
  * Rust signal pipeline until explicitly started, guaranteeing zero idle overhead.
  */
-export default function SignalPlotterPanel({ sessionId, isConnected }: SignalPlotterPanelProps) {
+export default function SignalPlotterPanel({
+  sessionId,
+  isConnected,
+  visible = true,
+}: SignalPlotterPanelProps) {
   const { t } = useTranslation();
   const { getSessionRuntimeId } = useSession();
   const { showToast } = useToast();
@@ -54,6 +59,11 @@ export default function SignalPlotterPanel({ sessionId, isConnected }: SignalPlo
   pausedRef.current = paused;
   const runningRef = useRef(running);
   runningRef.current = running;
+  const isConnectedRef = useRef(isConnected);
+  isConnectedRef.current = isConnected;
+  const mountedRef = useRef(true);
+  const activeRuntimeIdRef = useRef<string | null>(null);
+  const startSeqRef = useRef(0);
 
   const allProfiles = useMemo(
     () => mergeExtractorProfiles(personalProfiles),
@@ -64,19 +74,25 @@ export default function SignalPlotterPanel({ sessionId, isConnected }: SignalPlo
     [allProfiles, selectedProfileId],
   );
 
-  // Load personal ExtractorProfiles from ConfigStore once panel is expanded.
+  // Load and subscribe to personal ExtractorProfiles once panel is expanded.
   useEffect(() => {
     if (!expanded) return;
     let cancelled = false;
-    void invoke<unknown>("get_config", { key: EXTRACTOR_PROFILES_CONFIG_KEY })
+    void loadAsset<unknown>(ASSET_KEYS.extractorProfiles)
       .then(raw => {
         if (!cancelled) setPersonalProfiles(sanitizeStoredProfiles(raw));
       })
       .catch(() => {});
-    return () => { cancelled = true; };
+    const unsubscribe = subscribeAsset<unknown>(ASSET_KEYS.extractorProfiles, raw => {
+      if (!cancelled) setPersonalProfiles(sanitizeStoredProfiles(raw));
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [expanded]);
 
-  // Listen to 20 Hz Rust batch stream only while running.
+  // Listen to 20 Hz Rust batch stream only while running, fenced by sessionId + runtimeId.
   useEffect(() => {
     if (!running) return;
     let disposed = false;
@@ -84,10 +100,14 @@ export default function SignalPlotterPanel({ sessionId, isConnected }: SignalPlo
     void listen<SignalBatchPayload>("signal-plotter:batch", event => {
       if (disposed) return;
       if (event.payload.sessionId !== sessionId) return;
+      if (activeRuntimeIdRef.current && event.payload.runtimeId !== activeRuntimeIdRef.current) {
+        return;
+      }
       if (!pausedRef.current) {
         setBatch(event.payload);
       }
       if (!event.payload.active) {
+        activeRuntimeIdRef.current = null;
         setRunning(false);
       }
     }).then(fn => {
@@ -100,18 +120,30 @@ export default function SignalPlotterPanel({ sessionId, isConnected }: SignalPlo
     };
   }, [running, sessionId]);
 
-  // Stop pipeline cleanly on disconnect or unmount.
+  // Stop pipeline cleanly on disconnect or unmount (also invalidating in-flight starts).
   useEffect(() => {
-    if (!isConnected && runningRef.current) {
-      setRunning(false);
-      void invoke("signal_pipeline_stop", { sessionId }).catch(() => {});
+    if (!isConnected) {
+      startSeqRef.current += 1;
+      if (runningRef.current) {
+        const runtimeId = activeRuntimeIdRef.current;
+        activeRuntimeIdRef.current = null;
+        setRunning(false);
+        void invoke("signal_pipeline_stop", { sessionId, runtimeId }).catch(() => {});
+      }
     }
   }, [isConnected, sessionId]);
 
-  useEffect(() => () => {
-    if (runningRef.current) {
-      void invoke("signal_pipeline_stop", { sessionId }).catch(() => {});
-    }
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      startSeqRef.current += 1;
+      if (runningRef.current) {
+        const runtimeId = activeRuntimeIdRef.current;
+        activeRuntimeIdRef.current = null;
+        void invoke("signal_pipeline_stop", { sessionId, runtimeId }).catch(() => {});
+      }
+    };
   }, [sessionId]);
 
   const applyProfile = useCallback((profile: ExtractorProfile) => {
@@ -127,10 +159,11 @@ export default function SignalPlotterPanel({ sessionId, isConnected }: SignalPlo
 
   const handleStart = useCallback(async () => {
     const runtimeId = getSessionRuntimeId(sessionId);
-    if (runtimeId === undefined) {
+    if (!runtimeId) {
       showToast("error", t("appErrors.session_not_connected"));
       return;
     }
+    const seq = ++startSeqRef.current;
     setBusy(true);
     try {
       const initial = await invoke<SignalBatchPayload>("signal_pipeline_start", {
@@ -139,34 +172,47 @@ export default function SignalPlotterPanel({ sessionId, isConnected }: SignalPlo
         framing,
         extractor,
       });
+      if (!mountedRef.current || !isConnectedRef.current || startSeqRef.current !== seq) {
+        // Component unmounted, disconnected, or superseded while start was in flight:
+        // stop the newly spawned backend pipeline immediately so it cannot leak.
+        void invoke("signal_pipeline_stop", { sessionId, runtimeId }).catch(() => {});
+        return;
+      }
+      activeRuntimeIdRef.current = initial.runtimeId;
       setPaused(false);
       setBatch(initial);
       setRunning(true);
     } catch (error) {
-      showToast("error", formatAppError(error));
+      if (mountedRef.current) {
+        showToast("error", formatAppError(error));
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   }, [sessionId, getSessionRuntimeId, framing, extractor, showToast, t]);
 
   const handleStop = useCallback(async () => {
+    startSeqRef.current += 1;
+    const runtimeId = activeRuntimeIdRef.current ?? getSessionRuntimeId(sessionId) ?? null;
     setBusy(true);
     try {
-      await invoke("signal_pipeline_stop", { sessionId });
+      await invoke("signal_pipeline_stop", { sessionId, runtimeId });
+      activeRuntimeIdRef.current = null;
       setRunning(false);
     } catch (error) {
       showToast("error", formatAppError(error));
     } finally {
       setBusy(false);
     }
-  }, [sessionId, showToast]);
+  }, [getSessionRuntimeId, sessionId, showToast]);
 
   const handleClear = useCallback(async () => {
     setBatch(prev => (prev ? { ...prev, channels: [], totalFrames: 0, parseErrors: 0, droppedFrames: 0 } : null));
-    if (running) {
-      await invoke("signal_pipeline_clear", { sessionId }).catch(() => {});
-    }
-  }, [running, sessionId]);
+    const runtimeId = activeRuntimeIdRef.current ?? getSessionRuntimeId(sessionId) ?? null;
+    await invoke("signal_pipeline_clear", { sessionId, runtimeId }).catch(() => {});
+  }, [getSessionRuntimeId, sessionId]);
 
   const handleExportCsv = useCallback(async () => {
     setBusy(true);
@@ -191,36 +237,34 @@ export default function SignalPlotterPanel({ sessionId, isConnected }: SignalPlo
     const name = customName.trim();
     if (!name) return;
     const nextProfile: ExtractorProfile = {
-      id: `profile-${Date.now()}`,
+      id: `profile-${crypto.randomUUID()}`,
       name,
       builtin: false,
       framing,
       extractor,
       updatedAt: Date.now(),
     };
-    const nextList = [...personalProfiles, nextProfile];
-    try {
-      await invoke("set_config", { key: EXTRACTOR_PROFILES_CONFIG_KEY, value: nextList });
-      setPersonalProfiles(nextList);
+    const saved = await updateAsset<ExtractorProfile[]>(ASSET_KEYS.extractorProfiles, prev => [
+      ...sanitizeStoredProfiles(prev),
+      nextProfile,
+    ]);
+    if (saved) {
       setSelectedProfileId(nextProfile.id);
       setCustomName("");
       showToast("success", t("plotter.profileSavedToast"));
-    } catch (error) {
-      showToast("error", formatAppError(error));
     }
-  }, [customName, framing, extractor, personalProfiles, showToast, t]);
+  }, [customName, framing, extractor, showToast, t]);
 
   const handleDeletePersonalProfile = useCallback(async () => {
     if (!selectedProfile || selectedProfile.builtin) return;
-    const nextList = personalProfiles.filter(p => p.id !== selectedProfile.id);
-    try {
-      await invoke("set_config", { key: EXTRACTOR_PROFILES_CONFIG_KEY, value: nextList });
-      setPersonalProfiles(nextList);
+    const targetId = selectedProfile.id;
+    const saved = await updateAsset<ExtractorProfile[]>(ASSET_KEYS.extractorProfiles, prev =>
+      sanitizeStoredProfiles(prev).filter(p => p.id !== targetId),
+    );
+    if (saved) {
       applyProfile(BUILTIN_EXTRACTOR_PROFILES[0]);
-    } catch (error) {
-      showToast("error", formatAppError(error));
     }
-  }, [selectedProfile, personalProfiles, applyProfile, showToast]);
+  }, [selectedProfile, applyProfile]);
 
   const handleExtractorKindChange = useCallback((kind: ExtractorConfig["kind"]) => {
     switch (kind) {
@@ -342,18 +386,20 @@ export default function SignalPlotterPanel({ sessionId, isConnected }: SignalPlo
           <GlassButton
             size="sm"
             variant="ghost"
-            disabled={!running || !batch || batch.channels.length === 0 || busy}
+            disabled={!batch || batch.channels.length === 0 || busy}
             onClick={() => void handleExportCsv()}
           >
             CSV
           </GlassButton>
         </div>
 
-        <SignalPlotterCanvas
-          batch={batch}
-          height={180}
-          emptyMessage={isConnected ? t("plotter.emptyHint") : t("plotter.disconnectedHint")}
-        />
+        {expanded && visible && (
+          <SignalPlotterCanvas
+            batch={batch}
+            height={180}
+            emptyMessage={isConnected ? t("plotter.emptyHint") : t("plotter.disconnectedHint")}
+          />
+        )}
 
         <details className={styles.configDetails}>
           <summary>{t("plotter.configureExtractor")}</summary>
@@ -396,11 +442,11 @@ export default function SignalPlotterPanel({ sessionId, isConnected }: SignalPlo
                 disabled={running}
                 onChange={event => handleExtractorKindChange(event.target.value as ExtractorConfig["kind"])}
               >
-                <option value="key_value">Key-Value</option>
+                <option value="key_value">{t("plotter.extractorKeyValue")}</option>
                 <option value="csv">CSV</option>
                 <option value="json">JSON</option>
-                <option value="regex">Regex</option>
-                <option value="binary_offset">Binary Offset</option>
+                <option value="regex">{t("plotter.extractorRegex")}</option>
+                <option value="binary_offset">{t("plotter.extractorBinaryOffset")}</option>
               </select>
             </div>
 

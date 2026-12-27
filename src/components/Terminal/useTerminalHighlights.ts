@@ -67,7 +67,8 @@ export function useTerminalHighlights(
   const [matchCounts, setMatchCounts] = useState<Record<string, number>>({});
 
   const decorationsRef = useRef<ManagedDecoration[]>([]);
-  const lastScannedRowRef = useRef<number>(-1);
+  const watermarkMarkerRef = useRef<IMarker | null>(null);
+  const lastRowSeenMatchKeysRef = useRef<Set<string>>(new Set());
   const lastTriggerAtRef = useRef<Map<string, number>>(new Map());
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
@@ -113,19 +114,42 @@ export function useTerminalHighlights(
       try { item.marker.dispose(); } catch { /* ignore */ }
     }
     decorationsRef.current = [];
+    if (watermarkMarkerRef.current) {
+      try { watermarkMarkerRef.current.dispose(); } catch { /* ignore */ }
+      watermarkMarkerRef.current = null;
+    }
+    lastRowSeenMatchKeysRef.current.clear();
+  }, []);
+
+  const disposeRowDecorations = useCallback((rowIndex: number) => {
+    const remaining: ManagedDecoration[] = [];
+    for (const item of decorationsRef.current) {
+      if (item.marker.isDisposed || item.marker.line < 0 || item.marker.line === rowIndex) {
+        try { item.decoration?.dispose(); } catch { /* ignore */ }
+        try { item.marker.dispose(); } catch { /* ignore */ }
+      } else {
+        remaining.push(item);
+      }
+    }
+    decorationsRef.current = remaining;
   }, []);
 
   const applyRowMatches = useCallback((
     term: XTerm,
     rowIndex: number,
     emitTriggers: boolean,
-  ) => {
+    seenKeysForRow: Set<string> | null,
+  ): Set<string> => {
+    const currentKeys = new Set<string>();
     const buffer = term.buffer.active;
     const line = buffer.getLine(rowIndex);
-    if (!line) return;
+    if (!line) return currentKeys;
+
+    disposeRowDecorations(rowIndex);
+
     const text = line.translateToString(true);
     const matches = scanLineMatches(text, compiledRules);
-    if (matches.length === 0) return;
+    if (matches.length === 0) return currentKeys;
 
     const cursorAbsRow = buffer.baseY + buffer.cursorY;
     const offset = rowIndex - cursorAbsRow;
@@ -133,6 +157,10 @@ export function useTerminalHighlights(
     const countDeltas: Record<string, number> = {};
 
     for (const match of matches) {
+      const matchKey = `${match.rule.id}:${match.col}:${match.length}:${match.matchedText}`;
+      currentKeys.add(matchKey);
+      const alreadyCounted = Boolean(seenKeysForRow?.has(matchKey));
+
       const palette = HIGHLIGHT_COLOR_TOKENS[match.rule.color];
       try {
         const marker = term.registerMarker(offset);
@@ -160,11 +188,11 @@ export function useTerminalHighlights(
         // Marker outside valid scrollback range; skip cleanly.
       }
 
-      if (match.rule.actions.count) {
+      if (!alreadyCounted && match.rule.actions.count) {
         countDeltas[match.rule.id] = (countDeltas[match.rule.id] ?? 0) + 1;
       }
 
-      if (emitTriggers) {
+      if (emitTriggers && !alreadyCounted) {
         const lastAt = lastTriggerAtRef.current.get(match.rule.id) ?? 0;
         if (now - lastAt >= match.rule.cooldownMs) {
           if (match.rule.actions.toast || match.rule.actions.sound || match.rule.actions.captureMarker) {
@@ -202,33 +230,67 @@ export function useTerminalHighlights(
         return next;
       });
     }
-  }, [compiledRules, showToast]);
+    return currentKeys;
+  }, [compiledRules, disposeRowDecorations, showToast]);
 
   // Attach incremental write-parsed scanner and rescan recent lines on rule changes.
   useEffect(() => {
     clearDecorations();
-    lastScannedRowRef.current = -1;
+    setMatchCounts({});
     if (!terminal || compiledRules.length === 0) return;
+
+    const placeWatermark = (rowIndex: number) => {
+      if (watermarkMarkerRef.current) {
+        try { watermarkMarkerRef.current.dispose(); } catch { /* ignore */ }
+        watermarkMarkerRef.current = null;
+      }
+      const activeBuf = terminal.buffer.active;
+      const cursorAbsRow = activeBuf.baseY + activeBuf.cursorY;
+      try {
+        watermarkMarkerRef.current = terminal.registerMarker(rowIndex - cursorAbsRow) ?? null;
+      } catch {
+        watermarkMarkerRef.current = null;
+      }
+    };
 
     const buffer = terminal.buffer.active;
     const totalRows = buffer.length;
     const scanStart = Math.max(0, totalRows - Math.min(terminal.rows * 4, 240));
+    let lastKeys = new Set<string>();
     for (let row = scanStart; row < totalRows; row += 1) {
-      applyRowMatches(terminal, row, false);
+      lastKeys = applyRowMatches(terminal, row, false, null);
     }
-    lastScannedRowRef.current = totalRows - 1;
+    lastRowSeenMatchKeysRef.current = lastKeys;
+    if (totalRows > 0) {
+      placeWatermark(totalRows - 1);
+    }
 
     const disposable = terminal.onWriteParsed(() => {
       const activeBuffer = terminal.buffer.active;
       const endRow = activeBuffer.length - 1;
-      const startRow = lastScannedRowRef.current < 0
+      if (endRow < 0) return;
+
+      // xterm automatically shifts IMarker.line when scrollback rolls, so
+      // full-scrollback streaming never stalls even while buffer.length stays constant.
+      const wm = watermarkMarkerRef.current;
+      const watermarkRow = wm && !wm.isDisposed && wm.line >= 0 ? wm.line : -1;
+      const startRow = watermarkRow < 0
         ? Math.max(0, endRow - terminal.rows)
-        : Math.max(0, Math.min(lastScannedRowRef.current, endRow));
+        : Math.max(0, Math.min(watermarkRow, endRow));
+
       for (let row = startRow; row <= endRow; row += 1) {
-        if (row === lastScannedRowRef.current && row < endRow) continue;
-        applyRowMatches(terminal, row, true);
+        const isRescanningWatermark = row === watermarkRow;
+        const keys = applyRowMatches(
+          terminal,
+          row,
+          true,
+          isRescanningWatermark ? lastRowSeenMatchKeysRef.current : null,
+        );
+        if (row === endRow) {
+          lastRowSeenMatchKeysRef.current = keys;
+        }
       }
-      lastScannedRowRef.current = endRow;
+      placeWatermark(endRow);
     });
 
     return () => {

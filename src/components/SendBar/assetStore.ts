@@ -9,6 +9,7 @@ export const ASSET_KEYS = {
   basicHistory: "assets.v2.basic_send_history",
   highlightProfiles: "assets.v2.highlight_profiles",
   highlightSessionOverrides: "assets.v2.highlight_session_overrides",
+  extractorProfiles: "assets.v2.extractor_profiles",
 } as const;
 
 export const ASSET_PERSISTENCE_ERROR_EVENT = "tauterm-asset-persistence-error";
@@ -146,6 +147,17 @@ export function saveAssetChanges<T extends { id: string }>(
 
 export function replaceAsset<T>(key: string, nextValue: T): Promise<boolean> {
   return writeAsset(key, () => nextValue);
+}
+
+/**
+ * Atomically read-modify-write a global engineering asset inside its serialized
+ * write queue so concurrent or pre-hydration updates never clobber prior disk state.
+ */
+export function updateAsset<T>(
+  key: string,
+  change: (previous: T | null) => T,
+): Promise<boolean> {
+  return writeAsset(key, previous => change(previous as T | null));
 }
 
 export function subscribeAsset<T>(

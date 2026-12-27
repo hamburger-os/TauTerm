@@ -304,6 +304,12 @@ pub async fn disconnect_session(
         .cleanup
         .ok_or_else(|| AppError::internal("root close succeeded without a cleanup owner"))?;
     let identity = cleanup.identity().clone();
+    state
+        .evidence_capture
+        .stop_for_session_nonblocking(&identity.session_id);
+    state
+        .signal_pipeline
+        .stop_live_nonblocking(&identity.session_id);
     let cleanup_result = cleanup.finish_retryable().await;
 
     log::info!("会话已断开: {} ({})", session_name, plugin_id);
@@ -608,6 +614,7 @@ pub fn remove_disconnected_session(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<bool, AppError> {
+    state.signal_pipeline.drop_retained(&session_id);
     let mut store = state
         .session_store
         .lock()

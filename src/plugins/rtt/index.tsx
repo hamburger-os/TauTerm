@@ -78,6 +78,9 @@ export const rttPlugin = definePlugin({
     return !isRttSemanticView(runtime.snapshot, channelIndex, configuredMode);
   },
   customView: RttSessionView,
+  rightSidebar: {
+    available: () => true,
+  },
   formatSessionError: error => {
     // The RTT backend rejects with AppError envelopes. `probe_permission_denied` is the stable
     // RTT code for probe access denial; append the permission-fix guidance for that code only.

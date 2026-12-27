@@ -105,7 +105,8 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
       if (disposed) return;
       const status = event.payload;
       setActiveCaptures(prev => {
-        if (!(status.sessionId in prev)) return prev;
+        const current = prev[status.sessionId];
+        if (!current || current.captureId !== status.captureId) return prev;
         const next = { ...prev };
         delete next[status.sessionId];
         return next;
@@ -155,9 +156,11 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
     const handleTriggerMarker = (event: Event) => {
       const detail = (event as CustomEvent<CaptureMarkerCustomEventDetail>).detail;
       if (!detail?.sessionId || !detail.label) return;
-      if (!activeCapturesRef.current[detail.sessionId]) return;
+      const activeCapture = activeCapturesRef.current[detail.sessionId];
+      if (!activeCapture) return;
       void invoke("evidence_capture_marker", {
         sessionId: detail.sessionId,
+        runtimeId: activeCapture.runtimeId,
         source: "trigger",
         label: detail.label,
         ruleId: detail.ruleId ?? null,
@@ -172,7 +175,7 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
     options?: { choosePath?: boolean; maxBytes?: number },
   ): Promise<EvidenceCaptureStatus | null> => {
     const runtimeId = getSessionRuntimeId(sessionId);
-    if (runtimeId === undefined) {
+    if (!runtimeId) {
       showToast("error", t("appErrors.session_not_connected"));
       return null;
     }
@@ -198,11 +201,17 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
   }, [getSessionRuntimeId, showToast, t]);
 
   const stopCapture = useCallback(async (sessionId: string): Promise<EvidenceCaptureStatus | null> => {
+    const activeCapture = activeCapturesRef.current[sessionId];
+    const runtimeId = activeCapture?.runtimeId ?? getSessionRuntimeId(sessionId) ?? null;
     setBusy(true);
     try {
-      const status = await invoke<EvidenceCaptureStatus>("evidence_capture_stop", { sessionId });
+      const status = await invoke<EvidenceCaptureStatus>("evidence_capture_stop", {
+        sessionId,
+        runtimeId,
+      });
       setActiveCaptures(prev => {
-        if (!(sessionId in prev)) return prev;
+        const current = prev[sessionId];
+        if (!current || current.captureId !== status.captureId) return prev;
         const next = { ...prev };
         delete next[sessionId];
         return next;
@@ -216,14 +225,17 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
     } finally {
       setBusy(false);
     }
-  }, [pushRecent, showToast, t]);
+  }, [getSessionRuntimeId, pushRecent, showToast, t]);
 
   const addMarker = useCallback(async (sessionId: string, label: string): Promise<boolean> => {
     const trimmed = label.trim();
     if (!trimmed) return false;
+    const activeCapture = activeCapturesRef.current[sessionId];
+    const runtimeId = activeCapture?.runtimeId ?? getSessionRuntimeId(sessionId) ?? null;
     try {
       await invoke("evidence_capture_marker", {
         sessionId,
+        runtimeId,
         source: "user",
         label: trimmed,
         ruleId: null,
@@ -241,7 +253,7 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
       showToast("error", formatAppError(error));
       return false;
     }
-  }, [showToast]);
+  }, [getSessionRuntimeId, showToast]);
 
   const replaceActiveReplay = useCallback((next: ReplayOpenResult) => {
     const previous = activeReplayRef.current;

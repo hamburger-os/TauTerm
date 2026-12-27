@@ -8,11 +8,12 @@ import type { ReplayOpenResult } from "../../core/generated/ReplayOpenResult";
 import type { SignalBatchPayload } from "../../core/generated/SignalBatchPayload";
 import {
   BUILTIN_EXTRACTOR_PROFILES,
-  EXTRACTOR_PROFILES_CONFIG_KEY,
   mergeExtractorProfiles,
   sanitizeStoredProfiles,
   type ExtractorProfile,
 } from "../../core/signal-plotter";
+import { pluginRegistry } from "../../core/plugin-registry";
+import { ASSET_KEYS, loadAsset, subscribeAsset } from "../SendBar/assetStore";
 import SignalPlotterCanvas from "../Tools/SignalPlotterCanvas";
 import {
   buildProtocolInspectPayload,
@@ -99,16 +100,22 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
     [allProfiles, plotProfileId],
   );
 
-  // Load personal ExtractorProfiles when switching to the Signal Plot tab.
+  // Load and subscribe to personal ExtractorProfiles when switching to the Signal Plot tab.
   useEffect(() => {
     if (rightTab !== "plot") return;
     let cancelled = false;
-    void invoke<unknown>("get_config", { key: EXTRACTOR_PROFILES_CONFIG_KEY })
+    void loadAsset<unknown>(ASSET_KEYS.extractorProfiles)
       .then(raw => {
         if (!cancelled) setPersonalProfiles(sanitizeStoredProfiles(raw));
       })
       .catch(() => {});
-    return () => { cancelled = true; };
+    const unsubscribe = subscribeAsset<unknown>(ASSET_KEYS.extractorProfiles, raw => {
+      if (!cancelled) setPersonalProfiles(sanitizeStoredProfiles(raw));
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [rightTab]);
 
   // Run Rust offline framing + extraction whenever Plot tab or profile changes.
@@ -153,8 +160,11 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
     }
   }, [replay.replayId, activePlotProfile, showToast, t]);
 
+  const pendingJumpSeqRef = useRef<number | null>(null);
+
   // Reset pagination when archive changes.
   useEffect(() => {
+    pendingJumpSeqRef.current = null;
     setWindowOffset(0);
     setTableOffset(0);
     setPlaying(false);
@@ -176,6 +186,15 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
       .then(page => {
         if (cancelled) return;
         setTimelineEvents(page.events);
+        const pendingSeq = pendingJumpSeqRef.current;
+        if (pendingSeq !== null) {
+          pendingJumpSeqRef.current = null;
+          const matchedIndex = page.events.findIndex(item => item.seq === pendingSeq);
+          if (matchedIndex >= 0) {
+            setCursorIndex(matchedIndex);
+            return;
+          }
+        }
         setCursorIndex(page.events.length > 0 ? page.events.length - 1 : -1);
       })
       .catch(error => {
@@ -324,10 +343,16 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
   const handleInspectEvent = useCallback((event: ReplayEventItem) => {
     const payload = buildProtocolInspectPayload(event);
     if (!payload) return;
-    const targetSessionId = sessionState.activeTabId;
-    if (targetSessionId) {
+    const activeTab = sessionState.tabs.find(tab => tab.id === sessionState.activeTabId);
+    const activePlugin = activeTab ? pluginRegistry.get(activeTab.pluginId) : undefined;
+    const hasRightSidebar = Boolean(
+      activeTab
+      && (activePlugin?.rightSidebar?.available?.(activeTab.params ?? {})
+        ?? (activePlugin?.manifest.content_type !== "custom")),
+    );
+    if (activeTab && hasRightSidebar) {
       window.dispatchEvent(new CustomEvent("tauterm:protocol-inspect", {
-        detail: { sessionId: targetSessionId, input: payload },
+        detail: { sessionId: activeTab.id, input: payload },
       }));
       showToast("success", t("capture.sentToInspectorToast"));
       onClose();
@@ -336,17 +361,24 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
         showToast("info", t("capture.copiedForInspectToast"));
       });
     }
-  }, [sessionState.activeTabId, showToast, t, onClose]);
+  }, [sessionState.activeTabId, sessionState.tabs, showToast, t, onClose]);
 
   const handleJumpToSeq = useCallback((seq: number) => {
     const idx = timelineEvents.findIndex(item => item.seq === seq);
     if (idx >= 0) {
       setPlaying(false);
       setCursorIndex(idx);
+      return;
     }
-  }, [timelineEvents]);
+    const targetOffset = Math.floor(Math.max(0, seq - 1) / TIMELINE_WINDOW_LIMIT) * TIMELINE_WINDOW_LIMIT;
+    if (targetOffset !== windowOffset) {
+      pendingJumpSeqRef.current = seq;
+      setPlaying(false);
+      setWindowOffset(targetOffset);
+    }
+  }, [timelineEvents, windowOffset]);
 
-  const baseMonoNs = timelineEvents.length > 0 ? timelineEvents[0].monoNs : 0;
+  const baseMonoNs = replay.firstMonoNs;
   const currentEvent = cursorIndex >= 0 && cursorIndex < timelineEvents.length
     ? timelineEvents[cursorIndex]
     : null;
@@ -363,7 +395,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
     return list;
   }, [timelineEvents]);
 
-  const convertEol = replay.meta.pluginId !== "local-shell" && replay.meta.pluginId !== "ssh";
+  const convertEol = pluginRegistry.get(replay.meta.pluginId)?.terminalBehavior?.convertEol !== false;
   const hasPrevWindow = windowOffset > 0;
   const hasNextWindow = windowOffset + TIMELINE_WINDOW_LIMIT < replay.totalEvents;
   const tableTotal = tablePage?.totalMatching ?? 0;
@@ -554,8 +586,8 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                   }}
                 >
                   {event.kind === "gap"
-                    ? `GAP #${event.seq} (-${event.droppedEvents ?? 0})`
-                    : `${event.label || `Marker #${event.seq}`}`}
+                    ? t("capture.gapJumpChip", { seq: event.seq, dropped: event.droppedEvents ?? 0 })
+                    : (event.label || t("capture.markerJumpChip", { seq: event.seq }))}
                 </button>
               ))}
             </div>
@@ -575,6 +607,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
               <TerminalSurface
                 sessionId={`replay:${replay.replayId}`}
                 source={terminalSource}
+                enableHighlights={false}
                 inputEnabled={false}
                 isVisible
                 isActive={false}

@@ -1,7 +1,7 @@
 .overlay {
   position: fixed;
   inset: 0;
-  z-index: var(--z-modal);
+  z-index: var(--z-overlay);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -240,7 +240,7 @@
 
 .ruleError {
   font-size: 11px;
-  color: var(--status-error);
+  color: var(--color-error);
   font-family: var(--font-mono);
 }
 
@@ -263,8 +263,6 @@
 }
 
 .compactSelect {
-  height: 24px;
-  padding: 2px 22px 2px 6px;
   font-size: 11px;
 }
 

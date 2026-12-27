@@ -55,6 +55,7 @@ import {
 } from "./core/runtime-guard";
 import { getRuntimeGuardSummary, shutdownAllSessionsForExit } from "./services/runtimeGuardService";
 import { usePluginSendBarVisible, usePluginSendTargetVisible } from "./core/usePluginRuntime";
+import { stashProtocolInspect } from "./core/protocol-inspect-bridge";
 import { ACTION_IDS } from "./shortcuts/actionIds";
 import "./i18n/index";
 import "./App.css";
@@ -126,8 +127,11 @@ function AppInner() {
   const [rightSidebarVisible, setRightSidebarVisible] = useState(true);
   useEffect(() => {
     const handleProtocolInspect = (event: Event) => {
-      const detail = (event as CustomEvent<{ sessionId?: string }>).detail;
+      const detail = (event as CustomEvent<{ sessionId?: string; input?: string }>).detail;
       if (!detail?.sessionId || detail.sessionId !== sessionState.activeTabId) return;
+      if (typeof detail.input === "string") {
+        stashProtocolInspect(detail.sessionId, detail.input);
+      }
       setRightSidebarVisible(true);
     };
     window.addEventListener("tauterm:protocol-inspect", handleProtocolInspect);
@@ -946,7 +950,11 @@ function AppInner() {
 
       {activeReplay && (
         <Suspense fallback={null}>
-          <CaptureReplayOverlay replay={activeReplay} onClose={() => { void closeReplay(); }} />
+          <CaptureReplayOverlay
+            key={activeReplay.replayId}
+            replay={activeReplay}
+            onClose={() => { void closeReplay(); }}
+          />
         </Suspense>
       )}
 

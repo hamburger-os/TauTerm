@@ -213,7 +213,7 @@
   gap: 4px;
   font-size: var(--text-xs);
   font-weight: 600;
-  color: var(--status-error);
+  color: var(--color-error);
   cursor: pointer;
   white-space: nowrap;
 }

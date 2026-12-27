@@ -233,14 +233,21 @@ pub(super) fn run(
             let app_state = app.state::<AppState>();
             app_state.evidence_capture.record_external_bytes_if_active(
                 &session_id,
+                identity.runtime_id,
                 false,
                 chunk.data.clone(),
                 Some(format!("RTT:{}", chunk.channel_index)),
                 None,
             );
-            app_state
-                .signal_pipeline
-                .push_external_bytes_if_active(&session_id, &chunk.data);
+            // Forward only the selected RTT source channel so multi-channel streams never interleave.
+            let signal_channel = shared.snapshot().automation_source_channel.unwrap_or(0);
+            if chunk.channel_index == signal_channel {
+                app_state.signal_pipeline.push_external_bytes_if_active(
+                    &session_id,
+                    identity.runtime_id,
+                    &chunk.data,
+                );
+            }
             if let Some(sender) = log_tx.as_ref() {
                 log_rtt_data(
                     sender,
@@ -269,6 +276,7 @@ pub(super) fn run(
             log_tx.as_ref(),
             Some(&app),
             &session_id,
+            identity.runtime_id,
         ) {
             fatal_error = Some(error);
             break;
@@ -342,6 +350,7 @@ fn service_one_write(
     log_tx: Option<&mpsc::SyncSender<LogEntry>>,
     app: Option<&AppHandle>,
     session_id: &str,
+    runtime_id: crate::session::RuntimeId,
 ) -> Option<RttError> {
     let mut pending = writes.pop_front()?;
 
@@ -365,6 +374,7 @@ fn service_one_write(
                         .evidence_capture
                         .record_external_bytes_if_active(
                             session_id,
+                            runtime_id,
                             true,
                             written.to_vec(),
                             Some(format!("RTT:{}", pending.channel_index)),
@@ -509,6 +519,12 @@ fn notify_unexpected_disconnect(
 ) {
     std::thread::spawn(move || {
         let state: State<'_, AppState> = app.state();
+        state
+            .evidence_capture
+            .stop_for_session_nonblocking(&identity.session_id);
+        state
+            .signal_pipeline
+            .stop_live_nonblocking(&identity.session_id);
         let cleanup = state
             .session_store
             .lock()
@@ -598,9 +614,16 @@ mod tests {
         }]);
 
         while !writes.is_empty() {
-            assert!(
-                service_one_write(&mut backend, &shared, &mut writes, None, None, "test").is_none()
-            );
+            assert!(service_one_write(
+                &mut backend,
+                &shared,
+                &mut writes,
+                None,
+                None,
+                "test",
+                crate::session::RuntimeId(1),
+            )
+            .is_none());
         }
 
         assert_eq!(reply_rx.recv().unwrap().unwrap(), payload.len());

@@ -359,9 +359,10 @@ fn udp_send_impl(
             .udp_send(&out)
             .map_err(|detail| AppError::new("network_udp_send_failed", detail))?,
     }
-    // TX 证据抓包（若该会话正在抓包，非阻塞写入 TX 帧）
+    // TX 证据抓包（若该会话正在抓包，按 runtime_id 精确写入 TX 帧）
     state.evidence_capture.record_external_bytes_if_active(
         &session_id,
+        runtime_id,
         true,
         out.clone(),
         None,

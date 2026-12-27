@@ -153,9 +153,9 @@
   padding: 0 5px;
   height: 15px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--status-error);
-  background: color-mix(in srgb, var(--status-error) 18%, transparent);
-  color: var(--status-error);
+  border: 1px solid var(--color-error);
+  background: color-mix(in srgb, var(--color-error) 18%, transparent);
+  color: var(--color-error);
   font-size: 9px;
   font-weight: 700;
   letter-spacing: 0.2px;

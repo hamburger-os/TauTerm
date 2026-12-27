@@ -893,6 +893,8 @@ pub fn run() {
                             }
                         }
                     });
+                    state.evidence_capture.shutdown_all();
+                    state.signal_pipeline.shutdown_all();
                     if let Ok(mut vpm) = state.virtual_port_manager.lock() {
                         vpm.cleanup_all();
                     }

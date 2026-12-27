@@ -83,7 +83,7 @@ pub async fn write_data(
         session_id: session_id.clone(),
         runtime_id,
     };
-    let (encoding, data_mode, io) = {
+    let (resolved_id, encoding, data_mode, io) = {
         let store = state
             .session_store
             .lock()
@@ -103,7 +103,7 @@ pub async fn write_data(
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| "text".to_string());
-        (encoding, data_mode, io)
+        (resolved_id, encoding, data_mode, io)
     };
 
     let data_out = if transcode {
@@ -121,6 +121,18 @@ pub async fn write_data(
         .lock()
         .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?
         .runtime_is_connected(&identity);
+    // Child SubConnection writes (e.g., Network TCP Client/Server peers) bypass the root
+    // DataPlane, so mirror confirmed TX bytes into the owning root's Evidence Capture if active.
+    if current && resolved_id != session_id {
+        state.evidence_capture.record_external_bytes_if_active(
+            &resolved_id,
+            runtime_id,
+            true,
+            data_out.clone(),
+            Some(session_id.clone()),
+            None,
+        );
+    }
     if current && session_log_is_active(&session_id) {
         if let Ok(log_engine) = state.log_engine.lock() {
             try_send_session_log(

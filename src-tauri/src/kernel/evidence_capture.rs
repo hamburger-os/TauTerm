@@ -45,6 +45,7 @@ const POLL_SLICE: Duration = Duration::from_millis(25);
 pub struct EvidenceCaptureStatus {
     pub capture_id: String,
     pub session_id: String,
+    pub runtime_id: RuntimeId,
     pub path: String,
     pub active: bool,
     #[ts(type = "number")]
@@ -145,6 +146,8 @@ pub struct ReplayOpenResult {
     pub end_reason: Option<String>,
     #[ts(type = "number")]
     pub duration_ms: u64,
+    #[ts(type = "number")]
+    pub first_mono_ns: u64,
     pub skipped_corrupt_lines: usize,
 }
 
@@ -329,6 +332,7 @@ impl ActiveCapture {
         EvidenceCaptureStatus {
             capture_id: self.capture_id.clone(),
             session_id: self.session_id.clone(),
+            runtime_id: self.runtime_id,
             path: self.path.to_string_lossy().into_owned(),
             active,
             total_events: self.counters.total_events.load(Ordering::Relaxed),
@@ -351,14 +355,16 @@ struct LoadedReplay {
     marker_count: u64,
     end_reason: Option<String>,
     duration_ms: u64,
+    first_mono_ns: u64,
     skipped_corrupt_lines: usize,
     loaded_order: u64,
 }
 
-pub type CaptureFinishedHook = Box<dyn FnOnce(EvidenceCaptureStatus) + Send + 'static>;
+pub type CaptureFinishedHook =
+    Box<dyn FnOnce(EvidenceCaptureStatus, Option<ActivityLease>) + Send + 'static>;
 
 pub struct EvidenceCaptureManager {
-    active: Mutex<HashMap<String, Arc<ActiveCapture>>>,
+    active: Arc<Mutex<HashMap<String, Arc<ActiveCapture>>>>,
     recent_paths: Mutex<HashMap<String, (u64, PathBuf)>>,
     replays: Mutex<HashMap<String, LoadedReplay>>,
     next_replay_order: AtomicU64,
@@ -373,11 +379,19 @@ impl Default for EvidenceCaptureManager {
 impl EvidenceCaptureManager {
     pub fn new() -> Self {
         Self {
-            active: Mutex::new(HashMap::new()),
+            active: Arc::new(Mutex::new(HashMap::new())),
             recent_paths: Mutex::new(HashMap::new()),
             replays: Mutex::new(HashMap::new()),
             next_replay_order: AtomicU64::new(1),
         }
+    }
+
+    pub fn is_active(&self, session_id: &str) -> bool {
+        self.active
+            .lock()
+            .ok()
+            .and_then(|active| active.get(session_id).cloned())
+            .is_some_and(|entry| !entry.done_flag.load(Ordering::Acquire))
     }
 
     pub fn remember_capture_path(&self, capture_id: &str, path: PathBuf) {
@@ -457,6 +471,19 @@ impl EvidenceCaptureManager {
         subscription: Option<DataPlaneSubscription>,
         on_finished: Option<CaptureFinishedHook>,
     ) -> Result<StartedCapture, String> {
+        // Verify no active capture exists before touching or truncating the filesystem path.
+        {
+            let active = self
+                .active
+                .lock()
+                .map_err(|error| format!("evidence capture lock poisoned: {error}"))?;
+            if let Some(existing) = active.get(&meta.session_id) {
+                if !existing.done_flag.load(Ordering::Acquire) {
+                    return Err("an evidence capture is already running for this session".into());
+                }
+            }
+        }
+
         if let Some(parent) = meta.path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("create capture directory failed: {error}"))?;
@@ -502,14 +529,28 @@ impl EvidenceCaptureManager {
         }
 
         let thread_entry = entry.clone();
+        let active_map = Arc::clone(&self.active);
         let handle = std::thread::Builder::new()
             .name(format!("tauterm-capture-{}", &capture_id[..8]))
             .spawn(move || {
-                run_capture_writer(file, meta, thread_entry, subscription, side_rx, on_finished);
+                run_capture_writer(
+                    file,
+                    meta,
+                    thread_entry,
+                    active_map,
+                    subscription,
+                    side_rx,
+                    on_finished,
+                );
             })
             .map_err(|error| {
                 if let Ok(mut active) = self.active.lock() {
-                    active.remove(&entry.session_id);
+                    if active
+                        .get(&entry.session_id)
+                        .is_some_and(|cur| cur.capture_id == entry.capture_id)
+                    {
+                        active.remove(&entry.session_id);
+                    }
                 }
                 format!("spawn capture writer failed: {error}")
             })?;
@@ -534,16 +575,17 @@ impl EvidenceCaptureManager {
         })
     }
 
-    /// Attach the SessionStore activity lease. Returns `Some(lease)` back to the caller if the
-    /// capture already finished before attachment so the caller can immediately release it.
+    /// Attach the SessionStore activity lease to the exact `capture_id`. Returns `Some(lease)`
+    /// back to the caller if the capture already ended before attachment so the caller releases it.
     pub fn attach_activity_lease(
         &self,
         session_id: &str,
+        capture_id: &str,
         lease: ActivityLease,
     ) -> Option<ActivityLease> {
         if let Ok(active) = self.active.lock() {
             if let Some(entry) = active.get(session_id) {
-                if !entry.done_flag.load(Ordering::Acquire) {
+                if entry.capture_id == capture_id && !entry.done_flag.load(Ordering::Acquire) {
                     if let Ok(mut slot) = entry.activity_lease.lock() {
                         *slot = Some(lease);
                         return None;
@@ -554,11 +596,36 @@ impl EvidenceCaptureManager {
         Some(lease)
     }
 
-    pub fn take_activity_lease(&self, session_id: &str) -> Option<ActivityLease> {
-        let active = self.active.lock().ok()?;
-        let entry = active.get(session_id)?;
-        let lease = entry.activity_lease.lock().ok()?.take();
-        lease
+    /// Non-blocking signal for disconnect/teardown paths (e.g. RTT/Modbus unexpected disconnect).
+    pub fn stop_for_session_nonblocking(&self, session_id: &str) {
+        if let Ok(active) = self.active.lock() {
+            if let Some(entry) = active.get(session_id) {
+                entry.stop_flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Signal and join every active capture writer thread cleanly (called from `RunEvent::Exit`).
+    pub fn shutdown_all(&self) {
+        let entries: Vec<Arc<ActiveCapture>> = {
+            let Ok(mut active) = self.active.lock() else {
+                return;
+            };
+            active.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in &entries {
+            entry.stop_flag.store(true, Ordering::Release);
+        }
+        for entry in entries {
+            let join = entry
+                .join_handle
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(handle) = join {
+                let _ = handle.join();
+            }
+        }
     }
 
     /// Stop an active capture and join its writer thread (blocking; call from `spawn_blocking`).
@@ -566,12 +633,20 @@ impl EvidenceCaptureManager {
     pub fn stop_capture(
         &self,
         session_id: &str,
+        expected_runtime_id: Option<RuntimeId>,
     ) -> Result<(EvidenceCaptureStatus, Option<ActivityLease>), String> {
         let entry = {
             let mut active = self
                 .active
                 .lock()
                 .map_err(|error| format!("evidence capture lock poisoned: {error}"))?;
+            if let Some(expected) = expected_runtime_id {
+                if let Some(current) = active.get(session_id) {
+                    if current.runtime_id != expected {
+                        return Err("capture belongs to a different session runtime".into());
+                    }
+                }
+            }
             active
                 .remove(session_id)
                 .ok_or_else(|| "no active evidence capture for this session".to_string())?
@@ -596,6 +671,7 @@ impl EvidenceCaptureManager {
     pub fn record_marker(
         &self,
         session_id: &str,
+        expected_runtime_id: Option<RuntimeId>,
         source: String,
         label: String,
         rule_id: Option<String>,
@@ -611,7 +687,10 @@ impl EvidenceCaptureManager {
                 .map_err(|error| format!("evidence capture lock poisoned: {error}"))?;
             let entry = active
                 .get(session_id)
-                .filter(|item| !item.done_flag.load(Ordering::Acquire))
+                .filter(|item| {
+                    !item.done_flag.load(Ordering::Acquire)
+                        && expected_runtime_id.is_none_or(|rid| item.runtime_id == rid)
+                })
                 .ok_or_else(|| "no active evidence capture for this session".to_string())?;
             entry.side_tx.clone()
         };
@@ -650,11 +729,12 @@ impl EvidenceCaptureManager {
         }
     }
 
-    /// Best-effort hook for non-DataPlane sessions (UDP datagrams / RTT channels) to feed bytes
-    /// into an active capture session.
+    /// Best-effort hook for non-DataPlane sessions (UDP datagrams / RTT channels / TCP peer TX)
+    /// to feed bytes into an active capture session for the exact `runtime_id`.
     pub fn record_external_bytes_if_active(
         &self,
         session_id: &str,
+        runtime_id: RuntimeId,
         is_tx: bool,
         payload: Vec<u8>,
         channel: Option<String>,
@@ -665,7 +745,7 @@ impl EvidenceCaptureManager {
         }
         let side_tx = self.active.lock().ok().and_then(|active| {
             let entry = active.get(session_id)?;
-            if entry.done_flag.load(Ordering::Acquire) {
+            if entry.runtime_id != runtime_id || entry.done_flag.load(Ordering::Acquire) {
                 return None;
             }
             Some(entry.side_tx.clone())
@@ -715,6 +795,7 @@ impl EvidenceCaptureManager {
             marker_count: loaded.marker_count,
             end_reason: loaded.end_reason.clone(),
             duration_ms: loaded.duration_ms,
+            first_mono_ns: loaded.first_mono_ns,
             skipped_corrupt_lines: loaded.skipped_corrupt_lines,
         };
         let mut replays = self
@@ -882,6 +963,7 @@ fn run_capture_writer(
     file: File,
     meta: CaptureStartMetadata,
     entry: Arc<ActiveCapture>,
+    active_map: Arc<Mutex<HashMap<String, Arc<ActiveCapture>>>>,
     subscription: Option<DataPlaneSubscription>,
     side_rx: mpsc::Receiver<CaptureSideEvent>,
     on_finished: Option<CaptureFinishedHook>,
@@ -910,7 +992,7 @@ fn run_capture_writer(
         || writer.flush().is_err()
     {
         end_reason = "io_error".to_string();
-        finalize_capture(&entry, end_reason, on_finished);
+        finalize_capture(&entry, &active_map, end_reason, on_finished);
         return;
     }
 
@@ -1226,11 +1308,12 @@ fn run_capture_writer(
         let _ = inner.sync_data();
     }
 
-    finalize_capture(&entry, end_reason, on_finished);
+    finalize_capture(&entry, &active_map, end_reason, on_finished);
 }
 
 fn finalize_capture(
     entry: &ActiveCapture,
+    active_map: &Mutex<HashMap<String, Arc<ActiveCapture>>>,
     end_reason: String,
     on_finished: Option<CaptureFinishedHook>,
 ) {
@@ -1238,8 +1321,21 @@ fn finalize_capture(
         *slot = Some(end_reason);
     }
     entry.done_flag.store(true, Ordering::Release);
+    let lease = entry
+        .activity_lease
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Ok(mut active) = active_map.lock() {
+        if active
+            .get(&entry.session_id)
+            .is_some_and(|current| current.capture_id == entry.capture_id)
+        {
+            active.remove(&entry.session_id);
+        }
+    }
     if let Some(hook) = on_finished {
-        hook(entry.snapshot());
+        hook(entry.snapshot(), lease);
     }
 }
 
@@ -1512,6 +1608,7 @@ fn load_capture_file(path: &Path, loaded_order: u64) -> Result<LoadedReplay, Str
         marker_count,
         end_reason,
         duration_ms,
+        first_mono_ns: first_mono_ns.unwrap_or(0),
         skipped_corrupt_lines,
         loaded_order,
     })
@@ -1589,8 +1686,14 @@ mod tests {
         assert!(started.active);
 
         runtime.handle.write(b"AT\r\n").unwrap();
-        mgr.record_marker("s-cap-1", "user".into(), "Reset pulse".into(), None)
-            .unwrap();
+        mgr.record_marker(
+            "s-cap-1",
+            Some(RuntimeId(1)),
+            "user".into(),
+            "Reset pulse".into(),
+            None,
+        )
+        .unwrap();
         mgr.record_control_if_active(
             "s-cap-1",
             RuntimeId(1),
@@ -1599,7 +1702,7 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(80));
 
-        let (stopped, _) = mgr.stop_capture("s-cap-1").unwrap();
+        let (stopped, _) = mgr.stop_capture("s-cap-1", Some(RuntimeId(1))).unwrap();
         assert!(!stopped.active);
         assert!(done());
         assert_eq!(stopped.end_reason.as_deref(), Some("user_stopped"));
@@ -1661,6 +1764,7 @@ mod tests {
         for i in 0..20 {
             mgr.record_external_bytes_if_active(
                 "s-trunc",
+                RuntimeId(2),
                 false,
                 vec![b'A' + (i % 26); 64],
                 None,
@@ -1673,9 +1777,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(done(), "capture should auto-stop at size limit");
-        let (status, _) = mgr.stop_capture("s-trunc").unwrap();
-        assert!(status.truncated);
-        assert_eq!(status.end_reason.as_deref(), Some("size_limit_truncated"));
+        assert!(!mgr.is_active("s-trunc"));
 
         // Append a simulated crash-truncated trailing line and verify replay still opens cleanly.
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();

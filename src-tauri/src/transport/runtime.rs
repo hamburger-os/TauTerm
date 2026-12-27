@@ -78,6 +78,16 @@ impl SubscriptionFilter {
             overflow: OverflowPolicy::EmitGap,
         }
     }
+
+    /// Signal-extraction path: RX-only stream that emits explicit `Gap` events on backlog
+    /// pressure instead of detaching and killing the live plotter.
+    pub const fn signal_rx() -> Self {
+        Self {
+            rx: true,
+            tx: false,
+            overflow: OverflowPolicy::EmitGap,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

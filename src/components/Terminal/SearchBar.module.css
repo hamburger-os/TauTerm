@@ -16,7 +16,7 @@
 }
 
 .inputInvalid {
-  border-color: var(--status-error);
+  border-color: var(--color-error);
 }
 
 .count {
@@ -28,7 +28,7 @@
 }
 
 .countError {
-  color: var(--status-error);
+  color: var(--color-error);
 }
 
 .btn {
