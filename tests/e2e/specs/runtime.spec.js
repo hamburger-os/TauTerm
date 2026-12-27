@@ -1604,6 +1604,9 @@ describe("TauTerm runtime smoke", () => {
       await browser.keys("Escape");
       await testId("broadcast-popover").waitForExist({ reverse: true });
 
+      // A previous capture's stopped toast can still be on screen; clear it before touching
+      // the SendBar footer on shorter Linux WebView viewports.
+      await dismissTransientNotifications();
       // Inactive kept-alive Pane surfaces also mount a hidden SendBar; select the visible one.
       const toggle = await visibleTestId("sendbar-broadcast-toggle");
       await toggle.waitForDisplayed();
