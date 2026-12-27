@@ -1,5 +1,8 @@
 import { tcpFixture, udpFixture, availableTcpPort, tcpClient, ftpDirectoryFixture } from "../helpers/loopback.mjs";
-import { dismissStartupHealthNotifications } from "../helpers/notifications.mjs";
+import {
+  dismissStartupHealthNotifications,
+  dismissTransientNotifications,
+} from "../helpers/notifications.mjs";
 import { mkdtemp, rmdir, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -221,6 +224,9 @@ async function createNetwork(name, transport, port, role = "client") {
   }
 }
 async function send(text) {
+  // Capture/automation actions may leave a toast over the bottom-right SendBar; close it the
+  // same way a user would before clicking Send (matters on smaller Linux WebView viewports).
+  await dismissTransientNotifications();
   await fill(await visibleTestId("send-input"), text);
   await (await visibleTestId("send-button")).click();
 }

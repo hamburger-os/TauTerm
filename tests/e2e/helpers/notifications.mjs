@@ -1,4 +1,4 @@
-// Shared E2E setup for the closable startup-health notifications.
+// Shared E2E setup for the closable startup-health and transient notifications.
 //
 // A degraded startup item (for example missing com0com payload files in the isolated E2E
 // staging) stays in the bottom-right notification stack until the user closes it. The
@@ -7,6 +7,20 @@
 // The fault-injection spec deliberately does not call this helper: it asserts the notice.
 
 const PERSISTENT_NOTICE = '[data-testid="notification"][data-persistent="true"]';
+const TRANSIENT_NOTICE = '[data-testid="notification"][data-persistent="false"]';
+
+/** Close transient success/error toasts so their interactive stack cannot cover SendBar controls. */
+export async function dismissTransientNotifications() {
+  if ((await $$(TRANSIENT_NOTICE)).length === 0) return;
+  await browser.waitUntil(
+    async () => browser.execute(selector => {
+      const cards = Array.from(document.querySelectorAll(selector));
+      for (const card of cards) card.querySelector("button")?.click();
+      return cards.length === 0;
+    }, TRANSIENT_NOTICE),
+    { timeout: 5_000, interval: 100, timeoutMsg: "Transient notifications were not dismissed" },
+  );
+}
 
 export async function dismissStartupHealthNotifications() {
   const degraded = await browser.executeAsync(async done => {
