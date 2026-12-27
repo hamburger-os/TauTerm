@@ -173,7 +173,9 @@ impl ByteFramer {
                             frame.pop();
                         }
                         self.buf.drain(..pos + delim.len());
-                        if !frame.is_empty() {
+                        if frame.len() > limit {
+                            self.dropped_frames = self.dropped_frames.saturating_add(1);
+                        } else if !frame.is_empty() {
                             on_frame(&frame);
                         }
                     } else {
@@ -207,7 +209,9 @@ impl ByteFramer {
                                     let frame =
                                         self.buf[search_from..search_from + rel_end].to_vec();
                                     self.buf.drain(..search_from + rel_end + end.len());
-                                    if !frame.is_empty() {
+                                    if frame.len() > limit {
+                                        self.dropped_frames = self.dropped_frames.saturating_add(1);
+                                    } else if !frame.is_empty() {
                                         on_frame(&frame);
                                     }
                                 } else {
@@ -231,7 +235,9 @@ impl ByteFramer {
                     } else if let Some(end_pos) = find_subslice(&self.buf, &end) {
                         let frame = self.buf[..end_pos].to_vec();
                         self.buf.drain(..end_pos + end.len());
-                        if !frame.is_empty() {
+                        if frame.len() > limit {
+                            self.dropped_frames = self.dropped_frames.saturating_add(1);
+                        } else if !frame.is_empty() {
                             on_frame(&frame);
                         }
                     } else {

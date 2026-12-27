@@ -67,18 +67,49 @@ export default function SignalPlotterCanvas({
     [channels, hiddenChannels, xOverride],
   );
 
+  // Auto-reset zoom override when cleared or switched to a disjoint time range.
+  useEffect(() => {
+    if (!xOverride) return;
+    if (!fullExtent || fullExtent.xMax < xOverride.xMin || fullExtent.xMin > xOverride.xMax) {
+      setXOverride(null);
+    }
+  }, [fullExtent, xOverride]);
+
   // Measure container width once and on resize.
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
     const sync = () => {
-      const next = Math.max(160, Math.floor(el.clientWidth));
+      const next = Math.max(80, Math.floor(el.clientWidth));
       setCanvasWidth(prev => (prev === next ? prev : next));
     };
     sync();
     const ro = new ResizeObserver(sync);
     ro.observe(el);
     return () => ro.disconnect();
+  }, []);
+
+  // Attach non-passive wheel listener so zooming never scrolls the sidebar underneath.
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+  const fullExtentRef = useRef(fullExtent);
+  fullExtentRef.current = fullExtent;
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (event: WheelEvent) => {
+      const vp = viewportRef.current;
+      const extent = fullExtentRef.current;
+      if (!vp || !extent) return;
+      event.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const plotW = Math.max(10, rect.width - PAD_LEFT - PAD_RIGHT);
+      const ratio = (event.clientX - rect.left - PAD_LEFT) / plotW;
+      const factor = event.deltaY < 0 ? 0.78 : 1.28;
+      setXOverride(zoomTimeRange(vp.xMin, vp.xMax, extent.xMin, extent.xMax, ratio, factor));
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
   }, []);
 
   // Draw Canvas 2D frame whenever data, viewport, theme, hover cursor, or size changes.
@@ -99,10 +130,18 @@ export default function SignalPlotterCanvas({
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, width, height);
 
+    const computed = getComputedStyle(canvas);
+    const monoFont = computed.getPropertyValue("--font-mono").trim() || "monospace";
     const isLight = theme === "frosted";
-    const gridColor = isLight ? "rgba(15, 23, 42, 0.10)" : "rgba(255, 255, 255, 0.09)";
-    const axisTextColor = isLight ? "rgba(15, 23, 42, 0.65)" : "rgba(226, 232, 240, 0.65)";
-    const cursorColor = isLight ? "rgba(15, 23, 42, 0.35)" : "rgba(255, 255, 255, 0.35)";
+    const gridColor =
+      computed.getPropertyValue("--content-divider").trim()
+      || (isLight ? "rgba(15, 23, 42, 0.10)" : "rgba(255, 255, 255, 0.09)");
+    const axisTextColor =
+      computed.getPropertyValue("--text-secondary").trim()
+      || (isLight ? "rgba(15, 23, 42, 0.65)" : "rgba(226, 232, 240, 0.65)");
+    const cursorColor =
+      computed.getPropertyValue("--text-primary").trim()
+      || (isLight ? "rgba(15, 23, 42, 0.35)" : "rgba(255, 255, 255, 0.35)");
 
     const plotW = Math.max(10, width - PAD_LEFT - PAD_RIGHT);
     const plotH = Math.max(10, height - PAD_TOP - PAD_BOTTOM);
@@ -121,7 +160,7 @@ export default function SignalPlotterCanvas({
     ctx.strokeStyle = gridColor;
     ctx.lineWidth = 1;
     ctx.fillStyle = axisTextColor;
-    ctx.font = "10px var(--font-mono), monospace";
+    ctx.font = `10px ${monoFont}`;
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
 
@@ -210,24 +249,6 @@ export default function SignalPlotterCanvas({
     ctx.restore();
   }, [canvasWidth, height, channels, hiddenChannels, viewport, theme, hoverX]);
 
-  const handleWheel = useCallback((event: React.WheelEvent<HTMLCanvasElement>) => {
-    if (!viewport || !fullExtent) return;
-    event.preventDefault();
-    const rect = event.currentTarget.getBoundingClientRect();
-    const plotW = Math.max(10, rect.width - PAD_LEFT - PAD_RIGHT);
-    const ratio = (event.clientX - rect.left - PAD_LEFT) / plotW;
-    const factor = event.deltaY < 0 ? 0.78 : 1.28;
-    const next = zoomTimeRange(
-      viewport.xMin,
-      viewport.xMax,
-      fullExtent.xMin,
-      fullExtent.xMax,
-      ratio,
-      factor,
-    );
-    setXOverride(next);
-  }, [viewport, fullExtent]);
-
   const handleMouseDown = useCallback((event: React.MouseEvent<HTMLCanvasElement>) => {
     if (event.button !== 0 || !viewport || !xOverride) return;
     dragRef.current = {
@@ -290,7 +311,6 @@ export default function SignalPlotterCanvas({
           ref={canvasRef}
           className={styles.canvas}
           style={{ width: canvasWidth, height }}
-          onWheel={handleWheel}
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}

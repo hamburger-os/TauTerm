@@ -101,13 +101,15 @@ export interface TerminalSurfaceSource {
 }
 
 interface TerminalSurfaceProps {
-  /** 会话 ID：只用于 protocol inspector 事件，不参与数据路由 */
+  /** 会话 ID：用于 protocol inspector 与高亮触发器事件标注，不参与底层数据路由 */
   sessionId: string;
   /** 绑定的保存会话 ID（用于持久化 Session 级高亮覆盖）；临时会话为 null */
   savedSessionId?: string | null;
   /** 当该终端处于广播组时，用于多行粘贴安全确认的目标会话名列表 */
   broadcastTargetNames?: string[];
   source: TerminalSurfaceSource;
+  /** 是否启用无损高亮与观测触发器（只读回放等纯视图场景可传 false 关闭） */
+  enableHighlights?: boolean;
   /**
    * 当前是否接受用户输入（断开的会话保持只读现场）。必须是响应式 prop：
    * 粘贴确认框的取消、右键菜单 Paste 的可用性都依赖它在断连时重新求值。
@@ -249,6 +251,7 @@ const TerminalSurface = ({
   savedSessionId = null,
   broadcastTargetNames = [],
   source,
+  enableHighlights = true,
   inputEnabled = true,
   isVisible = true,
   isActive = true,
@@ -305,9 +308,15 @@ const TerminalSurface = ({
     const bufferLinesRef = useRef(bufferLines);
     bufferLinesRef.current = bufferLines;
     const [surfaceTerminal, setSurfaceTerminal] = useState<XTerm | null>(null);
-    const highlights = useTerminalHighlights(surfaceTerminal, sessionId, savedSessionId);
+    const highlights = useTerminalHighlights(
+      enableHighlights ? surfaceTerminal : null,
+      sessionId,
+      savedSessionId,
+    );
     const terminalRendererRef = useRef(terminalRenderer);
     terminalRendererRef.current = terminalRenderer;
+    const broadcastTargetNamesRef = useRef(broadcastTargetNames);
+    broadcastTargetNamesRef.current = broadcastTargetNames;
 
     const restoreTerminalFocus = useCallback(() => {
       restoreFocusToTerminal(() => xtermRef.current);
@@ -326,9 +335,16 @@ const TerminalSurface = ({
     const commitPaste = useCallback((text: string) => {
       const term = xtermRef.current;
       if (term && text && inputEnabledRef.current) {
-        // xterm fires the normal input path, so pasted bytes reach the host exactly
-        // like typed bytes (including bracketed-paste framing).
-        term.paste(text);
+        if (broadcastTargetNamesRef.current.length > 1) {
+          // Multi-target broadcast cannot assume every peer enabled DECSET 2004
+          // bracketed paste mode; send raw text so non-bracketed targets never
+          // receive stray \x1b[200~...\x1b[201~ escape sequences.
+          sourceRef.current.input(text);
+        } else {
+          // Single terminal: xterm fires the normal input path, so pasted bytes
+          // reach the host exactly like typed bytes (including bracketed-paste framing).
+          term.paste(text);
+        }
       }
       restoreTerminalFocus();
     }, [restoreTerminalFocus]);
@@ -340,10 +356,12 @@ const TerminalSurface = ({
         return;
       }
       const pasteAnalysis = analyzeTerminalPaste(text);
+      const isBroadcastPaste = broadcastTargetNamesRef.current.length > 1;
       // A line break can submit input immediately when Bracketed Paste Mode (DECSET 2004)
-      // is absent. Very large pastes remain confirmable regardless of bracketed mode to
-      // avoid accidentally flooding a remote/serial target or making the UI unresponsive.
-      const shouldWarnForLineBreak = pasteAnalysis.hasLineBreak && !term.modes.bracketedPasteMode;
+      // is absent, or when broadcasting to multiple terminals whose bracketed-paste states
+      // may differ. Very large pastes remain confirmable regardless of bracketed mode.
+      const shouldWarnForLineBreak =
+        pasteAnalysis.hasLineBreak && (isBroadcastPaste || !term.modes.bracketedPasteMode);
       if (shouldWarnForLineBreak || pasteAnalysis.isLargePaste) {
         setPendingPaste(text);
         return;
@@ -832,7 +850,9 @@ const TerminalSurface = ({
         { id: "selectAll", label: t("terminal.selectAll", "Select All"), icon: "edit" },
         { id: "sep2", label: "", type: "separator" },
         { id: "search", label: t("terminal.search", "Search..."), icon: "search" },
-        { id: "highlights", label: t("highlights.title"), icon: "appearance" },
+        ...(enableHighlights
+          ? [{ id: "highlights", label: t("highlights.title"), icon: "appearance" as const }]
+          : []),
         { id: "clear", label: t("terminal.clear", "Clear"), icon: "trash" },
         { id: "resetTerminal", label: t("terminal.reset", "Reset Terminal"), icon: "refresh" },
       ];
@@ -848,7 +868,7 @@ const TerminalSurface = ({
         });
       }
       return items;
-    }, [allowProtocolInspect, t, onDisconnectSession, inputEnabled, contextMenu]);
+    }, [allowProtocolInspect, enableHighlights, t, onDisconnectSession, inputEnabled, contextMenu]);
 
     const handleContextMenuSelect = useCallback((itemId: string) => {
       const term = xtermRef.current;
@@ -992,24 +1012,26 @@ const TerminalSurface = ({
           savedCaseSensitive={searchState.caseSensitive}
           savedIsRegex={searchState.isRegex}
           onSaveState={(query, caseSensitive, isRegex) => setSearchState({ query, caseSensitive, isRegex })}
-          onOpenHighlights={() => setHighlightManagerOpen(true)}
-          activeHighlightCount={highlights.activeRuleCount}
+          onOpenHighlights={enableHighlights ? () => setHighlightManagerOpen(true) : undefined}
+          activeHighlightCount={enableHighlights ? highlights.activeRuleCount : 0}
           viewportRef={wrapperRef}
         />
-        <HighlightManagerDialog
-          open={highlightManagerOpen}
-          onClose={() => {
-            setHighlightManagerOpen(false);
-            restoreTerminalFocus();
-          }}
-          personalProfiles={highlights.personalProfiles}
-          sessionOverride={highlights.sessionOverride}
-          matchCounts={highlights.matchCounts}
-          isSavedSession={Boolean(savedSessionId)}
-          onSavePersonalProfiles={highlights.savePersonalProfiles}
-          onChangeSessionOverride={highlights.setSessionOverride}
-          onResetCounts={highlights.resetCounts}
-        />
+        {enableHighlights && (
+          <HighlightManagerDialog
+            open={highlightManagerOpen}
+            onClose={() => {
+              setHighlightManagerOpen(false);
+              restoreTerminalFocus();
+            }}
+            personalProfiles={highlights.personalProfiles}
+            sessionOverride={highlights.sessionOverride}
+            matchCounts={highlights.matchCounts}
+            isSavedSession={Boolean(savedSessionId)}
+            onSavePersonalProfiles={highlights.savePersonalProfiles}
+            onChangeSessionOverride={highlights.setSessionOverride}
+            onResetCounts={highlights.resetCounts}
+          />
+        )}
         <ContextMenu
           state={contextMenu}
           items={contextMenuItems}

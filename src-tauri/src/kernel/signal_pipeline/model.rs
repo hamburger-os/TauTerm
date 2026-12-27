@@ -1,5 +1,6 @@
 //! Canonical wire DTOs and validation for the Rust Signal Pipeline.
 
+use crate::session::RuntimeId;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -200,6 +201,7 @@ pub struct SignalChannelSnapshot {
 #[ts(export, export_to = "../../src/core/generated/")]
 pub struct SignalBatchPayload {
     pub session_id: String,
+    pub runtime_id: RuntimeId,
     pub active: bool,
     #[ts(type = "number")]
     pub parse_errors: u64,

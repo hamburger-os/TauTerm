@@ -6,10 +6,10 @@ import { useOptionalBroadcast } from "../../context/BroadcastContext";
 import { useToast } from "../../context/ToastContext";
 import { formatAppError } from "../../utils/appError";
 import Icon from "../common/Icon";
-import type { BasicSendHistoryEntry, CommandConfig, NewlineMode } from "./types";
+import type { BasicSendHistoryEntry, CommandConfig, NewlineMode, SendMode } from "./types";
 import { useSendBar } from "./SendBarContext";
-import { ASSET_KEYS, loadAsset, replaceAsset, saveAssetChanges } from "./assetStore";
-import { createCommandItemFromHistory, pushBasicHistory } from "./basicHistory";
+import { ASSET_KEYS, updateAsset } from "./assetStore";
+import { createCommandItemFromHistory, normalizeBasicHistory, pushBasicHistory } from "./basicHistory";
 import { buildSendPayload, isHexInputValid } from "./sendPayload";
 import styles from "./BasicSend.module.css";
 
@@ -46,7 +46,7 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
   const [dropdownStyle, setDropdownStyle] = useState<React.CSSProperties>({});
   const [sendToBroadcastGroup, setSendToBroadcastGroup] = useState(true);
 
-  const broadcastAvailable = Boolean(broadcast?.active && broadcast.activeTargetTabs.length > 0);
+  const broadcastAvailable = Boolean(broadcast?.isBroadcastingFor(sessionId));
   const effectiveBroadcast = broadcastAvailable && sendToBroadcastGroup;
   const effectiveBroadcastRef = useRef(effectiveBroadcast);
   effectiveBroadcastRef.current = effectiveBroadcast;
@@ -58,21 +58,32 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
   const repeatRunIdRef = useRef(0);
   const historyBtnRef = useRef<HTMLButtonElement>(null);
   const historyIndexRef = useRef<number>(-1);
-  const historyDraftRef = useRef<string>("");
+  const historyDraftRef = useRef<{ text: string; sendMode: SendMode; newlineMode: NewlineMode }>({
+    text: "",
+    sendMode: "text",
+    newlineMode: "crlf",
+  });
+  const promotingRef = useRef(false);
   const sendHistoryRef = useRef(sendHistory);
   sendHistoryRef.current = sendHistory;
   const inputRefForRepeat = useRef(inputText);
   inputRefForRepeat.current = inputText;
+  const sendModeRef = useRef(sendMode);
+  sendModeRef.current = sendMode;
+  const newlineModeRef = useRef(newlineMode);
+  newlineModeRef.current = newlineMode;
 
   // 网络调试对端经 peerSessions 注册表判定；普通会话走 tabs
   const isConnected = isSessionConnected(sessionId);
 
   const recordHistory = useCallback((text: string) => {
     const entry = { text, sendMode, newlineMode, updatedAt: Date.now() };
-    const next = pushBasicHistory(sendHistoryRef.current, entry);
     dispatch({ type: "ADD_SEND_HISTORY", entry });
     historyIndexRef.current = -1;
-    void replaceAsset(ASSET_KEYS.basicHistory, next);
+    void updateAsset<BasicSendHistoryEntry[]>(
+      ASSET_KEYS.basicHistory,
+      prev => pushBasicHistory(normalizeBasicHistory(prev), entry),
+    );
   }, [dispatch, newlineMode, sendMode]);
 
   const doSend = useCallback(async () => {
@@ -186,23 +197,40 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
     }
   }, [repeatEnabled, isConnected, isActive]);
 
-  // 键盘 — Shift+Enter 发送，Alt+↑/↓（或单行时 ↑/↓）翻阅发送历史，Enter 换行
+  // 键盘 — Shift+Enter 发送，Alt+↑/↓（单行或处于历史浏览首尾边界时 ↑/↓）翻阅发送历史，Enter 换行
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && e.shiftKey) {
       e.preventDefault();
       void doSend();
       return;
     }
-    const isHistoryNav =
-      (e.key === "ArrowUp" || e.key === "ArrowDown")
-      && (e.altKey || !inputRefForRepeat.current.includes("\n"));
-    if (!isHistoryNav || sendHistoryRef.current.length === 0) return;
+    if ((e.key !== "ArrowUp" && e.key !== "ArrowDown") || sendHistoryRef.current.length === 0) {
+      return;
+    }
+    const el = e.currentTarget;
+    const currentText = inputRefForRepeat.current;
+    const isSingleLine = !currentText.includes("\n");
+    const inHistory = historyIndexRef.current >= 0;
+    const canStepUp =
+      e.key === "ArrowUp"
+      && (e.altKey || isSingleLine || (inHistory && el.selectionStart === 0 && el.selectionEnd === 0));
+    const canStepDown =
+      e.key === "ArrowDown"
+      && inHistory
+      && (e.altKey
+        || isSingleLine
+        || (el.selectionStart === currentText.length && el.selectionEnd === currentText.length));
+    if (!canStepUp && !canStepDown) return;
 
     e.preventDefault();
     const list = sendHistoryRef.current;
-    if (e.key === "ArrowUp") {
+    if (canStepUp) {
       if (historyIndexRef.current === -1) {
-        historyDraftRef.current = inputRefForRepeat.current;
+        historyDraftRef.current = {
+          text: currentText,
+          sendMode: sendModeRef.current,
+          newlineMode: newlineModeRef.current,
+        };
       }
       const nextIdx = Math.min(list.length - 1, historyIndexRef.current + 1);
       historyIndexRef.current = nextIdx;
@@ -212,11 +240,14 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
         dispatch({ type: "SET_NEWLINE_MODE", mode: entry.newlineMode });
         dispatch({ type: "SET_INPUT_TEXT", text: entry.text });
       }
-    } else if (e.key === "ArrowDown" && historyIndexRef.current >= 0) {
+    } else if (canStepDown) {
       const nextIdx = historyIndexRef.current - 1;
       historyIndexRef.current = nextIdx;
       if (nextIdx < 0) {
-        dispatch({ type: "SET_INPUT_TEXT", text: historyDraftRef.current });
+        const draft = historyDraftRef.current;
+        dispatch({ type: "SET_SEND_MODE", mode: draft.sendMode });
+        dispatch({ type: "SET_NEWLINE_MODE", mode: draft.newlineMode });
+        dispatch({ type: "SET_INPUT_TEXT", text: draft.text });
       } else {
         const entry = list[nextIdx];
         if (entry) {
@@ -249,22 +280,23 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
   }, [dispatch]);
 
   const handlePromoteHistoryToCommand = useCallback(async (entry: BasicSendHistoryEntry) => {
+    if (promotingRef.current) return;
+    promotingRef.current = true;
     try {
-      const stored = (await loadAsset<CommandConfig[]>(ASSET_KEYS.commandSets)) ?? [];
       const newItem = createCommandItemFromHistory(entry, crypto.randomUUID());
-      let updated: CommandConfig[];
-      let targetName: string;
       const targetId = sendBarState.command.activeConfigId;
-      const existing = stored.find(cfg => cfg.id === targetId) ?? stored[0];
-      if (existing) {
-        targetName = existing.name;
-        updated = stored.map(cfg =>
-          cfg.id === existing.id
-            ? { ...cfg, commands: [...cfg.commands, newItem] }
-            : cfg,
-        );
-      } else {
-        targetName = t("commandPanel.defaultConfigName");
+      let targetName = t("commandPanel.defaultConfigName");
+      const saved = await updateAsset<CommandConfig[]>(ASSET_KEYS.commandSets, previous => {
+        const stored = previous ?? [];
+        const existing = stored.find(cfg => cfg.id === targetId) ?? stored[0];
+        if (existing) {
+          targetName = existing.name;
+          return stored.map(cfg =>
+            cfg.id === existing.id
+              ? { ...cfg, commands: [...cfg.commands, newItem] }
+              : cfg,
+          );
+        }
         const created: CommandConfig = {
           id: crypto.randomUUID(),
           version: 2,
@@ -272,14 +304,15 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
           defaultDelay: 100,
           commands: [newItem],
         };
-        updated = [created];
-      }
-      const saved = await saveAssetChanges(ASSET_KEYS.commandSets, stored, updated);
+        return [created];
+      });
       if (saved) {
         showToast("success", t("sendBar.savedToCommandSet", { name: targetName }));
       }
     } catch (error) {
       showToast("error", formatAppError(error));
+    } finally {
+      promotingRef.current = false;
     }
   }, [sendBarState.command.activeConfigId, showToast, t]);
 
@@ -288,8 +321,8 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
     setShowOptions(prev => {
       if (!prev && historyBtnRef.current) {
         const rect = historyBtnRef.current.getBoundingClientRect();
-        const dropdownWidth = 220;
-        const maxDropdownH = 180;
+        const dropdownWidth = 264;
+        const maxDropdownH = 220;
         const gap = 4;
         const spaceAbove = rect.top - gap;
         const spaceBelow = window.innerHeight - rect.bottom - gap;

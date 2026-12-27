@@ -36,7 +36,11 @@ function SendBarInner({ containerId, showTargetBar }: SendBarProps) {
 
   useEffect(() => {
     if (!broadcast) return;
-    broadcast.setSessionScriptLock(containerId, executionMode !== null);
+    const locked =
+      executionMode === "script"
+      || executionMode === "auto-reply"
+      || executionMode === "command";
+    broadcast.setSessionScriptLock(containerId, locked);
     return () => {
       broadcast.setSessionScriptLock(containerId, false);
     };

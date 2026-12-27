@@ -10,11 +10,12 @@ pub mod ring;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::session::RuntimeId;
 use crate::transport::{DataPlaneEvent, DataPlaneSubscription};
 
 use extractor::CompiledExtractor;
@@ -25,6 +26,7 @@ use ring::SignalStore;
 pub const LIVE_PUSH_INTERVAL: Duration = Duration::from_millis(50); // 20 Hz
 pub const LIVE_ENVELOPE_POINTS: usize = 600;
 const SIDE_CHANNEL_CAPACITY: usize = 2048;
+const MAX_RETAINED_STORES: usize = 16;
 
 enum PipelineSideMessage {
     RawBytes {
@@ -40,16 +42,25 @@ enum PipelineSideMessage {
 }
 
 struct ActivePipeline {
+    pipeline_id: u64,
     session_id: String,
+    runtime_id: RuntimeId,
     started_at: Instant,
     stop_flag: Arc<AtomicBool>,
     side_tx: mpsc::SyncSender<PipelineSideMessage>,
     store: Arc<Mutex<SignalStore>>,
-    dropped_frames: Arc<std::sync::atomic::AtomicU64>,
+    framer_drops: Arc<AtomicU64>,
+    gap_drops: Arc<AtomicU64>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ActivePipeline {
+    fn dropped_total(&self) -> u64 {
+        self.framer_drops
+            .load(Ordering::Relaxed)
+            .saturating_add(self.gap_drops.load(Ordering::Relaxed))
+    }
+
     fn snapshot(&self, max_points: usize, active: bool) -> SignalBatchPayload {
         let (parse_errors, total_frames, channels) = self
             .store
@@ -64,9 +75,10 @@ impl ActivePipeline {
             .unwrap_or_default();
         SignalBatchPayload {
             session_id: self.session_id.clone(),
+            runtime_id: self.runtime_id,
             active,
             parse_errors,
-            dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
+            dropped_frames: self.dropped_total(),
             total_frames,
             channels,
         }
@@ -75,8 +87,15 @@ impl ActivePipeline {
 
 pub type BatchEmitHook = Box<dyn Fn(SignalBatchPayload) + Send>;
 
+struct RetainedEntry {
+    order: u64,
+    store: Arc<Mutex<SignalStore>>,
+}
+
 pub struct SignalPipelineManager {
-    active: Mutex<HashMap<String, Arc<ActivePipeline>>>,
+    active: Arc<Mutex<HashMap<String, Arc<ActivePipeline>>>>,
+    retained: Arc<Mutex<HashMap<String, RetainedEntry>>>,
+    next_id: AtomicU64,
 }
 
 impl Default for SignalPipelineManager {
@@ -85,18 +104,44 @@ impl Default for SignalPipelineManager {
     }
 }
 
+fn retain_store(
+    retained: &Mutex<HashMap<String, RetainedEntry>>,
+    session_id: &str,
+    order: u64,
+    store: Arc<Mutex<SignalStore>>,
+) {
+    if let Ok(mut map) = retained.lock() {
+        while map.len() >= MAX_RETAINED_STORES && !map.contains_key(session_id) {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.order)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(key) => {
+                    map.remove(&key);
+                }
+                None => break,
+            }
+        }
+        map.insert(session_id.to_string(), RetainedEntry { order, store });
+    }
+}
+
 impl SignalPipelineManager {
     pub fn new() -> Self {
         Self {
-            active: Mutex::new(HashMap::new()),
+            active: Arc::new(Mutex::new(HashMap::new())),
+            retained: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
         }
     }
 
-    /// Start (or replace) a live signal extraction pipeline for `session_id`.
+    /// Start (or replace) a live signal extraction pipeline for `(session_id, runtime_id)`.
     /// Blocking stop of any prior pipeline on the same session happens outside the lock.
     pub fn start_live(
         &self,
         session_id: String,
+        runtime_id: RuntimeId,
         framing: FramingMode,
         extractor: ExtractorConfig,
         subscription: Option<DataPlaneSubscription>,
@@ -106,21 +151,27 @@ impl SignalPipelineManager {
         let compiled_extractor = CompiledExtractor::compile(&extractor)?;
 
         // Stop any existing pipeline on the same session cleanly before starting the new one.
-        let _ = self.stop_live(&session_id);
+        let _ = self.stop_live(&session_id, None);
+        self.drop_retained(&session_id);
 
+        let pipeline_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let started_at = Instant::now();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (side_tx, side_rx) = mpsc::sync_channel(SIDE_CHANNEL_CAPACITY);
         let store = Arc::new(Mutex::new(SignalStore::default()));
-        let dropped_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let framer_drops = Arc::new(AtomicU64::new(0));
+        let gap_drops = Arc::new(AtomicU64::new(0));
 
         let entry = Arc::new(ActivePipeline {
+            pipeline_id,
             session_id: session_id.clone(),
+            runtime_id,
             started_at,
             stop_flag: stop_flag.clone(),
             side_tx,
             store: store.clone(),
-            dropped_frames: dropped_frames.clone(),
+            framer_drops: framer_drops.clone(),
+            gap_drops: gap_drops.clone(),
             join_handle: Mutex::new(None),
         });
 
@@ -135,7 +186,10 @@ impl SignalPipelineManager {
         let worker_sid = session_id.clone();
         let worker_stop = stop_flag.clone();
         let worker_store = store.clone();
-        let worker_dropped = dropped_frames.clone();
+        let worker_framer_drops = framer_drops.clone();
+        let worker_gap_drops = gap_drops.clone();
+        let active_map = Arc::clone(&self.active);
+        let retained_map = Arc::clone(&self.retained);
         let handle = std::thread::Builder::new()
             .name(format!(
                 "tauterm-sig-{}",
@@ -151,6 +205,7 @@ impl SignalPipelineManager {
                                      extracted: &mut Vec<(String, f64)>,
                                      t_ms: f64,
                                      bytes: &[u8]| {
+                    let prev_drops = framer.dropped_frames();
                     let mut guard = match worker_store.lock() {
                         Ok(g) => g,
                         Err(_) => return,
@@ -167,7 +222,11 @@ impl SignalPipelineManager {
                             *dirty = true;
                         }
                     });
-                    worker_dropped.store(framer.dropped_frames(), Ordering::Relaxed);
+                    let cur_drops = framer.dropped_frames();
+                    if cur_drops != prev_drops {
+                        worker_framer_drops.store(cur_drops, Ordering::Relaxed);
+                        *dirty = true;
+                    }
                 };
 
                 loop {
@@ -195,7 +254,8 @@ impl SignalPipelineManager {
                             }
                             PipelineSideMessage::Clear => {
                                 framer.clear();
-                                worker_dropped.store(0, Ordering::Relaxed);
+                                worker_framer_drops.store(0, Ordering::Relaxed);
+                                worker_gap_drops.store(0, Ordering::Relaxed);
                                 if let Ok(mut guard) = worker_store.lock() {
                                     guard.clear();
                                 }
@@ -221,7 +281,7 @@ impl SignalPipelineManager {
                                 );
                             }
                             Ok(DataPlaneEvent::Gap { dropped_events, .. }) => {
-                                worker_dropped.fetch_add(dropped_events, Ordering::Relaxed);
+                                worker_gap_drops.fetch_add(dropped_events, Ordering::Relaxed);
                                 dirty = true;
                             }
                             Ok(DataPlaneEvent::Closed(_))
@@ -255,7 +315,8 @@ impl SignalPipelineManager {
                             }
                             Ok(PipelineSideMessage::Clear) => {
                                 framer.clear();
-                                worker_dropped.store(0, Ordering::Relaxed);
+                                worker_framer_drops.store(0, Ordering::Relaxed);
+                                worker_gap_drops.store(0, Ordering::Relaxed);
                                 if let Ok(mut guard) = worker_store.lock() {
                                     guard.clear();
                                 }
@@ -268,11 +329,15 @@ impl SignalPipelineManager {
 
                     if dirty && last_push.elapsed() >= LIVE_PUSH_INTERVAL {
                         if let Ok(guard) = worker_store.lock() {
+                            let dropped_frames = worker_framer_drops
+                                .load(Ordering::Relaxed)
+                                .saturating_add(worker_gap_drops.load(Ordering::Relaxed));
                             on_batch(SignalBatchPayload {
                                 session_id: worker_sid.clone(),
+                                runtime_id,
                                 active: true,
                                 parse_errors: guard.parse_errors,
-                                dropped_frames: worker_dropped.load(Ordering::Relaxed),
+                                dropped_frames,
                                 total_frames: guard.total_frames,
                                 channels: guard.snapshots(LIVE_ENVELOPE_POINTS),
                             });
@@ -282,19 +347,49 @@ impl SignalPipelineManager {
                     }
                 }
 
-                // Emit final inactive snapshot on exit.
+                // Mark inactive, preserve samples for post-stop CSV export, and evict from `active`.
+                worker_stop.store(true, Ordering::Release);
+                retain_store(
+                    &retained_map,
+                    &worker_sid,
+                    pipeline_id,
+                    Arc::clone(&worker_store),
+                );
+                if let Ok(mut map) = active_map.lock() {
+                    if map
+                        .get(&worker_sid)
+                        .is_some_and(|cur| cur.pipeline_id == pipeline_id)
+                    {
+                        map.remove(&worker_sid);
+                    }
+                }
+
                 if let Ok(guard) = worker_store.lock() {
+                    let dropped_frames = worker_framer_drops
+                        .load(Ordering::Relaxed)
+                        .saturating_add(worker_gap_drops.load(Ordering::Relaxed));
                     on_batch(SignalBatchPayload {
                         session_id: worker_sid.clone(),
+                        runtime_id,
                         active: false,
                         parse_errors: guard.parse_errors,
-                        dropped_frames: worker_dropped.load(Ordering::Relaxed),
+                        dropped_frames,
                         total_frames: guard.total_frames,
                         channels: guard.snapshots(LIVE_ENVELOPE_POINTS),
                     });
                 }
             })
-            .map_err(|error| format!("spawn signal pipeline worker failed: {error}"))?;
+            .map_err(|error| {
+                if let Ok(mut active) = self.active.lock() {
+                    if active
+                        .get(&entry.session_id)
+                        .is_some_and(|cur| cur.pipeline_id == pipeline_id)
+                    {
+                        active.remove(&entry.session_id);
+                    }
+                }
+                format!("spawn signal pipeline worker failed: {error}")
+            })?;
 
         if let Ok(mut slot) = entry.join_handle.lock() {
             *slot = Some(handle);
@@ -303,16 +398,30 @@ impl SignalPipelineManager {
         Ok(entry.snapshot(LIVE_ENVELOPE_POINTS, true))
     }
 
-    pub fn stop_live(&self, session_id: &str) -> bool {
+    pub fn stop_live(&self, session_id: &str, expected_runtime_id: Option<RuntimeId>) -> bool {
         let entry = {
             let Ok(mut active) = self.active.lock() else {
                 return false;
             };
+            if let Some(expected) = expected_runtime_id {
+                if active
+                    .get(session_id)
+                    .is_some_and(|cur| cur.runtime_id != expected)
+                {
+                    return false;
+                }
+            }
             active.remove(session_id)
         };
         let Some(entry) = entry else {
             return false;
         };
+        retain_store(
+            &self.retained,
+            session_id,
+            entry.pipeline_id,
+            Arc::clone(&entry.store),
+        );
         entry.stop_flag.store(true, Ordering::Release);
         let join = entry
             .join_handle
@@ -325,51 +434,114 @@ impl SignalPipelineManager {
         true
     }
 
-    pub fn clear_live(&self, session_id: &str) -> bool {
-        let side_tx = self
-            .active
-            .lock()
-            .ok()
-            .and_then(|active| active.get(session_id).map(|e| e.side_tx.clone()));
+    /// Non-blocking signal for disconnect paths so RTT/Modbus workers exit promptly.
+    pub fn stop_live_nonblocking(&self, session_id: &str) {
+        if let Ok(active) = self.active.lock() {
+            if let Some(entry) = active.get(session_id) {
+                entry.stop_flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Signal and join all live workers (called from `RunEvent::Exit`).
+    pub fn shutdown_all(&self) {
+        let entries: Vec<Arc<ActivePipeline>> = {
+            let Ok(mut active) = self.active.lock() else {
+                return;
+            };
+            active.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in &entries {
+            entry.stop_flag.store(true, Ordering::Release);
+        }
+        for entry in entries {
+            let join = entry
+                .join_handle
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(handle) = join {
+                let _ = handle.join();
+            }
+        }
+        if let Ok(mut retained) = self.retained.lock() {
+            retained.clear();
+        }
+    }
+
+    pub fn drop_retained(&self, session_id: &str) {
+        if let Ok(mut retained) = self.retained.lock() {
+            retained.remove(session_id);
+        }
+    }
+
+    pub fn clear_live(&self, session_id: &str, expected_runtime_id: Option<RuntimeId>) -> bool {
+        let side_tx = self.active.lock().ok().and_then(|active| {
+            let entry = active.get(session_id)?;
+            if expected_runtime_id.is_some_and(|rid| entry.runtime_id != rid) {
+                return None;
+            }
+            Some(entry.side_tx.clone())
+        });
         if let Some(tx) = side_tx {
             let _ = tx.try_send(PipelineSideMessage::Clear);
             return true;
         }
+        self.drop_retained(session_id);
         false
     }
 
-    pub fn get_snapshot(&self, session_id: &str, max_points: usize) -> Option<SignalBatchPayload> {
-        let entry = self
-            .active
-            .lock()
-            .ok()
-            .and_then(|active| active.get(session_id).cloned())?;
+    pub fn get_snapshot(
+        &self,
+        session_id: &str,
+        expected_runtime_id: Option<RuntimeId>,
+        max_points: usize,
+    ) -> Option<SignalBatchPayload> {
+        let entry = self.active.lock().ok().and_then(|active| {
+            let item = active.get(session_id)?;
+            if expected_runtime_id.is_some_and(|rid| item.runtime_id != rid) {
+                return None;
+            }
+            Some(item.clone())
+        })?;
         let is_active = !entry.stop_flag.load(Ordering::Acquire);
         Some(entry.snapshot(max_points, is_active))
     }
 
     pub fn export_live_csv(&self, session_id: &str, dest: &Path) -> Result<usize, String> {
-        let entry = self
+        let store_arc = self
             .active
             .lock()
-            .map_err(|error| format!("signal pipeline lock poisoned: {error}"))?
-            .get(session_id)
-            .cloned()
-            .ok_or_else(|| "no active signal pipeline for this session".to_string())?;
-        let store = entry
-            .store
+            .ok()
+            .and_then(|active| active.get(session_id).map(|e| Arc::clone(&e.store)))
+            .or_else(|| {
+                self.retained
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(session_id).map(|e| Arc::clone(&e.store)))
+            })
+            .ok_or_else(|| "no signal samples available for this session".to_string())?;
+        let store = store_arc
             .lock()
             .map_err(|error| format!("signal store lock poisoned: {error}"))?;
         store.export_csv(dest)
     }
 
-    /// Best-effort side-channel hook for RTT RX bytes when a live plotter is attached.
-    pub fn push_external_bytes_if_active(&self, session_id: &str, bytes: &[u8]) {
+    /// Best-effort side-channel hook for RTT RX bytes when a live plotter is attached to `runtime_id`.
+    pub fn push_external_bytes_if_active(
+        &self,
+        session_id: &str,
+        runtime_id: RuntimeId,
+        bytes: &[u8],
+    ) {
         if bytes.is_empty() {
             return;
         }
         let target = self.active.lock().ok().and_then(|active| {
             let entry = active.get(session_id)?;
+            if entry.runtime_id != runtime_id || entry.stop_flag.load(Ordering::Acquire) {
+                return None;
+            }
             Some((entry.side_tx.clone(), entry.started_at))
         });
         if let Some((tx, started_at)) = target {
@@ -382,12 +554,21 @@ impl SignalPipelineManager {
     }
 
     /// Best-effort structured sample hook for Modbus Watch rows (skips Framing).
-    pub fn push_structured_sample_if_active(&self, session_id: &str, channel: &str, value: f64) {
+    pub fn push_structured_sample_if_active(
+        &self,
+        session_id: &str,
+        runtime_id: RuntimeId,
+        channel: &str,
+        value: f64,
+    ) {
         if !value.is_finite() || channel.trim().is_empty() {
             return;
         }
         let target = self.active.lock().ok().and_then(|active| {
             let entry = active.get(session_id)?;
+            if entry.runtime_id != runtime_id || entry.stop_flag.load(Ordering::Acquire) {
+                return None;
+            }
             Some((entry.side_tx.clone(), entry.started_at))
         });
         if let Some((tx, started_at)) = target {
@@ -430,6 +611,7 @@ impl SignalPipelineManager {
 
         let payload = SignalBatchPayload {
             session_id: source_id.to_string(),
+            runtime_id: RuntimeId(0),
             active: false,
             parse_errors: store.parse_errors,
             dropped_frames: framer.dropped_frames(),
@@ -480,8 +662,53 @@ mod tests {
     }
 
     #[test]
+    fn oversized_single_chunk_line_and_tsv_leading_empty_column_handled_correctly() {
+        // Oversized line in single chunk must be dropped and counted.
+        let mut oversized = vec![b'A'; 64];
+        oversized.push(b'\n');
+        let (over_batch, _) = SignalPipelineManager::analyze_offline(
+            "over",
+            &[(0, oversized)],
+            &FramingMode::Line {
+                delimiter: "\n".into(),
+                max_bytes: 32,
+            },
+            &ExtractorConfig::KeyValue {
+                auto_discover: true,
+                keys: vec![],
+            },
+            100,
+        )
+        .unwrap();
+        assert_eq!(over_batch.dropped_frames, 1);
+        assert_eq!(over_batch.total_frames, 0);
+
+        // TSV with leading empty column must preserve column index 1.
+        let (tsv_batch, _) = SignalPipelineManager::analyze_offline(
+            "tsv",
+            &[(0, b"\t12.5\t34.0\r\n".to_vec())],
+            &FramingMode::Line {
+                delimiter: "\n".into(),
+                max_bytes: 1024,
+            },
+            &ExtractorConfig::Csv {
+                delimiter: "\t".into(),
+                columns: vec![CsvColumnSpec {
+                    index: 1,
+                    name: "col1".into(),
+                    scale: 1.0,
+                    offset: 0.0,
+                }],
+            },
+            100,
+        )
+        .unwrap();
+        assert_eq!(tsv_batch.channels.len(), 1);
+        assert!((tsv_batch.channels[0].latest - 12.5).abs() < 1e-9);
+    }
+
+    #[test]
     fn csv_json_regex_and_binary_extractors_apply_scale_and_offset() {
-        // CSV
         let csv_frames = vec![(0, b"10,20,30\n".to_vec())];
         let (csv_batch, _) = SignalPipelineManager::analyze_offline(
             "csv",
@@ -504,7 +731,6 @@ mod tests {
         .unwrap();
         assert!((csv_batch.channels[0].latest - 3.5).abs() < 1e-9);
 
-        // JSON nested path
         let json_frames = vec![(0, br#"{"sensor":{"temp":42.25}}"#.to_vec())];
         let (json_batch, _) = SignalPipelineManager::analyze_offline(
             "json",
@@ -523,7 +749,6 @@ mod tests {
         .unwrap();
         assert!((json_batch.channels[0].latest - 42.25).abs() < 1e-9);
 
-        // Regex
         let rx_frames = vec![(0, b"ADC[0]=3300mV\n".to_vec())];
         let (rx_batch, _) = SignalPipelineManager::analyze_offline(
             "rx",
@@ -546,7 +771,6 @@ mod tests {
         .unwrap();
         assert!((rx_batch.channels[0].latest - 3.3).abs() < 1e-9);
 
-        // Delimiter + BinaryOffset
         let mut raw = vec![0xAA, 0x55];
         raw.extend_from_slice(&(-1234i16).to_le_bytes());
         raw.extend_from_slice(&[0x0D, 0x0A]);
@@ -589,13 +813,11 @@ mod tests {
             (MAX_RING_POINTS_PER_CHANNEL + 500) as u64
         );
         assert!(snaps[0].points.len() <= 202);
-        // Min-max envelope must preserve the 999.0 spike!
         assert!(snaps[0]
             .points
             .iter()
             .any(|p| (p.value - 999.0).abs() < 1e-9));
 
-        // CSV export roundtrip
         let path = std::env::temp_dir().join(format!("tauterm-sig-{}.csv", Uuid::new_v4()));
         let rows = store.export_csv(&path).unwrap();
         assert_eq!(rows, MAX_RING_POINTS_PER_CHANNEL);

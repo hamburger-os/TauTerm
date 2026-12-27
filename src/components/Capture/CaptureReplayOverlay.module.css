@@ -1,7 +1,7 @@
 .overlay {
   position: fixed;
   inset: 0;
-  z-index: var(--z-modal);
+  z-index: var(--z-overlay);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -296,7 +296,7 @@
   font-weight: 700;
   color: var(--text-secondary);
   border-bottom: 1px solid var(--content-divider);
-  background: var(--table-header-bg, var(--control-surface-bg));
+  background: var(--data-header-fill);
 }
 
 .eventRow {

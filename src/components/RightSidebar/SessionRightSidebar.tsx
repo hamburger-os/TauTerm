@@ -49,7 +49,7 @@ export default function SessionRightSidebar({
         </RightSidebarPanel>
       )}
       <Suspense fallback={null}>
-        <SignalPlotterPanel sessionId={sessionId} isConnected={isConnected} />
+        <SignalPlotterPanel sessionId={sessionId} isConnected={isConnected} visible={visible} />
         <ProtocolTool sessionId={sessionId} />
         <CalculatorTool visible={visible} />
       </Suspense>

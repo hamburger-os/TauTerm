@@ -45,7 +45,7 @@ pub async fn signal_pipeline_start(
                 io.subscribe_with_filter(
                     format!("signal-plotter:{session_id}"),
                     SIGNAL_SUBSCRIPTION_CAPACITY,
-                    SubscriptionFilter::presentation(),
+                    SubscriptionFilter::signal_rx(),
                 )
                 .map_err(|error| signal_error("signal_start_failed", error.to_string()))?,
             ),
@@ -63,7 +63,14 @@ pub async fn signal_pipeline_start(
         app_for_worker
             .state::<AppState>()
             .signal_pipeline
-            .start_live(session_id, framing, extractor, subscription, on_batch)
+            .start_live(
+                session_id,
+                runtime_id,
+                framing,
+                extractor,
+                subscription,
+                on_batch,
+            )
     })
     .await
     .map_err(|error| AppError::internal(format!("signal pipeline start panicked: {error}")))?
@@ -71,11 +78,15 @@ pub async fn signal_pipeline_start(
 }
 
 #[tauri::command]
-pub async fn signal_pipeline_stop(app: AppHandle, session_id: String) -> Result<bool, AppError> {
+pub async fn signal_pipeline_stop(
+    app: AppHandle,
+    session_id: String,
+    runtime_id: Option<RuntimeId>,
+) -> Result<bool, AppError> {
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<AppState>()
             .signal_pipeline
-            .stop_live(&session_id)
+            .stop_live(&session_id, runtime_id)
     })
     .await
     .map_err(|error| AppError::internal(format!("signal pipeline stop panicked: {error}")))
@@ -85,20 +96,24 @@ pub async fn signal_pipeline_stop(app: AppHandle, session_id: String) -> Result<
 pub fn signal_pipeline_clear(
     state: State<'_, AppState>,
     session_id: String,
+    runtime_id: Option<RuntimeId>,
 ) -> Result<bool, AppError> {
-    Ok(state.signal_pipeline.clear_live(&session_id))
+    Ok(state.signal_pipeline.clear_live(&session_id, runtime_id))
 }
 
 #[tauri::command]
 pub fn signal_pipeline_snapshot(
     state: State<'_, AppState>,
     session_id: String,
+    runtime_id: Option<RuntimeId>,
     max_points: Option<usize>,
 ) -> Result<Option<SignalBatchPayload>, AppError> {
     let limit = max_points
         .unwrap_or(LIVE_ENVELOPE_POINTS)
         .clamp(32, MAX_RING_POINTS_PER_CHANNEL);
-    Ok(state.signal_pipeline.get_snapshot(&session_id, limit))
+    Ok(state
+        .signal_pipeline
+        .get_snapshot(&session_id, runtime_id, limit))
 }
 
 #[tauri::command]

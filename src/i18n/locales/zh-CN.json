@@ -690,7 +690,9 @@
     "prevPage": "上一页",
     "nextPage": "下一页",
     "eventsTab": "事件流",
-    "signalPlotTab": "离线波形"
+    "signalPlotTab": "离线波形",
+    "gapJumpChip": "丢包 #{{seq}} (-{{dropped}})",
+    "markerJumpChip": "标注 #{{seq}}"
   },
   "plotter": {
     "title": "快捷波形图",
@@ -717,6 +719,9 @@
     "framingPassThrough": "直通整包",
     "frameBytes": "字节数",
     "extractor": "提取器",
+    "extractorKeyValue": "键值对 (Key-Value)",
+    "extractorRegex": "正则捕获 (Regex)",
+    "extractorBinaryOffset": "二进制偏移 (Binary Offset)",
     "kvKeys": "字段键名",
     "kvKeysPlaceholder": "留空 = 自动发现",
     "regexPattern": "正则表达式",

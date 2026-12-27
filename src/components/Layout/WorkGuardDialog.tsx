@@ -96,11 +96,27 @@ export default function WorkGuardDialog({
                 {t("workGuard.scriptCount", { count: disconnectDecision.scripts })}
               </span>
             )}
-            {disconnectDecision.otherTasks > 0 && (
-              <span className={styles.taskChip} data-task-kind="other">
-                {t("workGuard.otherCount", { count: disconnectDecision.otherTasks })}
-              </span>
-            )}
+            {disconnectDecision.otherTasks > 0 && (() => {
+              const specificOther = disconnectDecision.root.activities.filter(
+                activity => activity.kind !== "transfer" && activity.kind !== "script",
+              );
+              if (specificOther.length === 0) {
+                return (
+                  <span className={styles.taskChip} data-task-kind="other">
+                    {t("workGuard.otherCount", { count: disconnectDecision.otherTasks })}
+                  </span>
+                );
+              }
+              return specificOther.map((activity, index) => (
+                <span
+                  key={`${activity.kind}:${activity.label ?? index}`}
+                  className={styles.taskChip}
+                  data-task-kind={activity.kind}
+                >
+                  {activityLabel(activity)}
+                </span>
+              ));
+            })()}
           </div>
           <p className={styles.note}>{t("workGuard.disconnectNote")}</p>
         </div>

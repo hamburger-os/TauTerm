@@ -30,7 +30,19 @@ pub async fn evidence_capture_start(
         runtime_id,
     };
 
-    let (plugin_id, session_name, endpoint, encoding, subscription, log_dir) = {
+    // Reject duplicate starts before prompting for a file path or subscribing.
+    if app
+        .state::<AppState>()
+        .evidence_capture
+        .is_active(&session_id)
+    {
+        return Err(capture_error(
+            "capture_start_failed",
+            "an evidence capture is already running for this session",
+        ));
+    }
+
+    let (plugin_id, session_name, endpoint, encoding, log_dir) = {
         let state = app.state::<AppState>();
         let store = state
             .session_store
@@ -54,17 +66,6 @@ pub async fn evidence_capture_start(
             .and_then(Value::as_str)
             .unwrap_or("utf-8")
             .to_string();
-        let subscription = match store.io_for_runtime(&identity) {
-            Ok(io) if io.primary().is_some() => Some(
-                io.subscribe_with_filter(
-                    format!("evidence-recorder:{session_id}"),
-                    EVIDENCE_SUBSCRIPTION_CAPACITY,
-                    SubscriptionFilter::evidence(),
-                )
-                .map_err(|error| capture_error("capture_start_failed", error.to_string()))?,
-            ),
-            _ => None,
-        };
         let log_dir = app
             .state::<AppState>()
             .log_engine
@@ -78,7 +79,6 @@ pub async fn evidence_capture_start(
             handle.name.clone(),
             handle.endpoint.clone(),
             encoding,
-            subscription,
             log_dir,
         )
     };
@@ -115,18 +115,47 @@ pub async fn evidence_capture_start(
         default_path
     };
 
+    // Subscribe after the save dialog completes so pre-capture traffic is not buffered while
+    // the dialog is open, and verify the exact runtime generation is still connected.
+    let subscription = {
+        let state = app.state::<AppState>();
+        let store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        if !store.runtime_is_connected(&identity) {
+            return Err(AppError::new(
+                "session_not_connected",
+                "the session is not connected or its runtime has changed",
+            ));
+        }
+        match store.io_for_runtime(&identity) {
+            Ok(io) if io.primary().is_some() => Some(
+                io.subscribe_with_filter(
+                    format!("evidence-recorder:{session_id}"),
+                    EVIDENCE_SUBSCRIPTION_CAPACITY,
+                    SubscriptionFilter::evidence(),
+                )
+                .map_err(|error| capture_error("capture_start_failed", error.to_string()))?,
+            ),
+            _ => None,
+        }
+    };
+
     let app_version = app.package_info().version.to_string();
     let app_on_finish = app.clone();
-    let sid_on_finish = session_id.clone();
-    let on_finished = Box::new(move |final_status: EvidenceCaptureStatus| {
-        let state = app_on_finish.state::<AppState>();
-        if let Some(lease) = state.evidence_capture.take_activity_lease(&sid_on_finish) {
-            if let Ok(mut store) = state.session_store.lock() {
-                store.end_activity(lease);
+    let on_finished = Box::new(
+        move |final_status: EvidenceCaptureStatus,
+              lease: Option<crate::kernel::session_store::ActivityLease>| {
+            if let Some(lease) = lease {
+                let state = app_on_finish.state::<AppState>();
+                if let Ok(mut store) = state.session_store.lock() {
+                    store.end_activity(lease);
+                };
             }
-        }
-        let _ = app_on_finish.emit("evidence-capture-stopped", &final_status);
-    });
+            let _ = app_on_finish.emit("evidence-capture-stopped", &final_status);
+        },
+    );
 
     let app_for_start = app.clone();
     let sid_for_start = session_id.clone();
@@ -175,7 +204,7 @@ pub async fn evidence_capture_start(
             if let Some(unattached) = app
                 .state::<AppState>()
                 .evidence_capture
-                .attach_activity_lease(&session_id, lease)
+                .attach_activity_lease(&session_id, &status.capture_id, lease)
             {
                 if let Ok(mut store) = app.state::<AppState>().session_store.lock() {
                     store.end_activity(unattached);
@@ -191,7 +220,7 @@ pub async fn evidence_capture_start(
                 let _ = app_stop
                     .state::<AppState>()
                     .evidence_capture
-                    .stop_capture(&sid_stop);
+                    .stop_capture(&sid_stop, Some(runtime_id));
             })
             .await;
             Err(AppError::new("session_busy", error))
@@ -203,12 +232,13 @@ pub async fn evidence_capture_start(
 pub async fn evidence_capture_stop(
     app: AppHandle,
     session_id: String,
+    runtime_id: Option<RuntimeId>,
 ) -> Result<EvidenceCaptureStatus, AppError> {
     let app_stop = app.clone();
     let sid = session_id.clone();
     let status = tauri::async_runtime::spawn_blocking(move || {
         let state = app_stop.state::<AppState>();
-        let (status, lease) = state.evidence_capture.stop_capture(&sid)?;
+        let (status, lease) = state.evidence_capture.stop_capture(&sid, runtime_id)?;
         if let Some(lease) = lease {
             if let Ok(mut store) = state.session_store.lock() {
                 store.end_activity(lease);
@@ -220,7 +250,7 @@ pub async fn evidence_capture_stop(
     .map_err(|error| AppError::internal(format!("capture stop worker panicked: {error}")))?
     .map_err(|detail| capture_error("capture_stop_failed", detail))?;
 
-    let _ = app.emit("evidence-capture-stopped", &status);
+    // `on_finished` already emitted `evidence-capture-stopped` before `join()` returned.
     Ok(status)
 }
 
@@ -228,6 +258,7 @@ pub async fn evidence_capture_stop(
 pub fn evidence_capture_marker(
     state: State<'_, AppState>,
     session_id: String,
+    runtime_id: Option<RuntimeId>,
     source: String,
     label: String,
     rule_id: Option<String>,
@@ -239,7 +270,7 @@ pub fn evidence_capture_marker(
     };
     state
         .evidence_capture
-        .record_marker(&session_id, normalized_source, label, rule_id)
+        .record_marker(&session_id, runtime_id, normalized_source, label, rule_id)
         .map_err(|detail| capture_error("capture_marker_failed", detail))
 }
 
@@ -375,6 +406,17 @@ pub async fn evidence_capture_export_copy(
                 format!("selected export path is not local: {error}"),
             )
         })?;
+        // Refuse copying an archive onto itself (which would truncate the source to 0 bytes).
+        let same_path = match (std::fs::canonicalize(&source), std::fs::canonicalize(&dest)) {
+            (Ok(src_c), Ok(dst_c)) => src_c == dst_c,
+            _ => source == dest,
+        };
+        if same_path {
+            return Err(capture_error(
+                "capture_export_failed",
+                "export destination cannot be the same file as the source capture archive",
+            ));
+        }
         std::fs::copy(&source, &dest).map_err(|error| {
             capture_error(
                 "capture_export_failed",

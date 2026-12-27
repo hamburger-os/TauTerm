@@ -11,14 +11,14 @@
   gap: 4px;
   padding: 8px 10px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--status-error);
-  background: color-mix(in srgb, var(--status-error) 12%, transparent);
+  border: 1px solid var(--color-error);
+  background: color-mix(in srgb, var(--color-error) 12%, transparent);
 }
 
 .broadcastTargetsLabel {
   font-size: var(--text-xs);
   font-weight: 700;
-  color: var(--status-error);
+  color: var(--color-error);
 }
 
 .broadcastTargetsList {

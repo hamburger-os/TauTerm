@@ -163,7 +163,7 @@ export default function SearchBar({
 
         if (isActive && marker) {
           try {
-            terminal.select(_m.col, _m.length, _m.line - viewportTop);
+            terminal.select(_m.col, _m.line, _m.length);
           } catch {
             // 选择可能因滚动区域外而失败
           }
@@ -193,7 +193,7 @@ export default function SearchBar({
       // 选中匹配文本以高亮显示
       const viewportLine = absoluteLine - buffer.viewportY;
       if (viewportLine >= 0 && viewportLine < terminal.rows) {
-        terminal.select(currentMatch.col, currentMatch.length, viewportLine);
+        terminal.select(currentMatch.col, currentMatch.line, currentMatch.length);
       }
     } catch {
       // 忽略选择错误

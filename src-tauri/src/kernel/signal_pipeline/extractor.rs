@@ -188,8 +188,10 @@ impl CompiledExtractor {
                 }
             }
             Self::Csv { delimiter, columns } => {
-                let text = std::str::from_utf8(frame).map_err(|_| ())?.trim();
-                if text.is_empty() {
+                let text = std::str::from_utf8(frame)
+                    .map_err(|_| ())?
+                    .trim_end_matches(&['\r', '\n'][..]);
+                if text.trim().is_empty() {
                     return Err(());
                 }
                 let parts: Vec<&str> = text.split(delimiter.as_str()).collect();

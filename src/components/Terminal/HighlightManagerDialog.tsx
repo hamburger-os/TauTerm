@@ -1,4 +1,4 @@
-import { useCallback, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useModalFocus } from "../common/useModalFocus";
@@ -31,6 +31,7 @@ interface HighlightManagerDialogProps {
 }
 
 const COLOR_OPTIONS: HighlightColorPreset[] = ["red", "yellow", "green", "blue", "purple"];
+const DRAFT_SAVE_DEBOUNCE_MS = 250;
 
 function createEmptyRule(): HighlightRule {
   return {
@@ -61,11 +62,77 @@ export default function HighlightManagerDialog({
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
-  useModalFocus(dialogRef, { open, busy: false, onDismiss: onClose });
+
+  // Local draft prevents per-keystroke normalization/trimming from dropping
+  // trailing spaces or deleting a profile when its name field is cleared mid-edit.
+  const [draftProfiles, setDraftProfiles] = useState<HighlightProfile[]>(personalProfiles);
+  const draftProfilesRef = useRef<HighlightProfile[]>(draftProfiles);
+  draftProfilesRef.current = draftProfiles;
+  const personalProfilesRef = useRef<HighlightProfile[]>(personalProfiles);
+  personalProfilesRef.current = personalProfiles;
+  const dirtyRef = useRef(false);
+  const saveTimerRef = useRef<number | null>(null);
+
+  const sanitizeDraftsForSave = useCallback((drafts: HighlightProfile[]): HighlightProfile[] => {
+    const prevNames = new Map(personalProfilesRef.current.map(p => [p.id, p.name]));
+    return drafts.map((profile, idx) => {
+      const trimmed = profile.name.trim();
+      const fallback = prevNames.get(profile.id)?.trim() || `${t("highlights.newProfileName")} ${idx + 1}`;
+      return {
+        ...profile,
+        name: trimmed || fallback,
+      };
+    });
+  }, [t]);
+
+  const flushDrafts = useCallback(async (overrideList?: HighlightProfile[]): Promise<boolean> => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (!overrideList && !dirtyRef.current) return true;
+    const toSave = sanitizeDraftsForSave(overrideList ?? draftProfilesRef.current);
+    dirtyRef.current = false;
+    return onSavePersonalProfiles(toSave);
+  }, [onSavePersonalProfiles, sanitizeDraftsForSave]);
+
+  const scheduleDraftFlush = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void flushDrafts();
+    }, DRAFT_SAVE_DEBOUNCE_MS);
+  }, [flushDrafts]);
+
+  const handleClose = useCallback(() => {
+    if (dirtyRef.current) {
+      void flushDrafts();
+    }
+    onClose();
+  }, [flushDrafts, onClose]);
+
+  useModalFocus(dialogRef, { open, busy: false, onDismiss: handleClose });
+
+  // Re-sync local draft from store when opening or when store changes externally while clean.
+  useEffect(() => {
+    if (!open) return;
+    if (!dirtyRef.current) {
+      setDraftProfiles(personalProfiles);
+    }
+  }, [open, personalProfiles]);
+
+  useEffect(() => () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+  }, []);
 
   const allProfiles = useMemo(
-    () => [...BUILTIN_HIGHLIGHT_PROFILES, ...personalProfiles],
-    [personalProfiles],
+    () => [...BUILTIN_HIGHLIGHT_PROFILES, ...draftProfiles],
+    [draftProfiles],
   );
   const [selectedProfileId, setSelectedProfileId] = useState<string>(
     () => personalProfiles[0]?.id ?? BUILTIN_HIGHLIGHT_PROFILES[0].id,
@@ -101,14 +168,16 @@ export default function HighlightManagerDialog({
   const handleCreateProfile = useCallback(async () => {
     const created: HighlightProfile = {
       id: crypto.randomUUID(),
-      name: `${t("highlights.newProfileName")} ${personalProfiles.length + 1}`,
+      name: `${t("highlights.newProfileName")} ${draftProfilesRef.current.length + 1}`,
       enabledByDefault: true,
       rules: [createEmptyRule()],
       updatedAt: Date.now(),
     };
-    const saved = await onSavePersonalProfiles([...personalProfiles, created]);
+    const next = [...draftProfilesRef.current, created];
+    setDraftProfiles(next);
+    const saved = await flushDrafts(next);
     if (saved) setSelectedProfileId(created.id);
-  }, [onSavePersonalProfiles, personalProfiles, t]);
+  }, [flushDrafts, t]);
 
   const handleDuplicateProfile = useCallback(async (source: HighlightProfile) => {
     const copy: HighlightProfile = {
@@ -118,29 +187,42 @@ export default function HighlightManagerDialog({
       rules: source.rules.map(rule => ({ ...rule, id: crypto.randomUUID(), actions: { ...rule.actions } })),
       updatedAt: Date.now(),
     };
-    const saved = await onSavePersonalProfiles([...personalProfiles, copy]);
+    const next = [...draftProfilesRef.current, copy];
+    setDraftProfiles(next);
+    const saved = await flushDrafts(next);
     if (saved) setSelectedProfileId(copy.id);
-  }, [onSavePersonalProfiles, personalProfiles, t]);
+  }, [flushDrafts, t]);
 
-  const updateSelectedProfile = useCallback((updater: (profile: HighlightProfile) => HighlightProfile) => {
+  const updateSelectedProfile = useCallback((
+    updater: (profile: HighlightProfile) => HighlightProfile,
+    immediate = false,
+  ) => {
     if (!selectedProfile || selectedProfile.builtin) return;
-    const next = personalProfiles.map(profile =>
+    const next = draftProfilesRef.current.map(profile =>
       profile.id === selectedProfile.id
         ? { ...updater(profile), updatedAt: Date.now() }
         : profile,
     );
-    void onSavePersonalProfiles(next);
-  }, [onSavePersonalProfiles, personalProfiles, selectedProfile]);
+    setDraftProfiles(next);
+    draftProfilesRef.current = next;
+    dirtyRef.current = true;
+    if (immediate) {
+      void flushDrafts(next);
+    } else {
+      scheduleDraftFlush();
+    }
+  }, [flushDrafts, scheduleDraftFlush, selectedProfile]);
 
   const confirmDeleteProfile = useCallback(async () => {
     if (!deleteProfileId) return;
-    const next = personalProfiles.filter(profile => profile.id !== deleteProfileId);
-    const saved = await onSavePersonalProfiles(next);
+    const next = draftProfilesRef.current.filter(profile => profile.id !== deleteProfileId);
+    setDraftProfiles(next);
+    const saved = await flushDrafts(next);
     if (saved) {
       setSelectedProfileId(next[0]?.id ?? BUILTIN_HIGHLIGHT_PROFILES[0].id);
     }
     setDeleteProfileId(null);
-  }, [deleteProfileId, onSavePersonalProfiles, personalProfiles]);
+  }, [deleteProfileId, flushDrafts]);
 
   if (!open) return null;
 
@@ -150,7 +232,7 @@ export default function HighlightManagerDialog({
     <div
       className={`${styles.overlay} glass-overlay`}
       onMouseDown={event => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) handleClose();
       }}
     >
       <div
@@ -181,7 +263,7 @@ export default function HighlightManagerDialog({
             <button
               type="button"
               className={`${styles.closeBtn} liquid-glass-ghost-button`}
-              onClick={onClose}
+              onClick={handleClose}
               aria-label={t("common.close")}
               data-modal-focus
             >
@@ -223,7 +305,8 @@ export default function HighlightManagerDialog({
                 return (
                   <div
                     key={profile.id}
-                    className={`${styles.profileRow} ${isSelected ? "liquid-theme-selected" : ""}`}
+                    className={`${styles.profileRow} liquid-interactive-row`}
+                    data-current={isSelected}
                   >
                     {sessionOverride.mode === "custom" && (
                       <input
@@ -238,7 +321,7 @@ export default function HighlightManagerDialog({
                       className={styles.profileSelectBtn}
                       onClick={() => setSelectedProfileId(profile.id)}
                     >
-                      <span className={styles.profileName}>{profile.name}</span>
+                      <span className={styles.profileName}>{profile.name || t("highlights.newProfileName")}</span>
                       <span className={styles.profileMeta}>
                         {profile.builtin
                           ? t("highlights.builtinTag")
@@ -268,13 +351,14 @@ export default function HighlightManagerDialog({
                       className={`${styles.nameInput} liquid-glass-input`}
                       value={selectedProfile.name}
                       onChange={event => updateSelectedProfile(p => ({ ...p, name: event.target.value }))}
+                      onBlur={() => { if (dirtyRef.current) void flushDrafts(); }}
                       aria-label={t("highlights.profileName")}
                     />
                     <label className={styles.checkLabel}>
                       <input
                         type="checkbox"
                         checked={selectedProfile.enabledByDefault}
-                        onChange={event => updateSelectedProfile(p => ({ ...p, enabledByDefault: event.target.checked }))}
+                        onChange={event => updateSelectedProfile(p => ({ ...p, enabledByDefault: event.target.checked }), true)}
                       />
                       <span>{t("highlights.enabledByDefault")}</span>
                     </label>
@@ -309,7 +393,7 @@ export default function HighlightManagerDialog({
                           onChange={event => updateSelectedProfile(p => ({
                             ...p,
                             rules: p.rules.map(r => r.id === rule.id ? { ...r, enabled: event.target.checked } : r),
-                          }))}
+                          }), true)}
                           aria-label={rule.name || rule.pattern}
                         />
                         <input
@@ -322,6 +406,7 @@ export default function HighlightManagerDialog({
                             ...p,
                             rules: p.rules.map(r => r.id === rule.id ? { ...r, name: event.target.value } : r),
                           }))}
+                          onBlur={() => { if (dirtyRef.current) void flushDrafts(); }}
                         />
                         <input
                           type="text"
@@ -333,6 +418,7 @@ export default function HighlightManagerDialog({
                             ...p,
                             rules: p.rules.map(r => r.id === rule.id ? { ...r, pattern: event.target.value } : r),
                           }))}
+                          onBlur={() => { if (dirtyRef.current) void flushDrafts(); }}
                         />
                         <span className={styles.ruleHits} title={t("highlights.hitCount", { count: hits })}>
                           {hits}
@@ -344,7 +430,7 @@ export default function HighlightManagerDialog({
                             onClick={() => updateSelectedProfile(p => ({
                               ...p,
                               rules: p.rules.filter(r => r.id !== rule.id),
-                            }))}
+                            }), true)}
                             aria-label={t("common.delete")}
                           >
                             <Icon name="trash" size="xs" />
@@ -369,7 +455,7 @@ export default function HighlightManagerDialog({
                             onChange={event => updateSelectedProfile(p => ({
                               ...p,
                               rules: p.rules.map(r => r.id === rule.id ? { ...r, isRegex: event.target.checked } : r),
-                            }))}
+                            }), true)}
                           />
                           <span>Regex</span>
                         </label>
@@ -381,7 +467,7 @@ export default function HighlightManagerDialog({
                             onChange={event => updateSelectedProfile(p => ({
                               ...p,
                               rules: p.rules.map(r => r.id === rule.id ? { ...r, caseSensitive: event.target.checked } : r),
-                            }))}
+                            }), true)}
                           />
                           <span>Aa</span>
                         </label>
@@ -392,7 +478,7 @@ export default function HighlightManagerDialog({
                           onChange={event => updateSelectedProfile(p => ({
                             ...p,
                             rules: p.rules.map(r => r.id === rule.id ? { ...r, scope: event.target.value === "line" ? "line" : "match" } : r),
-                          }))}
+                          }), true)}
                         >
                           <option value="match">{t("highlights.scopeMatch")}</option>
                           <option value="line">{t("highlights.scopeLine")}</option>
@@ -410,7 +496,7 @@ export default function HighlightManagerDialog({
                               onClick={() => updateSelectedProfile(p => ({
                                 ...p,
                                 rules: p.rules.map(r => r.id === rule.id ? { ...r, color } : r),
-                              }))}
+                              }), true)}
                             />
                           ))}
                         </div>
@@ -422,7 +508,7 @@ export default function HighlightManagerDialog({
                             onChange={event => updateSelectedProfile(p => ({
                               ...p,
                               rules: p.rules.map(r => r.id === rule.id ? { ...r, actions: { ...r.actions, toast: event.target.checked } } : r),
-                            }))}
+                            }), true)}
                           />
                           <span>{t("highlights.actionToast")}</span>
                         </label>
@@ -434,7 +520,7 @@ export default function HighlightManagerDialog({
                             onChange={event => updateSelectedProfile(p => ({
                               ...p,
                               rules: p.rules.map(r => r.id === rule.id ? { ...r, actions: { ...r.actions, sound: event.target.checked } } : r),
-                            }))}
+                            }), true)}
                           />
                           <span>{t("highlights.actionSound")}</span>
                         </label>
@@ -446,7 +532,7 @@ export default function HighlightManagerDialog({
                             onChange={event => updateSelectedProfile(p => ({
                               ...p,
                               rules: p.rules.map(r => r.id === rule.id ? { ...r, actions: { ...r.actions, captureMarker: event.target.checked } } : r),
-                            }))}
+                            }), true)}
                           />
                           <span>{t("highlights.actionMarker")}</span>
                         </label>
@@ -458,7 +544,7 @@ export default function HighlightManagerDialog({
                   <GlassButton
                     size="sm"
                     variant="secondary"
-                    onClick={() => updateSelectedProfile(p => ({ ...p, rules: [...p.rules, createEmptyRule()] }))}
+                    onClick={() => updateSelectedProfile(p => ({ ...p, rules: [...p.rules, createEmptyRule()] }), true)}
                   >
                     + {t("highlights.addRule")}
                   </GlassButton>

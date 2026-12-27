@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../context/SessionContext";
+import { useTransfer } from "../../context/TransferContext";
 import { useToast } from "../../context/ToastContext";
 import RightSidebarPanel from "../../components/RightSidebar/RightSidebarPanel";
 import type { SerialControlRequest } from "../../core/generated/SerialControlRequest";
@@ -12,6 +13,32 @@ import styles from "./SerialControlPanel.module.css";
 
 const MODEM_POLL_INTERVAL_MS = 250;
 const BREAK_DURATIONS = [100, 250, 500] as const;
+
+interface SerialLineState {
+  dtr: boolean;
+  rts: boolean;
+  breakActive: boolean;
+}
+
+const DEFAULT_LINE_STATE: SerialLineState = { dtr: false, rts: false, breakActive: false };
+
+// Persist output line state per live runtimeId across right-sidebar collapse/remount;
+// new connections get a fresh runtimeId so stale state never carries across reconnects.
+const lineStateByRuntime = new Map<string, SerialLineState>();
+
+function readLineState(runtimeId: string | null): SerialLineState {
+  if (!runtimeId) return DEFAULT_LINE_STATE;
+  return lineStateByRuntime.get(runtimeId) ?? DEFAULT_LINE_STATE;
+}
+
+function writeLineState(runtimeId: string | null, next: SerialLineState): void {
+  if (!runtimeId) return;
+  lineStateByRuntime.set(runtimeId, next);
+  if (lineStateByRuntime.size > 64) {
+    const oldest = lineStateByRuntime.keys().next().value;
+    if (oldest !== undefined) lineStateByRuntime.delete(oldest);
+  }
+}
 
 interface SerialControlPanelProps {
   sessionId: string;
@@ -24,51 +51,94 @@ export default function SerialControlPanel({
 }: SerialControlPanelProps) {
   const { t } = useTranslation();
   const { state } = useSession();
+  const { getActiveTaskForSession } = useTransfer();
   const { showToast } = useToast();
 
   const tab = state.tabs.find(item => item.id === sessionId);
   const runtimeId = tab?.runtimeId ?? null;
   const isActiveTab = state.activeTabId === sessionId;
   const rtsLockedByFlowControl = tab?.params?.flow_control === "rts_cts";
+  const activeTransfer = getActiveTaskForSession(sessionId);
+  const transferExclusive = Boolean(
+    activeTransfer
+    && (activeTransfer.protocol === "xmodem"
+      || activeTransfer.protocol === "ymodem"
+      || activeTransfer.protocol === "zmodem"),
+  );
+  const controlsDisabled = !isConnected || transferExclusive;
 
   const [expanded, setExpanded] = useState(false);
-  const [dtr, setDtr] = useState(false);
-  const [rts, setRts] = useState(false);
-  const [breakActive, setBreakActive] = useState(false);
+  const [dtr, setDtr] = useState(() => readLineState(runtimeId).dtr);
+  const [rts, setRts] = useState(() => readLineState(runtimeId).rts);
+  const [breakActive, setBreakActive] = useState(() => readLineState(runtimeId).breakActive);
   const [breakDurationMs, setBreakDurationMs] = useState<number>(250);
   const [busy, setBusy] = useState(false);
   const [modemStatus, setModemStatus] = useState<SerialModemStatus | null>(null);
 
   const pollInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const runtimeIdRef = useRef(runtimeId);
+  runtimeIdRef.current = runtimeId;
 
-  // Reset line state when disconnected or runtime generation changes.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Restore or reset line state when connection or runtime generation changes.
   useEffect(() => {
     if (!isConnected || !runtimeId) {
+      if (runtimeId) lineStateByRuntime.delete(runtimeId);
       setDtr(false);
       setRts(false);
       setBreakActive(false);
       setModemStatus(null);
+      return;
     }
+    const saved = readLineState(runtimeId);
+    setDtr(saved.dtr);
+    setRts(saved.rts);
+    setBreakActive(saved.breakActive);
   }, [isConnected, runtimeId]);
 
-  const sendControl = useCallback(async (request: SerialControlRequest): Promise<SerialControlResponse | null> => {
-    if (!isConnected || !runtimeId) return null;
+  const commitLineState = useCallback((targetRuntimeId: string, patch: Partial<SerialLineState>) => {
+    const merged: SerialLineState = { ...readLineState(targetRuntimeId), ...patch };
+    writeLineState(targetRuntimeId, merged);
+    if (mountedRef.current && runtimeIdRef.current === targetRuntimeId) {
+      if (patch.dtr !== undefined) setDtr(patch.dtr);
+      if (patch.rts !== undefined) setRts(patch.rts);
+      if (patch.breakActive !== undefined) setBreakActive(patch.breakActive);
+    }
+  }, []);
+
+  const sendControl = useCallback(async (
+    request: SerialControlRequest,
+  ): Promise<{ targetRuntimeId: string; response: SerialControlResponse } | null> => {
+    if (!isConnected || !runtimeId || transferExclusive) return null;
+    const targetRuntimeId = runtimeId;
     try {
-      return await invoke<SerialControlResponse>("serial_control", {
+      const response = await invoke<SerialControlResponse>("serial_control", {
         sessionId,
-        runtimeId,
+        runtimeId: targetRuntimeId,
         request,
       });
+      if (!mountedRef.current || runtimeIdRef.current !== targetRuntimeId) return null;
+      return { targetRuntimeId, response };
     } catch (error) {
-      showToast("error", formatAppError(error));
+      if (mountedRef.current && runtimeIdRef.current === targetRuntimeId) {
+        showToast("error", formatAppError(error));
+      }
       return null;
     }
-  }, [isConnected, runtimeId, sessionId, showToast]);
+  }, [isConnected, runtimeId, sessionId, showToast, transferExclusive]);
 
-  // Poll CTS/DSR/RI/CD only while this panel is expanded, connected, and active.
+  // Poll CTS/DSR/RI/CD only while expanded, connected, active, and not holding an inline transfer.
   useEffect(() => {
-    if (!expanded || !isConnected || !isActiveTab || !runtimeId) return;
+    if (!expanded || !isConnected || !isActiveTab || !runtimeId || transferExclusive) return;
     let cancelled = false;
+    const targetRuntimeId = runtimeId;
 
     const pollOnce = async () => {
       if (cancelled || pollInFlightRef.current) return;
@@ -76,10 +146,10 @@ export default function SerialControlPanel({
       try {
         const res = await invoke<SerialControlResponse>("serial_control", {
           sessionId,
-          runtimeId,
+          runtimeId: targetRuntimeId,
           request: { op: "read_modem_status" } satisfies SerialControlRequest,
         });
-        if (!cancelled && res.modemStatus) {
+        if (!cancelled && mountedRef.current && runtimeIdRef.current === targetRuntimeId && res.modemStatus) {
           setModemStatus(res.modemStatus);
         }
       } catch {
@@ -98,56 +168,62 @@ export default function SerialControlPanel({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [expanded, isConnected, isActiveTab, runtimeId, sessionId]);
+  }, [expanded, isConnected, isActiveTab, runtimeId, sessionId, transferExclusive]);
 
   const handleToggleDtr = useCallback(async () => {
-    if (busy || !isConnected) return;
+    if (busy || controlsDisabled) return;
     const next = !dtr;
     setBusy(true);
     try {
-      const res = await sendControl({ op: "set_dtr", asserted: next });
-      if (res && typeof res.dtr === "boolean") setDtr(res.dtr);
+      const result = await sendControl({ op: "set_dtr", asserted: next });
+      if (result && typeof result.response.dtr === "boolean") {
+        commitLineState(result.targetRuntimeId, { dtr: result.response.dtr });
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
-  }, [busy, dtr, isConnected, sendControl]);
+  }, [busy, commitLineState, controlsDisabled, dtr, sendControl]);
 
   const handleToggleRts = useCallback(async () => {
-    if (busy || !isConnected || rtsLockedByFlowControl) return;
+    if (busy || controlsDisabled || rtsLockedByFlowControl) return;
     const next = !rts;
     setBusy(true);
     try {
-      const res = await sendControl({ op: "set_rts", asserted: next });
-      if (res && typeof res.rts === "boolean") setRts(res.rts);
-    } finally {
-      setBusy(false);
-    }
-  }, [busy, isConnected, rts, rtsLockedByFlowControl, sendControl]);
-
-  const handlePulseBreak = useCallback(async () => {
-    if (busy || !isConnected || breakActive) return;
-    setBusy(true);
-    try {
-      const res = await sendControl({ op: "pulse_break", durationMs: breakDurationMs });
-      if (res) {
-        setBreakActive(false);
+      const result = await sendControl({ op: "set_rts", asserted: next });
+      if (result && typeof result.response.rts === "boolean") {
+        commitLineState(result.targetRuntimeId, { rts: result.response.rts });
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
-  }, [breakActive, breakDurationMs, busy, isConnected, sendControl]);
+  }, [busy, commitLineState, controlsDisabled, rts, rtsLockedByFlowControl, sendControl]);
+
+  const handlePulseBreak = useCallback(async () => {
+    if (busy || controlsDisabled || breakActive) return;
+    setBusy(true);
+    try {
+      const result = await sendControl({ op: "pulse_break", durationMs: breakDurationMs });
+      if (result) {
+        commitLineState(result.targetRuntimeId, { breakActive: false });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }, [breakActive, breakDurationMs, busy, commitLineState, controlsDisabled, sendControl]);
 
   const handleToggleBreakHold = useCallback(async () => {
-    if (busy || !isConnected) return;
+    if (busy || controlsDisabled) return;
     const next = !breakActive;
     setBusy(true);
     try {
-      const res = await sendControl({ op: "set_break", active: next });
-      if (res && typeof res.breakActive === "boolean") setBreakActive(res.breakActive);
+      const result = await sendControl({ op: "set_break", active: next });
+      if (result && typeof result.response.breakActive === "boolean") {
+        commitLineState(result.targetRuntimeId, { breakActive: result.response.breakActive });
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
-  }, [breakActive, busy, isConnected, sendControl]);
+  }, [breakActive, busy, commitLineState, controlsDisabled, sendControl]);
 
   const indicators: Array<{ key: keyof SerialModemStatus; label: string }> = [
     { key: "cts", label: "CTS" },
@@ -155,6 +231,8 @@ export default function SerialControlPanel({
     { key: "ri", label: "RI" },
     { key: "cd", label: "CD" },
   ];
+
+  const isDisabled = controlsDisabled || busy;
 
   return (
     <RightSidebarPanel
@@ -171,7 +249,7 @@ export default function SerialControlPanel({
               data-testid="serial-dtr-toggle"
               className={`${styles.lineBtn} liquid-glass-button ${dtr ? "liquid-theme-selected" : ""}`}
               aria-pressed={dtr}
-              disabled={!isConnected || busy}
+              disabled={isDisabled}
               onClick={() => { void handleToggleDtr(); }}
               title={t("serial.controlLines.dtrHint")}
             >
@@ -183,7 +261,7 @@ export default function SerialControlPanel({
               data-testid="serial-rts-toggle"
               className={`${styles.lineBtn} liquid-glass-button ${rts && !rtsLockedByFlowControl ? "liquid-theme-selected" : ""}`}
               aria-pressed={rts && !rtsLockedByFlowControl}
-              disabled={!isConnected || busy || rtsLockedByFlowControl}
+              disabled={isDisabled || rtsLockedByFlowControl}
               onClick={() => { void handleToggleRts(); }}
               title={
                 rtsLockedByFlowControl
@@ -208,7 +286,7 @@ export default function SerialControlPanel({
               aria-label={t("serial.controlLines.breakDuration")}
               value={breakDurationMs}
               onChange={event => setBreakDurationMs(Number(event.target.value))}
-              disabled={!isConnected || busy || breakActive}
+              disabled={isDisabled || breakActive}
             >
               {BREAK_DURATIONS.map(ms => (
                 <option key={ms} value={ms}>{ms} ms</option>
@@ -218,7 +296,7 @@ export default function SerialControlPanel({
               type="button"
               data-testid="serial-break-pulse"
               className={`${styles.breakBtn} liquid-glass-button`}
-              disabled={!isConnected || busy || breakActive}
+              disabled={isDisabled || breakActive}
               onClick={() => { void handlePulseBreak(); }}
               title={t("serial.controlLines.breakPulseHint")}
             >
@@ -229,7 +307,7 @@ export default function SerialControlPanel({
               data-testid="serial-break-hold"
               className={`${styles.breakBtn} ${breakActive ? "liquid-glass-danger-button" : "liquid-glass-button"}`}
               aria-pressed={breakActive}
-              disabled={!isConnected || busy}
+              disabled={isDisabled}
               onClick={() => { void handleToggleBreakHold(); }}
               title={t("serial.controlLines.breakHoldHint")}
             >

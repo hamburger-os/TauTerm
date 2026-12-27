@@ -169,7 +169,7 @@ export function BroadcastProvider({ children }: { children: ReactNode }) {
 
   const dispatchBroadcast = useCallback(async (
     payload: string | Uint8Array,
-    sourceSessionId?: string,
+    _sourceSessionId?: string,
   ): Promise<BroadcastDispatchResult> => {
     const targets = Array.from(targetIdsRef.current);
     if (!activeRef.current || targets.length === 0) {
@@ -181,7 +181,10 @@ export function BroadcastProvider({ children }: { children: ReactNode }) {
       const manifest = pluginRegistry.get(tab.pluginId)?.manifest;
       const activeTransfer = getActiveTaskForSession(tab.id);
       const transferExclusive = Boolean(
-        activeTransfer && activeTransfer.protocol !== "auxiliary",
+        activeTransfer
+        && (activeTransfer.protocol === "xmodem"
+          || activeTransfer.protocol === "ymodem"
+          || activeTransfer.protocol === "zmodem"),
       );
       candidates.set(tab.id, {
         id: tab.id,
@@ -189,7 +192,7 @@ export function BroadcastProvider({ children }: { children: ReactNode }) {
         connected: tab.state === "connected",
         supportsInteractiveInput: isManifestBroadcastEligible(manifest),
         transferExclusive,
-        scriptLocked: scriptLockedRef.current.has(tab.id) && tab.id !== sourceSessionId,
+        scriptLocked: scriptLockedRef.current.has(tab.id),
       });
     }
 
