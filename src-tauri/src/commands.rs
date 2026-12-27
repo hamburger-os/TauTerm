@@ -614,12 +614,19 @@ pub fn remove_disconnected_session(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<bool, AppError> {
-    state.signal_pipeline.drop_retained(&session_id);
-    let mut store = state
-        .session_store
-        .lock()
-        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-    Ok(store.remove_disconnected_session(&session_id))
+    let removed = {
+        let mut store = state
+            .session_store
+            .lock()
+            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
+        store.remove_disconnected_session(&session_id)
+    };
+    // Only drop retained signal samples when the exact closed handle was actually reclaimed. A
+    // refused reclamation (unfinished work) or a live/reconnected instance must keep its samples.
+    if removed {
+        state.signal_pipeline.drop_retained(&session_id);
+    }
+    Ok(removed)
 }
 
 /// 标签页重排序

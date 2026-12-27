@@ -17,6 +17,19 @@ struct PersistedConfigStore {
     namespaces: HashMap<String, HashMap<String, serde_json::Value>>,
 }
 
+type ConfigNamespaces = HashMap<String, HashMap<String, serde_json::Value>>;
+type LoadedConfigFile = (ConfigNamespaces, Option<PathBuf>);
+
+/// Outcome of binding the on-disk settings file.
+///
+/// A missing file is a normal first run. An unreadable or unsupported file is copied to a
+/// quarantine path before the empty in-memory store can later overwrite it; the startup layer
+/// turns that into a Degraded health item instead of a silent settings loss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigStoreLoadReport {
+    pub quarantined_path: Option<PathBuf>,
+}
+
 /// 非敏感配置的进程级权威存储。
 ///
 /// `configure_persistence()` 在 Tauri setup 阶段绑定 app config 目录并加载磁盘快照；
@@ -38,8 +51,12 @@ impl ConfigStore {
 
     /// 绑定磁盘文件并加载当前版本配置。
     ///
-    /// 研发阶段不保留旧格式兼容：损坏或版本不匹配的文件会备份后从空配置开始。
-    pub fn configure_persistence(&self, path: PathBuf) -> Result<(), ConfigStoreError> {
+    /// 不保留旧格式兼容，但绝不静默丢弃用户现场：损坏或版本不匹配的文件会先复制到
+    /// 同目录下的隔离备份，再从空配置开始，调用方据此记录 Degraded 启动健康项。
+    pub fn configure_persistence(
+        &self,
+        path: PathBuf,
+    ) -> Result<ConfigStoreLoadReport, ConfigStoreError> {
         let _mutation = self
             .mutation_lock
             .lock()
@@ -48,7 +65,7 @@ impl ConfigStore {
             std::fs::create_dir_all(parent).map_err(ConfigStoreError::Io)?;
         }
 
-        let loaded = Self::load_file(&path)?;
+        let (loaded, quarantined_path) = Self::load_file(&path)?;
         {
             let mut data = self.data.write().map_err(|_| ConfigStoreError::LockError)?;
             *data = loaded;
@@ -60,34 +77,74 @@ impl ConfigStore {
                 .map_err(|_| ConfigStoreError::LockError)?;
             *persisted = Some(path);
         }
-        Ok(())
+        Ok(ConfigStoreLoadReport { quarantined_path })
     }
 
-    fn load_file(
-        path: &Path,
-    ) -> Result<HashMap<String, HashMap<String, serde_json::Value>>, ConfigStoreError> {
+    fn load_file(path: &Path) -> Result<LoadedConfigFile, ConfigStoreError> {
         if !path.exists() {
-            return Ok(HashMap::new());
+            return Ok((HashMap::new(), None));
         }
         let raw = std::fs::read_to_string(path).map_err(ConfigStoreError::Io)?;
         if raw.trim().is_empty() {
-            return Ok(HashMap::new());
+            let backup = Self::quarantine_invalid(path)?;
+            log::warn!(
+                "配置存储文件为空，已隔离到 {} 并从空配置启动",
+                backup.display()
+            );
+            return Ok((HashMap::new(), Some(backup)));
         }
         match serde_json::from_str::<PersistedConfigStore>(&raw) {
-            Ok(snapshot) if snapshot.version == CONFIG_STORE_VERSION => Ok(snapshot.namespaces),
+            Ok(snapshot) if snapshot.version == CONFIG_STORE_VERSION => {
+                Ok((snapshot.namespaces, None))
+            }
             Ok(snapshot) => {
+                let backup = Self::quarantine_invalid(path)?;
                 log::warn!(
-                    "配置存储版本不受支持: {} (expected {})，已从空配置启动",
+                    "配置存储版本不受支持: {} (expected {})，已隔离到 {} 并从空配置启动",
                     snapshot.version,
-                    CONFIG_STORE_VERSION
+                    CONFIG_STORE_VERSION,
+                    backup.display()
                 );
-                Ok(HashMap::new())
+                Ok((HashMap::new(), Some(backup)))
             }
             Err(error) => {
-                log::warn!("配置存储损坏: {}，已从空配置启动", error);
-                Ok(HashMap::new())
+                let backup = Self::quarantine_invalid(path)?;
+                log::warn!(
+                    "配置存储损坏: {}，已隔离到 {} 并从空配置启动",
+                    error,
+                    backup.display()
+                );
+                Ok((HashMap::new(), Some(backup)))
             }
         }
+    }
+
+    /// Copy the unreadable configuration aside before the next write can replace it.
+    /// Existing evidence is never overwritten: a numeric suffix is chosen when a previous
+    /// quarantine already exists.
+    fn quarantine_invalid(path: &Path) -> Result<PathBuf, ConfigStoreError> {
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("settings.json");
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        for index in 0..=999u32 {
+            let suffix = if index == 0 {
+                String::new()
+            } else {
+                format!(".{index}")
+            };
+            let candidate = parent.join(format!("{file_name}.invalid{suffix}.bak"));
+            if candidate.exists() {
+                continue;
+            }
+            std::fs::copy(path, &candidate)?;
+            return Ok(candidate);
+        }
+        Err(ConfigStoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "no free quarantine path is available for the unreadable configuration",
+        )))
     }
 
     fn persist_snapshot(
@@ -333,9 +390,61 @@ mod tests {
         .unwrap();
 
         let store = ConfigStore::new();
-        store.configure_persistence(path.clone()).unwrap();
+        let report = store.configure_persistence(path.clone()).unwrap();
         assert_eq!(store.get::<u64>("test.value"), None);
-        assert!(!path.with_extension("json.invalid.bak").exists());
+        let backup = report
+            .quarantined_path
+            .expect("unsupported schema must be quarantined");
+        assert_eq!(backup, path.with_file_name("settings.json.invalid.bak"));
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            r#"{"version":999,"namespaces":{"test":{"value":1}}}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"version":999,"namespaces":{"test":{"value":1}}}"#,
+            "loading must not overwrite the unreadable original before a new write"
+        );
+
+        store.set("test.value", &7_u64).unwrap();
+        assert_eq!(store.get::<u64>("test.value"), Some(7));
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            r#"{"version":999,"namespaces":{"test":{"value":1}}}"#,
+            "the quarantine copy must survive the next successful write"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn config_store_quarantines_corrupt_and_empty_files_without_overwriting_prior_evidence() {
+        let dir = temp_path("corrupt-quarantine");
+        let path = dir.join("settings.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"{not-json").unwrap();
+
+        let first = ConfigStore::new();
+        let first_report = first.configure_persistence(path.clone()).unwrap();
+        let first_backup = first_report
+            .quarantined_path
+            .expect("corrupt config must be quarantined");
+        assert_eq!(
+            std::fs::read(&first_backup).unwrap(),
+            b"{not-json",
+            "quarantine copies the original bytes"
+        );
+        assert_eq!(first.get::<u64>("test.value"), None);
+
+        std::fs::write(&path, b"").unwrap();
+        let second = ConfigStore::new();
+        let second_report = second.configure_persistence(path.clone()).unwrap();
+        let second_backup = second_report
+            .quarantined_path
+            .expect("empty config must also be quarantined");
+        assert_ne!(first_backup, second_backup);
+        assert_eq!(std::fs::read(&first_backup).unwrap(), b"{not-json");
+        assert_eq!(std::fs::read(&second_backup).unwrap(), b"");
 
         let _ = std::fs::remove_dir_all(dir);
     }

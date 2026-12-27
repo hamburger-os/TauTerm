@@ -11,7 +11,8 @@
   "capabilities": [
     "connection",
     "embedded_debug",
-    "bidirectional"
+    "bidirectional",
+    "evidence_capture"
   ],
   "transfer_protocols": []
 }

@@ -96,6 +96,13 @@ export interface SplitLayoutContextValue {
    * restore layout with empty Panes. Suspending also cancels a pending write.
    */
   setWorkspacePersistenceSuspended: (suspended: boolean) => void;
+  /** True when the persisted layout is corrupt/unsupported and autosave is paused. */
+  workspaceLayoutInvalid: boolean;
+  /**
+   * Explicit recovery for a corrupt/unsupported layout: preserve the raw value under a backup key,
+   * remove the active layout, and resume normal autosave with the in-memory default workspace.
+   */
+  resetInvalidWorkspaceLayout: () => Promise<void>;
   /** True when the instance's saved asset revision is newer than the one it captured. */
   hasPendingUpdate: (instanceId: string) => boolean;
 }
@@ -185,6 +192,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     patchTabMeta,
     removeInstanceTabs,
     reportError,
+    clearError,
   } = useSession();
   const library = useSessionLibrary();
   const [state, setState] = useState<SplitLayoutState>(() => createInitialSplitLayout());
@@ -198,6 +206,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
   libraryRef.current = library;
 
   const [layoutLoadStatus, setLayoutLoadStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [workspaceLayoutInvalid, setWorkspaceLayoutInvalid] = useState(false);
   const [restoreComplete, setRestoreComplete] = useState(false);
   const parsedRef = useRef<ParsedWorkspaceLayout | null>(null);
   const layoutReadRef = useRef<Promise<string | null> | null>(null);
@@ -234,6 +243,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
         if (kind === "invalid") {
           console.warn("SplitLayoutContext: 已保存的 Workspace Layout 无法解析（损坏或未知版本），已禁止自动保存以保留磁盘原内容");
           setLayoutLoadStatus("error");
+          setWorkspaceLayoutInvalid(true);
           reportError(i18n.t("session.workspaceLayoutInvalid", {
             defaultValue: "The saved workspace layout is invalid or from an unsupported version. Automatic layout saving is paused to preserve the on-disk layout; this session starts with a default workspace and will not overwrite it.",
           }));
@@ -241,6 +251,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
         }
 
         parsedRef.current = parsePersistedWorkspaceLayout(rawLayout);
+        setWorkspaceLayoutInvalid(false);
         setLayoutLoadStatus("ready");
       } catch (error) {
         if (cancelled) return;
@@ -255,6 +266,28 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     void startup();
     return () => { cancelled = true; };
   }, [reportError]);
+
+  const resetInvalidWorkspaceLayout = useCallback(async () => {
+    const raw = await (layoutReadRef.current ?? invoke<string | null>("get_config", { key: WORKSPACE_LAYOUT_KEY }));
+    if (typeof raw === "string" && raw.length > 0) {
+      // Never overwrite an earlier recovery backup: use a timestamped key when one already exists.
+      const baseBackupKey = "workspace.layout.invalid.backup";
+      const existingBackup = await invoke<unknown>("get_config", { key: baseBackupKey });
+      const backupKey = existingBackup !== null && existingBackup !== undefined
+        ? `${baseBackupKey}.${Date.now()}`
+        : baseBackupKey;
+      await invoke("set_config", { key: backupKey, value: raw });
+    }
+    await invoke("delete_config", { key: WORKSPACE_LAYOUT_KEY });
+    layoutReadRef.current = Promise.resolve(null);
+    parsedRef.current = null;
+    restoreCacheRef.current = null;
+    pendingSerializedRef.current = null;
+    lastSerializedRef.current = null;
+    setWorkspaceLayoutInvalid(false);
+    setLayoutLoadStatus("ready");
+    clearError();
+  }, [clearError]);
 
   // ── Startup: wait for BOTH layout and library snapshot, then plan placeholders ──
   useEffect(() => {
@@ -979,6 +1012,8 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     reconnectInstance,
     moveViewToPane,
     setWorkspacePersistenceSuspended,
+    workspaceLayoutInvalid,
+    resetInvalidWorkspaceLayout,
     hasPendingUpdate,
   }), [
     state,
@@ -999,6 +1034,8 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     reconnectInstance,
     moveViewToPane,
     setWorkspacePersistenceSuspended,
+    workspaceLayoutInvalid,
+    resetInvalidWorkspaceLayout,
     hasPendingUpdate,
   ]);
 

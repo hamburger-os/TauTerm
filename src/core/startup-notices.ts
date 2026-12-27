@@ -12,6 +12,7 @@ export const STARTUP_HEALTH_MESSAGE_KEYS: Record<string, string> = {
   library_storage: "startupHealth.library_storage",
   config: "startupHealth.config",
   config_persistence: "startupHealth.config_persistence",
+  config_quarantined: "startupHealth.config_quarantined",
   plugin_persistence: "startupHealth.plugin_persistence",
   logging: "startupHealth.logging",
   platform: "startupHealth.platform",

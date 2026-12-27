@@ -70,6 +70,7 @@ impl SessionDataPlane {
                                 let reason = match subscription.disconnect_reason() {
                                     Some(DataPlaneSubscriptionEnd::BacklogExceeded {
                                         capacity_messages,
+                                        ..
                                     }) => format!(
                                         "presentation backlog exceeded ({capacity_messages} messages); the consumer stopped draining and was detached"
                                     ),

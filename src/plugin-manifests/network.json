@@ -12,7 +12,8 @@
     "connection",
     "network_outbound",
     "network_listen",
-    "session_logging"
+    "session_logging",
+    "evidence_capture"
   ],
   "transfer_protocols": []
 }

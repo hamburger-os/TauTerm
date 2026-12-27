@@ -12,7 +12,8 @@
     "connection",
     "transfer",
     "multi_session",
-    "session_logging"
+    "session_logging",
+    "evidence_capture"
   ],
   "transfer_protocols": [
     "sftp"

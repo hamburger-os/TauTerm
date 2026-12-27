@@ -48,6 +48,9 @@ interface SplitViewProps {
   onRequestDeleteAssets?: (assetIds: string[]) => void;
   onDropAssetsOnPane?: (assetIds: string[], paneId: PaneId) => void;
   onMoveViewToPane?: (viewId: string, paneId: PaneId) => void;
+  layoutRecoveryNeeded?: boolean;
+  layoutRecoveryBusy?: boolean;
+  onResetInvalidLayout?: () => void;
 }
 
 interface PaneMenuState {
@@ -235,6 +238,9 @@ export default function SplitView({
   onRequestDeleteAssets,
   onDropAssetsOnPane,
   onMoveViewToPane,
+  layoutRecoveryNeeded = false,
+  layoutRecoveryBusy = false,
+  onResetInvalidLayout,
 }: SplitViewProps) {
   const { t } = useTranslation();
   const { state: sessionState } = useSession();
@@ -861,6 +867,26 @@ export default function SplitView({
       {dragOverPaneId && paneRects[dragOverPaneId] && (
         <div className={styles.paneDropOverlay} style={rectStyle(paneRects[dragOverPaneId])} aria-hidden="true">
           <span>{t("dnd.dropToPane")}</span>
+        </div>
+      )}
+
+      {layoutRecoveryNeeded && (
+        <div
+          className={`${styles.recoveryBanner} liquid-glass-panel`}
+          role="alert"
+          data-testid="workspace-layout-recovery"
+        >
+          <span className={styles.recoveryText}>{t("session.workspaceLayoutInvalidBanner")}</span>
+          {onResetInvalidLayout && (
+            <button
+              type="button"
+              className={`${styles.recoveryButton} liquid-glass-button`}
+              disabled={layoutRecoveryBusy}
+              onClick={onResetInvalidLayout}
+            >
+              {layoutRecoveryBusy ? t("session.workspaceLayoutResetBusy") : t("session.workspaceLayoutResetAction")}
+            </button>
+          )}
         </div>
       )}
 

@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { useCapture } from "../../context/CaptureContext";
+import { invoke } from "@tauri-apps/api/core";
+import { useCapture, useCaptureStatus } from "../../context/CaptureContext";
 import { useSession } from "../../context/SessionContext";
 import { formatCaptureBytes } from "../../core/evidence-capture";
+import type { EvidenceCaptureLimits } from "../../core/generated/EvidenceCaptureLimits";
+import { pluginRegistry } from "../../core/plugin-registry";
 import Icon from "../common/Icon";
 import GlassButton from "../common/GlassButton";
 import styles from "./CaptureControl.module.css";
 
-const SIZE_LIMIT_PRESETS_MB = [64, 256, 1024, 4096] as const;
+function formatSizeLimit(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(0)} GB`;
+  return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
+}
 
 /**
  * Topbar Evidence Capture pill & popover control.
@@ -21,9 +27,8 @@ const SIZE_LIMIT_PRESETS_MB = [64, 256, 1024, 4096] as const;
 export default function CaptureControl() {
   const { t } = useTranslation();
   const { state: sessionState } = useSession();
+  const { activeCaptures, recentCaptures } = useCaptureStatus();
   const {
-    activeCaptures,
-    recentCaptures,
     busy,
     startCapture,
     stopCapture,
@@ -36,11 +41,19 @@ export default function CaptureControl() {
   const activeTab = sessionState.tabs.find(tab => tab.id === sessionState.activeTabId) ?? null;
   const activeSessionCapture = activeTab ? activeCaptures[activeTab.id] ?? null : null;
   const anyActiveCount = Object.keys(activeCaptures).length;
-  const canStartOnActive = Boolean(activeTab && activeTab.state === "connected" && !activeSessionCapture);
+  const activeManifest = activeTab ? pluginRegistry.get(activeTab.pluginId)?.manifest : null;
+  const captureSupported = activeManifest?.capabilities?.includes("evidence_capture") === true;
+  const canStartOnActive = Boolean(
+    activeTab
+    && activeTab.state === "connected"
+    && !activeSessionCapture
+    && captureSupported
+  );
 
   const [open, setOpen] = useState(false);
   const [popoverPos, setPopoverPos] = useState<{ top: number; right: number }>({ top: 40, right: 16 });
-  const [sizeLimitMb, setSizeLimitMb] = useState<number>(256);
+  const [limits, setLimits] = useState<EvidenceCaptureLimits | null>(null);
+  const [sizeLimitBytes, setSizeLimitBytes] = useState<number | null>(null);
   const [markerLabel, setMarkerLabel] = useState("");
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -52,6 +65,18 @@ export default function CaptureControl() {
       top: rect.bottom + 6,
       right: Math.max(8, window.innerWidth - rect.right),
     });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<EvidenceCaptureLimits>("evidence_capture_limits")
+      .then(value => {
+        if (cancelled) return;
+        setLimits(value);
+        setSizeLimitBytes(current => current ?? value.defaultBytes);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
   }, []);
 
   const handleToggleOpen = useCallback(() => {
@@ -78,19 +103,21 @@ export default function CaptureControl() {
     };
     document.addEventListener("mousedown", onMouseDown);
     document.addEventListener("keydown", onKeyDown);
+    const frame = requestAnimationFrame(() => popoverRef.current?.focus());
     return () => {
+      cancelAnimationFrame(frame);
       document.removeEventListener("mousedown", onMouseDown);
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [open]);
 
   const handleStart = useCallback(async (choosePath: boolean) => {
-    if (!activeTab) return;
+    if (!activeTab || sizeLimitBytes === null) return;
     await startCapture(activeTab.id, {
       choosePath,
-      maxBytes: sizeLimitMb * 1024 * 1024,
+      maxBytes: sizeLimitBytes,
     });
-  }, [activeTab, sizeLimitMb, startCapture]);
+  }, [activeTab, sizeLimitBytes, startCapture]);
 
   const handleStopActive = useCallback(async () => {
     if (!activeSessionCapture) return;
@@ -169,6 +196,7 @@ export default function CaptureControl() {
           style={{ top: popoverPos.top, right: popoverPos.right }}
           role="dialog"
           aria-label={t("capture.title")}
+          tabIndex={-1}
           data-testid="capture-popover"
         >
           <div className={styles.header}>
@@ -204,6 +232,7 @@ export default function CaptureControl() {
               <div className={styles.markerRow}>
                 <input
                   type="text"
+                  data-testid="capture-marker-input"
                   className={`${styles.markerInput} liquid-glass-input`}
                   placeholder={t("capture.markerPlaceholder")}
                   value={markerLabel}
@@ -229,6 +258,7 @@ export default function CaptureControl() {
               <GlassButton
                 size="sm"
                 variant="danger"
+                data-testid="capture-stop"
                 disabled={busy}
                 onClick={() => void handleStopActive()}
               >
@@ -244,12 +274,13 @@ export default function CaptureControl() {
                 <select
                   id="capture-size-limit"
                   className={`${styles.limitSelect} liquid-glass-input liquid-glass-select`}
-                  value={sizeLimitMb}
-                  onChange={event => setSizeLimitMb(Number(event.target.value))}
+                  value={sizeLimitBytes ?? ""}
+                  disabled={!limits}
+                  onChange={event => setSizeLimitBytes(Number(event.target.value))}
                 >
-                  {SIZE_LIMIT_PRESETS_MB.map(mb => (
-                    <option key={mb} value={mb}>
-                      {mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`}
+                  {(limits?.presetBytes ?? []).map(bytes => (
+                    <option key={bytes} value={bytes}>
+                      {formatSizeLimit(bytes)}
                     </option>
                   ))}
                 </select>
@@ -259,7 +290,8 @@ export default function CaptureControl() {
                 <GlassButton
                   size="sm"
                   variant="primary"
-                  disabled={!canStartOnActive || busy}
+                  data-testid="capture-start"
+                  disabled={!canStartOnActive || busy || !limits || sizeLimitBytes === null}
                   onClick={() => void handleStart(false)}
                 >
                   {t("capture.start")}
@@ -267,14 +299,20 @@ export default function CaptureControl() {
                 <GlassButton
                   size="sm"
                   variant="secondary"
-                  disabled={!canStartOnActive || busy}
+                  data-testid="capture-start-choose-path"
+                  disabled={!canStartOnActive || busy || !limits || sizeLimitBytes === null}
                   onClick={() => void handleStart(true)}
                 >
                   {t("capture.startChoosePath")}
                 </GlassButton>
               </div>
 
-              {!canStartOnActive && (
+              {!canStartOnActive && Boolean(activeTab?.state === "connected") && (
+                <div className={styles.emptyHint} data-testid="capture-unsupported-hint">
+                  {t("capture.unsupportedSession")}
+                </div>
+              )}
+              {!canStartOnActive && activeTab?.state !== "connected" && (
                 <div className={styles.emptyHint}>{t("capture.connectSessionFirst")}</div>
               )}
             </div>
@@ -288,6 +326,7 @@ export default function CaptureControl() {
               <GlassButton
                 size="sm"
                 variant="secondary"
+                data-testid="capture-open-archive"
                 disabled={busy}
                 onClick={() => void handleOpenReplayDialog()}
               >
@@ -316,6 +355,7 @@ export default function CaptureControl() {
                       <GlassButton
                         size="sm"
                         variant="ghost"
+                        data-testid="capture-recent-replay"
                         disabled={busy}
                         onClick={() => void handleOpenRecentReplay(item.captureId)}
                       >
@@ -324,6 +364,7 @@ export default function CaptureControl() {
                       <GlassButton
                         size="sm"
                         variant="ghost"
+                        data-testid="capture-recent-export"
                         disabled={busy}
                         onClick={() => void exportCaptureCopy(item.captureId)}
                       >

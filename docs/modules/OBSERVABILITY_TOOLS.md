@@ -70,19 +70,20 @@ Session Data Log 与 System Log 的安全边界不同：Session Data Log 的用�
 
 与 best-effort 的 Session Data Log 不同，Evidence Capture 是面向故障复现与离线取证的独立 **Recorder / Evidence Path**：
 
-- **无损事件流与归档格式**：使用自描述 JSONL 归档（`*.tauterm-capture.jsonl`，`schemaVersion: 1`）。首行写入 `meta`（会话、插件、端点、编码、单调时钟域、版本、容量上限），随后按单调序号记录 `rx`、`tx`（Base64 原始字节 + 可选 channel/peer）、`gap`（订阅背压显式丢弃事件/字节计数与原因）、`marker`（用户手动标注或终端高亮触发器转发的观察标注）、`control`（串口 DTR/RTS/BREAK 等控制线操作），结束时写入 `end`（`user_stopped` / `size_limit_truncated` / `session_closed` / `io_error`）。
-- **与展示路径解耦**：对于拥有主 `DataPlane` 的会话，抓包通过 `SessionIo::subscribe_with_filter(..., SubscriptionFilter::evidence())` 以独立订阅者接入 RX/TX/Gap；对于 Network TCP 子对端转发 TX、UDP 直接发送、RTT 多通道和串口控制线事件，通过 `EvidenceCaptureManager` 侧通道按当前 `RuntimeId` 代次围栏非阻塞写入。抓包达到配置的容量上限（64 MB–4 GB，默认 256 MB）时显式写 `end` 并停止，绝不静默截断或回绕覆盖。
+- **无损事件流与归档格式**：使用自描述 JSONL 归档（`*.tauterm-capture.jsonl`，`schemaVersion: 1`）。首行写入 `meta`（会话、插件、端点、编码、单调时钟域、版本、容量上限），随后按单调序号记录 `rx`、`tx`（Base64 原始字节 + 可选 channel/peer）、`gap`（订阅/侧通道/传输背压显式丢弃事件/字节计数与原因）、`marker`（用户手动标注或终端高亮触发器转发的观察标注）、`control`（串口 DTR/RTS/BREAK 等控制线操作），结束时写入 `end`（`user_stopped` / `size_limit_truncated` / `session_closed` / `io_error`）。周期 flush、尾记录写入、flush 或 `sync_data()` 任一失败都必须把结束原因覆写为 `io_error`。
+- **单一容量合同与能力门禁**：容量只由后端 `evidence_capture_limits` 拥有：最小 64 MB、最大 512 MB、默认 256 MB、档位 64/128/256/512 MB。写入端在每条记录前检查大小并为 `end` 预留空间，保证文件不超过 `maxBytes`；回放上限复用同一常量，任何合法配置的抓包文件都可回放。只有 manifest 声明 `evidence_capture` 且确认真实字节源的插件（serial/ssh/telnet/network/local-shell/rtt）可以开始抓包；后端命令独立校验 capability，不依赖前端隐藏按钮。
+- **与展示路径解耦**：对于拥有主 `DataPlane` 的会话，抓包通过 `SessionIo::subscribe_with_filter(..., SubscriptionFilter::evidence())` 以独立订阅者接入 RX/TX/Gap，该调用在返回前等待 actor 确认订阅已安装，因此抓包启动后的首批字节不会因注册竞态漏记；对于 Network TCP 子对端转发 TX、UDP 直接发送、RTT 多通道和串口控制线事件，通过 `EvidenceCaptureManager` 侧通道按当前 `RuntimeId` 代次围栏写入。侧通道有界队列满时累计丢弃并在写线程可继续时落为显式 `gap`；订阅关闭时若仍有未交付的 transport Gap，`BacklogExceeded` 携带未上报计数并在写线程结束前落为 `gap`，不得随通道消失。
 - **有损工作保护**：运行中的抓包以 `evidence_capture` 活动租约向 `SessionStore` 注册，参与断开前与退出前的统一 WorkGuard 确认；排空或断开时会停止写线程、flush 并同步写入 `end` 尾记录后释放租约。
-- **独立只读回放器**：`CaptureReplayOverlay` 以受控只读模式打开抓包档案（打开/导出副本均由 Rust 原生文件对话框完成，WebView 不提交任意磁盘路径），可容错跳过崩溃导致的残缺尾行并显式告警；提供时间轴播放/暂停/倍速/步进/拖动、Marker 与 Gap 快捷跳转、复用 `TerminalSurface`（`inputEnabled={false}`）的只读终端重放、按类型与关键词过滤分页的事件表，以及单帧一键送入右侧 `Protocol Inspector` 的数据桥。
+- **独立只读回放器**：`CaptureReplayOverlay` 以受控只读模式打开抓包档案（打开/导出副本均由 Rust 原生文件对话框完成，WebView 不提交任意磁盘路径），可容错跳过崩溃导致的残缺尾行并显式告警；时间轴以 2000 条窗口分页加载但连续播放/步进/拖动可自动跨窗并保留终端历史，Marker 与 Gap 通过独立的全量索引跨窗跳转；复用 `TerminalSurface`（`inputEnabled={false}`）只读重放；事件表按类型与关键词过滤分页，预览只解码所需 Base64 前缀并按页缓存；支持单帧一键送入右侧 `Protocol Inspector`。
 
 ### 共享信号提取管线与快捷波形图（Signal Pipeline & Quick Plotter）
 
 作为 Data Foundation 首切片，Rust 内核新增协议无关的 `SignalPipelineManager`（`src-tauri/src/kernel/signal_pipeline/`），供实时会话与离线抓包回放复用同一套 Framing 与 Extractor 语义：
 
-- **4 种有界成帧模式（`FramingMode`）**：`Line`（自定义分隔符 + 最大行长上限）、`Delimiter`（可选 `startHex` + `endHex` 定界）、`FixedLength`（可选 `syncHeaderHex` 同步头 + 固定字节长）、`PassThrough`（整包直通）。缓冲超限显式丢弃并计入 `droppedFrames`，防止无终止流耗尽内存。
+- **4 种有界成帧模式（`FramingMode`）**：`Line`（自定义分隔符 + 最大行长上限）、`Delimiter`（可选 `startHex` + `endHex` 定界）、`FixedLength`（可选 `syncHeaderHex` 同步头 + 固定字节长）、`PassThrough`（整包直通）。缓冲超限显式丢弃并计入 `droppedFrames`，防止无终止流耗尽内存。收到传输或离线回放 Gap 时必须丢弃半帧并累计一次丢帧，保留既有累计计数；绝不能把断点两侧字节拼成伪帧。
 - **5 种确定性数值提取器（`ExtractorConfig`）**：`KeyValue`（支持自动发现 `k=v` / `k:v` 或白名单键）、`Csv`（按列索引 + 线性缩放/偏移）、`Json`（点分嵌套路径 + 缩放/偏移）、`Regex`（Rust `regex` 线性时间捕获组，零 ReDoS 风险）、`BinaryOffset`（`I8/U8/I16/U16/I32/U32/F32/F64` × `Big/Little` 端序 + 缩放/偏移）。单管线上限 8 通道，解析失败或非有限数显式计入 `parseErrors`。
-- **有界环形缓冲、包络降采样与多源接入**：每通道维护 10,000 点 `VecDeque` 环形缓冲并计算实时 `latest / min / max / avg / hz`；实时采集线程以 20 Hz（50 ms）推送 Min-Max 包络降采样批次（保留波峰/波谷不截断，同时避免万点高频跨 IPC 阻塞），并按 `RuntimeId` 代次围栏。`DataPlane` 会话经 `SubscriptionFilter::signal_rx()`（仅订阅 RX 且背压时 `EmitGap`，不因高频背压摘除订阅）接入；RTT 选定主通道 RX 经侧通道接入；Modbus Watch 轮询数值/布尔点位跳过成帧直接注入结构化样本；`.tauterm-capture.jsonl` 回放档案可复用同一管线执行离线全量提取。停止或断开后会话最近的 10k 样本窗口仍在内存中保留，直到下一次启动或关闭会话，支持停表后直接导出 CSV。
-- **高 DPI Canvas 2D 快捷波形图与资产持久化**：内置 + 个人 `ExtractorProfile` 统一存于 Rust `ConfigStore`（`assets.v2.extractor_profiles`），经前端 `assetStore` 序列化读写与跨组件同步。右侧栏 `SignalPlotterPanel`（含 Modbus 与 RTT 会话右侧栏）懒加载且默认折叠（折叠或未启动时零后端订阅与 Canvas 测量开销），与 `CaptureReplayOverlay` 离线波形页签共用零第三方依赖的高 DPI Canvas 2D `SignalPlotterCanvas`（1–8 曲线显隐、暂停、非被动滚轮缩放、拖拽平移、悬停十字游标与统计读数）；CSV 导出由 Rust 原生保存对话框写出全量 10k 缓冲样本。
+- **有界环形缓冲、包络降采样与多源接入**：每通道维护 10,000 点 `VecDeque` 环形缓冲并计算实时 `latest / min / max / avg / hz`；实时采集线程以 20 Hz（50 ms）推送 Min-Max 包络降采样批次（保留波峰/波谷不截断，同时避免万点高频跨 IPC 阻塞），并按 `RuntimeId` 代次围栏。`DataPlane` 会话经 `SubscriptionFilter::signal_rx()`（仅订阅 RX 且背压时 `EmitGap`，不因高频背压摘除订阅）接入；RTT 选定主通道 RX 经侧通道接入；Modbus Watch 轮询数值/布尔点位跳过成帧直接注入结构化样本；`.tauterm-capture.jsonl` 回放档案按原顺序重建 RX 与 Gap 事件，复用同一管线执行离线全量提取。停止或断开后会话最近的 10k 样本窗口仍在内存中保留，直到下一次启动或关闭会话，支持停表后直接导出 CSV。
+- **高 DPI Canvas 2D 快捷波形图与资产持久化**：内置 + 个人 `ExtractorProfile` 统一存于 Rust `ConfigStore`（`assets.v2.extractor_profiles`），经前端 `assetStore` 序列化读写与跨组件同步。右侧栏 `SignalPlotterPanel`（含 Modbus 与 RTT 会话右侧栏）懒加载且默认折叠（折叠或未启动时零后端订阅与 Canvas 测量开销），提供全部 Framing/Extractor 参数的结构化编辑、映射行增删与对照后端限制的校验，编辑内置预设后保存为个人方案；与 `CaptureReplayOverlay` 离线波形页签共用零第三方依赖的高 DPI Canvas 2D `SignalPlotterCanvas`（1–8 曲线显隐、暂停、非被动滚轮缩放、拖拽平移、悬停十字游标与统计读数）；CSV 导出由 Rust 原生保存对话框写出全量 10k 缓冲样本。
 
 ### 诊断与性能合同
 

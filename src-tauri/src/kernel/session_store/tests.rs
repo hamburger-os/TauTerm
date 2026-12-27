@@ -1849,10 +1849,27 @@ fn remove_disconnected_session_reclaims_closed_handle_and_rejects_live_session()
     );
     assert!(store.get_session(&id).is_some());
 
+    store.transfer_start(&id, "transfer-1").unwrap();
     let cleanup = store.close_if_current(&identity).unwrap();
     tauri::async_runtime::block_on(cleanup.finish()).unwrap();
 
     assert!(store.get_session(&id).is_some());
+    let guard_revision = store.guard_revision();
+    let summary = store.runtime_guard_summary();
+    assert_eq!(summary.active_task_count, 1);
+    assert!(
+        !store.remove_disconnected_session(&id),
+        "a closed handle with unfinished registered work must stay guard-visible"
+    );
+    assert_eq!(store.guard_revision(), guard_revision);
+    assert!(store.get_session(&id).is_some());
+    assert_eq!(
+        store.runtime_guard_summary().roots.len(),
+        1,
+        "refused reclamation must not make the guard root disappear"
+    );
+
+    store.transfer_done(&identity, Some("transfer-1"));
     assert!(store.remove_disconnected_session(&id));
     assert!(store.get_session(&id).is_none());
     assert!(!store.remove_disconnected_session(&id));

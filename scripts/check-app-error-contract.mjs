@@ -123,6 +123,7 @@ export const NON_PREFIXED_CODES = new Set([
 export const NON_CODE_LITERALS = new Set([
   // Startup health item ids / persistence scopes.
   "config_persistence",
+  "config_quarantined",
   "plugin_persistence",
   // Credential/keyring identifiers.
   "credential_account",
@@ -147,6 +148,8 @@ export const NON_CODE_LITERALS = new Set([
   "journald_enabled",
   "network_peer_registry",
   "network_send",
+  "network_aggregate_backpressure",
+  "network_aggregate_overflow",
   "plugin_error_code",
   "plugin_id",
   "session_data_pump",
@@ -190,10 +193,12 @@ export const NON_CODE_LITERALS = new Set([
   "serial_config",
   "serial_configure_timeouts",
   "serial_control",
+  "serial_break_release",
   "serial_flush",
   "serial_number",
   "serial_open",
   "serial_pulse_break",
+  "serial_pulse_break_release",
   "serial_read",
   "serial_read_modem_status",
   "serial_set_break",

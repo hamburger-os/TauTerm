@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
@@ -134,6 +134,7 @@ pub fn open_serial(
     Ok(SerialDriver {
         port,
         flow_control: config.flow_control,
+        break_state: SerialBreakState::default(),
     })
 }
 
@@ -283,9 +284,11 @@ fn map_control_error(operation: &'static str, error: serialport::Error) -> Trans
 fn dispatch_serial_control(
     lines: &mut dyn SerialLineControl,
     flow_control: SerialFlowControl,
+    break_state: &mut SerialBreakState,
     operation: &str,
     payload: TransportControlRequest,
 ) -> Result<TransportControlResponse, TransportError> {
+    refresh_serial_break(lines, break_state, Instant::now())?;
     match operation {
         "set_dtr" => {
             let asserted = payload
@@ -337,12 +340,19 @@ fn dispatch_serial_control(
                         "missing boolean field 'active'",
                     )
                 })?;
-            let result = if active {
-                lines.set_break_line()
+            if active {
+                lines
+                    .set_break_line()
+                    .map_err(|error| map_control_error("serial_set_break", error))?;
+                break_state.active = true;
+                break_state.deadline = None;
             } else {
-                lines.clear_break_line()
-            };
-            result.map_err(|error| map_control_error("serial_set_break", error))?;
+                lines
+                    .clear_break_line()
+                    .map_err(|error| map_control_error("serial_set_break", error))?;
+                break_state.active = false;
+                break_state.deadline = None;
+            }
             Ok(serde_json::json!({ "breakActive": active }))
         }
         "pulse_break" => {
@@ -360,15 +370,16 @@ fn dispatch_serial_control(
                     ),
                 ));
             }
-            lines
-                .set_break_line()
-                .map_err(|error| map_control_error("serial_pulse_break", error))?;
-            std::thread::sleep(Duration::from_millis(duration_ms));
-            lines
-                .clear_break_line()
-                .map_err(|error| map_control_error("serial_pulse_break", error))?;
-            Ok(serde_json::json!({ "durationMs": duration_ms, "breakActive": false }))
+            if !break_state.active {
+                lines
+                    .set_break_line()
+                    .map_err(|error| map_control_error("serial_pulse_break", error))?;
+            }
+            break_state.active = true;
+            break_state.deadline = Some(Instant::now() + Duration::from_millis(duration_ms));
+            Ok(serde_json::json!({ "durationMs": duration_ms, "breakActive": true }))
         }
+        "break_status" => Ok(serde_json::json!({ "breakActive": break_state.active })),
         "read_modem_status" => {
             let status = lines
                 .read_modem_lines()
@@ -388,14 +399,66 @@ fn dispatch_serial_control(
     }
 }
 
+#[derive(Debug, Default)]
+struct SerialBreakState {
+    active: bool,
+    deadline: Option<Instant>,
+}
+
+/// Clear a timed BREAK pulse whose deadline has passed. Safe to call from the actor read loop and
+/// before any control operation: the deadline is the single authority, so overlapping pulses only
+/// extend it and a longer pulse is never cleared early by an older timer.
+fn refresh_serial_break(
+    lines: &mut dyn SerialLineControl,
+    break_state: &mut SerialBreakState,
+    now: Instant,
+) -> Result<(), TransportError> {
+    let Some(deadline) = break_state.deadline else {
+        return Ok(());
+    };
+    if now < deadline {
+        return Ok(());
+    }
+    lines
+        .clear_break_line()
+        .map_err(|error| map_control_error("serial_pulse_break_release", error))?;
+    break_state.active = false;
+    break_state.deadline = None;
+    Ok(())
+}
+
+fn clear_break_for_handoff(
+    lines: &mut dyn SerialLineControl,
+    break_state: &mut SerialBreakState,
+) -> Result<(), TransportError> {
+    if !break_state.active {
+        break_state.deadline = None;
+        return Ok(());
+    }
+    lines
+        .clear_break_line()
+        .map_err(|error| map_control_error("serial_break_release", error))?;
+    break_state.active = false;
+    break_state.deadline = None;
+    Ok(())
+}
+
 pub struct SerialDriver {
     port: Box<dyn serialport::SerialPort>,
     flow_control: SerialFlowControl,
+    break_state: SerialBreakState,
+}
+
+impl SerialDriver {
+    fn refresh_break(&mut self) -> Result<(), TransportError> {
+        refresh_serial_break(&mut self.port, &mut self.break_state, Instant::now())
+    }
 }
 
 impl BlockingByteStream for SerialDriver {
     fn read(&mut self, buf: &mut [u8]) -> Result<ReadStatus, TransportError> {
-        match self.port.read(buf) {
+        self.refresh_break()?;
+        let result = match self.port.read(buf) {
             Ok(0) => Ok(ReadStatus::Idle),
             Ok(n) => Ok(ReadStatus::Data(n)),
             Err(error)
@@ -405,7 +468,9 @@ impl BlockingByteStream for SerialDriver {
                 Ok(ReadStatus::Idle)
             }
             Err(error) => Err(TransportError::io("serial_read", error)),
-        }
+        };
+        self.refresh_break()?;
+        result
     }
 
     fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
@@ -425,11 +490,21 @@ impl BlockingByteStream for SerialDriver {
         operation: &str,
         payload: TransportControlRequest,
     ) -> Result<TransportControlResponse, TransportError> {
-        dispatch_serial_control(&mut self.port, self.flow_control, operation, payload)
+        dispatch_serial_control(
+            &mut self.port,
+            self.flow_control,
+            &mut self.break_state,
+            operation,
+            payload,
+        )
+    }
+
+    fn prepare_exclusive(&mut self) -> Result<(), TransportError> {
+        clear_break_for_handoff(&mut self.port, &mut self.break_state)
     }
 
     fn shutdown(&mut self) -> Result<(), TransportError> {
-        Ok(())
+        clear_break_for_handoff(&mut self.port, &mut self.break_state)
     }
 }
 
@@ -565,9 +640,11 @@ mod tests {
     #[test]
     fn serial_control_handles_dtr_rts_break_and_modem_status() {
         let mut lines = MockSerialLines::default();
+        let mut break_state = SerialBreakState::default();
         let dtr = dispatch_serial_control(
             &mut lines,
             SerialFlowControl::None,
+            &mut break_state,
             "set_dtr",
             serde_json::json!({ "asserted": true }),
         )
@@ -578,6 +655,7 @@ mod tests {
         let rts = dispatch_serial_control(
             &mut lines,
             SerialFlowControl::None,
+            &mut break_state,
             "set_rts",
             serde_json::json!({ "asserted": true }),
         )
@@ -588,20 +666,37 @@ mod tests {
         let pulse = dispatch_serial_control(
             &mut lines,
             SerialFlowControl::None,
+            &mut break_state,
             "pulse_break",
             serde_json::json!({ "durationMs": 10 }),
         )
         .unwrap();
         assert_eq!(
             pulse,
-            serde_json::json!({ "durationMs": 10, "breakActive": false })
+            serde_json::json!({ "durationMs": 10, "breakActive": true })
         );
+        assert_eq!(lines.break_transitions, vec![true]);
+        assert!(lines.break_active);
+        assert!(break_state.deadline.is_some());
+
+        let now = Instant::now() + Duration::from_millis(11);
+        refresh_serial_break(&mut lines, &mut break_state, now).unwrap();
+        let status = dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "break_status",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        assert_eq!(status, serde_json::json!({ "breakActive": false }));
         assert_eq!(lines.break_transitions, vec![true, false]);
         assert!(!lines.break_active);
 
         let modem = dispatch_serial_control(
             &mut lines,
             SerialFlowControl::None,
+            &mut break_state,
             "read_modem_status",
             serde_json::json!({}),
         )
@@ -621,9 +716,11 @@ mod tests {
     #[test]
     fn serial_control_rejects_manual_rts_under_hardware_flow_control() {
         let mut lines = MockSerialLines::default();
+        let mut break_state = SerialBreakState::default();
         let err = dispatch_serial_control(
             &mut lines,
             SerialFlowControl::RtsCts,
+            &mut break_state,
             "set_rts",
             serde_json::json!({ "asserted": true }),
         )
@@ -635,9 +732,11 @@ mod tests {
     #[test]
     fn serial_control_rejects_out_of_range_break_and_unknown_ops() {
         let mut lines = MockSerialLines::default();
+        let mut break_state = SerialBreakState::default();
         let err = dispatch_serial_control(
             &mut lines,
             SerialFlowControl::None,
+            &mut break_state,
             "pulse_break",
             serde_json::json!({ "durationMs": 5_000 }),
         )
@@ -647,10 +746,75 @@ mod tests {
         let unknown = dispatch_serial_control(
             &mut lines,
             SerialFlowControl::None,
+            &mut break_state,
             "nonexistent",
             serde_json::json!({}),
         )
         .unwrap_err();
         assert_eq!(unknown.kind, TransportErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn overlapping_break_pulses_extend_the_deadline_and_a_later_pulse_is_not_cut_short() {
+        let mut lines = MockSerialLines::default();
+        let mut break_state = SerialBreakState::default();
+        dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "pulse_break",
+            serde_json::json!({ "durationMs": 50 }),
+        )
+        .unwrap();
+        let first_deadline = break_state.deadline.expect("first deadline");
+        dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "pulse_break",
+            serde_json::json!({ "durationMs": 100 }),
+        )
+        .unwrap();
+        let second_deadline = break_state.deadline.expect("second deadline");
+        assert!(second_deadline > first_deadline);
+        refresh_serial_break(
+            &mut lines,
+            &mut break_state,
+            first_deadline + Duration::from_millis(1),
+        )
+        .unwrap();
+        assert!(
+            lines.break_active,
+            "a later pulse must not be cleared by an older deadline"
+        );
+        refresh_serial_break(
+            &mut lines,
+            &mut break_state,
+            second_deadline + Duration::from_millis(1),
+        )
+        .unwrap();
+        assert!(!lines.break_active);
+        assert_eq!(lines.break_transitions, vec![true, false]);
+    }
+
+    #[test]
+    fn handoff_clears_a_high_break_line() {
+        let mut lines = MockSerialLines::default();
+        let mut break_state = SerialBreakState::default();
+        dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "set_break",
+            serde_json::json!({ "active": true }),
+        )
+        .unwrap();
+        assert!(lines.break_active);
+        refresh_serial_break(&mut lines, &mut break_state, Instant::now()).unwrap();
+        assert!(lines.break_active);
+        clear_break_for_handoff(&mut lines, &mut break_state).unwrap();
+        assert!(!lines.break_active);
+        assert!(!break_state.active);
+        assert!(break_state.deadline.is_none());
     }
 }

@@ -34,6 +34,9 @@ export interface BroadcastContextValue {
   eligibleTabs: readonly TabInfo[];
   activeTargetTabs: readonly TabInfo[];
   visiblePaneSessionIds: ReadonlySet<string>;
+  /** Explicit SendBar opt-in for the current broadcast group; resets whenever the group changes. */
+  sendBarBroadcastEnabled: boolean;
+  setSendBarBroadcastEnabled: (enabled: boolean) => void;
   isTarget: (sessionId: string) => boolean;
   isBroadcastingFor: (sessionId: string) => boolean;
   setActive: (active: boolean) => void;
@@ -64,6 +67,7 @@ export function BroadcastProvider({ children }: { children: ReactNode }) {
 
   const [active, setActiveState] = useState(false);
   const [targetIds, setTargetIds] = useState<Set<string>>(() => new Set());
+  const [sendBarBroadcastEnabled, setSendBarBroadcastEnabled] = useState(false);
   const scriptLockedRef = useRef<Set<string>>(new Set());
   const lastSkipNoticeAtRef = useRef(0);
 
@@ -87,6 +91,18 @@ export function BroadcastProvider({ children }: { children: ReactNode }) {
     () => new Set(eligibleTabs.map(tab => tab.id)),
     [eligibleTabs],
   );
+
+  const broadcastGroupKey = useMemo(
+    () => `${active ? "on" : "off"}:${Array.from(targetIds).sort().join("\u0000")}`,
+    [active, targetIds],
+  );
+
+  // Synchronizing SendBar input to the whole broadcast group is always an explicit opt-in for the
+  // current group. Stopping broadcast, toggling targets, or changing the visible split set must
+  // never silently carry an old opt-in into a new target set.
+  useEffect(() => {
+    setSendBarBroadcastEnabled(false);
+  }, [broadcastGroupKey]);
 
   // Reconcile targets whenever connected sessions change; disconnect auto-removes targets.
   useEffect(() => {
@@ -235,6 +251,8 @@ export function BroadcastProvider({ children }: { children: ReactNode }) {
     eligibleTabs,
     activeTargetTabs,
     visiblePaneSessionIds,
+    sendBarBroadcastEnabled,
+    setSendBarBroadcastEnabled,
     isTarget,
     isBroadcastingFor,
     setActive,
@@ -249,6 +267,8 @@ export function BroadcastProvider({ children }: { children: ReactNode }) {
     eligibleTabs,
     activeTargetTabs,
     visiblePaneSessionIds,
+    sendBarBroadcastEnabled,
+    setSendBarBroadcastEnabled,
     isTarget,
     isBroadcastingFor,
     setActive,

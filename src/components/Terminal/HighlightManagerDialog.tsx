@@ -399,6 +399,7 @@ export default function HighlightManagerDialog({
                         <input
                           type="text"
                           className={`${styles.ruleNameInput} liquid-glass-input`}
+                          aria-label={t("highlights.ruleNamePlaceholder")}
                           value={rule.name}
                           disabled={isBuiltin}
                           placeholder={t("highlights.ruleNamePlaceholder")}
@@ -411,6 +412,7 @@ export default function HighlightManagerDialog({
                         <input
                           type="text"
                           className={`${styles.rulePatternInput} liquid-glass-input`}
+                          aria-label={t("highlights.patternPlaceholder")}
                           value={rule.pattern}
                           disabled={isBuiltin}
                           placeholder={t("highlights.patternPlaceholder")}
@@ -491,7 +493,7 @@ export default function HighlightManagerDialog({
                               disabled={isBuiltin}
                               className={`${styles.swatch} ${rule.color === color ? styles.swatchActive : ""}`}
                               style={{ backgroundColor: HIGHLIGHT_COLOR_TOKENS[color].swatch }}
-                              aria-label={color}
+                          aria-label={t(`highlights.colors.${color}`)}
                               aria-pressed={rule.color === color}
                               onClick={() => updateSelectedProfile(p => ({
                                 ...p,

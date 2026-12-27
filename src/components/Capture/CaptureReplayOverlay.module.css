@@ -168,6 +168,9 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  max-height: 64px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .jumpChip {
@@ -301,6 +304,11 @@
 
 .eventRow {
   cursor: pointer;
+}
+
+.eventRow:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
 }
 
 .eventRow td {

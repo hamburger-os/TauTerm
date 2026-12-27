@@ -17,6 +17,14 @@ pub enum ReadStatus {
     Data(usize),
     Idle,
     Eof,
+    /// The driver intentionally skipped bytes (for example, a bounded TCP/UDP aggregate queue
+    /// could not accept them). Consumers must surface this as an explicit gap instead of treating
+    /// the stream as continuous.
+    Gap {
+        dropped_events: u64,
+        dropped_bytes: u64,
+        reason: &'static str,
+    },
 }
 
 /// Optional process/channel metadata captured by terminal-like transports when the remote endpoint
@@ -65,6 +73,13 @@ pub trait BlockingByteStream: Send + 'static {
 
     fn close_metadata(&self) -> StreamCloseMetadata {
         StreamCloseMetadata::default()
+    }
+
+    /// Release transient line state (for example a timed serial BREAK pulse) before the physical
+    /// driver is handed to an exclusive owner. Protocols that do not own transient controls keep
+    /// the default no-op.
+    fn prepare_exclusive(&mut self) -> Result<(), TransportError> {
+        Ok(())
     }
 }
 

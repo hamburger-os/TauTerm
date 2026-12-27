@@ -14,8 +14,8 @@ use crate::session::RuntimeIdentity;
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -249,16 +249,20 @@ impl NetworkCore {
 }
 
 struct NetworkMuxDriver {
-    rx: mpsc::Receiver<Vec<u8>>,
+    aggregate: Arc<AggregateQueue>,
     pending: VecDeque<u8>,
     core: Arc<NetworkCore>,
     running: Arc<AtomicBool>,
 }
 
 impl NetworkMuxDriver {
-    fn new(rx: mpsc::Receiver<Vec<u8>>, core: Arc<NetworkCore>, running: Arc<AtomicBool>) -> Self {
+    fn new(
+        aggregate: Arc<AggregateQueue>,
+        core: Arc<NetworkCore>,
+        running: Arc<AtomicBool>,
+    ) -> Self {
         Self {
-            rx,
+            aggregate,
             pending: VecDeque::new(),
             core,
             running,
@@ -279,13 +283,27 @@ impl BlockingByteStream for NetworkMuxDriver {
         if !self.pending.is_empty() {
             return Ok(ReadStatus::Data(self.drain(buf)));
         }
-        match self.rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(data) => {
+        if let Some(gap) = self.aggregate.take_gap() {
+            return Ok(ReadStatus::Gap {
+                dropped_events: gap.dropped_events,
+                dropped_bytes: gap.dropped_bytes,
+                reason: gap.reason,
+            });
+        }
+        if self.aggregate.tcp_corrupted() {
+            return Err(TransportError::new(
+                TransportErrorKind::ConnectionReset,
+                "network_aggregate_overflow",
+                "the bounded network aggregate backlog exceeded its deadline; the session was closed instead of silently dropping TCP bytes",
+            ));
+        }
+        match self.aggregate.pop_timeout(Duration::from_millis(20)) {
+            AggregatePop::Data(data) => {
                 self.pending.extend(data);
                 Ok(ReadStatus::Data(self.drain(buf)))
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(ReadStatus::Idle),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(ReadStatus::Eof),
+            AggregatePop::Timeout => Ok(ReadStatus::Idle),
+            AggregatePop::Closed => Ok(ReadStatus::Eof),
         }
     }
 
@@ -299,21 +317,195 @@ impl BlockingByteStream for NetworkMuxDriver {
 
     fn shutdown(&mut self) -> Result<(), TransportError> {
         self.running.store(false, Ordering::SeqCst);
+        self.aggregate.close();
         Ok(())
     }
 }
 
 const NETWORK_AGGREGATE_QUEUE_CAPACITY: usize = 1024;
-static NETWORK_AGGREGATE_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const NETWORK_AGGREGATE_PUSH_TIMEOUT: Duration = Duration::from_secs(2);
+const NETWORK_AGGREGATE_GAP_REASON: &str = "network_aggregate_backpressure";
 
-fn try_send_aggregate(tx: &mpsc::SyncSender<Vec<u8>>, payload: Vec<u8>) {
-    if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(payload) {
-        let total = NETWORK_AGGREGATE_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
-        if total == 1 || total.is_power_of_two() {
+struct AggregateGap {
+    dropped_events: u64,
+    dropped_bytes: u64,
+    reason: &'static str,
+}
+
+enum AggregatePop {
+    Data(Vec<u8>),
+    Timeout,
+    Closed,
+}
+
+struct AggregateQueueInner {
+    data: VecDeque<Vec<u8>>,
+    closed: bool,
+    pending_gap_events: u64,
+    pending_gap_bytes: u64,
+    gap_reason: &'static str,
+    tcp_corrupted: bool,
+}
+
+/// Bounded fan-in from TCP peer actors / UDP receiver threads into the root Network DataPlane.
+///
+/// TCP is an ordered byte stream: a dropped chunk would corrupt every later consumer, so a TCP
+/// producer waits for bounded capacity (the peer's reader thread applies backpressure). If the
+/// root actor is stalled past that deadline, the queue records an explicit gap and marks the TCP
+/// mirror as corrupted; the driver reports the gap and then closes the session instead of
+/// continuing with hidden missing bytes. UDP datagrams are inherently lossy: a full queue records
+/// a per-session gap and the driver reports it to evidence/signal subscribers.
+struct AggregateQueue {
+    inner: Mutex<AggregateQueueInner>,
+    data_ready: Condvar,
+    space_ready: Condvar,
+    capacity: usize,
+    push_timeout: Duration,
+}
+
+impl AggregateQueue {
+    fn new(capacity: usize, push_timeout: Duration) -> Self {
+        Self {
+            inner: Mutex::new(AggregateQueueInner {
+                data: VecDeque::new(),
+                closed: false,
+                pending_gap_events: 0,
+                pending_gap_bytes: 0,
+                gap_reason: NETWORK_AGGREGATE_GAP_REASON,
+                tcp_corrupted: false,
+            }),
+            data_ready: Condvar::new(),
+            space_ready: Condvar::new(),
+            capacity,
+            push_timeout,
+        }
+    }
+
+    fn record_gap_locked(inner: &mut AggregateQueueInner, event_count: u64, bytes: u64) {
+        if inner.pending_gap_events == 0 && inner.pending_gap_bytes == 0 {
             log::warn!(
-                "Network: aggregate mirror queue full; dropped {total} packet(s) to bound memory"
+                "Network: aggregate queue exceeded capacity; recording an explicit gap (dropped_events={event_count}, dropped_bytes={bytes})"
             );
         }
+        inner.pending_gap_events = inner.pending_gap_events.saturating_add(event_count);
+        inner.pending_gap_bytes = inner.pending_gap_bytes.saturating_add(bytes);
+    }
+
+    /// Push TCP peer RX. Waits a bounded time for capacity so TCP bytes are preserved under
+    /// transient load; a stalled consumer turns into an explicit gap + connection close.
+    fn push_lossless(&self, payload: Vec<u8>) -> bool {
+        if payload.is_empty() {
+            return true;
+        }
+        let capacity = self.capacity;
+        let bytes = payload.len() as u64;
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(_) => return false,
+        };
+        let deadline = Instant::now() + self.push_timeout;
+        while inner.data.len() >= capacity && !inner.closed {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, _) = match self.space_ready.wait_timeout(inner, remaining) {
+                Ok(result) => result,
+                Err(_) => return false,
+            };
+            inner = guard;
+        }
+        if inner.closed {
+            return false;
+        }
+        if inner.data.len() >= capacity {
+            Self::record_gap_locked(&mut inner, 1, bytes);
+            inner.tcp_corrupted = true;
+            return false;
+        }
+        inner.data.push_back(payload);
+        self.data_ready.notify_one();
+        true
+    }
+
+    /// Push UDP datagram RX. UDP has no ordered stream to corrupt; a full bounded queue becomes
+    /// an explicit per-session gap that the driver reports in order on its next read.
+    fn push_lossy(&self, payload: Vec<u8>) -> bool {
+        if payload.is_empty() {
+            return true;
+        }
+        let bytes = payload.len() as u64;
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(_) => return false,
+        };
+        if inner.closed {
+            return false;
+        }
+        if inner.data.len() >= self.capacity {
+            Self::record_gap_locked(&mut inner, 1, bytes);
+            self.data_ready.notify_one();
+            return false;
+        }
+        inner.data.push_back(payload);
+        self.data_ready.notify_one();
+        true
+    }
+
+    fn pop_timeout(&self, timeout: Duration) -> AggregatePop {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(_) => return AggregatePop::Closed,
+        };
+        if let Some(data) = inner.data.pop_front() {
+            self.space_ready.notify_one();
+            return AggregatePop::Data(data);
+        }
+        if inner.closed {
+            return AggregatePop::Closed;
+        }
+        let (mut guard, _) = match self.data_ready.wait_timeout(inner, timeout) {
+            Ok(result) => result,
+            Err(_) => return AggregatePop::Closed,
+        };
+        if let Some(data) = guard.data.pop_front() {
+            self.space_ready.notify_one();
+            return AggregatePop::Data(data);
+        }
+        if guard.closed {
+            AggregatePop::Closed
+        } else {
+            AggregatePop::Timeout
+        }
+    }
+
+    fn take_gap(&self) -> Option<AggregateGap> {
+        let mut inner = self.inner.lock().ok()?;
+        if inner.pending_gap_events == 0 && inner.pending_gap_bytes == 0 {
+            return None;
+        }
+        let gap = AggregateGap {
+            dropped_events: inner.pending_gap_events,
+            dropped_bytes: inner.pending_gap_bytes,
+            reason: inner.gap_reason,
+        };
+        inner.pending_gap_events = 0;
+        inner.pending_gap_bytes = 0;
+        Some(gap)
+    }
+
+    fn tcp_corrupted(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|inner| inner.tcp_corrupted)
+            .unwrap_or(true)
+    }
+
+    fn close(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.closed = true;
+        }
+        self.data_ready.notify_all();
+        self.space_ready.notify_all();
     }
 }
 
@@ -323,7 +515,7 @@ pub struct NetworkRuntime {
     max_clients: usize,
     tcp_client: Mutex<Option<TcpDriver>>,
     tcp_listener: Mutex<Option<TcpListenerTransport>>,
-    aggregate_tx: mpsc::SyncSender<Vec<u8>>,
+    aggregate: Arc<AggregateQueue>,
     core: Arc<NetworkCore>,
     encoding: String,
     data_mode: String,
@@ -333,7 +525,7 @@ pub struct NetworkRuntime {
 impl NetworkRuntime {
     fn new(
         max_clients: usize,
-        aggregate_tx: mpsc::SyncSender<Vec<u8>>,
+        aggregate: Arc<AggregateQueue>,
         core: Arc<NetworkCore>,
         encoding: String,
         data_mode: String,
@@ -343,7 +535,7 @@ impl NetworkRuntime {
             max_clients,
             tcp_client: Mutex::new(None),
             tcp_listener: Mutex::new(None),
-            aggregate_tx,
+            aggregate,
             core,
             encoding,
             data_mode,
@@ -369,7 +561,7 @@ impl NetworkRuntime {
                 self.encoding.clone(),
                 self.data_mode.clone(),
                 self.core.clone(),
-                self.aggregate_tx.clone(),
+                self.aggregate.clone(),
             )
             .map_err(|detail| AppError::new("network_start_failed", detail))?;
             spawned += 1;
@@ -390,7 +582,7 @@ impl NetworkRuntime {
             let encoding = self.encoding.clone();
             let data_mode = self.data_mode.clone();
             let core = self.core.clone();
-            let mirror_tx = self.aggregate_tx.clone();
+            let aggregate = self.aggregate.clone();
             std::thread::spawn(move || {
                 while running.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -406,7 +598,7 @@ impl NetworkRuntime {
                                 encoding.clone(),
                                 data_mode.clone(),
                                 core.clone(),
-                                mirror_tx.clone(),
+                                aggregate.clone(),
                             ) {
                                 log::error!("网络调试: TCP 对端注册失败: {error}");
                             }
@@ -442,7 +634,7 @@ impl NetworkRuntime {
             let running = self.running.clone();
             let encoding = self.encoding.clone();
             let data_mode = self.data_mode.clone();
-            let aggregate_tx = self.aggregate_tx.clone();
+            let aggregate = self.aggregate.clone();
             std::thread::spawn(move || {
                 let mut buf = vec![0u8; 65_535];
                 while running.load(Ordering::SeqCst) {
@@ -456,7 +648,7 @@ impl NetworkRuntime {
                                 source,
                                 &buf[..n],
                             );
-                            try_send_aggregate(&aggregate_tx, buf[..n].to_vec());
+                            aggregate.push_lossy(buf[..n].to_vec());
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -509,6 +701,7 @@ impl NetworkRuntime {
 impl SessionService for NetworkRuntime {
     fn shutdown(&self) {
         self.running.store(false, Ordering::SeqCst);
+        self.aggregate.close();
     }
 }
 
@@ -523,7 +716,7 @@ fn register_tcp_peer(
     encoding: String,
     data_mode: String,
     core: Arc<NetworkCore>,
-    mirror_tx: mpsc::SyncSender<Vec<u8>>,
+    aggregate: Arc<AggregateQueue>,
 ) -> Result<String, String> {
     let parent_id = parent_identity.session_id.as_str();
     let peer_addr = driver
@@ -573,7 +766,7 @@ fn register_tcp_peer(
         let should_log = crate::kernel::log_engine::session_log_is_active(&identity.session_id);
         let log_payload = if should_log { Some(data.clone()) } else { None };
         batcher.push(identity.clone(), data);
-        try_send_aggregate(&mirror_tx, mirror_payload);
+        aggregate.push_lossless(mirror_payload);
         if let Some(payload) = log_payload {
             crate::kernel::log_engine::try_send_session_log(
                 &log_tx,
@@ -818,11 +1011,14 @@ impl ProtocolAdapter for NetworkAdapter {
             .unwrap_or("dual")
             .to_string();
 
-        let (aggregate_tx, aggregate_rx) = mpsc::sync_channel(NETWORK_AGGREGATE_QUEUE_CAPACITY);
+        let aggregate = Arc::new(AggregateQueue::new(
+            NETWORK_AGGREGATE_QUEUE_CAPACITY,
+            NETWORK_AGGREGATE_PUSH_TIMEOUT,
+        ));
         let core = Arc::new(NetworkCore::new(transport.clone(), role.clone()));
         let side = Arc::new(NetworkRuntime::new(
             max_clients,
-            aggregate_tx,
+            aggregate.clone(),
             core.clone(),
             encoding,
             data_mode,
@@ -965,7 +1161,7 @@ impl ProtocolAdapter for NetworkAdapter {
         }
 
         let runtime = DataPlaneRuntime::spawn(Box::new(NetworkMuxDriver::new(
-            aggregate_rx,
+            aggregate,
             core.clone(),
             side.running.clone(),
         )));
@@ -994,18 +1190,96 @@ mod tests {
 
     #[test]
     fn aggregate_driver_reports_idle_and_data() {
-        let (tx, rx) = mpsc::channel();
+        let aggregate = Arc::new(AggregateQueue::new(8, Duration::from_millis(20)));
         let core = Arc::new(NetworkCore::new("tcp".into(), "client".into()));
         let running = Arc::new(AtomicBool::new(true));
-        let mut driver = NetworkMuxDriver::new(rx, core, running);
+        let mut driver = NetworkMuxDriver::new(aggregate.clone(), core, running);
         let mut buf = [0u8; 8];
         assert!(matches!(driver.read(&mut buf).unwrap(), ReadStatus::Idle));
-        tx.send(vec![1, 2, 3]).unwrap();
+        assert!(aggregate.push_lossy(vec![1, 2, 3]));
         assert!(matches!(
             driver.read(&mut buf).unwrap(),
             ReadStatus::Data(3)
         ));
         assert_eq!(&buf[..3], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn udp_overflow_becomes_an_explicit_gap_and_the_driver_keeps_running() {
+        let aggregate = Arc::new(AggregateQueue::new(1, Duration::from_millis(20)));
+        let core = Arc::new(NetworkCore::new("udp".into(), "server".into()));
+        let running = Arc::new(AtomicBool::new(true));
+        let mut driver = NetworkMuxDriver::new(aggregate.clone(), core, running);
+        let mut buf = [0u8; 8];
+        assert!(aggregate.push_lossy(vec![1]));
+        assert!(!aggregate.push_lossy(vec![2, 3]));
+        assert!(matches!(
+            driver.read(&mut buf).unwrap(),
+            ReadStatus::Gap {
+                dropped_events: 1,
+                dropped_bytes: 2,
+                reason: NETWORK_AGGREGATE_GAP_REASON,
+            }
+        ));
+        assert!(matches!(
+            driver.read(&mut buf).unwrap(),
+            ReadStatus::Data(1)
+        ));
+        assert_eq!(&buf[..1], &[1]);
+        assert!(aggregate.push_lossy(vec![4]));
+        assert!(matches!(
+            driver.read(&mut buf).unwrap(),
+            ReadStatus::Data(1)
+        ));
+        assert_eq!(&buf[..1], &[4]);
+        assert!(!aggregate.tcp_corrupted());
+    }
+
+    #[test]
+    fn tcp_overflow_waits_for_space_then_reports_gap_and_closes_instead_of_losing_bytes_silently() {
+        let aggregate = Arc::new(AggregateQueue::new(1, Duration::from_millis(20)));
+        assert!(aggregate.push_lossless(vec![1]));
+        let started = Instant::now();
+        assert!(!aggregate.push_lossless(vec![2, 3]));
+        assert!(
+            started.elapsed() >= Duration::from_millis(15),
+            "TCP must apply bounded backpressure before giving up"
+        );
+        assert!(aggregate.tcp_corrupted());
+
+        let core = Arc::new(NetworkCore::new("tcp".into(), "client".into()));
+        let running = Arc::new(AtomicBool::new(true));
+        let mut driver = NetworkMuxDriver::new(aggregate, core, running);
+        let mut buf = [0u8; 8];
+        assert!(matches!(
+            driver.read(&mut buf).unwrap(),
+            ReadStatus::Gap {
+                dropped_events: 1,
+                dropped_bytes: 2,
+                ..
+            }
+        ));
+        let error = driver.read(&mut buf).unwrap_err();
+        assert_eq!(error.kind, TransportErrorKind::ConnectionReset);
+        assert!(error.message.contains("aggregate backlog"));
+    }
+
+    #[test]
+    fn tcp_push_resumes_when_the_root_consumer_drains_space() {
+        let aggregate = Arc::new(AggregateQueue::new(1, Duration::from_millis(500)));
+        assert!(aggregate.push_lossless(vec![1]));
+        let push_aggregate = aggregate.clone();
+        let push = std::thread::spawn(move || push_aggregate.push_lossless(vec![2]));
+        assert!(matches!(
+            aggregate.pop_timeout(Duration::from_millis(200)),
+            AggregatePop::Data(data) if data == vec![1]
+        ));
+        assert!(push.join().expect("push thread"));
+        assert!(!aggregate.tcp_corrupted());
+        assert!(matches!(
+            aggregate.pop_timeout(Duration::from_millis(200)),
+            AggregatePop::Data(data) if data == vec![2]
+        ));
     }
 
     #[test]

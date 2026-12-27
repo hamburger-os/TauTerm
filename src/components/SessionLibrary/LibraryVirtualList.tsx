@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -26,6 +27,8 @@ interface LibraryVirtualListProps {
   rows: readonly LibraryRow[];
   ariaLabel: string;
   filterResetKey: string;
+  /** Roving tab-stop/focused row, kept mounted even when wheel scrolling moves it out of overscan. */
+  activeRowKey?: string | null;
   emptyContent: ReactNode | null;
   renderRow: (row: LibraryRow, index: number) => ReactNode;
   onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
@@ -40,7 +43,7 @@ interface LibraryVirtualListProps {
  */
 const LibraryVirtualList = memo(forwardRef<LibraryVirtualListHandle, LibraryVirtualListProps>(
   function LibraryVirtualList(
-    { rows, ariaLabel, filterResetKey, emptyContent, renderRow, onKeyDown },
+    { rows, ariaLabel, filterResetKey, activeRowKey = null, emptyContent, renderRow, onKeyDown },
     ref,
   ) {
     const containerRef = useRef<HTMLDivElement>(null);
@@ -90,6 +93,12 @@ const LibraryVirtualList = memo(forwardRef<LibraryVirtualListHandle, LibraryVirt
     const visibleCount = Math.max(1, Math.ceil(viewportHeight / LIBRARY_ROW_HEIGHT));
     const end = virtual ? Math.min(rows.length, start + visibleCount + OVERSCAN * 2) : rows.length;
     const visibleRows = virtual ? rows.slice(start, end) : rows;
+    const activeIndex = useMemo(() => (
+      virtual && activeRowKey ? rows.findIndex(row => row.key === activeRowKey) : -1
+    ), [rows, activeRowKey, virtual]);
+    const detachedActiveRow = (
+      activeIndex >= 0 && (activeIndex < start || activeIndex >= end)
+    ) ? rows[activeIndex] : null;
 
     return (
       <div
@@ -108,9 +117,24 @@ const LibraryVirtualList = memo(forwardRef<LibraryVirtualListHandle, LibraryVirt
             style={virtual ? { height: rows.length * LIBRARY_ROW_HEIGHT, position: "relative" } : undefined}
           >
             {virtual ? (
-              <div style={{ position: "absolute", top: start * LIBRARY_ROW_HEIGHT, left: 0, right: 0 }}>
-                {visibleRows.map((row, offset) => renderRow(row, start + offset))}
-              </div>
+              <>
+                <div style={{ position: "absolute", top: start * LIBRARY_ROW_HEIGHT, left: 0, right: 0 }}>
+                  {visibleRows.map((row, offset) => renderRow(row, start + offset))}
+                </div>
+                {detachedActiveRow && (
+                  <div
+                    key={detachedActiveRow.key}
+                    style={{
+                      position: "absolute",
+                      top: activeIndex * LIBRARY_ROW_HEIGHT,
+                      left: 0,
+                      right: 0,
+                    }}
+                  >
+                    {renderRow(detachedActiveRow, activeIndex)}
+                  </div>
+                )}
+              </>
             ) : (
               visibleRows.map((row, index) => renderRow(row, index))
             )}

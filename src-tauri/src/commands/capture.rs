@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::kernel::evidence_capture::{
-    CaptureStartMetadata, EvidenceCaptureManager, EvidenceCaptureStatus, ReplayEventsPage,
-    ReplayOpenResult, EVIDENCE_SUBSCRIPTION_CAPACITY,
+    CaptureStartMetadata, EvidenceCaptureLimits, EvidenceCaptureManager, EvidenceCaptureStatus,
+    ReplayEventsPage, ReplayOpenResult, EVIDENCE_SUBSCRIPTION_CAPACITY,
 };
 use crate::transport::SubscriptionFilter;
 
@@ -82,6 +82,23 @@ pub async fn evidence_capture_start(
             log_dir,
         )
     };
+
+    let capture_supported = app
+        .state::<AppState>()
+        .plugins
+        .manifest_by_str(&plugin_id)
+        .is_some_and(|manifest| {
+            manifest
+                .capabilities
+                .iter()
+                .any(|capability| capability == "evidence_capture")
+        });
+    if !capture_supported {
+        return Err(capture_error(
+            "capture_unsupported",
+            format!("evidence capture is not available for plugin '{plugin_id}'"),
+        ));
+    }
 
     let default_path = EvidenceCaptureManager::build_default_capture_path(&log_dir, &session_id);
     let target_path = if choose_path.unwrap_or(false) {
@@ -279,6 +296,22 @@ pub fn evidence_capture_status(
     state: State<'_, AppState>,
 ) -> Result<Vec<EvidenceCaptureStatus>, AppError> {
     Ok(state.evidence_capture.list_statuses())
+}
+
+#[tauri::command]
+pub fn evidence_capture_limits() -> EvidenceCaptureLimits {
+    EvidenceCaptureManager::limits()
+}
+
+#[tauri::command]
+pub fn evidence_capture_replay_highlights(
+    state: State<'_, AppState>,
+    replay_id: String,
+) -> Result<ReplayEventsPage, AppError> {
+    state
+        .evidence_capture
+        .read_replay_highlights(&replay_id)
+        .map_err(|detail| capture_error("capture_replay_read_failed", detail))
 }
 
 #[tauri::command]

@@ -18,6 +18,8 @@ interface ManagedDecoration {
   decoration: IDecoration | undefined;
 }
 
+const INHERIT_SESSION_OVERRIDE: SessionHighlightOverride = { mode: "inherit" };
+
 function playTriggerBeep(): void {
   try {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -68,7 +70,7 @@ export function useTerminalHighlights(
 
   const decorationsRef = useRef<ManagedDecoration[]>([]);
   const watermarkMarkerRef = useRef<IMarker | null>(null);
-  const lastRowSeenMatchKeysRef = useRef<Set<string>>(new Set());
+  const rowMatchKeysRef = useRef<Map<number, Set<string>>>(new Map());
   const lastTriggerAtRef = useRef<Map<string, number>>(new Map());
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
@@ -100,7 +102,7 @@ export function useTerminalHighlights(
   }, []);
 
   const sessionOverride: SessionHighlightOverride = savedSessionId
-    ? (persistedOverrides[savedSessionId] ?? { mode: "inherit" })
+    ? (persistedOverrides[savedSessionId] ?? INHERIT_SESSION_OVERRIDE)
     : localOverride;
 
   const compiledRules = useMemo(
@@ -118,7 +120,7 @@ export function useTerminalHighlights(
       try { watermarkMarkerRef.current.dispose(); } catch { /* ignore */ }
       watermarkMarkerRef.current = null;
     }
-    lastRowSeenMatchKeysRef.current.clear();
+    rowMatchKeysRef.current.clear();
   }, []);
 
   const disposeRowDecorations = useCallback((rowIndex: number) => {
@@ -236,7 +238,7 @@ export function useTerminalHighlights(
   // Attach incremental write-parsed scanner and rescan recent lines on rule changes.
   useEffect(() => {
     clearDecorations();
-    setMatchCounts({});
+    setMatchCounts(prev => (Object.keys(prev).length === 0 ? prev : {}));
     if (!terminal || compiledRules.length === 0) return;
 
     const placeWatermark = (rowIndex: number) => {
@@ -253,48 +255,88 @@ export function useTerminalHighlights(
       }
     };
 
+    const scanRow = (rowIndex: number, emitTriggers: boolean): Set<string> => {
+      const keys = applyRowMatches(
+        terminal,
+        rowIndex,
+        emitTriggers,
+        rowMatchKeysRef.current.get(rowIndex) ?? null,
+      );
+      if (keys.size > 0) rowMatchKeysRef.current.set(rowIndex, keys);
+      else rowMatchKeysRef.current.delete(rowIndex);
+      return keys;
+    };
+
+    const scanVisibleRows = (emitTriggers: boolean) => {
+      const activeBuffer = terminal.buffer.active;
+      const endRow = activeBuffer.length - 1;
+      if (endRow < 0) return;
+      const rows = Math.max(1, terminal.rows);
+      const startRow = Math.max(0, Math.min(activeBuffer.viewportY, endRow));
+      const lastRow = Math.min(endRow, startRow + rows - 1);
+      for (let row = startRow; row <= lastRow; row += 1) {
+        scanRow(row, emitTriggers);
+      }
+    };
+
     const buffer = terminal.buffer.active;
     const totalRows = buffer.length;
     const scanStart = Math.max(0, totalRows - Math.min(terminal.rows * 4, 240));
-    let lastKeys = new Set<string>();
     for (let row = scanStart; row < totalRows; row += 1) {
-      lastKeys = applyRowMatches(terminal, row, false, null);
+      const keys = applyRowMatches(terminal, row, false, null);
+      if (keys.size > 0) rowMatchKeysRef.current.set(row, keys);
     }
-    lastRowSeenMatchKeysRef.current = lastKeys;
     if (totalRows > 0) {
       placeWatermark(totalRows - 1);
     }
 
+    let lastEndRow = totalRows - 1;
     const disposable = terminal.onWriteParsed(() => {
       const activeBuffer = terminal.buffer.active;
       const endRow = activeBuffer.length - 1;
       if (endRow < 0) return;
+      if (endRow < lastEndRow) {
+        // The buffer was reset/trimmed; old row-indexed de-duplication keys are no longer valid.
+        rowMatchKeysRef.current.clear();
+      }
+      lastEndRow = endRow;
 
       // xterm automatically shifts IMarker.line when scrollback rolls, so
       // full-scrollback streaming never stalls even while buffer.length stays constant.
       const wm = watermarkMarkerRef.current;
       const watermarkRow = wm && !wm.isDisposed && wm.line >= 0 ? wm.line : -1;
-      const startRow = watermarkRow < 0
-        ? Math.max(0, endRow - terminal.rows)
-        : Math.max(0, Math.min(watermarkRow, endRow));
-
-      for (let row = startRow; row <= endRow; row += 1) {
-        const isRescanningWatermark = row === watermarkRow;
-        const keys = applyRowMatches(
-          terminal,
-          row,
-          true,
-          isRescanningWatermark ? lastRowSeenMatchKeysRef.current : null,
-        );
-        if (row === endRow) {
-          lastRowSeenMatchKeysRef.current = keys;
+      const cursorAbsRow = activeBuffer.baseY + activeBuffer.cursorY;
+      const isAlternateBuffer = activeBuffer.type !== "normal";
+      const cursorMovedAboveWatermark = watermarkRow >= 0 && cursorAbsRow < watermarkRow;
+      if (isAlternateBuffer || cursorMovedAboveWatermark || watermarkRow < 0) {
+        // TUI apps redraw the alternate buffer/lines above the watermark via cursor addressing;
+        // a tail-only watermark would miss them. Re-scan the visible viewport and rely on the
+        // per-row key map so unchanged matches are neither re-counted nor re-triggered.
+        scanVisibleRows(true);
+      } else {
+        const startRow = Math.max(0, Math.min(watermarkRow, endRow));
+        for (let row = startRow; row <= endRow; row += 1) {
+          scanRow(row, true);
         }
       }
       placeWatermark(endRow);
     });
 
+    const bufferDisposable = terminal.buffer.onBufferChange(() => {
+      // Normal/alternate buffers use different row identities; drop stale decorations and keys.
+      clearDecorations();
+      lastEndRow = -1;
+      const endRow = terminal.buffer.active.length - 1;
+      if (endRow >= 0) {
+        scanVisibleRows(true);
+        placeWatermark(endRow);
+        lastEndRow = endRow;
+      }
+    });
+
     return () => {
       disposable.dispose();
+      bufferDisposable.dispose();
       clearDecorations();
     };
   }, [terminal, compiledRules, applyRowMatches, clearDecorations]);

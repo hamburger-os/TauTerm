@@ -1,7 +1,7 @@
 // Real-WebView rendering / throughput benchmark (performance gate input, not a PR test).
 //
 // Run with `npm run test:e2e:perf` (or `TAUTERM_E2E_PERF=1 npm run test:e2e`).
-// This spec is env-gated so the default Runtime E2E selection (23 runtime tests + 2
+// This spec is env-gated so the default Runtime E2E selection (30 runtime tests + 2
 // fault-injection tests) and the fault-injection selection are unchanged.
 //
 // What is measured, all inside the real E2E TauTerm WebView:

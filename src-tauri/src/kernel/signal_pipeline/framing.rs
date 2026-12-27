@@ -149,6 +149,17 @@ impl ByteFramer {
         self.dropped_frames = 0;
     }
 
+    /// A transport gap is an explicit discontinuity: discard any partial frame without touching
+    /// the cumulative counters. The partial bytes are counted as one dropped frame so consumers
+    /// can see that framing was interrupted rather than silently stitching bytes across the gap.
+    pub fn reset_on_gap(&mut self) {
+        let had_partial = !self.buf.is_empty();
+        self.buf.clear();
+        if had_partial {
+            self.dropped_frames = self.dropped_frames.saturating_add(1);
+        }
+    }
+
     /// Feed raw bytes and invoke `on_frame` for each complete frame.
     pub fn push(&mut self, chunk: &[u8], mut on_frame: impl FnMut(&[u8])) {
         if chunk.is_empty() {
@@ -297,4 +308,81 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect(framer: &mut ByteFramer, chunk: &[u8]) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        framer.push(chunk, |frame| frames.push(frame.to_vec()));
+        frames
+    }
+
+    #[test]
+    fn line_framing_handles_split_chunks_crlf_and_oversized_lines() {
+        let mut framer = ByteFramer::new(&FramingMode::Line {
+            delimiter: "\n".into(),
+            max_bytes: 16,
+        })
+        .unwrap();
+        assert!(collect(&mut framer, b"one\r").is_empty());
+        assert_eq!(
+            collect(&mut framer, b"\ntwo\n"),
+            vec![b"one".to_vec(), b"two".to_vec()]
+        );
+        assert!(collect(&mut framer, b"0123456789abcdefX\n").is_empty());
+        assert_eq!(framer.dropped_frames(), 1);
+    }
+
+    #[test]
+    fn delimiter_framing_extracts_between_start_and_end_across_chunks() {
+        let mut framer = ByteFramer::new(&FramingMode::Delimiter {
+            start_hex: Some("AA 55".into()),
+            end_hex: "0D 0A".into(),
+            max_bytes: 16,
+        })
+        .unwrap();
+        assert!(collect(&mut framer, &[0x00, 0xAA]).is_empty());
+        assert_eq!(
+            collect(&mut framer, &[0x55, 0x10, 0x20, 0x0D, 0x0A]),
+            vec![vec![0x10, 0x20]]
+        );
+        assert_eq!(framer.dropped_frames(), 0);
+    }
+
+    #[test]
+    fn fixed_length_sync_header_and_gap_reset_do_not_expose_stitched_frames() {
+        let mut framer = ByteFramer::new(&FramingMode::FixedLength {
+            length: 4,
+            sync_header_hex: Some("AA 55".into()),
+        })
+        .unwrap();
+        assert!(collect(&mut framer, &[0x00, 0xAA]).is_empty());
+        assert_eq!(
+            collect(&mut framer, &[0x55, 0x01, 0x02]),
+            vec![vec![0xAA, 0x55, 0x01, 0x02]]
+        );
+
+        let mut reset = ByteFramer::new(&FramingMode::FixedLength {
+            length: 2,
+            sync_header_hex: None,
+        })
+        .unwrap();
+        assert!(collect(&mut reset, &[0x01]).is_empty());
+        reset.reset_on_gap();
+        assert_eq!(reset.dropped_frames(), 1);
+        assert_eq!(collect(&mut reset, &[0x02, 0x03]), vec![vec![0x02, 0x03]]);
+    }
+
+    #[test]
+    fn pass_through_emits_chunks_and_has_no_partial_state() {
+        let mut framer = ByteFramer::new(&FramingMode::PassThrough).unwrap();
+        assert_eq!(collect(&mut framer, b""), Vec::<Vec<u8>>::new());
+        assert_eq!(collect(&mut framer, b"abc"), vec![b"abc".to_vec()]);
+        framer.reset_on_gap();
+        assert_eq!(framer.dropped_frames(), 0);
+        assert_eq!(collect(&mut framer, b"def"), vec![b"def".to_vec()]);
+    }
 }

@@ -204,7 +204,9 @@ export default function SerialControlPanel({
     try {
       const result = await sendControl({ op: "pulse_break", durationMs: breakDurationMs });
       if (result) {
-        commitLineState(result.targetRuntimeId, { breakActive: false });
+        commitLineState(result.targetRuntimeId, {
+          breakActive: result.response.breakActive ?? false,
+        });
       }
     } finally {
       if (mountedRef.current) setBusy(false);

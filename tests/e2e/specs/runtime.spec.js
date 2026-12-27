@@ -391,6 +391,7 @@ describe("TauTerm runtime smoke", () => {
     for (const entry of await $$('[data-testid="session-entry"]')) {
       const name = await entry.getAttribute("data-session-name");
       if (/^e2e (tcp|udp|server) \d+$/i.test(name)
+        || /^e2e shell \d+$/i.test(name)
         || /^TFTP @ /.test(name)
         || /^FTP (?:@ |laboratory )/.test(name)) previousFixtures.push(name);
     }
@@ -1483,6 +1484,201 @@ describe("TauTerm runtime smoke", () => {
       try { await removeSession(fromTemplate); } catch (error) { console.error("template asset cleanup failed", error); }
       try { await removeSession(beta); } catch (error) { console.error("beta cleanup failed", error); }
       try { await removeSession(alpha); } finally { await peer.close(); }
+    });
+  });
+
+  it("opens a saved terminal session without a highlight render loop", async () => {
+    const stamp = Date.now();
+    const name = `e2e shell ${stamp}`;
+    await withCleanup(async () => {
+      await testId("new-session-button").click();
+      await testId("connection-type-local-shell").click();
+      await fill(testId("session-name"), name);
+      await testId("save-session").click();
+      await testId("connect-dialog-overlay").waitForExist({ reverse: true });
+      await (await sessionEntry(name)).waitForDisplayed();
+      await sessionAction(name, "connect");
+      await browser.waitUntil(async () => browser.execute(() => {
+        const terminal = document.querySelector(".xterm");
+        return Boolean(terminal && terminal.getBoundingClientRect().height > 0);
+      }), { timeout: 20_000, timeoutMsg: "Saved terminal surface did not render" });
+
+      // Regression: a saved-session terminal without a highlight override used to create a fresh
+      // fallback object each render, re-running the rule effect and blocking the WebView forever.
+      await browser.pause(600);
+      const responsive = await browser.execute(() => new Promise(resolve => {
+        const started = performance.now();
+        requestAnimationFrame(() => resolve(performance.now() - started < 1500));
+      }));
+      expect(responsive).toBe(true);
+      expect(await testId("app-root").isDisplayed()).toBe(true);
+    }, async () => {
+      try { await removeSession(name); } catch (error) { console.error("shell cleanup failed", error); }
+    });
+  });
+
+  it("captures a TCP session, records a marker, and opens the read-only replay overlay", async () => {
+    const peer = await tcpFixture();
+    const stamp = Date.now();
+    const name = `e2e tcp ${stamp}`;
+    await withCleanup(async () => {
+      await createNetwork(name, "tcp", peer.port, "client");
+      await testId("capture-toggle").click();
+      await testId("capture-popover").waitForDisplayed();
+      await testId("capture-start").click();
+      await testId("capture-stop-quick").waitForDisplayed();
+      await testId("capture-toggle").click();
+      await testId("capture-popover").waitForExist({ reverse: true });
+
+      await send("capture-payload");
+      await received("ECHO:capture-payload");
+
+      await testId("capture-toggle").click();
+      await testId("capture-marker-input").waitForDisplayed();
+      await fill(testId("capture-marker-input"), "e2e capture marker");
+      await browser.keys("Enter");
+      await browser.pause(250);
+      await testId("capture-stop").click();
+      await browser.waitUntil(async () => (await testId("capture-recent-replay")).isExisting(), {
+        timeout: 10_000,
+        timeoutMsg: "Stopped capture did not appear in recent captures",
+      });
+      await testId("capture-recent-replay").click();
+      await testId("capture-replay-overlay").waitForDisplayed();
+      await browser.waitUntil(async () => browser.execute(() => {
+        const overlay = document.querySelector('[data-testid="capture-replay-overlay"]');
+        return Boolean(overlay && overlay.innerText.includes("e2e capture marker"));
+      }), { timeout: 15_000, timeoutMsg: "Replay overlay did not show the full marker index" });
+      expect(await testId("replay-play-toggle").isEnabled()).toBe(true);
+      await browser.keys("Escape");
+      await testId("capture-replay-overlay").waitForExist({ reverse: true });
+    }, async () => {
+      try { await browser.keys("Escape"); } catch { /* ignore */ }
+      try {
+        await browser.executeAsync(async (sessionName, done) => {
+          try {
+            const tabs = await window.__TAURI_INTERNALS__.invoke("get_tabs");
+            const tab = tabs.find(item => item.name === sessionName);
+            if (tab) {
+              await window.__TAURI_INTERNALS__.invoke("evidence_capture_stop", {
+                sessionId: tab.id,
+                runtimeId: tab.runtimeId,
+              });
+            }
+          } catch { /* capture may already be stopped */ }
+          done(null);
+        }, name);
+      } catch (error) { console.error("capture cleanup failed", error); }
+      try { await removeSession(name); } finally { await peer.close(); }
+    });
+  });
+
+  it("keeps SendBar broadcast sync as an explicit unchecked opt-in", async () => {
+    const alphaPeer = await tcpFixture();
+    const betaPeer = await tcpFixture();
+    const stamp = Date.now();
+    const alpha = `e2e tcp ${stamp}`;
+    const beta = `e2e tcp ${stamp + 1}`;
+    await withCleanup(async () => {
+      await createNetwork(alpha, "tcp", alphaPeer.port, "client");
+      await createNetwork(beta, "tcp", betaPeer.port, "client");
+
+      await testId("broadcast-toggle").click();
+      await testId("broadcast-popover").waitForDisplayed();
+      await browser.execute(() => {
+        for (const checkbox of document.querySelectorAll('[data-testid^="broadcast-target-"]')) {
+          if (!checkbox.checked) checkbox.click();
+        }
+      });
+      await browser.pause(120);
+      await browser.execute(() => {
+        document.querySelector('[data-testid="broadcast-enable-toggle"]')?.click();
+      });
+      await testId("broadcast-stop").waitForDisplayed();
+      await browser.keys("Escape");
+      await testId("broadcast-popover").waitForExist({ reverse: true });
+
+      // Inactive kept-alive Pane surfaces also mount a hidden SendBar; select the visible one.
+      const toggle = await visibleTestId("sendbar-broadcast-toggle");
+      await toggle.waitForDisplayed();
+      expect(await toggle.isSelected()).toBe(false);
+
+      await send("alpha-only");
+      await browser.waitUntil(() => betaPeer.clients[0]?.received.includes("alpha-only"), {
+        timeout: 10_000,
+        timeoutMsg: "SendBar input did not reach the active session without broadcast opt-in",
+      });
+      await browser.pause(250);
+      expect(alphaPeer.clients[0]?.received.includes("alpha-only") ?? false).toBe(false);
+
+      await toggle.click();
+      expect(await toggle.isSelected()).toBe(true);
+      await send("fanout-both");
+      await browser.waitUntil(
+        () => betaPeer.clients[0]?.received.includes("fanout-both")
+          && alphaPeer.clients[0]?.received.includes("fanout-both"),
+        { timeout: 10_000, timeoutMsg: "Explicit broadcast opt-in did not reach both sessions" },
+      );
+    }, async () => {
+      try {
+        if (await testId("broadcast-stop").isExisting()) await testId("broadcast-stop").click();
+      } catch { /* broadcast may not be active */ }
+      try { await removeSession(beta); } catch (error) { console.error("beta cleanup failed", error); }
+      try { await removeSession(alpha); } catch (error) { console.error("alpha cleanup failed", error); }
+      await Promise.allSettled([alphaPeer.close(), betaPeer.close()]);
+    });
+  });
+
+  it("exposes full framing and extractor parameter editing in the Signal Plotter", async () => {
+    const peer = await tcpFixture();
+    const stamp = Date.now();
+    const name = `e2e tcp ${stamp}`;
+    await withCleanup(async () => {
+      await createNetwork(name, "tcp", peer.port, "client");
+      const expanded = await browser.execute(() => {
+        const panels = [...document.querySelectorAll('[data-testid="signal-plotter-panel"]')];
+        let found = false;
+        for (const panel of panels) {
+          let node = panel.parentElement;
+          while (node && node !== document.body) {
+            const button = [...node.children].find(child => child.matches?.('button[aria-expanded]'));
+            if (button) {
+              if (button.getAttribute("aria-expanded") === "false") button.click();
+              found = true;
+              break;
+            }
+            node = node.parentElement;
+          }
+        }
+        return found;
+      });
+      expect(expanded).toBe(true);
+      const panel = await visibleTestId("signal-plotter-panel");
+      await (await panel.$("summary")).click();
+      const extractorKind = await panel.$('[data-testid="plotter-extractor-kind"]');
+      await extractorKind.selectByAttribute("value", "json");
+      await expect(extractorKind).toHaveValue("json");
+      // Scope to the selected visible panel: kept-alive Pane surfaces also mount a Signal
+      // Plotter, so a document-wide first match can belong to a hidden pane.
+      await browser.waitUntil(async () => Boolean(await panel.$('[data-testid="plotter-add-mapping"]')), {
+        timeout: 10_000,
+        timeoutMsg: "JSON mapping editor did not render",
+      });
+      const addButtons = await panel.$$('[data-testid="plotter-add-mapping"]');
+      const beforeCount = (await panel.$$('[data-testid="plotter-mapping-card"]')).length;
+      await addButtons[0].click();
+      await browser.waitUntil(async () => (
+        (await panel.$$('[data-testid="plotter-mapping-card"]')).length === beforeCount + 1
+      ), { timeout: 5_000, timeoutMsg: "Add mapping did not create a new JSON field" });
+      const framingKind = await panel.$('[data-testid="plotter-framing-kind"]');
+      await framingKind.selectByAttribute("value", "delimiter");
+      await browser.waitUntil(async () => Boolean(await panel.$('[data-testid="plotter-start-hex"]')), {
+        timeout: 5_000,
+        timeoutMsg: "Delimiter framing fields did not render",
+      });
+      expect(await (await panel.$('[data-testid="plotter-end-hex"]')).isDisplayed()).toBe(true);
+    }, async () => {
+      try { await removeSession(name); } finally { await peer.close(); }
     });
   });
 

@@ -33,14 +33,14 @@ Transport 不使用一个万能接口硬塞所有能力。基础语义分为：
 - datagram
 - stream listener
 
-`read` 必须显式区分 `Data / Idle / Eof`。不得再通过“不同 I/O loop 对 `Ok(0)` 的不同解释”表达 EOF。
+`read` 必须显式区分 `Data / Idle / Eof / Gap`。不得再通过“不同 I/O loop 对 `Ok(0)` 的不同解释”表达 EOF；`Gap` 表示驱动主动跳过了字节（例如有界网络聚合队列或 UDP 溢出），必须作为逐订阅者 `DataPlaneEvent::Gap` 交付，不能当作普通空闲或继续无缝流。
 
 ## DataPlane
 
 单个 transport runtime 是真实底层资源的唯一生命周期 owner。共享模式下资源由 DataPlane actor 持有；进入 Exclusive lease 后，同一个通用 byte-stream driver 临时移动到 lease owner，释放 lease 后再归还 actor。外部不能直接取得具体 `serialport`、socket 或 PTY handle，只能通过 cloneable DataPlane handle：
 
 - `write`
-- `subscribe` / `subscribe_with_filter` 接收带时间戳（`EventTimestamp`：`wall_unix_ns` + `mono_ns` + `ClockDomain`）的数据事件（`Data` / `Tx` / `Gap` / `Closed`），支持 `SubscriptionFilter::presentation()` 与 `SubscriptionFilter::evidence()` 区分展示流与证据流；
+- `subscribe` / `subscribe_with_filter` 接收带时间戳（`EventTimestamp`：`wall_unix_ns` + `mono_ns` + `ClockDomain`）的数据事件（`Data` / `Tx` / `Gap` / `Closed`），支持 `SubscriptionFilter::presentation()` 与 `SubscriptionFilter::evidence()` 区分展示流与证据流；`subscribe_confirmed` / `subscribe_with_filter_confirmed` 额外等待 actor 确认订阅者已安装后才返回，供用户触发的脚本/自动应答、证据抓包与信号提取消费者使用，避免启动瞬间的在途读取把首批字节只发布给已有订阅者而遗漏新订阅者；
 - `control` 通用控制命令挂钩（`TransportControlRequest` / `TransportControlResponse`，经 `SessionIo::control_async` 异步派发至驱动 actor；当前 `SerialDriver` 已实现 `set_dtr`/`set_rts`/`set_break`/`pulse_break`/`read_modem_status`，未实现的驱动返回 `Unsupported` 且不关闭活动连接）；
 - `shutdown`
 - 可选能力句柄，例如 TerminalControl（非致命 resize 错误仅返回给调用方，不关闭活动会话；仅真实远端断开/重置/设备移除才转入 `Closed`）
@@ -50,7 +50,7 @@ Transport 不使用一个万能接口硬塞所有能力。基础语义分为：
 
 每个 DataPlane subscription 都使用**有界 backlog**，并在创建时携带稳定的 consumer identity 供诊断日志定位具体消费者。通用消费者使用默认消息容量；对 burst 特征有明确需求的消费者可以显式指定自己的 message capacity，但容量必须有限且不得退化成无界队列。actor 发布数据时不能因为某个消费者变慢而阻塞底层 I/O，也不能为了保住消费者而让内存无界增长；订阅被摘除时会记录结构化终止原因，例如 backlog exceeded（含该订阅容量）或 runtime stopped，消费者不得再把所有 channel disconnect 模糊成同一种错误。
 
-需要透明字节完整性的消费者必须让自己的下游阻塞与 DataPlane pump 隔离，并根据协议/线速选择有依据的有限 burst 容量；如果 subscription 本身仍被摘除，则把明确的终止原因作为自身失败向上层暴露，不能静默丢 chunk 后继续伪装正常。关闭广播同样使用非阻塞发送：队列已满的消费者直接摘除，不能让 transport actor 在 shutdown 路径上死锁。
+需要透明字节完整性的消费者必须让自己的下游阻塞与 DataPlane pump 隔离，并根据协议/线速选择有依据的有限 burst 容量；如果 subscription 本身仍被摘除，则把明确的终止原因作为自身失败向上层暴露，不能静默丢 chunk 后继续伪装正常。关闭广播同样使用非阻塞发送：先尝试交付所有已累计但未上报的 Gap，再发送 `Closed`；若队列仍满，消费者被摘除，但 `DataPlaneSubscriptionEnd::BacklogExceeded` 必须携带 `unreported_gap_events` / `unreported_gap_bytes`，消费者在 channel 断开后据此补记证据。Runtime 停止路径也先尝试交付 pending Gap，无法交付时同样转为带未上报计数的 `BacklogExceeded`；不能让 transport actor 在 shutdown 路径上阻塞或死锁。
 
 普通共享写入和终端 resize 使用**确认式 ACK**：调用结果只在 transport actor 实际执行底层驱动操作后完成，因此 TX 日志、终端 TX 展示和错误返回不会把“已排队”误当成“已经写入设备”。Transport 同时提供同步与异步等待入口，但两者用途严格区分：同步入口只允许 worker / Rust 内部阻塞路径使用；WebView/Tauri 高频路径必须通过 `src-tauri/src/ipc_transport.rs` 的 async command 和 SessionIo async API 等待 ACK，绝不能让同步 Tauri command 在应用主线程上执行 `recv()`。
 
@@ -72,7 +72,7 @@ Exclusive: protocol worker ──owns──> BlockingByteStream + unread handoff
 Shared:    DataPlane actor ──owns──> BlockingByteStream
 ```
 
-独占申请首先通过 DataPlane 的原子 admission 状态阻止新的共享 write/resize，并禁止 actor 再启动新的物理 read；actor 随后把完整 `Box<dyn BlockingByteStream>` 移交给 lease。若独占申请发生时已有一次 read 在进行，该 read 返回但尚未发布给共享订阅者的字节必须进入 handoff buffer，并与 driver 一起交给 lease。启动阶段尚未投递给任何订阅者的 startup bytes 同样属于未消费输入，也随 lease 一起移交。协议 worker 读取时先消费这些 prefetched bytes，再直接执行 driver 的 `read / write_all / flush`。
+独占申请首先通过 DataPlane 的原子 admission 状态阻止新的共享 write/resize，并禁止 actor 再启动新的物理 read；actor 随后调用驱动的 `prepare_exclusive()` 清理瞬态线路状态（例如尚未到期的串口 BREAK 脉冲），再把完整 `Box<dyn BlockingByteStream>` 移交给 lease。若独占申请发生时已有一次 read 在进行，该 read 返回但尚未发布给共享订阅者的字节必须进入 handoff buffer，并与 driver 一起交给 lease。启动阶段尚未投递给任何订阅者的 startup bytes 同样属于未消费输入，也随 lease 一起移交。协议 worker 读取时先消费这些 prefetched bytes，再直接执行 driver 的 `read / write_all / flush`。
 
 这一交接规则保证所有权切换是无损的：远端恰好在切换边界发送的 `C`、`NAK`、ZModem 初始化帧等不能被终端提前消费或被传输适配层清空。Inline 适配层因此禁止在取得 lease 后无条件 purge/flush RX；若协议本身需要丢弃噪声或跨文件残留，只能按该协议的同步规则在协议模块内部有限处理。
 

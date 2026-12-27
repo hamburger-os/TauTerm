@@ -10,6 +10,8 @@ import SplitView from "./Layout/SplitView";
 import { useSplitLayout } from "../context/SplitLayoutContext";
 import { useToast } from "../context/ToastContext";
 import { useTranslation } from "react-i18next";
+import { useState } from "react";
+import { formatAppError } from "../utils/appError";
 
 interface TabContentDispatcherProps {
   onEditAsset?: (assetId: string) => void;
@@ -32,7 +34,23 @@ export default function TabContentDispatcher({ onEditAsset, onSaveInstanceAs, on
     resizeSplit,
     openAsset,
     moveViewToPane,
+    workspaceLayoutInvalid,
+    resetInvalidWorkspaceLayout,
   } = useSplitLayout();
+  const [resettingLayout, setResettingLayout] = useState(false);
+
+  const handleResetLayout = async () => {
+    if (resettingLayout) return;
+    setResettingLayout(true);
+    try {
+      await resetInvalidWorkspaceLayout();
+      showToast("success", t("session.workspaceLayoutResetSuccess"));
+    } catch (error) {
+      showToast("error", t("session.workspaceLayoutResetFailed", { error: formatAppError(error) }));
+    } finally {
+      setResettingLayout(false);
+    }
+  };
 
   return (
     <SplitView
@@ -48,6 +66,9 @@ export default function TabContentDispatcher({ onEditAsset, onSaveInstanceAs, on
       onEditAsset={onEditAsset}
       onSaveInstanceAs={onSaveInstanceAs}
       onRequestDeleteAssets={onRequestDeleteAssets}
+      layoutRecoveryNeeded={workspaceLayoutInvalid}
+      layoutRecoveryBusy={resettingLayout}
+      onResetInvalidLayout={() => { void handleResetLayout(); }}
       onDropAssetsOnPane={(assetIds, paneId) => {
         const [first, ...rest] = assetIds;
         if (!first) return;

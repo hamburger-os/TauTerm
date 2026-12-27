@@ -101,7 +101,7 @@ impl SessionIo {
         self.primary
             .as_ref()
             .ok_or(SessionIoError::NoPrimaryDataPlane)?
-            .subscribe(consumer)
+            .subscribe_confirmed(consumer)
             .map_err(Into::into)
     }
 
@@ -126,7 +126,7 @@ impl SessionIo {
         self.primary
             .as_ref()
             .ok_or(SessionIoError::NoPrimaryDataPlane)?
-            .subscribe_with_filter(consumer, capacity_messages, filter)
+            .subscribe_with_filter_confirmed(consumer, capacity_messages, filter)
             .map_err(Into::into)
     }
 
