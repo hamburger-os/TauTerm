@@ -283,14 +283,7 @@ impl BlockingByteStream for NetworkMuxDriver {
         if !self.pending.is_empty() {
             return Ok(ReadStatus::Data(self.drain(buf)));
         }
-        if let Some(gap) = self.aggregate.take_gap() {
-            return Ok(ReadStatus::Gap {
-                dropped_events: gap.dropped_events,
-                dropped_bytes: gap.dropped_bytes,
-                reason: gap.reason,
-            });
-        }
-        if self.aggregate.tcp_corrupted() {
+        if self.aggregate.close_required() {
             return Err(TransportError::new(
                 TransportErrorKind::ConnectionReset,
                 "network_aggregate_overflow",
@@ -302,6 +295,11 @@ impl BlockingByteStream for NetworkMuxDriver {
                 self.pending.extend(data);
                 Ok(ReadStatus::Data(self.drain(buf)))
             }
+            AggregatePop::Gap(gap) => Ok(ReadStatus::Gap {
+                dropped_events: gap.dropped_events,
+                dropped_bytes: gap.dropped_bytes,
+                reason: gap.reason,
+            }),
             AggregatePop::Timeout => Ok(ReadStatus::Idle),
             AggregatePop::Closed => Ok(ReadStatus::Eof),
         }
@@ -334,15 +332,20 @@ struct AggregateGap {
 
 enum AggregatePop {
     Data(Vec<u8>),
+    Gap(AggregateGap),
     Timeout,
     Closed,
 }
 
+enum AggregateEntry {
+    Data(Vec<u8>),
+    Gap(AggregateGap),
+}
+
 struct AggregateQueueInner {
-    data: VecDeque<Vec<u8>>,
+    entries: VecDeque<AggregateEntry>,
+    data_count: usize,
     closed: bool,
-    pending_gap_events: u64,
-    pending_gap_bytes: u64,
     gap_reason: &'static str,
     tcp_corrupted: bool,
 }
@@ -352,9 +355,11 @@ struct AggregateQueueInner {
 /// TCP is an ordered byte stream: a dropped chunk would corrupt every later consumer, so a TCP
 /// producer waits for bounded capacity (the peer's reader thread applies backpressure). If the
 /// root actor is stalled past that deadline, the queue records an explicit gap and marks the TCP
-/// mirror as corrupted; the driver reports the gap and then closes the session instead of
-/// continuing with hidden missing bytes. UDP datagrams are inherently lossy: a full queue records
-/// a per-session gap and the driver reports it to evidence/signal subscribers.
+/// mirror as corrupted; the driver first delivers all data accepted before the gap, then the gap,
+/// then closes the session instead of continuing with hidden missing bytes. Any later TCP data
+/// before close is folded into the trailing gap. UDP datagrams are inherently lossy: a full queue
+/// inserts a per-session gap at the drop point so it is delivered after older queued data and before
+/// later accepted datagrams.
 struct AggregateQueue {
     inner: Mutex<AggregateQueueInner>,
     data_ready: Condvar,
@@ -367,10 +372,9 @@ impl AggregateQueue {
     fn new(capacity: usize, push_timeout: Duration) -> Self {
         Self {
             inner: Mutex::new(AggregateQueueInner {
-                data: VecDeque::new(),
+                entries: VecDeque::new(),
+                data_count: 0,
                 closed: false,
-                pending_gap_events: 0,
-                pending_gap_bytes: 0,
                 gap_reason: NETWORK_AGGREGATE_GAP_REASON,
                 tcp_corrupted: false,
             }),
@@ -382,17 +386,36 @@ impl AggregateQueue {
     }
 
     fn record_gap_locked(inner: &mut AggregateQueueInner, event_count: u64, bytes: u64) {
-        if inner.pending_gap_events == 0 && inner.pending_gap_bytes == 0 {
-            log::warn!(
-                "Network: aggregate queue exceeded capacity; recording an explicit gap (dropped_events={event_count}, dropped_bytes={bytes})"
-            );
+        if let Some(AggregateEntry::Gap(gap)) = inner.entries.back_mut() {
+            gap.dropped_events = gap.dropped_events.saturating_add(event_count);
+            gap.dropped_bytes = gap.dropped_bytes.saturating_add(bytes);
+            return;
         }
-        inner.pending_gap_events = inner.pending_gap_events.saturating_add(event_count);
-        inner.pending_gap_bytes = inner.pending_gap_bytes.saturating_add(bytes);
+        let reason = inner.gap_reason;
+        log::warn!(
+            "Network: aggregate queue exceeded capacity; recording an explicit gap (dropped_events={event_count}, dropped_bytes={bytes})"
+        );
+        inner.entries.push_back(AggregateEntry::Gap(AggregateGap {
+            dropped_events: event_count,
+            dropped_bytes: bytes,
+            reason,
+        }));
+    }
+
+    fn take_front(inner: &mut AggregateQueueInner) -> Option<AggregatePop> {
+        match inner.entries.pop_front()? {
+            AggregateEntry::Data(data) => {
+                inner.data_count = inner.data_count.saturating_sub(1);
+                Some(AggregatePop::Data(data))
+            }
+            AggregateEntry::Gap(gap) => Some(AggregatePop::Gap(gap)),
+        }
     }
 
     /// Push TCP peer RX. Waits a bounded time for capacity so TCP bytes are preserved under
-    /// transient load; a stalled consumer turns into an explicit gap + connection close.
+    /// transient load; a stalled consumer turns into an explicit gap + connection close. Once the
+    /// stream is corrupted, no further TCP bytes are enqueued after the gap: their counts are
+    /// folded into that trailing gap so accepted data is delivered before the gap and close.
     fn push_lossless(&self, payload: Vec<u8>) -> bool {
         if payload.is_empty() {
             return true;
@@ -404,7 +427,7 @@ impl AggregateQueue {
             Err(_) => return false,
         };
         let deadline = Instant::now() + self.push_timeout;
-        while inner.data.len() >= capacity && !inner.closed {
+        while inner.data_count >= capacity && !inner.closed && !inner.tcp_corrupted {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
@@ -417,18 +440,26 @@ impl AggregateQueue {
         if inner.closed {
             return false;
         }
-        if inner.data.len() >= capacity {
+        if inner.tcp_corrupted {
             Self::record_gap_locked(&mut inner, 1, bytes);
-            inner.tcp_corrupted = true;
+            self.data_ready.notify_one();
             return false;
         }
-        inner.data.push_back(payload);
+        if inner.data_count >= capacity {
+            Self::record_gap_locked(&mut inner, 1, bytes);
+            inner.tcp_corrupted = true;
+            self.data_ready.notify_one();
+            return false;
+        }
+        inner.entries.push_back(AggregateEntry::Data(payload));
+        inner.data_count += 1;
         self.data_ready.notify_one();
         true
     }
 
     /// Push UDP datagram RX. UDP has no ordered stream to corrupt; a full bounded queue becomes
-    /// an explicit per-session gap that the driver reports in order on its next read.
+    /// an explicit per-session gap at the drop point so it is delivered after older queued data
+    /// and before any later datagram accepted once space frees.
     fn push_lossy(&self, payload: Vec<u8>) -> bool {
         if payload.is_empty() {
             return true;
@@ -441,12 +472,13 @@ impl AggregateQueue {
         if inner.closed {
             return false;
         }
-        if inner.data.len() >= self.capacity {
+        if inner.data_count >= self.capacity {
             Self::record_gap_locked(&mut inner, 1, bytes);
             self.data_ready.notify_one();
             return false;
         }
-        inner.data.push_back(payload);
+        inner.entries.push_back(AggregateEntry::Data(payload));
+        inner.data_count += 1;
         self.data_ready.notify_one();
         true
     }
@@ -456,9 +488,11 @@ impl AggregateQueue {
             Ok(inner) => inner,
             Err(_) => return AggregatePop::Closed,
         };
-        if let Some(data) = inner.data.pop_front() {
-            self.space_ready.notify_one();
-            return AggregatePop::Data(data);
+        if let Some(pop) = Self::take_front(&mut inner) {
+            if matches!(&pop, AggregatePop::Data(_)) {
+                self.space_ready.notify_one();
+            }
+            return pop;
         }
         if inner.closed {
             return AggregatePop::Closed;
@@ -467,9 +501,11 @@ impl AggregateQueue {
             Ok(result) => result,
             Err(_) => return AggregatePop::Closed,
         };
-        if let Some(data) = guard.data.pop_front() {
-            self.space_ready.notify_one();
-            return AggregatePop::Data(data);
+        if let Some(pop) = Self::take_front(&mut guard) {
+            if matches!(&pop, AggregatePop::Data(_)) {
+                self.space_ready.notify_one();
+            }
+            return pop;
         }
         if guard.closed {
             AggregatePop::Closed
@@ -478,21 +514,16 @@ impl AggregateQueue {
         }
     }
 
-    fn take_gap(&self) -> Option<AggregateGap> {
-        let mut inner = self.inner.lock().ok()?;
-        if inner.pending_gap_events == 0 && inner.pending_gap_bytes == 0 {
-            return None;
-        }
-        let gap = AggregateGap {
-            dropped_events: inner.pending_gap_events,
-            dropped_bytes: inner.pending_gap_bytes,
-            reason: inner.gap_reason,
-        };
-        inner.pending_gap_events = 0;
-        inner.pending_gap_bytes = 0;
-        Some(gap)
+    /// TCP corruption closes the session only after every entry accepted before the trailing gap
+    /// has been delivered to the root actor.
+    fn close_required(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|inner| inner.tcp_corrupted && inner.entries.is_empty())
+            .unwrap_or(true)
     }
 
+    #[cfg(test)]
     fn tcp_corrupted(&self) -> bool {
         self.inner
             .lock()
@@ -1215,17 +1246,17 @@ mod tests {
         assert!(!aggregate.push_lossy(vec![2, 3]));
         assert!(matches!(
             driver.read(&mut buf).unwrap(),
+            ReadStatus::Data(1)
+        ));
+        assert_eq!(&buf[..1], &[1]);
+        assert!(matches!(
+            driver.read(&mut buf).unwrap(),
             ReadStatus::Gap {
                 dropped_events: 1,
                 dropped_bytes: 2,
                 reason: NETWORK_AGGREGATE_GAP_REASON,
             }
         ));
-        assert!(matches!(
-            driver.read(&mut buf).unwrap(),
-            ReadStatus::Data(1)
-        ));
-        assert_eq!(&buf[..1], &[1]);
         assert!(aggregate.push_lossy(vec![4]));
         assert!(matches!(
             driver.read(&mut buf).unwrap(),
@@ -1251,6 +1282,11 @@ mod tests {
         let running = Arc::new(AtomicBool::new(true));
         let mut driver = NetworkMuxDriver::new(aggregate, core, running);
         let mut buf = [0u8; 8];
+        assert!(matches!(
+            driver.read(&mut buf).unwrap(),
+            ReadStatus::Data(1)
+        ));
+        assert_eq!(&buf[..1], &[1]);
         assert!(matches!(
             driver.read(&mut buf).unwrap(),
             ReadStatus::Gap {

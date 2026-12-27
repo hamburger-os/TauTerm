@@ -51,6 +51,15 @@ assert.equal(
 );
 assert.equal(decodeBase64Bytes(helloB64, 4).length, 4);
 assert.equal(decodeBase64Bytes(helloB64, 999).length, helloBytes.length);
+const longPreviewB64 = Buffer.from("A".repeat(200), "utf8").toString("base64");
+assert.ok(
+  bytesToHexPreview(decodeBase64Bytes(longPreviewB64, 49), 48).endsWith("…"),
+  "prefix-decoded hex previews must still mark truncation with an ellipsis",
+);
+assert.ok(
+  bytesToTextPreview(decodeBase64Bytes(longPreviewB64, 111), 110).endsWith("…"),
+  "prefix-decoded text previews must still mark truncation with an ellipsis",
+);
 
 // 3. Playback speed & bounded delay clamping
 assert.equal(computePlaybackDelayMs(1_000_000, 2_000_000, "instant"), 0);

@@ -118,9 +118,22 @@ const LibraryVirtualList = memo(forwardRef<LibraryVirtualListHandle, LibraryVirt
           >
             {virtual ? (
               <>
-                <div style={{ position: "absolute", top: start * LIBRARY_ROW_HEIGHT, left: 0, right: 0 }}>
-                  {visibleRows.map((row, offset) => renderRow(row, start + offset))}
-                </div>
+                {visibleRows.map((row, offset) => {
+                  const index = start + offset;
+                  return (
+                    <div
+                      key={row.key}
+                      style={{
+                        position: "absolute",
+                        top: index * LIBRARY_ROW_HEIGHT,
+                        left: 0,
+                        right: 0,
+                      }}
+                    >
+                      {renderRow(row, index)}
+                    </div>
+                  );
+                })}
                 {detachedActiveRow && (
                   <div
                     key={detachedActiveRow.key}
@@ -131,6 +144,8 @@ const LibraryVirtualList = memo(forwardRef<LibraryVirtualListHandle, LibraryVirt
                       right: 0,
                     }}
                   >
+                    {/* Same parent as windowed rows: React preserves the focused DOM node when the
+                        active row moves outside the overscan window. */}
                     {renderRow(detachedActiveRow, activeIndex)}
                   </div>
                 )}

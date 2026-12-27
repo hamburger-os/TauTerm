@@ -1518,6 +1518,26 @@ describe("TauTerm runtime smoke", () => {
       }));
       expect(responsive).toBe(true);
       expect(await testId("app-root").isDisplayed()).toBe(true);
+
+      // Search bar keyboard polish: Enter on a focused child button must activate that button
+      // instead of being consumed by the container-level match navigation handler.
+      await browser.execute(() => {
+        document.querySelector(".xterm textarea")?.focus();
+      });
+      await browser.keys(["Control", "f"]);
+      const searchInput = $('[role="search"] input');
+      await searchInput.waitForDisplayed({ timeout: 5_000 });
+      await fill(searchInput, "prompt");
+      const regexToggle = testId("search-regex-toggle");
+      await regexToggle.waitForDisplayed();
+      await browser.execute(el => el.focus(), await regexToggle);
+      await browser.keys("Enter");
+      await browser.waitUntil(async () => (await regexToggle.getAttribute("aria-pressed")) === "true", {
+        timeout: 3_000,
+        timeoutMsg: "Enter on the focused regex toggle did not activate it",
+      });
+      await browser.keys("Escape");
+      await $('[role="search"]').waitForExist({ reverse: true });
     }, async () => {
       try { await removeSession(name); } catch (error) { console.error("shell cleanup failed", error); }
     });

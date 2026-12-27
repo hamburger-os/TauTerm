@@ -20,7 +20,7 @@ TCP/UDP 使用统一的网络调试入口，但保持传输语义差异：
 
 - TCP Client 是单连接流；TCP Server 可以管理多个 peer；每个 TCP peer 由独立 `DataPlaneRuntime` 驱动并作为 Session 子连接注册；
 - UDP 是无连接 datagram，使用共享 `UdpTransport`，保留报文边界和来源/目标地址；
-- Network 根 Session 持有一个 aggregate DataPlane，负责把 TCP peer/UDP 的接收数据镜像给脚本和自动回复，而地址感知 UI 事件仍由 Network 模块产生。aggregate 入口使用有界队列：TCP 字节在队列满时对 peer reader 施加有界背压（不静默丢流）；若根消费者停滞超过截止时间，记录逐 Session Gap 并关闭已损坏的 TCP 会话，绝不让它在缺少字节的情况下继续 Connected。UDP 无有序流可破坏，队列满时记录逐 Session Gap 并继续运行；
+- Network 根 Session 持有一个 aggregate DataPlane，负责把 TCP peer/UDP 的接收数据镜像给脚本和自动回复，而地址感知 UI 事件仍由 Network 模块产生。aggregate 入口使用有界队列并保持 Gap 的流内顺序：已接受的数据先于其后的 Gap 交付；TCP 字节在队列满时对 peer reader 施加有界背压（不静默丢流）；若根消费者停滞超过截止时间，在已接受数据之后记录逐 Session Gap 并关闭已损坏的 TCP 会话（关闭前到达的 TCP 字节折叠计入该 Gap），绝不让它在缺少字节的情况下继续 Connected。UDP 无有序流可破坏，队列满时在丢弃点记录逐 Session Gap 并继续运行；
 - TCP peer 的普通写入走各自 `SessionIo`，TCP server 的选中 peer/全部 peer 路由由 Network 的明确目标语义处理；
 - 发送目标由公共目标上下文表达，而不是把“广播”做成独立 UI 模式；
 - 目标选择可以在未连接会话中保留，但只有父 Session 已连接后才同步到后端运行时。

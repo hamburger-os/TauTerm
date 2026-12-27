@@ -132,9 +132,9 @@ pub async fn evidence_capture_start(
         default_path
     };
 
-    // Subscribe after the save dialog completes so pre-capture traffic is not buffered while
-    // the dialog is open, and verify the exact runtime generation is still connected.
-    let subscription = {
+    // Snapshot the runtime's I/O handle under a short lock; the confirmed subscription is
+    // installed later on the blocking pool so it never holds SessionStore across the actor wait.
+    let subscription_io = {
         let state = app.state::<AppState>();
         let store = state
             .session_store
@@ -147,14 +147,7 @@ pub async fn evidence_capture_start(
             ));
         }
         match store.io_for_runtime(&identity) {
-            Ok(io) if io.primary().is_some() => Some(
-                io.subscribe_with_filter(
-                    format!("evidence-recorder:{session_id}"),
-                    EVIDENCE_SUBSCRIPTION_CAPACITY,
-                    SubscriptionFilter::evidence(),
-                )
-                .map_err(|error| capture_error("capture_start_failed", error.to_string()))?,
-            ),
+            Ok(io) if io.primary().is_some() => Some(io),
             _ => None,
         }
     };
@@ -176,27 +169,42 @@ pub async fn evidence_capture_start(
 
     let app_for_start = app.clone();
     let sid_for_start = session_id.clone();
-    let started = tauri::async_runtime::spawn_blocking(move || {
+    let started = tauri::async_runtime::spawn_blocking(move || -> Result<_, AppError> {
         let state = app_for_start.state::<AppState>();
-        state.evidence_capture.start_capture(
-            CaptureStartMetadata {
-                session_id: sid_for_start,
-                runtime_id,
-                plugin_id,
-                session_name,
-                endpoint,
-                encoding,
-                app_version,
-                path: target_path,
-                max_bytes,
-            },
-            subscription,
-            Some(on_finished),
-        )
+        // Subscribe after the save dialog completes so pre-capture traffic is not buffered while
+        // the dialog is open. The actor confirmation wait runs on this blocking worker.
+        let subscription = match subscription_io {
+            Some(io) => Some(
+                io.subscribe_with_filter(
+                    format!("evidence-recorder:{sid_for_start}"),
+                    EVIDENCE_SUBSCRIPTION_CAPACITY,
+                    SubscriptionFilter::evidence(),
+                )
+                .map_err(|error| capture_error("capture_start_failed", error.to_string()))?,
+            ),
+            None => None,
+        };
+        state
+            .evidence_capture
+            .start_capture(
+                CaptureStartMetadata {
+                    session_id: sid_for_start,
+                    runtime_id,
+                    plugin_id,
+                    session_name,
+                    endpoint,
+                    encoding,
+                    app_version,
+                    path: target_path,
+                    max_bytes,
+                },
+                subscription,
+                Some(on_finished),
+            )
+            .map_err(|detail| capture_error("capture_start_failed", detail))
     })
     .await
-    .map_err(|error| AppError::internal(format!("capture start worker panicked: {error}")))?
-    .map_err(|detail| capture_error("capture_start_failed", detail))?;
+    .map_err(|error| AppError::internal(format!("capture start worker panicked: {error}")))??;
     let status = started.status;
     let cancel_fn = started.cancel_fn;
     let done_fn = started.done_fn;

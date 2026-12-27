@@ -40,7 +40,7 @@ Transport 不使用一个万能接口硬塞所有能力。基础语义分为：
 单个 transport runtime 是真实底层资源的唯一生命周期 owner。共享模式下资源由 DataPlane actor 持有；进入 Exclusive lease 后，同一个通用 byte-stream driver 临时移动到 lease owner，释放 lease 后再归还 actor。外部不能直接取得具体 `serialport`、socket 或 PTY handle，只能通过 cloneable DataPlane handle：
 
 - `write`
-- `subscribe` / `subscribe_with_filter` 接收带时间戳（`EventTimestamp`：`wall_unix_ns` + `mono_ns` + `ClockDomain`）的数据事件（`Data` / `Tx` / `Gap` / `Closed`），支持 `SubscriptionFilter::presentation()` 与 `SubscriptionFilter::evidence()` 区分展示流与证据流；`subscribe_confirmed` / `subscribe_with_filter_confirmed` 额外等待 actor 确认订阅者已安装后才返回，供用户触发的脚本/自动应答、证据抓包与信号提取消费者使用，避免启动瞬间的在途读取把首批字节只发布给已有订阅者而遗漏新订阅者；
+- `subscribe` / `subscribe_with_filter` 接收带时间戳（`EventTimestamp`：`wall_unix_ns` + `mono_ns` + `ClockDomain`）的数据事件（`Data` / `Tx` / `Gap` / `Closed`），支持 `SubscriptionFilter::presentation()` 与 `SubscriptionFilter::evidence()` 区分展示流与证据流；`subscribe_confirmed` / `subscribe_with_filter_confirmed` 额外等待 actor 确认订阅者已安装后才返回；`subscribe_confirmed_deferred` 返回可稍后等待的确认凭据，供脚本/自动应答 worker 在报告运行态前自行等待（不得在持有 `SessionStore` 或同步 Tauri 主线程上等待）；证据抓包与信号提取在 `spawn_blocking` worker 中完成确认后启动，避免启动瞬间的在途读取把首批字节只发布给已有订阅者而遗漏新订阅者；
 - `control` 通用控制命令挂钩（`TransportControlRequest` / `TransportControlResponse`，经 `SessionIo::control_async` 异步派发至驱动 actor；当前 `SerialDriver` 已实现 `set_dtr`/`set_rts`/`set_break`/`pulse_break`/`read_modem_status`，未实现的驱动返回 `Unsupported` 且不关闭活动连接）；
 - `shutdown`
 - 可选能力句柄，例如 TerminalControl（非致命 resize 错误仅返回给调用方，不关闭活动会话；仅真实远端断开/重置/设备移除才转入 `Closed`）

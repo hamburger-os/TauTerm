@@ -559,7 +559,9 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
   const tableRows = useMemo(() => (tablePage?.events ?? []).map(event => {
     let detail = "";
     if ((event.kind === "rx" || event.kind === "tx") && event.payloadB64) {
-      const bytes = decodeBase64Bytes(event.payloadB64, previewMode === "hex" ? 48 : 110);
+      // Decode one byte beyond the preview limit so the preview helper can still report that the
+      // payload was truncated (and text preview does not split at an invisible boundary).
+      const bytes = decodeBase64Bytes(event.payloadB64, previewMode === "hex" ? 49 : 111);
       detail = previewMode === "hex"
         ? bytesToHexPreview(bytes, 48)
         : bytesToTextPreview(bytes, 110);

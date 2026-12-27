@@ -32,6 +32,7 @@ enum PipelineSideMessage {
     RawBytes {
         t_ms: f64,
         bytes: Vec<u8>,
+        gap_epoch: u64,
     },
     StructuredSample {
         t_ms: f64,
@@ -59,7 +60,29 @@ struct ActivePipeline {
     store: Arc<Mutex<SignalStore>>,
     framer_drops: Arc<AtomicU64>,
     gap_drops: Arc<AtomicU64>,
+    side_gap_epoch: Arc<AtomicU64>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Apply a side-channel gap before framing post-gap bytes.
+///
+/// Every successful RawBytes message carries the producer's gap epoch. When an overflow drops a
+/// chunk, the producer advances the epoch; the worker detects the epoch change and resets the
+/// framer before processing the first post-gap bytes, so partial pre-gap frames are never stitched
+/// with data after the drop.
+fn apply_side_gap_epoch(
+    framer: &mut ByteFramer,
+    last_epoch: &mut u64,
+    incoming_epoch: u64,
+    framer_drops: &AtomicU64,
+) -> bool {
+    if incoming_epoch <= *last_epoch {
+        return false;
+    }
+    *last_epoch = incoming_epoch;
+    framer.reset_on_gap();
+    framer_drops.store(framer.dropped_frames(), Ordering::Relaxed);
+    true
 }
 
 impl ActivePipeline {
@@ -169,6 +192,7 @@ impl SignalPipelineManager {
         let store = Arc::new(Mutex::new(SignalStore::default()));
         let framer_drops = Arc::new(AtomicU64::new(0));
         let gap_drops = Arc::new(AtomicU64::new(0));
+        let side_gap_epoch = Arc::new(AtomicU64::new(0));
 
         let entry = Arc::new(ActivePipeline {
             pipeline_id,
@@ -180,6 +204,7 @@ impl SignalPipelineManager {
             store: store.clone(),
             framer_drops: framer_drops.clone(),
             gap_drops: gap_drops.clone(),
+            side_gap_epoch: side_gap_epoch.clone(),
             join_handle: Mutex::new(None),
         });
 
@@ -207,6 +232,7 @@ impl SignalPipelineManager {
                 let mut extracted = Vec::<(String, f64)>::with_capacity(8);
                 let mut last_push = Instant::now();
                 let mut dirty = false;
+                let mut last_raw_gap_epoch = 0_u64;
 
                 let process_bytes = |framer: &mut ByteFramer,
                                      dirty: &mut bool,
@@ -240,7 +266,19 @@ impl SignalPipelineManager {
                 loop {
                     while let Ok(msg) = side_rx.try_recv() {
                         match msg {
-                            PipelineSideMessage::RawBytes { t_ms, bytes } => {
+                            PipelineSideMessage::RawBytes {
+                                t_ms,
+                                bytes,
+                                gap_epoch,
+                            } => {
+                                if apply_side_gap_epoch(
+                                    &mut framer,
+                                    &mut last_raw_gap_epoch,
+                                    gap_epoch,
+                                    &worker_framer_drops,
+                                ) {
+                                    dirty = true;
+                                }
                                 process_bytes(
                                     &mut framer,
                                     &mut dirty,
@@ -304,7 +342,19 @@ impl SignalPipelineManager {
                         }
                     } else {
                         match side_rx.recv_timeout(Duration::from_millis(15)) {
-                            Ok(PipelineSideMessage::RawBytes { t_ms, bytes }) => {
+                            Ok(PipelineSideMessage::RawBytes {
+                                t_ms,
+                                bytes,
+                                gap_epoch,
+                            }) => {
+                                if apply_side_gap_epoch(
+                                    &mut framer,
+                                    &mut last_raw_gap_epoch,
+                                    gap_epoch,
+                                    &worker_framer_drops,
+                                ) {
+                                    dirty = true;
+                                }
                                 process_bytes(
                                     &mut framer,
                                     &mut dirty,
@@ -567,15 +617,19 @@ impl SignalPipelineManager {
                 entry.side_tx.clone(),
                 entry.started_at,
                 entry.gap_drops.clone(),
+                entry.side_gap_epoch.clone(),
             ))
         });
-        if let Some((tx, started_at, gap_drops)) = target {
+        if let Some((tx, started_at, gap_drops, side_gap_epoch)) = target {
             let t_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+            let gap_epoch = side_gap_epoch.load(Ordering::Acquire);
             if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(PipelineSideMessage::RawBytes {
                 t_ms,
                 bytes: bytes.to_vec(),
+                gap_epoch,
             }) {
                 gap_drops.fetch_add(1, Ordering::Relaxed);
+                side_gap_epoch.fetch_add(1, Ordering::AcqRel);
             }
         }
     }
@@ -969,5 +1023,37 @@ mod tests {
         assert_eq!(batch.parse_errors, 0);
         assert_eq!(batch.channels[0].latest, 2.0);
         assert_eq!(batch.dropped_frames, 1);
+    }
+
+    #[test]
+    fn side_channel_gap_epoch_discards_partial_frame_before_post_gap_bytes() {
+        let mut framer = ByteFramer::new(&FramingMode::FixedLength {
+            length: 2,
+            sync_header_hex: None,
+        })
+        .unwrap();
+        let framer_drops = AtomicU64::new(0);
+        let mut last_epoch = 0_u64;
+        framer.push(&[0x01], |_| {});
+        assert!(!apply_side_gap_epoch(
+            &mut framer,
+            &mut last_epoch,
+            0,
+            &framer_drops
+        ));
+        assert!(apply_side_gap_epoch(
+            &mut framer,
+            &mut last_epoch,
+            1,
+            &framer_drops
+        ));
+        let mut frames = Vec::new();
+        framer.push(&[0x02, 0x03], |frame| frames.push(frame.to_vec()));
+        assert_eq!(
+            frames,
+            vec![vec![0x02, 0x03]],
+            "post-gap bytes must not stitch onto the discarded pre-gap partial frame"
+        );
+        assert!(framer_drops.load(Ordering::Relaxed) >= 1);
     }
 }

@@ -272,7 +272,12 @@ export function validateFramingConfig(framing: FramingMode): string[] {
   return [...new Set(errors)];
 }
 
-/** Validate extractor mappings against the limits enforced by Rust (`extractor.rs`). */
+/**
+ * Validate structural extractor mappings against the limits enforced by Rust (`extractor.rs`).
+ * Regex syntax and capture-group bounds are compiled by the backend and remain the final
+ * authority; the UI keeps the structural limits (channel counts, byte lengths, finite numbers,
+ * required names/paths) aligned so Start/Save cannot submit obviously invalid profiles.
+ */
 export function validateExtractorConfig(extractor: ExtractorConfig): string[] {
   const errors: string[] = [];
   const checkFinite = (scale: number, offset: number) => {
@@ -282,7 +287,7 @@ export function validateExtractorConfig(extractor: ExtractorConfig): string[] {
     case "key_value": {
       const keys = extractor.keys.map(key => key.trim()).filter(Boolean);
       if (!extractor.autoDiscover && keys.length === 0) errors.push("key_value_keys");
-      if (keys.length > MAX_SIGNAL_CHANNELS) errors.push("channels_range");
+      if (extractor.keys.length > MAX_SIGNAL_CHANNELS) errors.push("channels_range");
       break;
     }
     case "csv": {
@@ -306,7 +311,7 @@ export function validateExtractorConfig(extractor: ExtractorConfig): string[] {
       break;
     }
     case "regex": {
-      if (extractor.pattern.length < 1 || extractor.pattern.length > MAX_REGEX_PATTERN_LEN) errors.push("regex_pattern");
+      if (extractor.pattern.length < 1 || utf8Length(extractor.pattern) > MAX_REGEX_PATTERN_LEN) errors.push("regex_pattern");
       if (extractor.channels.length < 1 || extractor.channels.length > MAX_SIGNAL_CHANNELS) errors.push("channels_range");
       for (const channel of extractor.channels) {
         if (!Number.isInteger(channel.group) || channel.group < 1) errors.push("capture_group");

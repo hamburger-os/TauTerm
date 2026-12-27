@@ -18,10 +18,12 @@ import {
   splitPaneInLayout,
 } from "../src/core/split-layout.ts";
 import {
+  INVALID_WORKSPACE_LAYOUT_BACKUP_KEY,
   WORKSPACE_LAYOUT_KEY,
   WORKSPACE_LAYOUT_VERSION,
   canPersistWorkspaceLayout,
   classifyPersistedWorkspaceLayout,
+  invalidLayoutBackupKey,
   parsePersistedWorkspaceLayout,
   planWorkspaceRestore,
   serializeWorkspaceLayout,
@@ -65,6 +67,10 @@ assert.equal(classifyPersistedWorkspaceLayout('{"version":3,"root":null}'), "inv
 assert.equal(classifyPersistedWorkspaceLayout('{"version":2,"root":{}}'), "invalid", "malformed v2 stays fail-closed");
 assert.equal(WORKSPACE_LAYOUT_VERSION, 2);
 assert.equal(WORKSPACE_LAYOUT_KEY, "workspace.layout");
+assert.equal(INVALID_WORKSPACE_LAYOUT_BACKUP_KEY, "workspace.layout.invalid.backup");
+assert.equal(invalidLayoutBackupKey(null), INVALID_WORKSPACE_LAYOUT_BACKUP_KEY);
+assert.equal(invalidLayoutBackupKey(undefined), INVALID_WORKSPACE_LAYOUT_BACKUP_KEY);
+assert.equal(invalidLayoutBackupKey("old-backup", 1234), `${INVALID_WORKSPACE_LAYOUT_BACKUP_KEY}.1234`);
 
 const freshV2 = serializeWorkspaceLayout(createInitialSplitLayout("p1"), () => null);
 assert.equal(classifyPersistedWorkspaceLayout(freshV2), "valid");
@@ -77,6 +83,24 @@ assert.match(
   "unsupported/corrupt layout blocks restore/autosave and reports why",
 );
 assert.doesNotMatch(splitLayoutContext, /set_config", \{ key: [^,]+,\s*value: (?:""|''|``)/, "never write an empty-string layout");
+// Explicit recovery keeps a backup, removes the active key, and restores default in-memory state
+// before autosave resumes (otherwise an interaction while the banner is visible would persist).
+const resetBlockStart = splitLayoutContext.indexOf("const resetInvalidWorkspaceLayout");
+const resetBlockEnd = splitLayoutContext.indexOf("// ── Startup", resetBlockStart);
+assert.notEqual(resetBlockStart, -1, "SplitLayoutContext must define the explicit recovery action");
+assert.notEqual(resetBlockEnd, -1, "recovery action must precede the startup restore effect");
+const resetBlock = splitLayoutContext.slice(resetBlockStart, resetBlockEnd);
+assert.match(resetBlock, /invalidLayoutBackupKey\(existingBackup\)/, "recovery must preserve earlier backups with a timestamped key");
+assert.match(resetBlock, /await invoke\("delete_config", \{ key: WORKSPACE_LAYOUT_KEY \}\);/, "recovery must remove the active layout key");
+assert.match(
+  resetBlock,
+  /const defaultLayout = createInitialSplitLayout\(\);[\s\S]*?stateRef\.current = defaultLayout;[\s\S]*?setState\(defaultLayout\);/,
+  "recovery must replace modified in-memory layout state with the default workspace",
+);
+assert.ok(
+  resetBlock.indexOf("setState(defaultLayout)") < resetBlock.indexOf('setLayoutLoadStatus("ready")'),
+  "default layout state must be installed before autosave is re-enabled",
+);
 
 // In-flight coalescing is Pane + intent scoped: two Panes opening the same asset concurrently
 // must not share one promise, while duplicate clicks in the same Pane still coalesce.

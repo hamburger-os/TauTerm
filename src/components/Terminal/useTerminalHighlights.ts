@@ -8,6 +8,7 @@ import {
   normalizeHighlightProfiles,
   normalizeSessionHighlightOverrides,
   resolveEffectiveHighlightRules,
+  rollRowMatchKeys,
   scanLineMatches,
   type HighlightProfile,
   type SessionHighlightOverride,
@@ -299,12 +300,24 @@ export function useTerminalHighlights(
         // The buffer was reset/trimmed; old row-indexed de-duplication keys are no longer valid.
         rowMatchKeysRef.current.clear();
       }
-      lastEndRow = endRow;
 
       // xterm automatically shifts IMarker.line when scrollback rolls, so
       // full-scrollback streaming never stalls even while buffer.length stays constant.
       const wm = watermarkMarkerRef.current;
       const watermarkRow = wm && !wm.isDisposed && wm.line >= 0 ? wm.line : -1;
+      if (watermarkRow < 0) {
+        rowMatchKeysRef.current.clear();
+      } else {
+        // When scrollback is full, buffer.length stays constant while the watermark marker and
+        // every row shift upward. Rebase the row-indexed dedup keys by the same roll amount so
+        // the watermark row is compared against the keys belonging to its actual content.
+        const roll = lastEndRow - watermarkRow;
+        if (roll > 0 && endRow >= lastEndRow) {
+          rowMatchKeysRef.current = rollRowMatchKeys(rowMatchKeysRef.current, roll);
+        }
+      }
+      lastEndRow = endRow;
+
       const cursorAbsRow = activeBuffer.baseY + activeBuffer.cursorY;
       const isAlternateBuffer = activeBuffer.type !== "normal";
       const cursorMovedAboveWatermark = watermarkRow >= 0 && cursorAbsRow < watermarkRow;

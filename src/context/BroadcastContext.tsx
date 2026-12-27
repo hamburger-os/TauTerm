@@ -98,8 +98,8 @@ export function BroadcastProvider({ children }: { children: ReactNode }) {
   );
 
   // Synchronizing SendBar input to the whole broadcast group is always an explicit opt-in for the
-  // current group. Stopping broadcast, toggling targets, or changing the visible split set must
-  // never silently carry an old opt-in into a new target set.
+  // current group. Stopping broadcast or toggling targets must never silently carry an old opt-in
+  // into a new target set; purely visual split-layout changes keep the same target group.
   useEffect(() => {
     setSendBarBroadcastEnabled(false);
   }, [broadcastGroupKey]);

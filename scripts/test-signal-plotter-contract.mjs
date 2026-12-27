@@ -103,7 +103,7 @@ assert.equal(formatSignalValue(24.567), "24.57");
 assert.equal(formatTimeTickMs(450, 1000), "450ms");
 assert.equal(formatTimeTickMs(12500, 20000), "12.5s");
 
-// 6. Full framing/extractor configuration helpers (the UI's single validation authority).
+// 6. Full framing/extractor configuration helpers (structural validation shared with the backend).
 assert.deepEqual(parseHexSequence("AA 55"), [0xAA, 0x55]);
 assert.deepEqual(parseHexSequence("0x0d,0x0a"), [0x0D, 0x0A]);
 assert.equal(parseHexSequence("A"), null);
@@ -134,6 +134,15 @@ assert.deepEqual(
   ["key_value_keys"],
 );
 assert.deepEqual(
+  validateExtractorConfig({
+    kind: "key_value",
+    autoDiscover: false,
+    keys: ["a", "b", "c", "d", "e", "f", "g", "h", " "],
+  }),
+  ["channels_range"],
+  "raw key count is capped like Rust even when a trailing key is blank",
+);
+assert.deepEqual(
   validateExtractorConfig({ kind: "csv", delimiter: ",".repeat(5), columns: [{ index: 0, name: "a", scale: 1, offset: 0 }] }),
   ["csv_delimiter"],
 );
@@ -144,6 +153,15 @@ assert.deepEqual(
 assert.deepEqual(
   validateExtractorConfig({ kind: "regex", pattern: "x=(\\d+)", channels: [{ group: 0, name: "", scale: 1, offset: 0 }] }),
   ["capture_group", "name_required"],
+);
+assert.deepEqual(
+  validateExtractorConfig({
+    kind: "regex",
+    pattern: "中".repeat(171),
+    channels: [{ group: 1, name: "x", scale: 1, offset: 0 }],
+  }),
+  ["regex_pattern"],
+  "regex byte limit matches Rust (171 CJK chars = 513 UTF-8 bytes)",
 );
 assert.deepEqual(
   validateExtractorConfig({ kind: "binary_offset", fields: [{ offset: -1, dataType: "u16", endian: "little", name: "x", scale: 1, offsetValue: 0 }] }),

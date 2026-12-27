@@ -20,6 +20,10 @@ const sessionLibraryPanel = await readFile(
   path.join(ROOT, "src", "components", "SessionLibrary", "SessionLibraryPanel.tsx"),
   "utf8",
 );
+const libraryVirtualList = await readFile(
+  path.join(ROOT, "src", "components", "SessionLibrary", "LibraryVirtualList.tsx"),
+  "utf8",
+);
 const app = await readFile(
   path.join(ROOT, "src", "App.tsx"),
   "utf8",
@@ -132,6 +136,26 @@ assert.match(
   splitView,
   /placement[\s\S]*?\{\s*display:\s*["']none["']\s*\}/,
   "Background Session views must be hidden instead of unmounted when they are not assigned to a Pane",
+);
+assert.match(
+  splitView,
+  /recoveryBanner[^\n]*liquid-glass-float/,
+  "Workspace recovery banner must use a float overlay surface inside the Content shell",
+);
+assert.doesNotMatch(
+  splitView,
+  /recoveryBanner[^\n]*liquid-glass-panel/,
+  "Workspace recovery banner must not nest a Structural Panel inside the Content shell",
+);
+assert.match(
+  libraryVirtualList,
+  /visibleRows\.map\(\(row, offset\)[\s\S]*?key=\{row\.key\}[\s\S]*?position:\s*"absolute"/,
+  "Virtualized library rows must share one parent container keyed by row identity",
+);
+assert.doesNotMatch(
+  libraryVirtualList,
+  /<div style=\{\{\s*position:\s*"absolute",\s*top:\s*start \* LIBRARY_ROW_HEIGHT/,
+  "Focused row must not be moved to a separate sibling parent that remounts its DOM node",
 );
 assert.doesNotMatch(
   splitView,

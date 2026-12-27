@@ -25,9 +25,11 @@ import {
   type SplitLayoutState,
 } from "../core/split-layout";
 import {
+  INVALID_WORKSPACE_LAYOUT_BACKUP_KEY,
   WORKSPACE_LAYOUT_KEY,
   canPersistWorkspaceLayout,
   classifyPersistedWorkspaceLayout,
+  invalidLayoutBackupKey,
   parsePersistedWorkspaceLayout,
   planWorkspaceRestore,
   serializeWorkspaceLayout,
@@ -271,14 +273,17 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     const raw = await (layoutReadRef.current ?? invoke<string | null>("get_config", { key: WORKSPACE_LAYOUT_KEY }));
     if (typeof raw === "string" && raw.length > 0) {
       // Never overwrite an earlier recovery backup: use a timestamped key when one already exists.
-      const baseBackupKey = "workspace.layout.invalid.backup";
+      const baseBackupKey = INVALID_WORKSPACE_LAYOUT_BACKUP_KEY;
       const existingBackup = await invoke<unknown>("get_config", { key: baseBackupKey });
-      const backupKey = existingBackup !== null && existingBackup !== undefined
-        ? `${baseBackupKey}.${Date.now()}`
-        : baseBackupKey;
+      const backupKey = invalidLayoutBackupKey(existingBackup);
       await invoke("set_config", { key: backupKey, value: raw });
     }
     await invoke("delete_config", { key: WORKSPACE_LAYOUT_KEY });
+    // The user may have opened sessions or split panes while recovery was pending; resetting must
+    // replace that in-memory state too, otherwise autosave would persist the modified layout.
+    const defaultLayout = createInitialSplitLayout();
+    stateRef.current = defaultLayout;
+    setState(defaultLayout);
     layoutReadRef.current = Promise.resolve(null);
     parsedRef.current = null;
     restoreCacheRef.current = null;

@@ -51,7 +51,7 @@ flowchart LR
   Multi --> TargetIo["protocol-owned target"]
 ```
 
-普通流式 Session 的接收方向由 `SessionDataPlane` subscription 分发，脚本启动使用确认订阅并在 actor 安装订阅者后才报告运行态，避免启动瞬间的数据被在途传输读取越过。多路 Container Session 可以提供自己的 `AutomationRx`，但必须保持有界、独立订阅和明确来源选择；公共脚本引擎不解释协议 Channel。
+普通流式 Session 的接收方向由 `SessionDataPlane` subscription 分发，脚本启动使用确认订阅屏障并在脚本 worker 线程等待 actor 安装订阅者后才报告运行态，避免启动瞬间的数据被在途传输读取越过，同时不阻塞 Tauri 主线程或持有 `SessionStore` 锁等待。多路 Container Session 可以提供自己的 `AutomationRx`，但必须保持有界、独立订阅和明确来源选择；公共脚本引擎不解释协议 Channel。
 
 ## 设计边界
 

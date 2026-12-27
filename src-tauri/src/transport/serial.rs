@@ -370,13 +370,20 @@ fn dispatch_serial_control(
                     ),
                 ));
             }
+            let requested_deadline = Instant::now() + Duration::from_millis(duration_ms);
             if !break_state.active {
                 lines
                     .set_break_line()
                     .map_err(|error| map_control_error("serial_pulse_break", error))?;
+                break_state.active = true;
+                break_state.deadline = Some(requested_deadline);
+            } else if let Some(current_deadline) = break_state.deadline {
+                // Overlapping timed pulses share one deadline; a shorter pulse must never cut an
+                // earlier, longer pulse short.
+                break_state.deadline = Some(current_deadline.max(requested_deadline));
             }
-            break_state.active = true;
-            break_state.deadline = Some(Instant::now() + Duration::from_millis(duration_ms));
+            // An explicitly held BREAK (set_break active without a deadline) stays held; a pulse
+            // does not attach an auto-release deadline to it.
             Ok(serde_json::json!({ "durationMs": duration_ms, "breakActive": true }))
         }
         "break_status" => Ok(serde_json::json!({ "breakActive": break_state.active })),
@@ -795,6 +802,82 @@ mod tests {
         .unwrap();
         assert!(!lines.break_active);
         assert_eq!(lines.break_transitions, vec![true, false]);
+    }
+
+    #[test]
+    fn shorter_overlapping_pulse_does_not_shorten_the_active_deadline() {
+        let mut lines = MockSerialLines::default();
+        let mut break_state = SerialBreakState::default();
+        dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "pulse_break",
+            serde_json::json!({ "durationMs": 200 }),
+        )
+        .unwrap();
+        let long_deadline = break_state.deadline.expect("first deadline");
+        dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "pulse_break",
+            serde_json::json!({ "durationMs": 10 }),
+        )
+        .unwrap();
+        assert_eq!(
+            break_state.deadline,
+            Some(long_deadline),
+            "a shorter pulse must not cut the longer active pulse short"
+        );
+        refresh_serial_break(
+            &mut lines,
+            &mut break_state,
+            long_deadline - Duration::from_millis(1),
+        )
+        .unwrap();
+        assert!(lines.break_active);
+        refresh_serial_break(
+            &mut lines,
+            &mut break_state,
+            long_deadline + Duration::from_millis(1),
+        )
+        .unwrap();
+        assert!(!lines.break_active);
+        assert_eq!(lines.break_transitions, vec![true, false]);
+    }
+
+    #[test]
+    fn pulse_does_not_schedule_auto_release_for_an_explicit_break_hold() {
+        let mut lines = MockSerialLines::default();
+        let mut break_state = SerialBreakState::default();
+        dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "set_break",
+            serde_json::json!({ "active": true }),
+        )
+        .unwrap();
+        dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "pulse_break",
+            serde_json::json!({ "durationMs": 10 }),
+        )
+        .unwrap();
+        assert!(break_state.deadline.is_none());
+        refresh_serial_break(
+            &mut lines,
+            &mut break_state,
+            Instant::now() + Duration::from_millis(50),
+        )
+        .unwrap();
+        assert!(
+            lines.break_active,
+            "an explicit BREAK hold must remain held"
+        );
     }
 
     #[test]

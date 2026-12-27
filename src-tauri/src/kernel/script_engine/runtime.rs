@@ -34,14 +34,15 @@ impl ScriptRuntime {
         run_id: String,
         code: String,
     ) -> Result<Self, String> {
-        let subscription = io
-            .subscribe(&format!("script:{session_id}"))
+        let (subscription, barrier) = io
+            .subscribe_with_barrier(&format!("script:{session_id}"))
             .map_err(|error| error.to_string())?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let worker = spawn_script_thread(
             io,
             subscription,
+            barrier,
             app,
             super::ScriptRun {
                 session_id: session_id.to_owned(),

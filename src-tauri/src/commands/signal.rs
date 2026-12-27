@@ -48,7 +48,9 @@ pub async fn signal_pipeline_start(
         runtime_id,
     };
 
-    let subscription = {
+    // Clone the runtime I/O handle under a short lock. The confirmed subscription and its actor
+    // wait happen on the blocking worker, never while holding SessionStore or the WebView thread.
+    let subscription_io = {
         let state = app.state::<AppState>();
         let store = state
             .session_store
@@ -61,14 +63,7 @@ pub async fn signal_pipeline_start(
             ));
         }
         match store.io_for_runtime(&identity) {
-            Ok(io) if io.primary().is_some() => Some(
-                io.subscribe_with_filter(
-                    format!("signal-plotter:{session_id}"),
-                    SIGNAL_SUBSCRIPTION_CAPACITY,
-                    SubscriptionFilter::signal_rx(),
-                )
-                .map_err(|error| signal_error("signal_start_failed", error.to_string()))?,
-            ),
+            Ok(io) if io.primary().is_some() => Some(io),
             _ => None,
         }
     };
@@ -79,9 +74,33 @@ pub async fn signal_pipeline_start(
     });
 
     let app_for_worker = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_for_worker
-            .state::<AppState>()
+    let consumer = format!("signal-plotter:{session_id}");
+    tauri::async_runtime::spawn_blocking(move || -> Result<SignalBatchPayload, AppError> {
+        let state = app_for_worker.state::<AppState>();
+        let subscription = match subscription_io {
+            Some(io) => Some(
+                io.subscribe_with_filter(
+                    consumer,
+                    SIGNAL_SUBSCRIPTION_CAPACITY,
+                    SubscriptionFilter::signal_rx(),
+                )
+                .map_err(|error| signal_error("signal_start_failed", error.to_string()))?,
+            ),
+            None => None,
+        };
+        // The runtime generation may have changed while the actor was finishing a read.
+        {
+            let store = state.session_store.lock().map_err(|error| {
+                AppError::internal(format!("session store lock poisoned: {error}"))
+            })?;
+            if !store.runtime_is_connected(&identity) {
+                return Err(AppError::new(
+                    "session_not_connected",
+                    "the session is not connected or its runtime has changed",
+                ));
+            }
+        }
+        state
             .signal_pipeline
             .start_live(
                 session_id,
@@ -91,10 +110,10 @@ pub async fn signal_pipeline_start(
                 subscription,
                 on_batch,
             )
+            .map_err(|detail| signal_error("signal_invalid_config", detail))
     })
     .await
     .map_err(|error| AppError::internal(format!("signal pipeline start panicked: {error}")))?
-    .map_err(|detail| signal_error("signal_invalid_config", detail))
 }
 
 #[tauri::command]

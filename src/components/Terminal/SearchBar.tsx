@@ -239,6 +239,10 @@ export default function SearchBar({
   }, [terminal, isOpen]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
+    const target = e.target as HTMLElement | null;
+    const onActivatableControl = Boolean(
+      target?.closest("button, a[href], [role='button'], [role='link']"),
+    );
     if (e.key === "Escape") {
       onSaveState?.(query, caseSensitive, isRegex);
       onClose();
@@ -247,6 +251,9 @@ export default function SearchBar({
       onSaveState?.(query, caseSensitive, isRegex);
       onClose();
     } else if (e.key === "Enter") {
+      // Container-level Enter handling must not cancel native Enter activation of a focused
+      // button (close, regex/case toggles, highlights, previous/next).
+      if (onActivatableControl) return;
       e.preventDefault();
       if (totalMatches === 0) return;
       if (e.shiftKey) {

@@ -2,8 +2,8 @@ use std::sync::{mpsc, Arc};
 
 use crate::kernel::charset::transcode_utf8_to_encoding;
 use crate::transport::{
-    DataPlaneEvent, DataPlaneHandle, DataPlaneSubscription, ExclusiveIo, SubscriptionFilter,
-    TransportControlRequest, TransportControlResponse, TransportError,
+    DataPlaneEvent, DataPlaneHandle, DataPlaneSubscription, ExclusiveIo, SubscriptionConfirmation,
+    SubscriptionFilter, TransportControlRequest, TransportControlResponse, TransportError,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +41,34 @@ pub trait AutomationRx: Send {
     fn try_recv(&mut self) -> Result<AutomationRxEvent, mpsc::TryRecvError>;
 }
 
+/// Confirmation that a subscription has been installed by its owner.
+///
+/// Protocols whose subscription is synchronous return an already-ready barrier. Stream-backed
+/// sessions can return a pending barrier and let a worker thread wait on it outside Tauri command
+/// threads and shared SessionStore locks.
+pub struct SubscriptionBarrier {
+    confirmation: Option<SubscriptionConfirmation>,
+}
+
+impl SubscriptionBarrier {
+    pub fn ready() -> Self {
+        Self { confirmation: None }
+    }
+
+    fn pending(confirmation: SubscriptionConfirmation) -> Self {
+        Self {
+            confirmation: Some(confirmation),
+        }
+    }
+
+    pub fn wait(self) -> Result<(), String> {
+        match self.confirmation {
+            Some(confirmation) => confirmation.wait().map_err(|error| error.to_string()),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Minimal protocol-neutral I/O capability used by SendBar automation.
 ///
 /// This is intentionally smaller than SessionIo: no terminal resize, exclusive lease, transport
@@ -60,6 +88,18 @@ pub trait AutomationIo: Send + Sync {
     }
 
     fn subscribe(&self, consumer: &str) -> Result<Box<dyn AutomationRx>, SessionIoError>;
+
+    /// Subscribe and return a barrier that resolves once the subscription is installed.
+    ///
+    /// Implementations with a synchronous subscription keep the default ready barrier. Callers
+    /// must wait for the barrier before reporting that the consumer is running.
+    fn subscribe_with_barrier(
+        &self,
+        consumer: &str,
+    ) -> Result<(Box<dyn AutomationRx>, SubscriptionBarrier), SessionIoError> {
+        let subscription = self.subscribe(consumer)?;
+        Ok((subscription, SubscriptionBarrier::ready()))
+    }
 }
 
 /// Optional capability for datagram/multi-peer sessions. Ordinary streams do not implement it.
@@ -101,7 +141,7 @@ impl SessionIo {
         self.primary
             .as_ref()
             .ok_or(SessionIoError::NoPrimaryDataPlane)?
-            .subscribe_confirmed(consumer)
+            .subscribe(consumer)
             .map_err(Into::into)
     }
 
@@ -302,6 +342,23 @@ impl AutomationIo for SessionIo {
         Ok(Box::new(DataPlaneAutomationRx {
             subscription: SessionIo::subscribe(self, consumer)?,
         }))
+    }
+
+    fn subscribe_with_barrier(
+        &self,
+        consumer: &str,
+    ) -> Result<(Box<dyn AutomationRx>, SubscriptionBarrier), SessionIoError> {
+        let primary = self
+            .primary
+            .as_ref()
+            .ok_or(SessionIoError::NoPrimaryDataPlane)?;
+        let (subscription, confirmation) = primary
+            .subscribe_confirmed_deferred(consumer)
+            .map_err(SessionIoError::from)?;
+        Ok((
+            Box::new(DataPlaneAutomationRx { subscription }),
+            SubscriptionBarrier::pending(confirmation),
+        ))
     }
 }
 

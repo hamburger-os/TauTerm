@@ -872,7 +872,7 @@ export default function SplitView({
 
       {layoutRecoveryNeeded && (
         <div
-          className={`${styles.recoveryBanner} liquid-glass-panel`}
+          className={`${styles.recoveryBanner} liquid-glass-float`}
           role="alert"
           data-testid="workspace-layout-recovery"
         >

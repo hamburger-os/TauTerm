@@ -9,6 +9,7 @@ import {
   normalizeHighlightProfiles,
   normalizeSessionHighlightOverrides,
   resolveEffectiveHighlightRules,
+  rollRowMatchKeys,
   scanLineMatches,
 } from "../src/core/terminal-highlights.ts";
 import {
@@ -116,6 +117,18 @@ const root = resolve(here, "..");
   });
   assert.deepEqual(overrides["asset-1"], { mode: "custom", profileIds: ["p1"] });
   assert.deepEqual(overrides["asset-2"], { mode: "disabled" });
+
+  // Full-scrollback roll: row-indexed dedup state must follow rows, not stay on stale indices.
+  const beforeRoll = new Map([
+    [0, new Set(["old-top"])],
+    [5, new Set(["watermark-line"])],
+    [9, new Set(["last-line"])],
+  ]);
+  const afterRoll = rollRowMatchKeys(beforeRoll, 1);
+  assert.equal(afterRoll.has(9), false, "rows rolled out of the top are dropped from the key map");
+  assert.equal(afterRoll.get(4), beforeRoll.get(5), "watermark content keeps its own keys");
+  assert.equal(afterRoll.get(8), beforeRoll.get(9), "last line content keeps its own keys");
+  assert.deepEqual([...rollRowMatchKeys(beforeRoll, 0).keys()], [0, 5, 9]);
 }
 
 // 3. Broadcast Input eligibility derived strictly from canonical plugin manifests
