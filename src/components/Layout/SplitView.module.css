@@ -328,3 +328,32 @@
   font-weight: 650;
   pointer-events: none;
 }
+
+/* Explicit recovery action for a corrupt/unsupported persisted workspace layout. */
+.recoveryBanner {
+  position: absolute;
+  z-index: 20;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(720px, calc(100% - 24px));
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  font-size: var(--text-xs);
+}
+
+.recoveryText {
+  min-width: 0;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.recoveryButton {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}

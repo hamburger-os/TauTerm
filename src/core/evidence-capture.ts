@@ -62,13 +62,24 @@ export function formatCaptureBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-/** Decode standard Base64 string into bytes without throwing on malformed input. */
-export function decodeBase64Bytes(b64: string): Uint8Array {
+/**
+ * Decode standard Base64 into bytes without throwing on malformed input. When `maxBytes` is
+ * supplied only the required Base64 prefix is decoded, so large replay rows never materialize a
+ * full payload just to show a short preview.
+ */
+export function decodeBase64Bytes(b64: string, maxBytes?: number): Uint8Array {
   if (!b64) return new Uint8Array(0);
   try {
-    const binary = atob(b64);
-    const out = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
+    const limit = maxBytes !== undefined && Number.isFinite(maxBytes)
+      ? Math.max(0, Math.floor(maxBytes))
+      : null;
+    const input = limit === null || limit === 0
+      ? b64
+      : b64.slice(0, Math.ceil(limit / 3) * 4);
+    const binary = atob(input);
+    const length = limit === null ? binary.length : Math.min(binary.length, limit);
+    const out = new Uint8Array(length);
+    for (let i = 0; i < length; i += 1) {
       out[i] = binary.charCodeAt(i);
     }
     return out;

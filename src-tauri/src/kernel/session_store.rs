@@ -1596,12 +1596,24 @@ impl SessionStore {
     /// Evict a disconnected handle once its workspace view/tab is closed so its captured params,
     /// definition snapshot and retired credential references are not pinned for the process lifetime.
     /// Live (`Connected`/`Connecting`) handles are never evicted here; callers must disconnect first.
+    /// A disconnected handle still owning unfinished transfers/scripts/registered activities stays
+    /// in place so it remains visible in the guard summary and no accepted guard snapshot can go
+    /// stale without a revision change.
     pub fn remove_disconnected_session(&mut self, session_id: &str) -> bool {
-        let is_disconnected = self
-            .sessions
-            .get(session_id)
-            .is_some_and(|handle| handle.state == SessionState::Disconnected);
-        if !is_disconnected {
+        let Some(handle) = self.sessions.get(session_id) else {
+            return false;
+        };
+        if handle.state != SessionState::Disconnected {
+            return false;
+        }
+        let has_unfinished_work = Self::pending_transfer_count(handle) > 0
+            || Self::running_script_count(handle) > 0
+            || self.registered_activities.values().any(|activity| {
+                activity.root_session_id == handle.id
+                    && activity.runtime_id == handle.runtime_id
+                    && !activity.is_done()
+            });
+        if has_unfinished_work {
             return false;
         }
         self.sessions.remove(session_id);

@@ -3,16 +3,36 @@
 //! All thread joins, replay file analysis, and CSV file dialogs/writes run inside `spawn_blocking`.
 
 use super::*;
+use crate::kernel::evidence_capture::ReplayStreamEvent;
 use crate::kernel::signal_pipeline::model::{
     ExtractorConfig, FramingMode, SignalBatchPayload, MAX_RING_POINTS_PER_CHANNEL,
 };
-use crate::kernel::signal_pipeline::{SignalPipelineManager, LIVE_ENVELOPE_POINTS};
+use crate::kernel::signal_pipeline::{
+    SignalInputEvent, SignalPipelineManager, LIVE_ENVELOPE_POINTS,
+};
 use crate::transport::SubscriptionFilter;
 
 const SIGNAL_SUBSCRIPTION_CAPACITY: usize = 512;
 
 fn signal_error(code: &'static str, detail: impl Into<String>) -> AppError {
     AppError::new(code, detail)
+}
+
+fn replay_signal_inputs(events: Vec<ReplayStreamEvent>) -> Vec<SignalInputEvent> {
+    events
+        .into_iter()
+        .map(|event| match event {
+            ReplayStreamEvent::Data { mono_ns, bytes } => SignalInputEvent::Data { mono_ns, bytes },
+            ReplayStreamEvent::Gap {
+                mono_ns,
+                dropped_events,
+                ..
+            } => SignalInputEvent::Gap {
+                mono_ns,
+                dropped_events,
+            },
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -28,7 +48,9 @@ pub async fn signal_pipeline_start(
         runtime_id,
     };
 
-    let subscription = {
+    // Clone the runtime I/O handle under a short lock. The confirmed subscription and its actor
+    // wait happen on the blocking worker, never while holding SessionStore or the WebView thread.
+    let subscription_io = {
         let state = app.state::<AppState>();
         let store = state
             .session_store
@@ -41,14 +63,7 @@ pub async fn signal_pipeline_start(
             ));
         }
         match store.io_for_runtime(&identity) {
-            Ok(io) if io.primary().is_some() => Some(
-                io.subscribe_with_filter(
-                    format!("signal-plotter:{session_id}"),
-                    SIGNAL_SUBSCRIPTION_CAPACITY,
-                    SubscriptionFilter::signal_rx(),
-                )
-                .map_err(|error| signal_error("signal_start_failed", error.to_string()))?,
-            ),
+            Ok(io) if io.primary().is_some() => Some(io),
             _ => None,
         }
     };
@@ -59,9 +74,33 @@ pub async fn signal_pipeline_start(
     });
 
     let app_for_worker = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_for_worker
-            .state::<AppState>()
+    let consumer = format!("signal-plotter:{session_id}");
+    tauri::async_runtime::spawn_blocking(move || -> Result<SignalBatchPayload, AppError> {
+        let state = app_for_worker.state::<AppState>();
+        let subscription = match subscription_io {
+            Some(io) => Some(
+                io.subscribe_with_filter(
+                    consumer,
+                    SIGNAL_SUBSCRIPTION_CAPACITY,
+                    SubscriptionFilter::signal_rx(),
+                )
+                .map_err(|error| signal_error("signal_start_failed", error.to_string()))?,
+            ),
+            None => None,
+        };
+        // The runtime generation may have changed while the actor was finishing a read.
+        {
+            let store = state.session_store.lock().map_err(|error| {
+                AppError::internal(format!("session store lock poisoned: {error}"))
+            })?;
+            if !store.runtime_is_connected(&identity) {
+                return Err(AppError::new(
+                    "session_not_connected",
+                    "the session is not connected or its runtime has changed",
+                ));
+            }
+        }
+        state
             .signal_pipeline
             .start_live(
                 session_id,
@@ -71,10 +110,10 @@ pub async fn signal_pipeline_start(
                 subscription,
                 on_batch,
             )
+            .map_err(|detail| signal_error("signal_invalid_config", detail))
     })
     .await
     .map_err(|error| AppError::internal(format!("signal pipeline start panicked: {error}")))?
-    .map_err(|detail| signal_error("signal_invalid_config", detail))
 }
 
 #[tauri::command]
@@ -129,12 +168,13 @@ pub async fn signal_pipeline_analyze_replay(
         .clamp(32, MAX_RING_POINTS_PER_CHANNEL);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let frames = state
+        let events = state
             .evidence_capture
-            .replay_rx_frames(&replay_id)
+            .replay_stream_events(&replay_id)
             .map_err(|detail| signal_error("signal_analyze_failed", detail))?;
+        let inputs = replay_signal_inputs(events);
         let (payload, _) = SignalPipelineManager::analyze_offline(
-            &replay_id, &frames, &framing, &extractor, limit,
+            &replay_id, &inputs, &framing, &extractor, limit,
         )
         .map_err(|detail| signal_error("signal_invalid_config", detail))?;
         Ok::<SignalBatchPayload, AppError>(payload)
@@ -194,12 +234,13 @@ pub async fn signal_pipeline_export_csv(
                     "extractor configuration is required for offline CSV export",
                 )
             })?;
-            let frames = state
+            let events = state
                 .evidence_capture
-                .replay_rx_frames(&rid)
+                .replay_stream_events(&rid)
                 .map_err(|detail| signal_error("signal_export_failed", detail))?;
+            let inputs = replay_signal_inputs(events);
             let (_, store) =
-                SignalPipelineManager::analyze_offline(&rid, &frames, &framing, &extractor, 64)
+                SignalPipelineManager::analyze_offline(&rid, &inputs, &framing, &extractor, 64)
                     .map_err(|detail| signal_error("signal_invalid_config", detail))?;
             let rows = store
                 .export_csv(&dest)

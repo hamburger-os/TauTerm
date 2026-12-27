@@ -32,6 +32,7 @@ enum PipelineSideMessage {
     RawBytes {
         t_ms: f64,
         bytes: Vec<u8>,
+        gap_epoch: u64,
     },
     StructuredSample {
         t_ms: f64,
@@ -39,6 +40,14 @@ enum PipelineSideMessage {
         value: f64,
     },
     Clear,
+}
+
+/// Ordered offline input for the canonical signal pipeline. A gap is a first-class discontinuity:
+/// it discards any partial frame and contributes to dropped-frame accounting.
+#[derive(Debug, Clone)]
+pub enum SignalInputEvent {
+    Data { mono_ns: u64, bytes: Vec<u8> },
+    Gap { mono_ns: u64, dropped_events: u64 },
 }
 
 struct ActivePipeline {
@@ -51,7 +60,29 @@ struct ActivePipeline {
     store: Arc<Mutex<SignalStore>>,
     framer_drops: Arc<AtomicU64>,
     gap_drops: Arc<AtomicU64>,
+    side_gap_epoch: Arc<AtomicU64>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Apply a side-channel gap before framing post-gap bytes.
+///
+/// Every successful RawBytes message carries the producer's gap epoch. When an overflow drops a
+/// chunk, the producer advances the epoch; the worker detects the epoch change and resets the
+/// framer before processing the first post-gap bytes, so partial pre-gap frames are never stitched
+/// with data after the drop.
+fn apply_side_gap_epoch(
+    framer: &mut ByteFramer,
+    last_epoch: &mut u64,
+    incoming_epoch: u64,
+    framer_drops: &AtomicU64,
+) -> bool {
+    if incoming_epoch <= *last_epoch {
+        return false;
+    }
+    *last_epoch = incoming_epoch;
+    framer.reset_on_gap();
+    framer_drops.store(framer.dropped_frames(), Ordering::Relaxed);
+    true
 }
 
 impl ActivePipeline {
@@ -161,6 +192,7 @@ impl SignalPipelineManager {
         let store = Arc::new(Mutex::new(SignalStore::default()));
         let framer_drops = Arc::new(AtomicU64::new(0));
         let gap_drops = Arc::new(AtomicU64::new(0));
+        let side_gap_epoch = Arc::new(AtomicU64::new(0));
 
         let entry = Arc::new(ActivePipeline {
             pipeline_id,
@@ -172,6 +204,7 @@ impl SignalPipelineManager {
             store: store.clone(),
             framer_drops: framer_drops.clone(),
             gap_drops: gap_drops.clone(),
+            side_gap_epoch: side_gap_epoch.clone(),
             join_handle: Mutex::new(None),
         });
 
@@ -199,6 +232,7 @@ impl SignalPipelineManager {
                 let mut extracted = Vec::<(String, f64)>::with_capacity(8);
                 let mut last_push = Instant::now();
                 let mut dirty = false;
+                let mut last_raw_gap_epoch = 0_u64;
 
                 let process_bytes = |framer: &mut ByteFramer,
                                      dirty: &mut bool,
@@ -232,7 +266,19 @@ impl SignalPipelineManager {
                 loop {
                     while let Ok(msg) = side_rx.try_recv() {
                         match msg {
-                            PipelineSideMessage::RawBytes { t_ms, bytes } => {
+                            PipelineSideMessage::RawBytes {
+                                t_ms,
+                                bytes,
+                                gap_epoch,
+                            } => {
+                                if apply_side_gap_epoch(
+                                    &mut framer,
+                                    &mut last_raw_gap_epoch,
+                                    gap_epoch,
+                                    &worker_framer_drops,
+                                ) {
+                                    dirty = true;
+                                }
                                 process_bytes(
                                     &mut framer,
                                     &mut dirty,
@@ -282,6 +328,9 @@ impl SignalPipelineManager {
                             }
                             Ok(DataPlaneEvent::Gap { dropped_events, .. }) => {
                                 worker_gap_drops.fetch_add(dropped_events, Ordering::Relaxed);
+                                framer.reset_on_gap();
+                                worker_framer_drops
+                                    .store(framer.dropped_frames(), Ordering::Relaxed);
                                 dirty = true;
                             }
                             Ok(DataPlaneEvent::Closed(_))
@@ -293,7 +342,19 @@ impl SignalPipelineManager {
                         }
                     } else {
                         match side_rx.recv_timeout(Duration::from_millis(15)) {
-                            Ok(PipelineSideMessage::RawBytes { t_ms, bytes }) => {
+                            Ok(PipelineSideMessage::RawBytes {
+                                t_ms,
+                                bytes,
+                                gap_epoch,
+                            }) => {
+                                if apply_side_gap_epoch(
+                                    &mut framer,
+                                    &mut last_raw_gap_epoch,
+                                    gap_epoch,
+                                    &worker_framer_drops,
+                                ) {
+                                    dirty = true;
+                                }
                                 process_bytes(
                                     &mut framer,
                                     &mut dirty,
@@ -349,6 +410,16 @@ impl SignalPipelineManager {
 
                 // Mark inactive, preserve samples for post-stop CSV export, and evict from `active`.
                 worker_stop.store(true, Ordering::Release);
+                if let Some((events, _)) = subscription
+                    .as_ref()
+                    .and_then(|sub| sub.disconnect_reason())
+                    .map(|reason| reason.unreported_gap_counts())
+                    .filter(|(events, _)| *events > 0)
+                {
+                    // The transport detached this subscriber while its queue was full; the
+                    // unreported dropped events are still real acquisition loss.
+                    worker_gap_drops.fetch_add(events, Ordering::Relaxed);
+                }
                 retain_store(
                     &retained_map,
                     &worker_sid,
@@ -542,14 +613,24 @@ impl SignalPipelineManager {
             if entry.runtime_id != runtime_id || entry.stop_flag.load(Ordering::Acquire) {
                 return None;
             }
-            Some((entry.side_tx.clone(), entry.started_at))
+            Some((
+                entry.side_tx.clone(),
+                entry.started_at,
+                entry.gap_drops.clone(),
+                entry.side_gap_epoch.clone(),
+            ))
         });
-        if let Some((tx, started_at)) = target {
+        if let Some((tx, started_at, gap_drops, side_gap_epoch)) = target {
             let t_ms = started_at.elapsed().as_secs_f64() * 1000.0;
-            let _ = tx.try_send(PipelineSideMessage::RawBytes {
+            let gap_epoch = side_gap_epoch.load(Ordering::Acquire);
+            if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(PipelineSideMessage::RawBytes {
                 t_ms,
                 bytes: bytes.to_vec(),
-            });
+                gap_epoch,
+            }) {
+                gap_drops.fetch_add(1, Ordering::Relaxed);
+                side_gap_epoch.fetch_add(1, Ordering::AcqRel);
+            }
         }
     }
 
@@ -569,22 +650,30 @@ impl SignalPipelineManager {
             if entry.runtime_id != runtime_id || entry.stop_flag.load(Ordering::Acquire) {
                 return None;
             }
-            Some((entry.side_tx.clone(), entry.started_at))
+            Some((
+                entry.side_tx.clone(),
+                entry.started_at,
+                entry.gap_drops.clone(),
+            ))
         });
-        if let Some((tx, started_at)) = target {
+        if let Some((tx, started_at, gap_drops)) = target {
             let t_ms = started_at.elapsed().as_secs_f64() * 1000.0;
-            let _ = tx.try_send(PipelineSideMessage::StructuredSample {
-                t_ms,
-                channel: channel.to_string(),
-                value,
-            });
+            if let Err(mpsc::TrySendError::Full(_)) =
+                tx.try_send(PipelineSideMessage::StructuredSample {
+                    t_ms,
+                    channel: channel.to_string(),
+                    value,
+                })
+            {
+                gap_drops.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
-    /// Run the canonical Framing + Extractor pipeline offline over `(mono_ns, raw_bytes)` RX frames.
+    /// Run the canonical Framing + Extractor pipeline offline over ordered RX data and gaps.
     pub fn analyze_offline(
         source_id: &str,
-        frames: &[(u64, Vec<u8>)],
+        events: &[SignalInputEvent],
         framing: &FramingMode,
         extractor: &ExtractorConfig,
         max_points: usize,
@@ -593,20 +682,33 @@ impl SignalPipelineManager {
         let compiled_extractor = CompiledExtractor::compile(extractor)?;
         let mut store = SignalStore::default();
         let mut extracted = Vec::<(String, f64)>::with_capacity(8);
+        let mut gap_drops = 0_u64;
 
-        let base_mono = frames.first().map_or(0, |(m, _)| *m);
-        for (mono_ns, bytes) in frames {
-            let t_ms = mono_ns.saturating_sub(base_mono) as f64 / 1_000_000.0;
-            framer.push(bytes, |frame| {
-                store.total_frames = store.total_frames.saturating_add(1);
-                if compiled_extractor.extract(frame, &mut extracted).is_ok() {
-                    for (ch, val) in &extracted {
-                        store.push_sample(t_ms, ch, *val);
-                    }
-                } else {
-                    store.parse_errors = store.parse_errors.saturating_add(1);
+        let base_mono = events.first().map_or(0, |event| match event {
+            SignalInputEvent::Data { mono_ns, .. } | SignalInputEvent::Gap { mono_ns, .. } => {
+                *mono_ns
+            }
+        });
+        for event in events {
+            match event {
+                SignalInputEvent::Data { mono_ns, bytes } => {
+                    let t_ms = mono_ns.saturating_sub(base_mono) as f64 / 1_000_000.0;
+                    framer.push(bytes, |frame| {
+                        store.total_frames = store.total_frames.saturating_add(1);
+                        if compiled_extractor.extract(frame, &mut extracted).is_ok() {
+                            for (ch, val) in &extracted {
+                                store.push_sample(t_ms, ch, *val);
+                            }
+                        } else {
+                            store.parse_errors = store.parse_errors.saturating_add(1);
+                        }
+                    });
                 }
-            });
+                SignalInputEvent::Gap { dropped_events, .. } => {
+                    gap_drops = gap_drops.saturating_add(*dropped_events);
+                    framer.reset_on_gap();
+                }
+            }
         }
 
         let payload = SignalBatchPayload {
@@ -614,7 +716,7 @@ impl SignalPipelineManager {
             runtime_id: RuntimeId(0),
             active: false,
             parse_errors: store.parse_errors,
-            dropped_frames: framer.dropped_frames(),
+            dropped_frames: framer.dropped_frames().saturating_add(gap_drops),
             total_frames: store.total_frames,
             channels: store.snapshots(max_points),
         };
@@ -631,6 +733,21 @@ mod tests {
     };
     use uuid::Uuid;
 
+    fn analyze_frames(
+        source_id: &str,
+        frames: &[(u64, Vec<u8>)],
+        framing: &FramingMode,
+        extractor: &ExtractorConfig,
+        max_points: usize,
+    ) -> Result<(SignalBatchPayload, SignalStore), String> {
+        let events: Vec<SignalInputEvent> = frames
+            .iter()
+            .cloned()
+            .map(|(mono_ns, bytes)| SignalInputEvent::Data { mono_ns, bytes })
+            .collect();
+        SignalPipelineManager::analyze_offline(source_id, &events, framing, extractor, max_points)
+    }
+
     #[test]
     fn line_and_key_value_extracts_auto_discovered_channels() {
         let frames = vec![
@@ -638,7 +755,7 @@ mod tests {
             (1_100_000_000, b"temp=25.0, rpm:1250\r\n".to_vec()),
             (1_200_000_000, b"noise line\r\n".to_vec()),
         ];
-        let (batch, _) = SignalPipelineManager::analyze_offline(
+        let (batch, _) = analyze_frames(
             "replay-1",
             &frames,
             &FramingMode::Line {
@@ -666,7 +783,7 @@ mod tests {
         // Oversized line in single chunk must be dropped and counted.
         let mut oversized = vec![b'A'; 64];
         oversized.push(b'\n');
-        let (over_batch, _) = SignalPipelineManager::analyze_offline(
+        let (over_batch, _) = analyze_frames(
             "over",
             &[(0, oversized)],
             &FramingMode::Line {
@@ -684,7 +801,7 @@ mod tests {
         assert_eq!(over_batch.total_frames, 0);
 
         // TSV with leading empty column must preserve column index 1.
-        let (tsv_batch, _) = SignalPipelineManager::analyze_offline(
+        let (tsv_batch, _) = analyze_frames(
             "tsv",
             &[(0, b"\t12.5\t34.0\r\n".to_vec())],
             &FramingMode::Line {
@@ -710,7 +827,7 @@ mod tests {
     #[test]
     fn csv_json_regex_and_binary_extractors_apply_scale_and_offset() {
         let csv_frames = vec![(0, b"10,20,30\n".to_vec())];
-        let (csv_batch, _) = SignalPipelineManager::analyze_offline(
+        let (csv_batch, _) = analyze_frames(
             "csv",
             &csv_frames,
             &FramingMode::Line {
@@ -732,7 +849,7 @@ mod tests {
         assert!((csv_batch.channels[0].latest - 3.5).abs() < 1e-9);
 
         let json_frames = vec![(0, br#"{"sensor":{"temp":42.25}}"#.to_vec())];
-        let (json_batch, _) = SignalPipelineManager::analyze_offline(
+        let (json_batch, _) = analyze_frames(
             "json",
             &json_frames,
             &FramingMode::PassThrough,
@@ -750,7 +867,7 @@ mod tests {
         assert!((json_batch.channels[0].latest - 42.25).abs() < 1e-9);
 
         let rx_frames = vec![(0, b"ADC[0]=3300mV\n".to_vec())];
-        let (rx_batch, _) = SignalPipelineManager::analyze_offline(
+        let (rx_batch, _) = analyze_frames(
             "rx",
             &rx_frames,
             &FramingMode::Line {
@@ -775,7 +892,7 @@ mod tests {
         raw.extend_from_slice(&(-1234i16).to_le_bytes());
         raw.extend_from_slice(&[0x0D, 0x0A]);
         let bin_frames = vec![(0, raw)];
-        let (bin_batch, _) = SignalPipelineManager::analyze_offline(
+        let (bin_batch, _) = analyze_frames(
             "bin",
             &bin_frames,
             &FramingMode::Delimiter {
@@ -822,5 +939,121 @@ mod tests {
         let rows = store.export_csv(&path).unwrap();
         assert_eq!(rows, MAX_RING_POINTS_PER_CHANNEL);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn offline_gap_discards_partial_fixed_length_frame_instead_of_stitching_bytes() {
+        let events = vec![
+            SignalInputEvent::Data {
+                mono_ns: 0,
+                bytes: vec![0x01],
+            },
+            SignalInputEvent::Gap {
+                mono_ns: 1,
+                dropped_events: 1,
+            },
+            SignalInputEvent::Data {
+                mono_ns: 2,
+                bytes: vec![0x02, 0x03],
+            },
+        ];
+        let (batch, _) = SignalPipelineManager::analyze_offline(
+            "gap-fixed",
+            &events,
+            &FramingMode::FixedLength {
+                length: 2,
+                sync_header_hex: None,
+            },
+            &ExtractorConfig::BinaryOffset {
+                fields: vec![BinaryFieldSpec {
+                    offset: 0,
+                    data_type: BinaryDataType::I16,
+                    endian: BinaryEndian::Little,
+                    name: "v".into(),
+                    scale: 1.0,
+                    offset_value: 0.0,
+                }],
+            },
+            100,
+        )
+        .unwrap();
+        assert_eq!(batch.total_frames, 1);
+        assert_eq!(batch.channels.len(), 1);
+        assert!(
+            (batch.channels[0].latest - 0x0302 as f64).abs() < 1e-9,
+            "gap must prevent 0x01/0x02 from becoming a bogus frame"
+        );
+        assert_eq!(
+            batch.dropped_frames, 2,
+            "one partial frame + one transport gap event"
+        );
+    }
+
+    #[test]
+    fn offline_line_gap_never_joins_the_previous_partial_line() {
+        let events = vec![
+            SignalInputEvent::Data {
+                mono_ns: 0,
+                bytes: b"temp=1".to_vec(),
+            },
+            SignalInputEvent::Gap {
+                mono_ns: 1,
+                dropped_events: 0,
+            },
+            SignalInputEvent::Data {
+                mono_ns: 2,
+                bytes: b"temp=2\n".to_vec(),
+            },
+        ];
+        let (batch, _) = SignalPipelineManager::analyze_offline(
+            "gap-line",
+            &events,
+            &FramingMode::Line {
+                delimiter: "\n".into(),
+                max_bytes: 1024,
+            },
+            &ExtractorConfig::KeyValue {
+                auto_discover: true,
+                keys: vec![],
+            },
+            100,
+        )
+        .unwrap();
+        assert_eq!(batch.total_frames, 1);
+        assert_eq!(batch.parse_errors, 0);
+        assert_eq!(batch.channels[0].latest, 2.0);
+        assert_eq!(batch.dropped_frames, 1);
+    }
+
+    #[test]
+    fn side_channel_gap_epoch_discards_partial_frame_before_post_gap_bytes() {
+        let mut framer = ByteFramer::new(&FramingMode::FixedLength {
+            length: 2,
+            sync_header_hex: None,
+        })
+        .unwrap();
+        let framer_drops = AtomicU64::new(0);
+        let mut last_epoch = 0_u64;
+        framer.push(&[0x01], |_| {});
+        assert!(!apply_side_gap_epoch(
+            &mut framer,
+            &mut last_epoch,
+            0,
+            &framer_drops
+        ));
+        assert!(apply_side_gap_epoch(
+            &mut framer,
+            &mut last_epoch,
+            1,
+            &framer_drops
+        ));
+        let mut frames = Vec::new();
+        framer.push(&[0x02, 0x03], |frame| frames.push(frame.to_vec()));
+        assert_eq!(
+            frames,
+            vec![vec![0x02, 0x03]],
+            "post-gap bytes must not stitch onto the discarded pre-gap partial frame"
+        );
+        assert!(framer_drops.load(Ordering::Relaxed) >= 1);
     }
 }

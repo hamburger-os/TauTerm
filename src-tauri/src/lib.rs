@@ -278,14 +278,30 @@ pub fn run() {
                             config_dir.display().to_string(),
                         );
                         let settings_path = config_dir.join("settings.json");
-                        if let Err(error) = state.config_store.configure_persistence(settings_path) {
-                            log::warn!("配置存储初始化失败: {}", error);
-                            startup_health.record(
-                                "config_persistence",
-                                runtime_health::HealthLevel::Degraded,
-                                format!("settings could not be persisted: {error}"),
-                            );
-                        } else {
+                        match state.config_store.configure_persistence(settings_path) {
+                            Err(error) => {
+                                log::warn!("配置存储初始化失败: {}", error);
+                                startup_health.record(
+                                    "config_persistence",
+                                    runtime_health::HealthLevel::Degraded,
+                                    format!("settings could not be persisted: {error}"),
+                                );
+                            }
+                            Ok(load_report) => {
+                            if let Some(backup) = load_report.quarantined_path {
+                                log::warn!(
+                                    "配置存储无法读取，已隔离保存到 {} 并从空配置启动",
+                                    backup.display()
+                                );
+                                startup_health.record(
+                                    "config_quarantined",
+                                    runtime_health::HealthLevel::Degraded,
+                                    format!(
+                                        "settings.json was unreadable and preserved at {}; TauTerm started with default settings",
+                                        backup.display()
+                                    ),
+                                );
+                            }
                             let system_enabled = state
                                 .config_store
                                 .get::<bool>("logging.system_enabled")
@@ -322,6 +338,7 @@ pub fn run() {
                                 {
                                     log::warn!("Session 日志运行态配置初始化失败: {}", error);
                                 }
+                            }
                             }
                         }
 
@@ -835,6 +852,8 @@ pub fn run() {
             commands::capture::evidence_capture_stop,
             commands::capture::evidence_capture_marker,
             commands::capture::evidence_capture_status,
+            commands::capture::evidence_capture_limits,
+            commands::capture::evidence_capture_replay_highlights,
             commands::capture::evidence_capture_open_replay_dialog,
             commands::capture::evidence_capture_open_replay_by_id,
             commands::capture::evidence_capture_read_events,

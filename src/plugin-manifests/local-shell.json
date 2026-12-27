@@ -13,7 +13,8 @@
     "endpoint_discovery",
     "multi_session",
     "elevated_session",
-    "session_logging"
+    "session_logging",
+    "evidence_capture"
   ],
   "transfer_protocols": []
 }

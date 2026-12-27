@@ -25,6 +25,7 @@ const expected = [
   "DeleteSessionResult.ts",
   "DeleteTagResult.ts",
   "EndpointItem.ts",
+  "EvidenceCaptureLimits.ts",
   "EvidenceCaptureStatus.ts",
   "ExportScopeRequest.ts",
   "ExportResult.ts",

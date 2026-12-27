@@ -275,8 +275,9 @@ pub async fn serial_control(
         AppError::new(code, error.to_string())
     };
 
-    // Execute PulseBreak asynchronously off the single-threaded DataPlane actor so RX/TX/shutdown
-    // remain completely responsive during the pulse window.
+    // Start the timed pulse on the DataPlane actor (which owns the line state and auto-clears at
+    // the deadline), then wait off the actor so RX/TX/shutdown stay responsive and the command
+    // still resolves only after the pulse window has elapsed.
     if let SerialControlRequest::PulseBreak { duration_ms } = request {
         if !(10..=2000).contains(&duration_ms) {
             return Err(AppError::new(
@@ -284,20 +285,30 @@ pub async fn serial_control(
                 "BREAK pulse duration must be between 10 and 2000 ms",
             ));
         }
-        io.control_async("set_break", serde_json::json!({ "active": true }))
+        io.control_async(
+            "pulse_break",
+            serde_json::json!({ "durationMs": duration_ms }),
+        )
+        .await
+        .map_err(&map_control_err)?;
+        tokio::time::sleep(std::time::Duration::from_millis(duration_ms + 25)).await;
+        let break_active = match io
+            .control_async("break_status", serde_json::json!({}))
             .await
-            .map_err(&map_control_err)?;
-        tokio::time::sleep(std::time::Duration::from_millis(duration_ms)).await;
-        let clear_res = io
-            .control_async("set_break", serde_json::json!({ "active": false }))
-            .await;
-        if let Err(error) = clear_res {
-            return Err(map_control_err(error));
-        }
+        {
+            Ok(raw) => raw
+                .get("breakActive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            // An exclusive owner clears transient line state before taking the driver. A shutdown
+            // closes the port, so a lost status query cannot leave a BREAK held on an open line.
+            Err(error) if error.kind == TransportErrorKind::Busy => false,
+            Err(error) => return Err(map_control_err(error)),
+        };
         let response = SerialControlResponse {
             dtr: None,
             rts: None,
-            break_active: Some(false),
+            break_active: Some(break_active),
             duration_ms: Some(duration_ms),
             modem_status: None,
         };

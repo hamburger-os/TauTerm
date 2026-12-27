@@ -1453,6 +1453,7 @@ export default function SessionLibraryPanel({ onEditAsset, onRequestDeleteAssets
         rows={rows}
         ariaLabel={t("sessionLibrary.libraryTitle")}
         filterResetKey={filterSignature}
+        activeRowKey={tabStopKey}
         emptyContent={
           status === "loading" && !snapshot ? (
             <div className={styles.empty}>{t("sessionLibrary.loading")}</div>

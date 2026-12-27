@@ -111,16 +111,41 @@ pub enum DataPlaneEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataPlaneSubscriptionEnd {
-    BacklogExceeded { capacity_messages: usize },
+    BacklogExceeded {
+        capacity_messages: usize,
+        /// Dropped data already accounted by the runtime but never delivered because the bounded
+        /// subscriber queue was still full at close/shutdown. Consumers must account these as a
+        /// gap instead of losing them with the detached channel.
+        unreported_gap_events: u64,
+        unreported_gap_bytes: u64,
+    },
     RuntimeStopped,
+}
+
+impl DataPlaneSubscriptionEnd {
+    /// Dropped data that was never delivered to this subscriber before its channel ended.
+    pub fn unreported_gap_counts(&self) -> (u64, u64) {
+        match self {
+            Self::BacklogExceeded {
+                unreported_gap_events,
+                unreported_gap_bytes,
+                ..
+            } => (*unreported_gap_events, *unreported_gap_bytes),
+            Self::RuntimeStopped => (0, 0),
+        }
+    }
 }
 
 impl std::fmt::Display for DataPlaneSubscriptionEnd {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BacklogExceeded { capacity_messages } => write!(
+            Self::BacklogExceeded {
+                capacity_messages,
+                unreported_gap_events,
+                unreported_gap_bytes,
+            } => write!(
                 formatter,
-                "bounded backlog exceeded (capacity_messages={capacity_messages})"
+                "bounded backlog exceeded (capacity_messages={capacity_messages}, unreported_gap_events={unreported_gap_events}, unreported_gap_bytes={unreported_gap_bytes})"
             ),
             Self::RuntimeStopped => formatter.write_str("transport runtime stopped"),
         }
@@ -166,6 +191,23 @@ pub struct DataPlaneSubscription {
     command_tx: mpsc::SyncSender<RuntimeCommand>,
     receiver: mpsc::Receiver<DataPlaneEvent>,
     disconnect_reason: Arc<Mutex<Option<DataPlaneSubscriptionEnd>>>,
+}
+
+/// Deferred confirmation that the transport actor has installed a subscription.
+///
+/// `subscribe_confirmed` waits synchronously; worker threads that must not block the WebView or
+/// hold a shared lock across the wait can instead receive this confirmation and wait on their own
+/// thread before treating the subscription as live.
+pub struct SubscriptionConfirmation {
+    receiver: mpsc::Receiver<()>,
+}
+
+impl SubscriptionConfirmation {
+    pub fn wait(self) -> Result<(), TransportError> {
+        self.receiver
+            .recv()
+            .map_err(|_| runtime_closed_before_ack("subscribe"))
+    }
 }
 
 impl DataPlaneSubscription {
@@ -278,6 +320,38 @@ impl DataPlaneHandle {
         )
     }
 
+    /// Subscribe with the presentation filter and wait until the transport actor has installed
+    /// the subscriber. User-started consumers (scripts, evidence capture, signal extraction) use
+    /// this barrier so bytes published immediately after Start cannot race ahead of registration.
+    pub fn subscribe_confirmed(
+        &self,
+        consumer: impl Into<String>,
+    ) -> Result<DataPlaneSubscription, TransportError> {
+        let (subscription, confirmation) = self.subscribe_confirmed_deferred(consumer)?;
+        confirmation.wait()?;
+        Ok(subscription)
+    }
+
+    /// Install a subscription without waiting, returning a confirmation the caller can wait on
+    /// later (for example on a script worker thread). The subscription may receive events before
+    /// the confirmation is awaited, but callers must not report their own started state until the
+    /// confirmation resolves.
+    pub fn subscribe_confirmed_deferred(
+        &self,
+        consumer: impl Into<String>,
+    ) -> Result<(DataPlaneSubscription, SubscriptionConfirmation), TransportError> {
+        let (subscription, confirmation) = self.enqueue_subscription(
+            consumer,
+            SUBSCRIPTION_CAPACITY,
+            SubscriptionFilter::presentation(),
+            true,
+        )?;
+        Ok((
+            subscription,
+            confirmation.expect("confirmed subscription always returns a confirmation"),
+        ))
+    }
+
     pub fn subscribe_with_capacity(
         &self,
         consumer: impl Into<String>,
@@ -296,6 +370,63 @@ impl DataPlaneHandle {
         capacity_messages: usize,
         filter: SubscriptionFilter,
     ) -> Result<DataPlaneSubscription, TransportError> {
+        self.subscribe_inner(consumer, capacity_messages, filter, false)
+    }
+
+    /// Like `subscribe_with_filter`, but returns only after the transport actor has installed the
+    /// subscriber. The actor may currently be finishing an in-flight read, so callers must not
+    /// hold a lock that the actor path needs while waiting for this confirmation.
+    pub fn subscribe_with_filter_confirmed(
+        &self,
+        consumer: impl Into<String>,
+        capacity_messages: usize,
+        filter: SubscriptionFilter,
+    ) -> Result<DataPlaneSubscription, TransportError> {
+        let (subscription, confirmation) =
+            self.enqueue_subscription(consumer, capacity_messages, filter, true)?;
+        confirmation
+            .expect("confirmed subscription always returns a confirmation")
+            .wait()?;
+        Ok(subscription)
+    }
+
+    /// Enqueue a confirmed subscription and return its confirmation for a caller-owned wait.
+    pub fn subscribe_with_filter_confirmed_deferred(
+        &self,
+        consumer: impl Into<String>,
+        capacity_messages: usize,
+        filter: SubscriptionFilter,
+    ) -> Result<(DataPlaneSubscription, SubscriptionConfirmation), TransportError> {
+        let (subscription, confirmation) =
+            self.enqueue_subscription(consumer, capacity_messages, filter, true)?;
+        Ok((
+            subscription,
+            confirmation.expect("confirmed subscription always returns a confirmation"),
+        ))
+    }
+
+    fn subscribe_inner(
+        &self,
+        consumer: impl Into<String>,
+        capacity_messages: usize,
+        filter: SubscriptionFilter,
+        confirmed: bool,
+    ) -> Result<DataPlaneSubscription, TransportError> {
+        let (subscription, confirmation) =
+            self.enqueue_subscription(consumer, capacity_messages, filter, confirmed)?;
+        if let Some(confirmation) = confirmation {
+            confirmation.wait()?;
+        }
+        Ok(subscription)
+    }
+
+    fn enqueue_subscription(
+        &self,
+        consumer: impl Into<String>,
+        capacity_messages: usize,
+        filter: SubscriptionFilter,
+        confirmed: bool,
+    ) -> Result<(DataPlaneSubscription, Option<SubscriptionConfirmation>), TransportError> {
         if capacity_messages == 0 {
             return Err(TransportError::new(
                 TransportErrorKind::InvalidConfiguration,
@@ -307,6 +438,8 @@ impl DataPlaneHandle {
         let consumer = consumer.into();
         let disconnect_reason = Arc::new(Mutex::new(None));
         let (event_tx, event_rx) = mpsc::sync_channel(capacity_messages);
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let confirmation = confirmed.then(|| SubscriptionConfirmation { receiver: ack_rx });
         self.command_tx
             .send(RuntimeCommand::Subscribe {
                 id,
@@ -315,14 +448,16 @@ impl DataPlaneHandle {
                 filter,
                 subscriber: event_tx,
                 disconnect_reason: disconnect_reason.clone(),
+                ack: confirmed.then_some(ack_tx),
             })
             .map_err(|_| runtime_closed("subscribe"))?;
-        Ok(DataPlaneSubscription {
+        let subscription = DataPlaneSubscription {
             id,
             command_tx: self.command_tx.clone(),
             receiver: event_rx,
             disconnect_reason,
-        })
+        };
+        Ok((subscription, confirmation))
     }
 
     /// Execute a protocol-neutral control-plane operation synchronously on the transport actor.
@@ -705,6 +840,10 @@ impl Read for ExclusiveIo {
                 std::io::ErrorKind::TimedOut,
                 "exclusive data-plane read timed out",
             )),
+            ReadStatus::Gap { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "exclusive data-plane read encountered a transport gap",
+            )),
             ReadStatus::Eof => Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "transport closed while exclusive lease was active",
@@ -781,6 +920,8 @@ enum RuntimeCommand {
         filter: SubscriptionFilter,
         subscriber: mpsc::SyncSender<DataPlaneEvent>,
         disconnect_reason: Arc<Mutex<Option<DataPlaneSubscriptionEnd>>>,
+        /// Present when the caller must not return until the actor has installed the subscriber.
+        ack: Option<mpsc::SyncSender<()>>,
     },
     Unsubscribe {
         id: u64,
@@ -822,6 +963,8 @@ struct RuntimeLoopState {
     startup_buffer_bytes: usize,
     startup_dropped_events: u64,
     startup_dropped_bytes: u64,
+    startup_gap_events: u64,
+    startup_gap_bytes: u64,
     /// Bytes physically read while an exclusive acquisition was already requested but before the
     /// actor could process the AcquireExclusive command. They must follow the driver ownership.
     handoff_buffer: VecDeque<u8>,
@@ -888,6 +1031,18 @@ fn deliver_to_subscriber(
     payload_bytes: u64,
     timestamp: EventTimestamp,
 ) -> bool {
+    // A transport Gap already aggregates many dropped events. If it cannot be queued, its full
+    // counts must be carried into the pending gap instead of being counted as one ordinary event.
+    let (incoming_gap_events, incoming_gap_bytes) = match &event {
+        DataPlaneEvent::Gap {
+            dropped_events,
+            dropped_bytes,
+            ..
+        } => (*dropped_events, *dropped_bytes),
+        DataPlaneEvent::Data { .. } | DataPlaneEvent::Tx { .. } | DataPlaneEvent::Closed(_) => {
+            (1, payload_bytes)
+        }
+    };
     if subscriber.pending_gap_events > 0 {
         let gap = DataPlaneEvent::Gap {
             dropped_events: subscriber.pending_gap_events,
@@ -901,9 +1056,12 @@ fn deliver_to_subscriber(
                 subscriber.pending_gap_bytes = 0;
             }
             Err(mpsc::TrySendError::Full(_)) => {
-                subscriber.pending_gap_events = subscriber.pending_gap_events.saturating_add(1);
-                subscriber.pending_gap_bytes =
-                    subscriber.pending_gap_bytes.saturating_add(payload_bytes);
+                subscriber.pending_gap_events = subscriber
+                    .pending_gap_events
+                    .saturating_add(incoming_gap_events);
+                subscriber.pending_gap_bytes = subscriber
+                    .pending_gap_bytes
+                    .saturating_add(incoming_gap_bytes);
                 return true;
             }
             Err(mpsc::TrySendError::Disconnected(_)) => return false,
@@ -918,6 +1076,8 @@ fn deliver_to_subscriber(
                     &subscriber.disconnect_reason,
                     DataPlaneSubscriptionEnd::BacklogExceeded {
                         capacity_messages: subscriber.capacity_messages,
+                        unreported_gap_events: subscriber.pending_gap_events,
+                        unreported_gap_bytes: subscriber.pending_gap_bytes,
                     },
                 );
                 log::warn!(
@@ -929,14 +1089,70 @@ fn deliver_to_subscriber(
                 false
             }
             OverflowPolicy::EmitGap => {
-                subscriber.pending_gap_events = subscriber.pending_gap_events.saturating_add(1);
-                subscriber.pending_gap_bytes =
-                    subscriber.pending_gap_bytes.saturating_add(payload_bytes);
+                subscriber.pending_gap_events = subscriber
+                    .pending_gap_events
+                    .saturating_add(incoming_gap_events);
+                subscriber.pending_gap_bytes = subscriber
+                    .pending_gap_bytes
+                    .saturating_add(incoming_gap_bytes);
                 true
             }
         },
         Err(mpsc::TrySendError::Disconnected(_)) => false,
     }
+}
+
+enum GapFlushOutcome {
+    Flushed,
+    Full,
+    Disconnected,
+}
+
+/// Try to hand an already-accounted dropped-data gap to a subscriber without blocking the actor.
+/// A queued but unreported gap stays pending when the bounded channel is full; callers that are
+/// ending the subscription must carry those counts into `BacklogExceeded`.
+fn try_flush_pending_gap(
+    subscriber: &mut RuntimeSubscriber,
+    timestamp: EventTimestamp,
+) -> GapFlushOutcome {
+    if subscriber.pending_gap_events == 0 {
+        return GapFlushOutcome::Flushed;
+    }
+    let event = DataPlaneEvent::Gap {
+        dropped_events: subscriber.pending_gap_events,
+        dropped_bytes: subscriber.pending_gap_bytes,
+        reason: "subscriber_backlog_overflow",
+        timestamp,
+    };
+    match subscriber.sender.try_send(event) {
+        Ok(()) => {
+            subscriber.pending_gap_events = 0;
+            subscriber.pending_gap_bytes = 0;
+            GapFlushOutcome::Flushed
+        }
+        Err(mpsc::TrySendError::Full(_)) => GapFlushOutcome::Full,
+        Err(mpsc::TrySendError::Disconnected(_)) => GapFlushOutcome::Disconnected,
+    }
+}
+
+fn detach_subscriber_with_backlog_reason(subscriber: &RuntimeSubscriber, phase: &str) {
+    set_subscription_end(
+        &subscriber.disconnect_reason,
+        DataPlaneSubscriptionEnd::BacklogExceeded {
+            capacity_messages: subscriber.capacity_messages,
+            unreported_gap_events: subscriber.pending_gap_events,
+            unreported_gap_bytes: subscriber.pending_gap_bytes,
+        },
+    );
+    log::warn!(
+        "DataPlane subscriber {} ({}) backlog was full {} (capacity_messages={}, unreported_gap_events={}, unreported_gap_bytes={}); detaching consumer",
+        subscriber.id,
+        subscriber.consumer,
+        phase,
+        subscriber.capacity_messages,
+        subscriber.pending_gap_events,
+        subscriber.pending_gap_bytes
+    );
 }
 
 fn publish_shared_data(state: &mut RuntimeLoopState, data: Vec<u8>) {
@@ -977,6 +1193,43 @@ fn publish_shared_data(state: &mut RuntimeLoopState, data: Vec<u8>) {
             )
         });
     }
+}
+
+fn publish_gap_data(
+    state: &mut RuntimeLoopState,
+    dropped_events: u64,
+    dropped_bytes: u64,
+    reason: &'static str,
+    timestamp: EventTimestamp,
+) {
+    if dropped_events == 0 && dropped_bytes == 0 {
+        return;
+    }
+    if !state
+        .subscribers
+        .iter()
+        .any(|subscriber| subscriber.filter.rx)
+    {
+        state.startup_gap_events = state.startup_gap_events.saturating_add(dropped_events);
+        state.startup_gap_bytes = state.startup_gap_bytes.saturating_add(dropped_bytes);
+        return;
+    }
+    state.subscribers.retain_mut(|subscriber| {
+        if !subscriber.filter.rx {
+            return true;
+        }
+        deliver_to_subscriber(
+            subscriber,
+            DataPlaneEvent::Gap {
+                dropped_events,
+                dropped_bytes,
+                reason,
+                timestamp,
+            },
+            dropped_bytes,
+            timestamp,
+        )
+    });
 }
 
 fn publish_tx_data(state: &mut RuntimeLoopState, data: &[u8]) {
@@ -1040,6 +1293,8 @@ fn run_blocking_runtime(
         startup_buffer_bytes: 0,
         startup_dropped_events: 0,
         startup_dropped_bytes: 0,
+        startup_gap_events: 0,
+        startup_gap_bytes: 0,
         handoff_buffer: VecDeque::new(),
         exclusive: None,
         shutdown_pending: false,
@@ -1149,6 +1404,19 @@ fn run_blocking_runtime(
                 }
             }
             Ok(ReadStatus::Data(_)) | Ok(ReadStatus::Idle) => {}
+            Ok(ReadStatus::Gap {
+                dropped_events,
+                dropped_bytes,
+                reason,
+            }) => {
+                publish_gap_data(
+                    &mut state,
+                    dropped_events,
+                    dropped_bytes,
+                    reason,
+                    EventTimestamp::now_host(),
+                );
+            }
             Ok(ReadStatus::Eof) => {
                 broadcast_close(
                     &mut state.subscribers,
@@ -1174,11 +1442,18 @@ fn run_blocking_runtime(
         }
     }
 
-    for subscriber in &state.subscribers {
-        set_subscription_end(
-            &subscriber.disconnect_reason,
-            DataPlaneSubscriptionEnd::RuntimeStopped,
-        );
+    let close_timestamp = EventTimestamp::now_host();
+    for subscriber in &mut state.subscribers {
+        match try_flush_pending_gap(subscriber, close_timestamp) {
+            GapFlushOutcome::Flushed => set_subscription_end(
+                &subscriber.disconnect_reason,
+                DataPlaneSubscriptionEnd::RuntimeStopped,
+            ),
+            GapFlushOutcome::Full => {
+                detach_subscriber_with_backlog_reason(subscriber, "while stopping the runtime");
+            }
+            GapFlushOutcome::Disconnected => {}
+        }
     }
     exclusive_active.store(false, Ordering::Release);
     connected.store(false, Ordering::Release);
@@ -1238,6 +1513,7 @@ fn handle_command(
             filter,
             subscriber,
             disconnect_reason,
+            ack,
         } => {
             let timestamp = EventTimestamp::now_host();
             let mut runtime_subscriber = RuntimeSubscriber {
@@ -1267,6 +1543,23 @@ fn handle_command(
                         timestamp,
                     );
                 }
+                if alive && filter.overflow == OverflowPolicy::EmitGap {
+                    let gap_events = std::mem::take(&mut state.startup_gap_events);
+                    let gap_bytes = std::mem::take(&mut state.startup_gap_bytes);
+                    if gap_events > 0 || gap_bytes > 0 {
+                        alive = deliver_to_subscriber(
+                            &mut runtime_subscriber,
+                            DataPlaneEvent::Gap {
+                                dropped_events: gap_events,
+                                dropped_bytes: gap_bytes,
+                                reason: "startup_input_gap",
+                                timestamp,
+                            },
+                            gap_bytes,
+                            timestamp,
+                        );
+                    }
+                }
                 if alive && !state.startup_buffer.is_empty() {
                     let mut data = Vec::with_capacity(state.startup_buffer_bytes);
                     while let Some(chunk) = state.startup_buffer.pop_front() {
@@ -1285,6 +1578,9 @@ fn handle_command(
             }
             if alive {
                 state.subscribers.push(runtime_subscriber);
+            }
+            if let Some(ack) = ack {
+                let _ = ack.send(());
             }
             CommandOutcome::Continue
         }
@@ -1305,7 +1601,7 @@ fn handle_command(
                 return CommandOutcome::Continue;
             }
 
-            let Some(leased_driver) = driver.take() else {
+            let Some(mut leased_driver) = driver.take() else {
                 let _ = driver_tx.send(Err(TransportError::new(
                     TransportErrorKind::Io,
                     "acquire_exclusive",
@@ -1314,6 +1610,12 @@ fn handle_command(
                 state.exclusive_active.store(false, Ordering::Release);
                 return CommandOutcome::Continue;
             };
+            if let Err(error) = leased_driver.prepare_exclusive() {
+                *driver = Some(leased_driver);
+                state.exclusive_active.store(false, Ordering::Release);
+                let _ = driver_tx.send(Err(error));
+                return CommandOutcome::Continue;
+            }
 
             let prefetched = take_unconsumed_bytes(state);
             state.exclusive = Some(ExclusiveState {
@@ -1458,25 +1760,23 @@ fn handle_command(
 }
 
 fn broadcast_close(subscribers: &mut Vec<RuntimeSubscriber>, info: TransportCloseInfo) {
-    subscribers.retain(|subscriber| {
+    let timestamp = EventTimestamp::now_host();
+    subscribers.retain_mut(|subscriber| {
+        match try_flush_pending_gap(subscriber, timestamp) {
+            GapFlushOutcome::Flushed => {}
+            GapFlushOutcome::Full => {
+                detach_subscriber_with_backlog_reason(subscriber, "while closing");
+                return false;
+            }
+            GapFlushOutcome::Disconnected => return false,
+        }
         match subscriber
             .sender
             .try_send(DataPlaneEvent::Closed(info.clone()))
         {
             Ok(()) => true,
             Err(mpsc::TrySendError::Full(_)) => {
-                set_subscription_end(
-                    &subscriber.disconnect_reason,
-                    DataPlaneSubscriptionEnd::BacklogExceeded {
-                        capacity_messages: subscriber.capacity_messages,
-                    },
-                );
-                log::warn!(
-                    "DataPlane subscriber {} ({}) backlog was full while closing (capacity_messages={}); detaching consumer",
-                    subscriber.id,
-                    subscriber.consumer,
-                    subscriber.capacity_messages
-                );
+                detach_subscriber_with_backlog_reason(subscriber, "while closing");
                 false
             }
             Err(mpsc::TrySendError::Disconnected(_)) => false,
@@ -1588,6 +1888,41 @@ mod tests {
             buf[1] = 0x15; // NAK
             self.delivered = true;
             Ok(ReadStatus::Data(2))
+        }
+
+        fn write_all(&mut self, _data: &[u8]) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    struct SubscribeBarrierStream {
+        read_started: Option<mpsc::Sender<()>>,
+        release_first_read: mpsc::Receiver<()>,
+        reads: VecDeque<Vec<u8>>,
+    }
+
+    impl BlockingByteStream for SubscribeBarrierStream {
+        fn read(&mut self, buf: &mut [u8]) -> Result<ReadStatus, TransportError> {
+            if let Some(started) = self.read_started.take() {
+                let _ = started.send(());
+                let _ = self.release_first_read.recv_timeout(Duration::from_secs(1));
+                return Ok(ReadStatus::Idle);
+            }
+            if let Some(chunk) = self.reads.pop_front() {
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                return Ok(ReadStatus::Data(n));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            Ok(ReadStatus::Idle)
         }
 
         fn write_all(&mut self, _data: &[u8]) -> Result<(), TransportError> {
@@ -1741,6 +2076,8 @@ mod tests {
             startup_buffer_bytes: 0,
             startup_dropped_events: 0,
             startup_dropped_bytes: 0,
+            startup_gap_events: 0,
+            startup_gap_bytes: 0,
             handoff_buffer: VecDeque::new(),
             exclusive: None,
             shutdown_pending: false,
@@ -1757,12 +2094,204 @@ mod tests {
         assert_eq!(
             reason.lock().unwrap().clone(),
             Some(DataPlaneSubscriptionEnd::BacklogExceeded {
-                capacity_messages: 1
+                capacity_messages: 1,
+                unreported_gap_events: 0,
+                unreported_gap_bytes: 0,
             })
         );
         match subscriber_rx.try_recv().unwrap() {
             DataPlaneEvent::Data { payload, .. } => assert_eq!(payload.as_ref(), &[1]),
             other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    fn close_state_with_capacity(
+        capacity_messages: usize,
+    ) -> (
+        RuntimeLoopState,
+        mpsc::Receiver<DataPlaneEvent>,
+        Arc<Mutex<Option<DataPlaneSubscriptionEnd>>>,
+    ) {
+        let (subscriber_tx, subscriber_rx) = mpsc::sync_channel(capacity_messages);
+        let reason = Arc::new(Mutex::new(None));
+        (
+            RuntimeLoopState {
+                subscribers: vec![RuntimeSubscriber {
+                    id: 77,
+                    consumer: "evidence-test".into(),
+                    capacity_messages,
+                    filter: SubscriptionFilter::evidence(),
+                    pending_gap_events: 0,
+                    pending_gap_bytes: 0,
+                    sender: subscriber_tx,
+                    disconnect_reason: reason.clone(),
+                }],
+                startup_buffer: VecDeque::new(),
+                startup_buffer_bytes: 0,
+                startup_dropped_events: 0,
+                startup_dropped_bytes: 0,
+                startup_gap_events: 0,
+                startup_gap_bytes: 0,
+                handoff_buffer: VecDeque::new(),
+                exclusive: None,
+                shutdown_pending: false,
+                tx_bytes: Arc::new(AtomicU64::new(0)),
+                rx_bytes: Arc::new(AtomicU64::new(0)),
+                exclusive_active: Arc::new(AtomicBool::new(false)),
+            },
+            subscriber_rx,
+            reason,
+        )
+    }
+
+    #[test]
+    fn close_flushes_pending_gap_before_the_closed_event() {
+        let (mut state, subscriber_rx, reason) = close_state_with_capacity(3);
+        publish_shared_data(&mut state, vec![1]);
+        publish_shared_data(&mut state, vec![2]);
+        publish_shared_data(&mut state, vec![3]);
+        publish_shared_data(&mut state, vec![4]);
+        assert_eq!(state.subscribers[0].pending_gap_events, 1);
+        // Drain two queued data events so the remaining data, the pending gap and Closed fit.
+        for _ in 0..2 {
+            assert!(matches!(
+                subscriber_rx.try_recv().unwrap(),
+                DataPlaneEvent::Data { .. }
+            ));
+        }
+        broadcast_close(
+            &mut state.subscribers,
+            TransportCloseInfo::from_driver(
+                TransportErrorKind::RemoteClosed,
+                "remote closed",
+                StreamCloseMetadata::default(),
+            ),
+        );
+        let mut kinds = Vec::new();
+        while let Ok(event) = subscriber_rx.try_recv() {
+            kinds.push(match event {
+                DataPlaneEvent::Data { .. } => "data",
+                DataPlaneEvent::Tx { .. } => "tx",
+                DataPlaneEvent::Gap {
+                    dropped_events,
+                    dropped_bytes,
+                    ..
+                } => {
+                    assert_eq!((dropped_events, dropped_bytes), (1, 1));
+                    "gap"
+                }
+                DataPlaneEvent::Closed(_) => "closed",
+            });
+        }
+        assert_eq!(kinds, vec!["data", "gap", "closed"]);
+        assert!(reason.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn close_reports_unreported_gap_counts_when_the_queue_is_still_full() {
+        let (mut state, subscriber_rx, reason) = close_state_with_capacity(2);
+        publish_shared_data(&mut state, vec![1]);
+        publish_shared_data(&mut state, vec![2]);
+        publish_shared_data(&mut state, vec![3]);
+        broadcast_close(
+            &mut state.subscribers,
+            TransportCloseInfo::from_driver(
+                TransportErrorKind::RemoteClosed,
+                "remote closed",
+                StreamCloseMetadata::default(),
+            ),
+        );
+        assert!(state.subscribers.is_empty());
+        assert_eq!(
+            reason.lock().unwrap().clone(),
+            Some(DataPlaneSubscriptionEnd::BacklogExceeded {
+                capacity_messages: 2,
+                unreported_gap_events: 1,
+                unreported_gap_bytes: 1,
+            })
+        );
+        let events: Vec<_> = subscriber_rx.try_iter().collect();
+        assert_eq!(events.len(), 2);
+        assert!(events
+            .iter()
+            .all(|event| matches!(event, DataPlaneEvent::Data { .. })));
+    }
+
+    #[test]
+    fn rejected_transport_gap_keeps_its_aggregate_dropped_event_count() {
+        let (mut state, subscriber_rx, reason) = close_state_with_capacity(1);
+        publish_shared_data(&mut state, vec![1]);
+        publish_gap_data(
+            &mut state,
+            3,
+            96,
+            "network_aggregate_overflow",
+            EventTimestamp::now_host(),
+        );
+        assert_eq!(state.subscribers[0].pending_gap_events, 3);
+        assert_eq!(state.subscribers[0].pending_gap_bytes, 96);
+        broadcast_close(
+            &mut state.subscribers,
+            TransportCloseInfo::from_driver(
+                TransportErrorKind::RemoteClosed,
+                "remote closed",
+                StreamCloseMetadata::default(),
+            ),
+        );
+        assert_eq!(
+            reason.lock().unwrap().clone(),
+            Some(DataPlaneSubscriptionEnd::BacklogExceeded {
+                capacity_messages: 1,
+                unreported_gap_events: 3,
+                unreported_gap_bytes: 96,
+            })
+        );
+        let events: Vec<_> = subscriber_rx.try_iter().collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], DataPlaneEvent::Data { .. }));
+    }
+
+    #[test]
+    fn startup_gap_is_delivered_to_the_first_evidence_subscriber() {
+        let mut state = close_state_with_capacity(4).0;
+        state.subscribers.clear();
+        publish_gap_data(
+            &mut state,
+            3,
+            96,
+            "network_aggregate_overflow",
+            EventTimestamp::now_host(),
+        );
+        assert_eq!(state.startup_gap_events, 3);
+        assert_eq!(state.startup_gap_bytes, 96);
+        let (tx, rx) = mpsc::sync_channel(4);
+        let disconnect_reason = Arc::new(Mutex::new(None));
+        let filter = SubscriptionFilter::evidence();
+        let outcome = handle_command(
+            RuntimeCommand::Subscribe {
+                id: 1,
+                consumer: "evidence-after-gap".into(),
+                capacity_messages: 4,
+                filter,
+                subscriber: tx,
+                disconnect_reason,
+                ack: None,
+            },
+            &mut None,
+            &mut state,
+        );
+        assert!(matches!(outcome, CommandOutcome::Continue));
+        match rx.recv_timeout(Duration::from_millis(50)).unwrap() {
+            DataPlaneEvent::Gap {
+                dropped_events,
+                dropped_bytes,
+                reason,
+                ..
+            } => {
+                assert_eq!((dropped_events, dropped_bytes), (3, 96));
+                assert_eq!(reason, "startup_input_gap");
+            }
+            other => panic!("unexpected startup event: {other:?}"),
         }
     }
 
@@ -2026,6 +2555,81 @@ mod tests {
         let subscription = runtime.handle.subscribe("test").unwrap();
         match subscription.recv_timeout(Duration::from_secs(1)).unwrap() {
             DataPlaneEvent::Data { payload, .. } => assert_eq!(payload.as_ref(), &[0, 1, 2]),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        drop(subscription);
+        runtime.join();
+    }
+
+    #[test]
+    fn confirmed_subscribe_waits_for_actor_registration_and_receives_following_data() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let runtime = DataPlaneRuntime::spawn(Box::new(SubscribeBarrierStream {
+            read_started: Some(started_tx),
+            release_first_read: release_rx,
+            reads: VecDeque::from([b"AFTER-START".to_vec()]),
+        }));
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("actor should enter the in-flight read");
+        let handle = runtime.handle.clone();
+        let (subscription_tx, subscription_rx) = mpsc::channel();
+        let subscriber = std::thread::spawn(move || {
+            let result = handle.subscribe_with_filter_confirmed(
+                "confirmed-subscribe-test",
+                8,
+                SubscriptionFilter::presentation(),
+            );
+            let _ = subscription_tx.send(result);
+        });
+        assert!(
+            subscription_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "confirmed subscribe must wait while the actor is finishing a read"
+        );
+        release_tx.send(()).unwrap();
+        let subscription = subscription_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("confirmed subscribe should finish after the read")
+            .expect("subscription should be installed");
+        subscriber.join().unwrap();
+        match subscription.recv_timeout(Duration::from_secs(1)).unwrap() {
+            DataPlaneEvent::Data { payload, .. } => assert_eq!(payload.as_ref(), b"AFTER-START"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        drop(subscription);
+        runtime.join();
+    }
+
+    #[test]
+    fn deferred_confirmed_subscribe_enqueues_without_waiting_for_the_actor() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let runtime = DataPlaneRuntime::spawn(Box::new(SubscribeBarrierStream {
+            read_started: Some(started_tx),
+            release_first_read: release_rx,
+            reads: VecDeque::from([b"AFTER-START".to_vec()]),
+        }));
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("actor should enter the in-flight read");
+        let started = Instant::now();
+        let (subscription, confirmation) = runtime
+            .handle
+            .subscribe_confirmed_deferred("deferred-subscribe-test")
+            .expect("deferred subscription should enqueue");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "deferred subscribe must return without waiting for the actor's in-flight read"
+        );
+        release_tx.send(()).unwrap();
+        confirmation
+            .wait()
+            .expect("confirmation should resolve after the actor installs the subscriber");
+        match subscription.recv_timeout(Duration::from_secs(1)).unwrap() {
+            DataPlaneEvent::Data { payload, .. } => assert_eq!(payload.as_ref(), b"AFTER-START"),
             other => panic!("unexpected event: {other:?}"),
         }
         drop(subscription);

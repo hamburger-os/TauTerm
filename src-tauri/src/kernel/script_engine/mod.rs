@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tauri::Emitter;
 
 use crate::app_error::AppError;
-use crate::session::{AutomationIo, AutomationRx, AutomationRxEvent};
+use crate::session::{AutomationIo, AutomationRx, AutomationRxEvent, SubscriptionBarrier};
 
 use self::execution::ScriptExecution;
 use self::input::ScriptInput;
@@ -198,6 +198,7 @@ fn drain_automation(
 fn spawn_script_thread(
     io: Arc<dyn AutomationIo>,
     mut subscription: Box<dyn AutomationRx>,
+    barrier: SubscriptionBarrier,
     app_handle: tauri::AppHandle,
     run: ScriptRun,
 ) -> Result<std::thread::JoinHandle<()>, String> {
@@ -223,6 +224,12 @@ fn spawn_script_thread(
                 }
                 if engine.is_idle()? {
                     return Ok("completed");
+                }
+                // Wait for the transport actor to install the subscription before reporting the
+                // script as running. This wait happens on the script worker: it holds no
+                // SessionStore lock and never blocks the WebView/main thread.
+                if barrier.wait().is_err() {
+                    return Ok("disconnected");
                 }
                 emit("running", None);
                 while drain_automation(&engine, subscription.as_mut())? {

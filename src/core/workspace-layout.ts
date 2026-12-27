@@ -48,6 +48,14 @@ export type WorkspaceLayoutVersion = 2;
 
 /** ConfigStore key of the active persisted Workspace layout. */
 export const WORKSPACE_LAYOUT_KEY = "workspace.layout";
+export const INVALID_WORKSPACE_LAYOUT_BACKUP_KEY = "workspace.layout.invalid.backup";
+
+/** Preserve an earlier recovery backup instead of overwriting it on a subsequent reset. */
+export function invalidLayoutBackupKey(existingBackup: unknown, now = Date.now()): string {
+  return existingBackup !== null && existingBackup !== undefined
+    ? `${INVALID_WORKSPACE_LAYOUT_BACKUP_KEY}.${now}`
+    : INVALID_WORKSPACE_LAYOUT_BACKUP_KEY;
+}
 
 /** Maximum recursion depth that can still yield a valid tree under the Pane cap. */
 const MAX_WORKSPACE_TREE_DEPTH = MAX_WORKSPACE_PANES;

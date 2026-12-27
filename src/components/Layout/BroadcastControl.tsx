@@ -118,9 +118,14 @@ export default function BroadcastControl() {
           <div className={styles.popoverHeader}>
             <div className={styles.popoverTitleRow}>
               <span className={styles.popoverTitle}>{t("broadcast.title")}</span>
-              <label className="liquid-glass-toggle" title={t("broadcast.enableToggle")}>
+              <label
+                className="liquid-glass-toggle"
+                title={t("broadcast.enableToggle")}
+                data-testid="broadcast-enable-toggle"
+              >
                 <input
                   type="checkbox"
+                  data-testid="broadcast-enable"
                   checked={isBroadcasting}
                   disabled={eligibleTabs.length === 0}
                   onChange={event => setActive(event.target.checked)}
@@ -158,6 +163,8 @@ export default function BroadcastControl() {
                   <label key={tab.id} className={`${styles.targetRow} liquid-interactive-row`}>
                     <input
                       type="checkbox"
+                      data-testid={`broadcast-target-${tab.id}`}
+                      data-target-name={tab.name}
                       checked={checked}
                       onChange={() => toggleTarget(tab.id)}
                     />

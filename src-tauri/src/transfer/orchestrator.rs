@@ -614,6 +614,7 @@ impl TransferOrchestrator for AuxiliaryTransferOrchestrator {
             if start_rx.await.is_err() {
                 drop(progress_tx);
                 let _ = broadcaster.await;
+                release_transfer_slot(&task_app, &task_internal_id, &task_transfer_id, runtime_id);
                 return;
             }
             let mut guard = PanicGuard::new(
@@ -725,6 +726,7 @@ impl TransferOrchestrator for AuxiliaryTransferOrchestrator {
             if start_rx.await.is_err() {
                 drop(progress_tx);
                 let _ = broadcaster.await;
+                release_transfer_slot(&task_app, &task_internal_id, &task_transfer_id, runtime_id);
                 return;
             }
             let mut guard = PanicGuard::new(

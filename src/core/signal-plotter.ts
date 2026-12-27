@@ -9,6 +9,12 @@ import type { SignalChannelSnapshot } from "./generated/SignalChannelSnapshot.ts
 import type { SignalPoint } from "./generated/SignalPoint.ts";
 
 export const EXTRACTOR_PROFILES_CONFIG_KEY = "assets.v2.extractor_profiles";
+export const MAX_SIGNAL_CHANNELS = 8;
+export const MIN_FRAMING_MAX_BYTES = 16;
+export const MAX_FRAMING_MAX_BYTES = 64 * 1024;
+export const MAX_REGEX_PATTERN_LEN = 512;
+export const BINARY_DATA_TYPES = ["i8", "u8", "i16", "u16", "i32", "u32", "f32", "f64"] as const;
+export const BINARY_ENDIANS = ["little", "big"] as const;
 
 export interface ExtractorProfile {
   id: string;
@@ -85,6 +91,247 @@ export const BUILTIN_EXTRACTOR_PROFILES: readonly ExtractorProfile[] = [
     updatedAt: 0,
   },
 ];
+
+function utf8Length(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
+/** Parse a Rust-framing hex sequence. Returns null when the input is not a valid non-empty sequence. */
+export function parseHexSequence(input: string): number[] | null {
+  let clean = "";
+  for (const token of input.split(/[\s,:\-]+/)) {
+    if (!token) continue;
+    const stripped = token.startsWith("0x") || token.startsWith("0X") ? token.slice(2) : token;
+    clean += stripped;
+  }
+  if (!clean || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) return null;
+  const bytes: number[] = [];
+  for (let index = 0; index < clean.length; index += 2) {
+    bytes.push(Number.parseInt(clean.slice(index, index + 2), 16));
+  }
+  return bytes;
+}
+
+export function defaultFramingForKind(kind: FramingMode["kind"]): FramingMode {
+  switch (kind) {
+    case "line":
+      return { kind: "line", delimiter: "\n", maxBytes: 16 * 1024 };
+    case "delimiter":
+      return { kind: "delimiter", startHex: "AA 55", endHex: "0D 0A", maxBytes: 16 * 1024 };
+    case "fixed_length":
+      return { kind: "fixed_length", length: 4 };
+    case "pass_through":
+      return { kind: "pass_through" };
+  }
+}
+
+export function defaultExtractorForKind(kind: ExtractorConfig["kind"]): ExtractorConfig {
+  switch (kind) {
+    case "key_value":
+      return { kind: "key_value", autoDiscover: true, keys: [] };
+    case "csv":
+      return {
+        kind: "csv",
+        delimiter: ",",
+        columns: [
+          { index: 0, name: "ch1", scale: 1, offset: 0 },
+          { index: 1, name: "ch2", scale: 1, offset: 0 },
+        ],
+      };
+    case "json":
+      return {
+        kind: "json",
+        fields: [
+          { path: "temp", name: "temp", scale: 1, offset: 0 },
+          { path: "volt", name: "volt", scale: 1, offset: 0 },
+        ],
+      };
+    case "regex":
+      return {
+        kind: "regex",
+        pattern: "temp=([+-]?\\d+(?:\\.\\d+)?)",
+        channels: [{ group: 1, name: "val", scale: 1, offset: 0 }],
+      };
+    case "binary_offset":
+      return {
+        kind: "binary_offset",
+        fields: [
+          { offset: 0, dataType: "u16", endian: "little", name: "ch1", scale: 1, offsetValue: 0 },
+        ],
+      };
+  }
+}
+
+/** Append one default mapping row up to the backend channel limit. */
+export function addExtractorMapping(extractor: ExtractorConfig): ExtractorConfig {
+  switch (extractor.kind) {
+    case "key_value":
+      if (extractor.autoDiscover) {
+        return { ...extractor, autoDiscover: false, keys: ["ch1"] };
+      }
+      return extractor.keys.length >= MAX_SIGNAL_CHANNELS
+        ? extractor
+        : { ...extractor, keys: [...extractor.keys, `ch${extractor.keys.length + 1}`] };
+    case "csv":
+      if (extractor.columns.length >= MAX_SIGNAL_CHANNELS) return extractor;
+      return {
+        ...extractor,
+        columns: [
+          ...extractor.columns,
+          {
+            index: extractor.columns.length,
+            name: `ch${extractor.columns.length + 1}`,
+            scale: 1,
+            offset: 0,
+          },
+        ],
+      };
+    case "json":
+      if (extractor.fields.length >= MAX_SIGNAL_CHANNELS) return extractor;
+      return {
+        ...extractor,
+        fields: [
+          ...extractor.fields,
+          { path: `field${extractor.fields.length + 1}`, name: `ch${extractor.fields.length + 1}`, scale: 1, offset: 0 },
+        ],
+      };
+    case "regex":
+      if (extractor.channels.length >= MAX_SIGNAL_CHANNELS) return extractor;
+      return {
+        ...extractor,
+        channels: [
+          ...extractor.channels,
+          { group: extractor.channels.length + 1, name: `ch${extractor.channels.length + 1}`, scale: 1, offset: 0 },
+        ],
+      };
+    case "binary_offset":
+      if (extractor.fields.length >= MAX_SIGNAL_CHANNELS) return extractor;
+      return {
+        ...extractor,
+        fields: [
+          ...extractor.fields,
+          { offset: 0, dataType: "u16", endian: "little", name: `ch${extractor.fields.length + 1}`, scale: 1, offsetValue: 0 },
+        ],
+      };
+  }
+}
+
+/** Remove one mapping row while keeping at least one mapping (backend validation requires it). */
+export function removeExtractorMapping(extractor: ExtractorConfig, index: number): ExtractorConfig {
+  switch (extractor.kind) {
+    case "key_value": {
+      if (extractor.keys.length <= 1) return extractor;
+      return { ...extractor, keys: extractor.keys.filter((_, row) => row !== index) };
+    }
+    case "csv":
+      if (extractor.columns.length <= 1) return extractor;
+      return { ...extractor, columns: extractor.columns.filter((_, row) => row !== index) };
+    case "json":
+      if (extractor.fields.length <= 1) return extractor;
+      return { ...extractor, fields: extractor.fields.filter((_, row) => row !== index) };
+    case "regex":
+      if (extractor.channels.length <= 1) return extractor;
+      return { ...extractor, channels: extractor.channels.filter((_, row) => row !== index) };
+    case "binary_offset":
+      if (extractor.fields.length <= 1) return extractor;
+      return { ...extractor, fields: extractor.fields.filter((_, row) => row !== index) };
+  }
+}
+
+function isFiniteNumber(value: number): boolean {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isNonNegativeInteger(value: number): boolean {
+  return Number.isInteger(value) && value >= 0;
+}
+
+/** Validate framing against the exact limits enforced by Rust (`signal_pipeline/model.rs`). */
+export function validateFramingConfig(framing: FramingMode): string[] {
+  const errors: string[] = [];
+  if (framing.kind === "line") {
+    const delimiterBytes = utf8Length(framing.delimiter);
+    if (delimiterBytes < 1 || delimiterBytes > 16) errors.push("framing_line");
+    if (!Number.isInteger(framing.maxBytes) || framing.maxBytes < MIN_FRAMING_MAX_BYTES || framing.maxBytes > MAX_FRAMING_MAX_BYTES) {
+      errors.push("max_bytes_range");
+    }
+  } else if (framing.kind === "delimiter") {
+    if (!parseHexSequence(framing.endHex)) errors.push("hex");
+    if (framing.startHex && framing.startHex.trim() && !parseHexSequence(framing.startHex)) errors.push("hex");
+    if (!Number.isInteger(framing.maxBytes) || framing.maxBytes < MIN_FRAMING_MAX_BYTES || framing.maxBytes > MAX_FRAMING_MAX_BYTES) {
+      errors.push("max_bytes_range");
+    }
+  } else if (framing.kind === "fixed_length") {
+    if (!Number.isInteger(framing.length) || framing.length < 1 || framing.length > 4096) errors.push("fixed_length");
+    if (framing.syncHeaderHex && framing.syncHeaderHex.trim()) {
+      const sync = parseHexSequence(framing.syncHeaderHex);
+      if (!sync) errors.push("hex");
+      else if (Number.isInteger(framing.length) && sync.length > framing.length) errors.push("sync_header");
+    }
+  }
+  return [...new Set(errors)];
+}
+
+/**
+ * Validate structural extractor mappings against the limits enforced by Rust (`extractor.rs`).
+ * Regex syntax and capture-group bounds are compiled by the backend and remain the final
+ * authority; the UI keeps the structural limits (channel counts, byte lengths, finite numbers,
+ * required names/paths) aligned so Start/Save cannot submit obviously invalid profiles.
+ */
+export function validateExtractorConfig(extractor: ExtractorConfig): string[] {
+  const errors: string[] = [];
+  const checkFinite = (scale: number, offset: number) => {
+    if (!isFiniteNumber(scale) || !isFiniteNumber(offset)) errors.push("finite_numbers");
+  };
+  switch (extractor.kind) {
+    case "key_value": {
+      const keys = extractor.keys.map(key => key.trim()).filter(Boolean);
+      if (!extractor.autoDiscover && keys.length === 0) errors.push("key_value_keys");
+      if (extractor.keys.length > MAX_SIGNAL_CHANNELS) errors.push("channels_range");
+      break;
+    }
+    case "csv": {
+      const delimiterBytes = utf8Length(extractor.delimiter);
+      if (delimiterBytes < 1 || delimiterBytes > 4) errors.push("csv_delimiter");
+      if (extractor.columns.length < 1 || extractor.columns.length > MAX_SIGNAL_CHANNELS) errors.push("channels_range");
+      for (const column of extractor.columns) {
+        if (!Number.isInteger(column.index) || column.index < 0) errors.push("index_range");
+        if (!column.name.trim()) errors.push("name_required");
+        checkFinite(column.scale, column.offset);
+      }
+      break;
+    }
+    case "json": {
+      if (extractor.fields.length < 1 || extractor.fields.length > MAX_SIGNAL_CHANNELS) errors.push("channels_range");
+      for (const field of extractor.fields) {
+        if (!field.path.trim()) errors.push("json_path_required");
+        if (!field.name.trim()) errors.push("name_required");
+        checkFinite(field.scale, field.offset);
+      }
+      break;
+    }
+    case "regex": {
+      if (extractor.pattern.length < 1 || utf8Length(extractor.pattern) > MAX_REGEX_PATTERN_LEN) errors.push("regex_pattern");
+      if (extractor.channels.length < 1 || extractor.channels.length > MAX_SIGNAL_CHANNELS) errors.push("channels_range");
+      for (const channel of extractor.channels) {
+        if (!Number.isInteger(channel.group) || channel.group < 1) errors.push("capture_group");
+        if (!channel.name.trim()) errors.push("name_required");
+        checkFinite(channel.scale, channel.offset);
+      }
+      break;
+    }
+    case "binary_offset": {
+      if (extractor.fields.length < 1 || extractor.fields.length > MAX_SIGNAL_CHANNELS) errors.push("channels_range");
+      for (const field of extractor.fields) {
+        if (!isNonNegativeInteger(field.offset)) errors.push("index_range");
+        if (!field.name.trim()) errors.push("name_required");
+        checkFinite(field.scale, field.offsetValue);
+      }
+      break;
+    }
+  }
+  return [...new Set(errors)];
+}
 
 export interface PlotViewport {
   xMin: number;

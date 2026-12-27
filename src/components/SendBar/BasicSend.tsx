@@ -44,10 +44,10 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
 
   const [showOptions, setShowOptions] = useState(false);
   const [dropdownStyle, setDropdownStyle] = useState<React.CSSProperties>({});
-  const [sendToBroadcastGroup, setSendToBroadcastGroup] = useState(true);
 
   const broadcastAvailable = Boolean(broadcast?.isBroadcastingFor(sessionId));
-  const effectiveBroadcast = broadcastAvailable && sendToBroadcastGroup;
+  const sendBarBroadcastEnabled = broadcast?.sendBarBroadcastEnabled ?? false;
+  const effectiveBroadcast = broadcastAvailable && sendBarBroadcastEnabled;
   const effectiveBroadcastRef = useRef(effectiveBroadcast);
   effectiveBroadcastRef.current = effectiveBroadcast;
   const broadcastRef = useRef(broadcast);
@@ -490,8 +490,9 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
           >
             <input
               type="checkbox"
-              checked={sendToBroadcastGroup}
-              onChange={event => setSendToBroadcastGroup(event.target.checked)}
+              data-testid="sendbar-broadcast-toggle"
+              checked={sendBarBroadcastEnabled}
+              onChange={event => broadcast.setSendBarBroadcastEnabled(event.target.checked)}
             />
             <span>{t("broadcast.sendBarToggle", { count: broadcast.activeTargetTabs.length })}</span>
           </label>

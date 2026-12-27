@@ -730,152 +730,91 @@ pub(crate) struct SessionDefinitionState {
 // Shared helpers for plugin and host definition commands
 // ---------------------------------------------------------------------------
 
-/// Read the engineering definition an instance should edit.
-///
-/// The Session Library row is the single editing authority for a saved asset: the runtime
-/// handle's `(definition, revision)` is only a read-only execution/retry snapshot and is aligned
-/// to the library row here, so the editor's next CAS write starts from the revision it just read.
-/// Temporary instances, assets deleted concurrently and handles whose asset now belongs to a
-/// different plugin keep their in-memory snapshot only; stale bindings are detached so the
-/// instance can never adopt or write another plugin's definition. Returns `None` when no runtime
-/// instance owns `session_id`.
-pub(crate) fn sync_instance_definition(
-    state: &AppState,
-    session_id: &str,
-) -> Result<Option<SessionDefinitionState>, AppError> {
-    let snapshot = {
-        let store = state
-            .session_store
-            .lock()
-            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        let Some((instance_definition, instance_revision)) = store.instance_definition(session_id)
-        else {
-            return Ok(None);
-        };
-        let Some(plugin_id) = store.instance_plugin_id(session_id) else {
-            return Ok(None);
-        };
-        let Some(asset_id) = store.instance_saved_session_id(session_id) else {
-            return Ok(Some(SessionDefinitionState {
-                saved_session_id: None,
-                definition: instance_definition,
-                revision: instance_revision,
-                persisted: false,
-            }));
-        };
-        (instance_definition, instance_revision, plugin_id, asset_id)
-    };
-    let (instance_definition, instance_revision, plugin_id, asset_id) = snapshot;
-    let temporary_state = || SessionDefinitionState {
-        saved_session_id: None,
-        definition: instance_definition.clone(),
-        revision: instance_revision,
-        persisted: false,
-    };
-    let detail = match state.session_library.get_session(&asset_id) {
-        Ok(detail) => detail,
-        Err(SessionLibraryError::NotFound { .. }) => {
-            if let Ok(mut store) = state.session_store.lock() {
-                store.detach_saved_session(&asset_id);
-            }
-            return Ok(Some(temporary_state()));
-        }
-        Err(error) => return Err(library_error(error)),
-    };
-    if detail.summary.plugin_id != plugin_id {
-        if let Ok(mut store) = state.session_store.lock() {
-            store.detach_saved_session(&asset_id);
-        }
-        return Ok(Some(temporary_state()));
-    }
-    let record = match state.session_library.get_definition(&asset_id) {
-        Ok(record) => record,
-        Err(SessionLibraryError::NotFound { .. }) => {
-            if let Ok(mut store) = state.session_store.lock() {
-                store.detach_saved_session(&asset_id);
-            }
-            return Ok(Some(temporary_state()));
-        }
-        Err(error) => return Err(library_error(error)),
-    };
-    // Align handle snapshot under a short lock only if it still points at the same asset.
-    if instance_revision != record.revision || instance_definition != record.definition {
-        let mut store = state
-            .session_store
-            .lock()
-            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        if store.instance_saved_session_id(session_id).as_deref() == Some(asset_id.as_str()) {
-            store
-                .set_instance_definition(session_id, record.definition.clone(), record.revision)
-                .map_err(|detail| AppError::new("session_not_found", detail))?;
-        }
-    }
-    Ok(Some(SessionDefinitionState {
-        saved_session_id: Some(asset_id),
-        definition: record.definition,
-        revision: record.revision,
-        persisted: true,
-    }))
+struct DefinitionBindingSnapshot {
+    definition: Value,
+    revision: u64,
+    plugin_id: String,
+    saved_session_id: Option<String>,
 }
 
-/// Synchronous test helper sharing the same saved-asset alignment rules.
-#[cfg(test)]
-fn sync_instance_definition_in(
-    store: &mut SessionStore,
-    library: &SessionLibrary,
+fn read_definition_binding(
+    store: &SessionStore,
     session_id: &str,
-) -> Result<Option<SessionDefinitionState>, AppError> {
-    let Some((instance_definition, instance_revision)) = store.instance_definition(session_id)
-    else {
+) -> Option<DefinitionBindingSnapshot> {
+    let (definition, revision) = store.instance_definition(session_id)?;
+    let plugin_id = store.instance_plugin_id(session_id)?;
+    Some(DefinitionBindingSnapshot {
+        definition,
+        revision,
+        plugin_id,
+        saved_session_id: store.instance_saved_session_id(session_id),
+    })
+}
+
+fn align_loaded_definition(
+    store: &mut SessionStore,
+    session_id: &str,
+    asset_id: &str,
+    definition: &Value,
+    revision: u64,
+) {
+    if store.instance_saved_session_id(session_id).as_deref() == Some(asset_id) {
+        let _ = store.set_instance_definition(session_id, definition.clone(), revision);
+    }
+}
+
+/// Single implementation of "read the engineering definition an instance should edit".
+/// Store access is injected through closures so production (bounded Mutex acquisitions) and tests
+/// (direct store access) exercise the exact same decision and alignment logic.
+fn sync_instance_definition_with<Read, Detach, Align>(
+    library: &SessionLibrary,
+    read: Read,
+    mut detach: Detach,
+    mut align: Align,
+) -> Result<Option<SessionDefinitionState>, AppError>
+where
+    Read: FnOnce() -> Option<DefinitionBindingSnapshot>,
+    Detach: FnMut(&str),
+    Align: FnMut(&str, &Value, u64),
+{
+    let Some(snapshot) = read() else {
         return Ok(None);
-    };
-    let Some(plugin_id) = store.instance_plugin_id(session_id) else {
-        return Ok(None);
-    };
-    let Some(asset_id) = store.instance_saved_session_id(session_id) else {
-        return Ok(Some(SessionDefinitionState {
-            saved_session_id: None,
-            definition: instance_definition,
-            revision: instance_revision,
-            persisted: false,
-        }));
     };
     let temporary_state = || SessionDefinitionState {
         saved_session_id: None,
-        definition: instance_definition.clone(),
-        revision: instance_revision,
+        definition: snapshot.definition.clone(),
+        revision: snapshot.revision,
         persisted: false,
+    };
+    let Some(asset_id) = snapshot.saved_session_id.clone() else {
+        return Ok(Some(temporary_state()));
     };
     let detail = match library.get_session(&asset_id) {
         Ok(detail) => detail,
         Err(SessionLibraryError::NotFound { .. }) => {
-            // Deleted without the detach having reached this store yet: the instance keeps its
-            // captured snapshot as a temporary instance and never adopts or recreates a row.
-            store.detach_saved_session(&asset_id);
+            detach(&asset_id);
             return Ok(Some(temporary_state()));
         }
         Err(error) => return Err(library_error(error)),
     };
-    if detail.summary.plugin_id != plugin_id {
+    if detail.summary.plugin_id != snapshot.plugin_id {
         // Plugin immutability: an asset that now belongs to another plugin must never feed this
         // instance's working copy. Detach stale bindings so the instance continues in memory only.
-        store.detach_saved_session(&asset_id);
+        detach(&asset_id);
         return Ok(Some(temporary_state()));
     }
     let record = match library.get_definition(&asset_id) {
         Ok(record) => record,
         Err(SessionLibraryError::NotFound { .. }) => {
-            store.detach_saved_session(&asset_id);
+            detach(&asset_id);
             return Ok(Some(temporary_state()));
         }
         Err(error) => return Err(library_error(error)),
     };
     // The handle snapshot may lag behind another instance's commit; align it so the editor's
     // next write is a CAS against the revision it actually read.
-    if instance_revision != record.revision || instance_definition != record.definition {
-        store
-            .set_instance_definition(session_id, record.definition.clone(), record.revision)
-            .map_err(|detail| AppError::new("session_not_found", detail))?;
+    if snapshot.revision != record.revision || snapshot.definition != record.definition {
+        align(&asset_id, &record.definition, record.revision);
     }
     Ok(Some(SessionDefinitionState {
         saved_session_id: Some(asset_id),
@@ -885,7 +824,59 @@ fn sync_instance_definition_in(
     }))
 }
 
+/// Read the engineering definition an instance should edit. The Session Library row is the single
+/// editing authority; the handle snapshot is an execution/retry copy aligned to the library here.
+/// No SessionStore lock is held across SQLite I/O.
+pub(crate) fn sync_instance_definition(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Option<SessionDefinitionState>, AppError> {
+    sync_instance_definition_with(
+        &state.session_library,
+        || {
+            let store = state.session_store.lock().ok()?;
+            read_definition_binding(&store, session_id)
+        },
+        |asset_id| {
+            if let Ok(mut store) = state.session_store.lock() {
+                store.detach_saved_session(asset_id);
+            }
+        },
+        |asset_id, definition, revision| {
+            if let Ok(mut store) = state.session_store.lock() {
+                align_loaded_definition(&mut store, session_id, asset_id, definition, revision);
+            }
+        },
+    )
+}
+
+/// Test adapter that injects direct store access into the same production core. No decision logic
+/// lives here: `sync_instance_definition_with` and the store helpers are the sole implementation.
 #[cfg(test)]
+fn sync_instance_definition_in(
+    store: &mut SessionStore,
+    library: &SessionLibrary,
+    session_id: &str,
+) -> Result<Option<SessionDefinitionState>, AppError> {
+    let store = std::cell::RefCell::new(store);
+    sync_instance_definition_with(
+        library,
+        || read_definition_binding(&store.borrow(), session_id),
+        |asset_id| {
+            store.borrow_mut().detach_saved_session(asset_id);
+        },
+        |asset_id, definition, revision| {
+            align_loaded_definition(
+                &mut store.borrow_mut(),
+                session_id,
+                asset_id,
+                definition,
+                revision,
+            );
+        },
+    )
+}
+
 #[derive(Debug)]
 pub(crate) struct DefinitionWriteOutcome {
     pub(crate) state: SessionDefinitionState,
@@ -902,31 +893,11 @@ fn is_noop_library_change(change: &LibraryChange) -> bool {
         && change.removed_tag_ids.is_empty()
 }
 
-/// The single definition write path used by every plugin command (TRDP workspace, Modbus
-/// watch/server).
-///
-/// The caller holds the session-store lock for the whole operation, so a reconnect cannot slip
-/// between the checks and the commit. In order, this verifies (1) the exact `(SessionId,
-/// RuntimeId)` generation is current, (2) the payload passes the owning plugin's definition
-/// validation, (3) a saved instance's asset still exists and still belongs to the same plugin
-/// (plugin immutability), and (4) the library row is updated with an explicit
-/// `expected_revision` compare-and-swap. Only the committing instance's handle snapshot and
-/// revision are aligned; other instances keep their own working copy until they explicitly reload.
-/// Temporary instances, and assets deleted concurrently, only update the handle's in-memory
-/// snapshot (still guarded by the expected handle revision) and never create or resurrect a row.
-#[cfg(test)]
-fn write_instance_definition<F>(
-    store: &mut SessionStore,
-    library: &SessionLibrary,
+fn read_persist_context(
+    store: &SessionStore,
     session_id: &str,
     runtime_id: RuntimeId,
-    expected_revision: u64,
-    definition: Value,
-    validate: F,
-) -> Result<DefinitionWriteOutcome, AppError>
-where
-    F: FnOnce(&str, &Value) -> Result<(), AppError>,
-{
+) -> Result<(String, Option<String>), AppError> {
     let identity = crate::session::RuntimeIdentity {
         session_id: session_id.to_string(),
         runtime_id,
@@ -940,116 +911,36 @@ where
             ),
         ));
     }
-    let Some((handle_definition, handle_revision)) = store.instance_definition(session_id) else {
-        return Err(AppError::new(
-            "session_not_found",
-            format!("session instance not found: {session_id}"),
-        ));
-    };
     let plugin_id = store.instance_plugin_id(session_id).ok_or_else(|| {
         AppError::new(
             "session_not_found",
             format!("session instance not found: {session_id}"),
         )
     })?;
-    validate(&plugin_id, &definition)?;
-
-    if let Some(asset_id) = store.instance_saved_session_id(session_id) {
-        let owner = match library.get_session(&asset_id) {
-            Ok(detail) => Some(detail.summary.plugin_id),
-            Err(SessionLibraryError::NotFound { .. }) => {
-                // Asset deleted without the detach reaching this store yet: clear the dangling
-                // link and continue with the temporary in-memory write below.
-                store.detach_saved_session(&asset_id);
-                None
-            }
-            Err(error) => return Err(library_error(error)),
-        };
-        if let Some(owner) = owner {
-            if owner != plugin_id {
-                // Plugin immutability: a stale binding from a previous plugin must never write a
-                // definition into the asset that now belongs to another plugin.
-                return Err(AppError::new(
-                    "session_library_invalid",
-                    format!(
-                        "saved session {asset_id} belongs to plugin '{owner}'; refusing to write a '{plugin_id}' definition"
-                    ),
-                ));
-            }
-            match library.update_definition(&asset_id, expected_revision, definition.clone()) {
-                Ok(commit) => {
-                    let DefinitionRecord {
-                        revision,
-                        definition: updated,
-                    } = commit.value;
-                    store
-                        .set_instance_definition(session_id, updated.clone(), revision)
-                        .map_err(|detail| AppError::new("session_not_found", detail))?;
-                    let change = (!is_noop_library_change(&commit.change)).then_some(commit.change);
-                    return Ok(DefinitionWriteOutcome {
-                        state: SessionDefinitionState {
-                            saved_session_id: Some(asset_id.clone()),
-                            definition: updated,
-                            revision,
-                            persisted: true,
-                        },
-                        change,
-                    });
-                }
-                Err(SessionLibraryError::NotFound { .. }) => {
-                    // Deleted between the ownership read and the CAS: never recreate a row.
-                    store.detach_saved_session(&asset_id);
-                }
-                Err(error) => return Err(library_error(error)),
-            }
-        }
-    }
-
-    // Temporary instance (or an asset deleted concurrently): in-memory snapshot only. The
-    // expected revision is the handle revision the editor captured; a stale draft conflicts
-    // instead of silently overwriting a newer snapshot.
-    if expected_revision != handle_revision {
-        return Err(AppError::new(
-            "session_library_conflict",
-            format!(
-                "definition revision conflict for instance {session_id}: expected {expected_revision}, actual {handle_revision}"
-            ),
-        ));
-    }
-    if definition == handle_definition {
-        return Ok(DefinitionWriteOutcome {
-            state: SessionDefinitionState {
-                saved_session_id: None,
-                definition: handle_definition,
-                revision: handle_revision,
-                persisted: false,
-            },
-            change: None,
-        });
-    }
-    let next_revision = handle_revision.saturating_add(1);
-    store
-        .set_instance_definition(session_id, definition.clone(), next_revision)
-        .map_err(|detail| AppError::new("session_not_found", detail))?;
-    Ok(DefinitionWriteOutcome {
-        state: SessionDefinitionState {
-            saved_session_id: None,
-            definition,
-            revision: next_revision,
-            persisted: false,
-        },
-        change: None,
-    })
+    Ok((plugin_id, store.instance_saved_session_id(session_id)))
 }
 
-/// Persist a plugin-owned definition for a runtime instance (TRDP workspace / Modbus watch+server).
-///
-/// Never holds the `SessionStore` lock across SQLite I/O: reads runtime generation & binding under
-/// a short lock, validates and commits SQLite CAS outside the lock, then aligns the handle under a
-/// second short lock guarded by exact `(SessionId, RuntimeId)` identity.
-pub(crate) fn persist_instance_definition(
-    app: &AppHandle,
-    state: &AppState,
+fn align_committed_definition(
+    store: &mut SessionStore,
+    session_id: &str,
+    runtime_id: RuntimeId,
+    definition: &Value,
+    revision: u64,
+) {
+    let identity = crate::session::RuntimeIdentity {
+        session_id: session_id.to_string(),
+        runtime_id,
+    };
+    if store.matches_runtime(&identity) {
+        // The SQLite commit is the success boundary; alignment is best-effort if the runtime was
+        // replaced while the commit was in flight.
+        let _ = store.set_instance_definition(session_id, definition.clone(), revision);
+    }
+}
+
+/// Temporary-instance in-memory CAS shared by production and tests.
+fn write_temporary_instance_definition(
+    store: &mut SessionStore,
     session_id: &str,
     runtime_id: RuntimeId,
     expected_revision: u64,
@@ -1059,98 +950,6 @@ pub(crate) fn persist_instance_definition(
         session_id: session_id.to_string(),
         runtime_id,
     };
-    let (plugin_id, asset_id) = {
-        let store = state
-            .session_store
-            .lock()
-            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        if !store.matches_runtime(&identity) {
-            return Err(AppError::new(
-                "session_runtime_changed",
-                format!(
-                    "session {session_id} no longer has runtime {}; refusing a stale definition write",
-                    runtime_id.0
-                ),
-            ));
-        }
-        let plugin_id = store.instance_plugin_id(session_id).ok_or_else(|| {
-            AppError::new(
-                "session_not_found",
-                format!("session instance not found: {session_id}"),
-            )
-        })?;
-        (plugin_id, store.instance_saved_session_id(session_id))
-    };
-
-    validate_definition_for_plugin(state, &plugin_id, &definition)?;
-
-    if let Some(asset_id) = asset_id {
-        let owner = match state.session_library.get_session(&asset_id) {
-            Ok(detail) => Some(detail.summary.plugin_id),
-            Err(SessionLibraryError::NotFound { .. }) => {
-                if let Ok(mut store) = state.session_store.lock() {
-                    store.detach_saved_session(&asset_id);
-                }
-                None
-            }
-            Err(error) => return Err(library_error(error)),
-        };
-        if let Some(owner) = owner {
-            if owner != plugin_id {
-                return Err(AppError::new(
-                    "session_library_invalid",
-                    format!(
-                        "saved session {asset_id} belongs to plugin '{owner}'; refusing to write a '{plugin_id}' definition"
-                    ),
-                ));
-            }
-            match state.session_library.update_definition(
-                &asset_id,
-                expected_revision,
-                definition.clone(),
-            ) {
-                Ok(commit) => {
-                    let DefinitionRecord {
-                        revision,
-                        definition: updated,
-                    } = commit.value;
-                    {
-                        let mut store = state.session_store.lock().map_err(|error| {
-                            AppError::internal(format!("session store lock poisoned: {error}"))
-                        })?;
-                        if store.matches_runtime(&identity) {
-                            let _ = store.set_instance_definition(
-                                session_id,
-                                updated.clone(),
-                                revision,
-                            );
-                        }
-                    }
-                    if !is_noop_library_change(&commit.change) {
-                        emit_committed_change(app, commit.change);
-                    }
-                    return Ok(SessionDefinitionState {
-                        saved_session_id: Some(asset_id),
-                        definition: updated,
-                        revision,
-                        persisted: true,
-                    });
-                }
-                Err(SessionLibraryError::NotFound { .. }) => {
-                    if let Ok(mut store) = state.session_store.lock() {
-                        store.detach_saved_session(&asset_id);
-                    }
-                }
-                Err(error) => return Err(library_error(error)),
-            }
-        }
-    }
-
-    // Temporary instance (or an asset deleted concurrently): in-memory CAS under a short lock.
-    let mut store = state
-        .session_store
-        .lock()
-        .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
     if !store.matches_runtime(&identity) {
         return Err(AppError::new(
             "session_runtime_changed",
@@ -1192,6 +991,199 @@ pub(crate) fn persist_instance_definition(
         revision: next_revision,
         persisted: false,
     })
+}
+
+/// The single definition write implementation used by every plugin command (TRDP workspace,
+/// Modbus watch/server). Lock acquisition is injected by the caller: production uses short Mutex
+/// boundaries around every store callback, so no SessionStore lock is ever held across SQLite I/O.
+struct DefinitionWriteHooks<Read, Detach, Align, WriteTemporary, Validate> {
+    read: Read,
+    detach: Detach,
+    align: Align,
+    write_temporary: WriteTemporary,
+    validate: Validate,
+}
+
+fn persist_definition_with<Read, Detach, Align, WriteTemporary, Validate>(
+    library: &SessionLibrary,
+    expected_revision: u64,
+    definition: Value,
+    hooks: DefinitionWriteHooks<Read, Detach, Align, WriteTemporary, Validate>,
+) -> Result<DefinitionWriteOutcome, AppError>
+where
+    Read: FnOnce() -> Result<(String, Option<String>), AppError>,
+    Detach: FnMut(&str),
+    Align: FnMut(&str, &Value, u64),
+    WriteTemporary: FnOnce(Value) -> Result<SessionDefinitionState, AppError>,
+    Validate: FnOnce(&str, &Value) -> Result<(), AppError>,
+{
+    let DefinitionWriteHooks {
+        read,
+        mut detach,
+        mut align,
+        write_temporary,
+        validate,
+    } = hooks;
+    let (plugin_id, asset_id) = read()?;
+    validate(&plugin_id, &definition)?;
+
+    if let Some(asset_id) = asset_id {
+        let owner = match library.get_session(&asset_id) {
+            Ok(detail) => Some(detail.summary.plugin_id),
+            Err(SessionLibraryError::NotFound { .. }) => {
+                detach(&asset_id);
+                None
+            }
+            Err(error) => return Err(library_error(error)),
+        };
+        if let Some(owner) = owner {
+            if owner != plugin_id {
+                return Err(AppError::new(
+                    "session_library_invalid",
+                    format!(
+                        "saved session {asset_id} belongs to plugin '{owner}'; refusing to write a '{plugin_id}' definition"
+                    ),
+                ));
+            }
+            match library.update_definition(&asset_id, expected_revision, definition.clone()) {
+                Ok(commit) => {
+                    let DefinitionRecord {
+                        revision,
+                        definition: updated,
+                    } = commit.value;
+                    align(&asset_id, &updated, revision);
+                    let change = (!is_noop_library_change(&commit.change)).then_some(commit.change);
+                    return Ok(DefinitionWriteOutcome {
+                        state: SessionDefinitionState {
+                            saved_session_id: Some(asset_id),
+                            definition: updated,
+                            revision,
+                            persisted: true,
+                        },
+                        change,
+                    });
+                }
+                Err(SessionLibraryError::NotFound { .. }) => {
+                    // Deleted between the ownership read and the CAS: never recreate a row.
+                    detach(&asset_id);
+                }
+                Err(error) => return Err(library_error(error)),
+            }
+        }
+    }
+
+    let state = write_temporary(definition)?;
+    Ok(DefinitionWriteOutcome {
+        state,
+        change: None,
+    })
+}
+
+/// Test adapter injecting direct store access into the production core. All business decisions,
+/// validation ordering, CAS handling and temporary writes live in the shared functions above.
+#[cfg(test)]
+fn write_instance_definition<F>(
+    store: &mut SessionStore,
+    library: &SessionLibrary,
+    session_id: &str,
+    runtime_id: RuntimeId,
+    expected_revision: u64,
+    definition: Value,
+    validate: F,
+) -> Result<DefinitionWriteOutcome, AppError>
+where
+    F: FnOnce(&str, &Value) -> Result<(), AppError>,
+{
+    let store = std::cell::RefCell::new(store);
+    persist_definition_with(
+        library,
+        expected_revision,
+        definition,
+        DefinitionWriteHooks {
+            read: || read_persist_context(&store.borrow(), session_id, runtime_id),
+            detach: |asset_id: &str| {
+                store.borrow_mut().detach_saved_session(asset_id);
+            },
+            align: |_asset_id: &str, definition: &Value, revision: u64| {
+                align_committed_definition(
+                    &mut store.borrow_mut(),
+                    session_id,
+                    runtime_id,
+                    definition,
+                    revision,
+                );
+            },
+            write_temporary: |pending_definition: Value| {
+                write_temporary_instance_definition(
+                    &mut store.borrow_mut(),
+                    session_id,
+                    runtime_id,
+                    expected_revision,
+                    pending_definition,
+                )
+            },
+            validate,
+        },
+    )
+}
+
+/// Persist a plugin-owned definition for a runtime instance (TRDP workspace / Modbus watch+server).
+///
+/// Never holds the `SessionStore` lock across SQLite I/O. The shared core performs validation and
+/// SQLite CAS; store callbacks acquire a short lock for the initial context, detach/align steps and
+/// the temporary-instance CAS. Only the committing instance's handle snapshot is aligned.
+pub(crate) fn persist_instance_definition(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: &str,
+    runtime_id: RuntimeId,
+    expected_revision: u64,
+    definition: Value,
+) -> Result<SessionDefinitionState, AppError> {
+    let outcome = persist_definition_with(
+        &state.session_library,
+        expected_revision,
+        definition,
+        DefinitionWriteHooks {
+            read: || {
+                let store = state.session_store.lock().map_err(|error| {
+                    AppError::internal(format!("session store lock poisoned: {error}"))
+                })?;
+                read_persist_context(&store, session_id, runtime_id)
+            },
+            detach: |asset_id: &str| {
+                if let Ok(mut store) = state.session_store.lock() {
+                    store.detach_saved_session(asset_id);
+                }
+            },
+            align: |_asset_id: &str, updated: &Value, revision: u64| {
+                if let Ok(mut store) = state.session_store.lock() {
+                    align_committed_definition(
+                        &mut store, session_id, runtime_id, updated, revision,
+                    );
+                }
+            },
+            write_temporary: |pending_definition: Value| {
+                let mut store = state.session_store.lock().map_err(|error| {
+                    AppError::internal(format!("session store lock poisoned: {error}"))
+                })?;
+                write_temporary_instance_definition(
+                    &mut store,
+                    session_id,
+                    runtime_id,
+                    expected_revision,
+                    pending_definition,
+                )
+            },
+            validate: |plugin_id: &str, pending_definition: &Value| {
+                validate_definition_for_plugin(state, plugin_id, pending_definition)
+            },
+        },
+    )?;
+    if let Some(change) = outcome.change {
+        emit_committed_change(app, change);
+    }
+    Ok(outcome.state)
 }
 
 // ---------------------------------------------------------------------------

@@ -10,7 +10,8 @@
   "send_bar": true,
   "capabilities": [
     "connection",
-    "session_logging"
+    "session_logging",
+    "evidence_capture"
   ],
   "transfer_protocols": []
 }

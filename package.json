@@ -1,7 +1,7 @@
 {
   "name": "tauterm",
   "private": true,
-  "version": "0.7.1",
+  "version": "0.7.2",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "scripts": {
@@ -40,7 +40,7 @@
     "postversion": "node scripts/sync-version.js",
     "version:sync": "node scripts/sync-version.js",
     "check:product-integrity": "node scripts/check-product-integrity.mjs && node --experimental-strip-types scripts/check-workspace-ui-contract.mjs && node --experimental-strip-types scripts/test-phase5-contracts.mjs && node --experimental-strip-types scripts/test-runtime-guards.mjs && node --experimental-strip-types scripts/test-iperf-chart.mjs && node scripts/check-confirm-dialogs.mjs && node scripts/check-trdp-monitor-contract.mjs && node --experimental-strip-types scripts/test-status-bar-contract.mjs && node --experimental-strip-types scripts/test-startup-health-contract.mjs && node scripts/check-i18n-usage.mjs && node scripts/check-conpty-engine.js && node --experimental-strip-types scripts/test-terminal-cell-grid.mjs && node scripts/check-terminal-surface-contract.mjs && node scripts/check-windows-spawn.mjs && node scripts/test-terminal-screen.mjs && node --experimental-strip-types scripts/test-terminal-commands.mjs && node --experimental-strip-types scripts/test-terminal-theme.mjs && node --experimental-strip-types scripts/test-shortcut-binding.mjs && node --experimental-strip-types scripts/test-session-library-hardening.mjs && node --experimental-strip-types scripts/test-frontend-hardening-contract.mjs && node --experimental-strip-types scripts/test-daily-driver-contract.mjs && node --experimental-strip-types scripts/test-evidence-capture-contract.mjs && node --experimental-strip-types scripts/test-signal-plotter-contract.mjs",
-    "check:tauri-blocking": "node scripts/check-tauri-blocking-contract.mjs",
+    "check:tauri-blocking": "node scripts/check-tauri-blocking-contract.mjs && node scripts/test-tauri-blocking-contract.mjs",
     "check:windows-spawn": "node scripts/check-windows-spawn.mjs",
     "check:updater": "node --experimental-strip-types scripts/test-updater.mjs",
     "check:release-signatures": "node scripts/test-minisign-signature.mjs",

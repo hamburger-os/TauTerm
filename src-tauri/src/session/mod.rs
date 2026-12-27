@@ -10,7 +10,9 @@ pub mod runtime;
 pub mod state;
 
 pub use error::SessionError;
-pub use io::{AutomationIo, AutomationRx, AutomationRxEvent, SessionIo, SessionIoError};
+pub use io::{
+    AutomationIo, AutomationRx, AutomationRxEvent, SessionIo, SessionIoError, SubscriptionBarrier,
+};
 pub use runtime::SessionDataPlane;
 pub use state::DisconnectInfo;
 mod identity;

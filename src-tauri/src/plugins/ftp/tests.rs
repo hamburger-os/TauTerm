@@ -24,6 +24,11 @@ use suppaftp::tokio::AsyncRustlsFtpStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
+/// These three tests start a real loopback FTP server and reserve a passive-port window around
+/// an OS-assigned ephemeral port. Serialize them so two windows cannot overlap and steal each
+/// other's data connections under parallel `cargo test`.
+static LOOPBACK_SERVER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn test_account(asset_id: &str, generation: &str) -> String {
     crate::security::credential_ref::CredentialRef {
         plugin_id: "ftp".to_string(),
@@ -43,6 +48,7 @@ fn address() -> SocketAddr {
 
 #[tokio::test]
 async fn ftps_detects_untrusted_peer_and_preserves_existing_file() {
+    let _server_slot = LOOPBACK_SERVER_TEST_LOCK.lock().await;
     let root = tempfile::tempdir().unwrap();
     let trust = tempfile::tempdir().unwrap();
     let cert = trust.path().join("certificate.pem");
@@ -259,6 +265,7 @@ async fn ftps_detects_untrusted_peer_and_preserves_existing_file() {
 
 #[tokio::test]
 async fn plain_read_only_server_serves_a_file_and_rejects_writes() {
+    let _server_slot = LOOPBACK_SERVER_TEST_LOCK.lock().await;
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("hello.txt"), b"hello").unwrap();
     let address = address();
@@ -295,6 +302,7 @@ async fn plain_read_only_server_serves_a_file_and_rejects_writes() {
 
 #[tokio::test]
 async fn concurrent_uploads_commit_once_and_stop_discards_incomplete_file() {
+    let _server_slot = LOOPBACK_SERVER_TEST_LOCK.lock().await;
     let root = tempfile::tempdir().unwrap();
     let address = address();
     let passive = self::address().port();

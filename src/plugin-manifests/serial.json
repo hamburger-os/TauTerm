@@ -12,7 +12,8 @@
     "connection",
     "transfer",
     "endpoint_discovery",
-    "session_logging"
+    "session_logging",
+    "evidence_capture"
   ],
   "transfer_protocols": [
     "ymodem",

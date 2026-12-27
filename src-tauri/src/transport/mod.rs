@@ -14,8 +14,8 @@ pub use error::{TransportError, TransportErrorKind};
 #[allow(unused_imports)]
 pub use runtime::{
     ClockDomain, DataPlaneEvent, DataPlaneHandle, DataPlaneRuntime, DataPlaneSubscription,
-    DataPlaneSubscriptionEnd, EventTimestamp, ExclusiveIo, OverflowPolicy, SubscriptionFilter,
-    TransportCloseInfo,
+    DataPlaneSubscriptionEnd, EventTimestamp, ExclusiveIo, OverflowPolicy,
+    SubscriptionConfirmation, SubscriptionFilter, TransportCloseInfo,
 };
 #[allow(unused_imports)]
 pub use stream::{

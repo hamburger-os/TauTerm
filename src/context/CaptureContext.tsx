@@ -27,10 +27,6 @@ interface CaptureMarkerCustomEventDetail {
 }
 
 interface CaptureContextValue {
-  /** Active captures keyed by sessionId. */
-  activeCaptures: Record<string, EvidenceCaptureStatus>;
-  /** Recently stopped captures available for immediate Replay or Export Copy. */
-  recentCaptures: EvidenceCaptureStatus[];
   /** Currently open read-only replay archive, or null when closed. */
   activeReplay: ReplayOpenResult | null;
   /** Whether a capture start/stop/open operation is in flight. */
@@ -47,7 +43,49 @@ interface CaptureContextValue {
   exportCaptureCopy: (sourceId: string) => Promise<string | null>;
 }
 
+interface CaptureStatusContextValue {
+  /** Active captures keyed by sessionId. */
+  activeCaptures: Record<string, EvidenceCaptureStatus>;
+  /** Recently stopped captures available for immediate Replay or Export Copy. */
+  recentCaptures: EvidenceCaptureStatus[];
+}
+
 const CaptureContext = createContext<CaptureContextValue | null>(null);
+const CaptureStatusContext = createContext<CaptureStatusContextValue | null>(null);
+
+function isSameStatus(previous: EvidenceCaptureStatus, next: EvidenceCaptureStatus): boolean {
+  return previous.captureId === next.captureId
+    && previous.sessionId === next.sessionId
+    && previous.runtimeId === next.runtimeId
+    && previous.path === next.path
+    && previous.active === next.active
+    && previous.totalEvents === next.totalEvents
+    && previous.totalBytes === next.totalBytes
+    && previous.gapCount === next.gapCount
+    && previous.markerCount === next.markerCount
+    && previous.maxBytes === next.maxBytes
+    && previous.truncated === next.truncated
+    && previous.endReason === next.endReason;
+}
+
+function isSameStatusMap(
+  previous: Record<string, EvidenceCaptureStatus>,
+  next: Record<string, EvidenceCaptureStatus>,
+): boolean {
+  const previousKeys = Object.keys(previous);
+  const nextKeys = Object.keys(next);
+  if (previousKeys.length !== nextKeys.length) return false;
+  return nextKeys.every(key => {
+    const oldItem = previous[key];
+    return Boolean(oldItem) && isSameStatus(oldItem, next[key]);
+  });
+}
+
+function stopOutcomeType(status: EvidenceCaptureStatus): "success" | "warning" | "error" {
+  if (status.truncated) return "warning";
+  if (status.endReason === "io_error") return "error";
+  return "success";
+}
 
 export function CaptureProvider({ children }: { children: ReactNode }) {
   const { t } = useTranslation();
@@ -112,11 +150,10 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
         return next;
       });
       pushRecent(status);
-      if (status.truncated) {
-        showToast("warning", t("capture.truncatedToast"));
-      } else if (status.endReason === "io_error") {
-        showToast("error", t("capture.ioErrorToast"));
-      }
+      const outcome = stopOutcomeType(status);
+      if (outcome === "warning") showToast("warning", t("capture.truncatedToast"));
+      else if (outcome === "error") showToast("error", t("capture.ioErrorToast"));
+      else showToast("success", t("capture.stoppedToast", { count: status.totalEvents }));
     }).then(unlisten => {
       if (disposed) unlisten();
       else unlisteners.push(unlisten);
@@ -141,7 +178,7 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
           for (const item of list) {
             if (item.active) map[item.sessionId] = item;
           }
-          setActiveCaptures(map);
+          setActiveCaptures(previous => (isSameStatusMap(previous, map) ? previous : map));
         })
         .catch(() => {});
     }, LIVE_POLL_INTERVAL_MS);
@@ -216,8 +253,9 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
         delete next[sessionId];
         return next;
       });
-      pushRecent(status);
-      showToast("success", t("capture.stoppedToast", { count: status.totalEvents }));
+      // The backend's `evidence-capture-stopped` event owns recent/toast updates for both explicit
+      // and automatic stops. This command only ensures the active row is gone if the response and
+      // event race, so a stop is reported exactly once.
       return status;
     } catch (error) {
       showToast("error", formatAppError(error));
@@ -322,8 +360,6 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
   }, [showToast, t]);
 
   const value = useMemo<CaptureContextValue>(() => ({
-    activeCaptures,
-    recentCaptures,
     activeReplay,
     busy,
     startCapture,
@@ -334,8 +370,6 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
     closeReplay,
     exportCaptureCopy,
   }), [
-    activeCaptures,
-    recentCaptures,
     activeReplay,
     busy,
     startCapture,
@@ -347,11 +381,28 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
     exportCaptureCopy,
   ]);
 
-  return <CaptureContext.Provider value={value}>{children}</CaptureContext.Provider>;
+  const statusValue = useMemo<CaptureStatusContextValue>(() => ({
+    activeCaptures,
+    recentCaptures,
+  }), [activeCaptures, recentCaptures]);
+
+  return (
+    <CaptureContext.Provider value={value}>
+      <CaptureStatusContext.Provider value={statusValue}>
+        {children}
+      </CaptureStatusContext.Provider>
+    </CaptureContext.Provider>
+  );
 }
 
 export function useCapture(): CaptureContextValue {
   const ctx = useContext(CaptureContext);
   if (!ctx) throw new Error("useCapture must be used within CaptureProvider");
+  return ctx;
+}
+
+export function useCaptureStatus(): CaptureStatusContextValue {
+  const ctx = useContext(CaptureStatusContext);
+  if (!ctx) throw new Error("useCaptureStatus must be used within CaptureProvider");
   return ctx;
 }

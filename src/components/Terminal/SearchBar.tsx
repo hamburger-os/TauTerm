@@ -59,6 +59,7 @@ export default function SearchBar({
   const [caseSensitive, setCaseSensitive] = useState(savedCaseSensitive);
   const [isRegex, setIsRegex] = useState(savedIsRegex);
   const [matchIndex, setMatchIndex] = useState(0);
+  const [bufferVersion, setBufferVersion] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const markersRef = useRef<ReturnType<XTerm["registerMarker"]>[]>([]);
   const prevOpenRef = useRef(isOpen);
@@ -104,6 +105,27 @@ export default function SearchBar({
     [isOpen, query, caseSensitive, isRegex],
   );
 
+  // Streaming output, scrollback trimming and alternate-buffer redraws change the buffer without
+  // changing query/options. Refresh the match set on a short throttle while the bar is open.
+  useEffect(() => {
+    if (!isOpen || !terminal || !query) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (timer !== null) return;
+      timer = setTimeout(() => {
+        timer = null;
+        setBufferVersion(version => version + 1);
+      }, 120);
+    };
+    const writeDisposable = terminal.onWriteParsed(schedule);
+    const bufferDisposable = terminal.buffer.onBufferChange(schedule);
+    return () => {
+      writeDisposable.dispose();
+      bufferDisposable.dispose();
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [isOpen, terminal, query]);
+
   // 查找所有匹配位置（仅在搜索栏打开时计算，避免不必要扫描）
   const matches = useMemo(() => {
     if (!isOpen || !query || !terminal || !compiledSearch.regex) return [] as Match[];
@@ -127,9 +149,16 @@ export default function SearchBar({
       }
     }
     return results;
-  }, [query, compiledSearch.regex, terminal, isOpen]);
+  }, [query, compiledSearch.regex, terminal, isOpen, bufferVersion]);
 
   const totalMatches = matches.length;
+
+  useEffect(() => {
+    setMatchIndex(prev => {
+      if (totalMatches === 0) return 1;
+      return Math.min(Math.max(prev, 1), totalMatches);
+    });
+  }, [totalMatches]);
 
   // 当前选中匹配
   const currentMatch = totalMatches > 0 ? matches[matchIndex - 1] : null;
@@ -210,6 +239,10 @@ export default function SearchBar({
   }, [terminal, isOpen]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
+    const target = e.target as HTMLElement | null;
+    const onActivatableControl = Boolean(
+      target?.closest("button, a[href], [role='button'], [role='link']"),
+    );
     if (e.key === "Escape") {
       onSaveState?.(query, caseSensitive, isRegex);
       onClose();
@@ -218,6 +251,9 @@ export default function SearchBar({
       onSaveState?.(query, caseSensitive, isRegex);
       onClose();
     } else if (e.key === "Enter") {
+      // Container-level Enter handling must not cancel native Enter activation of a focused
+      // button (close, regex/case toggles, highlights, previous/next).
+      if (onActivatableControl) return;
       e.preventDefault();
       if (totalMatches === 0) return;
       if (e.shiftKey) {
@@ -242,6 +278,9 @@ export default function SearchBar({
           key="search-bar"
           className={`${styles.bar} liquid-glass-float liquid-glass-sampling`}
           style={{ position: "fixed", top: barPos.top, right: barPos.right }}
+          role="search"
+          aria-label={t("search.terminalPlaceholder") || "Find in terminal..."}
+          onKeyDown={handleKeyDown}
           initial={{ opacity: 0, y: -10 }}
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: -10 }}
@@ -260,7 +299,6 @@ export default function SearchBar({
                 : undefined}
             value={query}
             onChange={(e) => { setQuery(e.target.value); setMatchIndex(1); }}
-            onKeyDown={handleKeyDown}
           />
           <span
             className={`${styles.count} ${compiledSearch.error ? styles.countError : ""}`}

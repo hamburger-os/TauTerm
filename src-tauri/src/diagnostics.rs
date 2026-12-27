@@ -12,7 +12,7 @@ use crate::kernel::session_store::SessionState;
 use crate::AppState;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Debug, Serialize)]
@@ -80,11 +80,7 @@ struct DiagnosticBundle {
     sessions: BTreeMap<String, SessionAggregate>,
 }
 
-#[tauri::command]
-pub async fn export_diagnostics(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<bool, AppError> {
+fn export_diagnostics_blocking(app: &AppHandle, state: &AppState) -> Result<bool, AppError> {
     let plugins = {
         let mut plugins = state
             .plugins
@@ -215,37 +211,42 @@ pub async fn export_diagnostics(
         chrono::Local::now().format("%Y%m%d-%H%M%S")
     );
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let Some(selected) = app
-            .dialog()
-            .file()
-            .add_filter("JSON", &["json"])
-            .set_file_name(file_name)
-            .blocking_save_file()
-        else {
-            return Ok(false);
-        };
+    let Some(selected) = app
+        .dialog()
+        .file()
+        .add_filter("JSON", &["json"])
+        .set_file_name(file_name)
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
 
-        let destination = selected.into_path().map_err(|error| {
-            AppError::new(
-                "diagnostics_export_failed",
-                format!("selected file is not a local path: {error}"),
-            )
-        })?;
-        let json = serde_json::to_vec_pretty(&bundle).map_err(|error| {
-            AppError::internal(format!("serialize diagnostics failed: {error}"))
-        })?;
-        crate::kernel::persistence::atomic_write(&destination, &json).map_err(|error| {
-            AppError::new(
-                "diagnostics_export_failed",
-                format!(
-                    "write diagnostics bundle {} failed: {error}",
-                    destination.display()
-                ),
-            )
-            .param("path", destination.display().to_string())
-        })?;
-        Ok(true)
+    let destination = selected.into_path().map_err(|error| {
+        AppError::new(
+            "diagnostics_export_failed",
+            format!("selected file is not a local path: {error}"),
+        )
+    })?;
+    let json = serde_json::to_vec_pretty(&bundle)
+        .map_err(|error| AppError::internal(format!("serialize diagnostics failed: {error}")))?;
+    crate::kernel::persistence::atomic_write(&destination, &json).map_err(|error| {
+        AppError::new(
+            "diagnostics_export_failed",
+            format!(
+                "write diagnostics bundle {} failed: {error}",
+                destination.display()
+            ),
+        )
+        .param("path", destination.display().to_string())
+    })?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn export_diagnostics(app: AppHandle) -> Result<bool, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        export_diagnostics_blocking(&app, state.inner())
     })
     .await
     .map_err(|error| {

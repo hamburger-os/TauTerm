@@ -10,6 +10,19 @@ export const MAX_HIGHLIGHT_PATTERN_LEN = 512;
 export const MAX_MATCHES_PER_LINE = 16;
 export const DEFAULT_TRIGGER_COOLDOWN_MS = 1000;
 
+/** Rebase row-index-keyed match state after xterm recycles scrollback rows upward. */
+export function rollRowMatchKeys<T>(
+  rows: ReadonlyMap<number, T>,
+  roll: number,
+): Map<number, T> {
+  if (roll <= 0) return new Map(rows);
+  const shifted = new Map<number, T>();
+  for (const [row, value] of rows) {
+    if (row >= roll) shifted.set(row - roll, value);
+  }
+  return shifted;
+}
+
 export type HighlightScope = "match" | "line";
 
 export type HighlightColorPreset = "red" | "yellow" | "green" | "blue" | "purple";

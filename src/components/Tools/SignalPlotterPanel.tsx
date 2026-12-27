@@ -5,10 +5,21 @@ import { useTranslation } from "react-i18next";
 import type { ExtractorConfig } from "../../core/generated/ExtractorConfig";
 import type { FramingMode } from "../../core/generated/FramingMode";
 import type { SignalBatchPayload } from "../../core/generated/SignalBatchPayload";
+import type { BinaryDataType } from "../../core/generated/BinaryDataType";
+import type { BinaryEndian } from "../../core/generated/BinaryEndian";
 import {
+  BINARY_DATA_TYPES,
+  BINARY_ENDIANS,
   BUILTIN_EXTRACTOR_PROFILES,
+  MAX_SIGNAL_CHANNELS,
+  addExtractorMapping,
+  defaultExtractorForKind,
+  defaultFramingForKind,
   mergeExtractorProfiles,
+  removeExtractorMapping,
   sanitizeStoredProfiles,
+  validateExtractorConfig,
+  validateFramingConfig,
   type ExtractorProfile,
 } from "../../core/signal-plotter";
 import { ASSET_KEYS, loadAsset, subscribeAsset, updateAsset } from "../SendBar/assetStore";
@@ -24,6 +35,48 @@ interface SignalPlotterPanelProps {
   sessionId: string;
   isConnected: boolean;
   visible?: boolean;
+}
+
+function MappingField({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <label className={styles.mappingField}>
+      <span>{label}</span>
+      {children}
+    </label>
+  );
+}
+
+function MappingCard({
+  title,
+  removeLabel,
+  canRemove,
+  onRemove,
+  children,
+}: {
+  title: string;
+  removeLabel: string;
+  canRemove: boolean;
+  onRemove: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={styles.mappingCard} role="group" aria-label={title} data-testid="plotter-mapping-card">
+      <div className={styles.mappingCardHeader}>
+        <span>{title}</span>
+        <button
+          type="button"
+          className={`${styles.removeButton} liquid-glass-button`}
+          disabled={!canRemove}
+          onClick={onRemove}
+          aria-label={removeLabel}
+          title={removeLabel}
+        >
+          ×
+        </button>
+      </div>
+      {children}
+    </div>
+  );
 }
 
 /**
@@ -47,8 +100,6 @@ export default function SignalPlotterPanel({
   const [framing, setFraming] = useState<FramingMode>(BUILTIN_EXTRACTOR_PROFILES[0].framing);
   const [extractor, setExtractor] = useState<ExtractorConfig>(BUILTIN_EXTRACTOR_PROFILES[0].extractor);
   const [customName, setCustomName] = useState("");
-  const [keysText, setKeysText] = useState("");
-  const [regexPattern, setRegexPattern] = useState("temp=([+-]?\\d+(?:\\.\\d+)?)");
 
   const [running, setRunning] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -72,6 +123,10 @@ export default function SignalPlotterPanel({
   const selectedProfile = useMemo(
     () => allProfiles.find(p => p.id === selectedProfileId) ?? allProfiles[0],
     [allProfiles, selectedProfileId],
+  );
+  const validationErrors = useMemo(
+    () => [...new Set([...validateFramingConfig(framing), ...validateExtractorConfig(extractor)])],
+    [framing, extractor],
   );
 
   // Load and subscribe to personal ExtractorProfiles once panel is expanded.
@@ -150,14 +205,10 @@ export default function SignalPlotterPanel({
     setSelectedProfileId(profile.id);
     setFraming(profile.framing);
     setExtractor(profile.extractor);
-    if (profile.extractor.kind === "key_value") {
-      setKeysText(profile.extractor.keys.join(", "));
-    } else if (profile.extractor.kind === "regex") {
-      setRegexPattern(profile.extractor.pattern);
-    }
   }, []);
 
   const handleStart = useCallback(async () => {
+    if (validationErrors.length > 0) return;
     const runtimeId = getSessionRuntimeId(sessionId);
     if (!runtimeId) {
       showToast("error", t("appErrors.session_not_connected"));
@@ -191,7 +242,7 @@ export default function SignalPlotterPanel({
         setBusy(false);
       }
     }
-  }, [sessionId, getSessionRuntimeId, framing, extractor, showToast, t]);
+  }, [sessionId, getSessionRuntimeId, framing, extractor, showToast, t, validationErrors.length]);
 
   const handleStop = useCallback(async () => {
     startSeqRef.current += 1;
@@ -235,7 +286,7 @@ export default function SignalPlotterPanel({
 
   const handleSaveProfile = useCallback(async () => {
     const name = customName.trim();
-    if (!name) return;
+    if (!name || validationErrors.length > 0) return;
     const nextProfile: ExtractorProfile = {
       id: `profile-${crypto.randomUUID()}`,
       name,
@@ -253,7 +304,7 @@ export default function SignalPlotterPanel({
       setCustomName("");
       showToast("success", t("plotter.profileSavedToast"));
     }
-  }, [customName, framing, extractor, showToast, t]);
+  }, [customName, framing, extractor, showToast, t, validationErrors.length]);
 
   const handleDeletePersonalProfile = useCallback(async () => {
     if (!selectedProfile || selectedProfile.builtin) return;
@@ -267,63 +318,35 @@ export default function SignalPlotterPanel({
   }, [selectedProfile, applyProfile]);
 
   const handleExtractorKindChange = useCallback((kind: ExtractorConfig["kind"]) => {
-    switch (kind) {
-      case "key_value":
-        setExtractor({ kind: "key_value", autoDiscover: true, keys: [] });
-        setKeysText("");
-        break;
-      case "csv":
-        setExtractor({
-          kind: "csv",
-          delimiter: ",",
-          columns: [
-            { index: 0, name: "ch1", scale: 1, offset: 0 },
-            { index: 1, name: "ch2", scale: 1, offset: 0 },
-          ],
-        });
-        break;
-      case "json":
-        setExtractor({
-          kind: "json",
-          fields: [
-            { path: "temp", name: "temp", scale: 1, offset: 0 },
-            { path: "volt", name: "volt", scale: 1, offset: 0 },
-          ],
-        });
-        break;
-      case "regex":
-        setExtractor({
-          kind: "regex",
-          pattern: regexPattern,
-          channels: [{ group: 1, name: "val", scale: 1, offset: 0 }],
-        });
-        break;
-      case "binary_offset":
-        setExtractor({
-          kind: "binary_offset",
-          fields: [
-            { offset: 0, dataType: "u16", endian: "little", name: "ch1", scale: 1, offsetValue: 0 },
-          ],
-        });
-        break;
-    }
-  }, [regexPattern]);
+    setExtractor(defaultExtractorForKind(kind));
+  }, []);
 
   const handleFramingKindChange = useCallback((kind: FramingMode["kind"]) => {
-    switch (kind) {
-      case "line":
-        setFraming({ kind: "line", delimiter: "\n", maxBytes: 16384 });
-        break;
-      case "delimiter":
-        setFraming({ kind: "delimiter", startHex: "AA 55", endHex: "0D 0A", maxBytes: 16384 });
-        break;
-      case "fixed_length":
-        setFraming({ kind: "fixed_length", length: 4 });
-        break;
-      case "pass_through":
-        setFraming({ kind: "pass_through" });
-        break;
-    }
+    setFraming(defaultFramingForKind(kind));
+  }, []);
+
+  const updateCsvColumn = useCallback((index: number, patch: Partial<Extract<ExtractorConfig, { kind: "csv" }>["columns"][number]>) => {
+    setExtractor(prev => prev.kind === "csv"
+      ? { ...prev, columns: prev.columns.map((column, row) => (row === index ? { ...column, ...patch } : column)) }
+      : prev);
+  }, []);
+
+  const updateJsonField = useCallback((index: number, patch: Partial<Extract<ExtractorConfig, { kind: "json" }>["fields"][number]>) => {
+    setExtractor(prev => prev.kind === "json"
+      ? { ...prev, fields: prev.fields.map((field, row) => (row === index ? { ...field, ...patch } : field)) }
+      : prev);
+  }, []);
+
+  const updateRegexChannel = useCallback((index: number, patch: Partial<Extract<ExtractorConfig, { kind: "regex" }>["channels"][number]>) => {
+    setExtractor(prev => prev.kind === "regex"
+      ? { ...prev, channels: prev.channels.map((channel, row) => (row === index ? { ...channel, ...patch } : channel)) }
+      : prev);
+  }, []);
+
+  const updateBinaryField = useCallback((index: number, patch: Partial<Extract<ExtractorConfig, { kind: "binary_offset" }>["fields"][number]>) => {
+    setExtractor(prev => prev.kind === "binary_offset"
+      ? { ...prev, fields: prev.fields.map((field, row) => (row === index ? { ...field, ...patch } : field)) }
+      : prev);
   }, []);
 
   return (
@@ -361,7 +384,8 @@ export default function SignalPlotterPanel({
             <GlassButton
               size="sm"
               variant="primary"
-              disabled={!isConnected || busy}
+              data-testid="plotter-start"
+              disabled={!isConnected || busy || validationErrors.length > 0}
               onClick={() => void handleStart()}
             >
               {t("plotter.start")}
@@ -404,12 +428,14 @@ export default function SignalPlotterPanel({
         <details className={styles.configDetails}>
           <summary>{t("plotter.configureExtractor")}</summary>
           <div className={styles.configBody}>
-            <div className={styles.fieldRow}>
+            <label className={styles.fieldRow}>
               <span>{t("plotter.framing")}</span>
               <select
                 className="liquid-glass-input liquid-glass-select"
+                data-testid="plotter-framing-kind"
                 value={framing.kind}
                 disabled={running}
+                aria-label={t("plotter.framing")}
                 onChange={event => handleFramingKindChange(event.target.value as FramingMode["kind"])}
               >
                 <option value="line">{t("plotter.framingLine")}</option>
@@ -417,29 +443,116 @@ export default function SignalPlotterPanel({
                 <option value="fixed_length">{t("plotter.framingFixed")}</option>
                 <option value="pass_through">{t("plotter.framingPassThrough")}</option>
               </select>
-            </div>
+            </label>
 
-            {framing.kind === "fixed_length" && (
-              <div className={styles.fieldRow}>
-                <span>{t("plotter.frameBytes")}</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={4096}
-                  className="liquid-glass-input"
-                  value={framing.length}
-                  disabled={running}
-                  onChange={event => setFraming({ ...framing, length: Math.max(1, Number(event.target.value) || 4) })}
-                />
-              </div>
+            {framing.kind === "line" && (
+              <>
+                <label className={styles.fieldRow}>
+                  <span>{t("plotter.lineDelimiter")}</span>
+                  <input
+                    type="text"
+                    data-testid="plotter-line-delimiter"
+                    className="liquid-glass-input"
+                    value={framing.delimiter}
+                    disabled={running}
+                    onChange={event => setFraming({ ...framing, delimiter: event.target.value })}
+                  />
+                </label>
+                <label className={styles.fieldRow}>
+                  <span>{t("plotter.maxFrameBytes")}</span>
+                  <input
+                    type="number"
+                    min={16}
+                    max={65536}
+                    data-testid="plotter-max-frame-bytes"
+                    className="liquid-glass-input"
+                    value={framing.maxBytes}
+                    disabled={running}
+                    onChange={event => setFraming({ ...framing, maxBytes: Number(event.target.value) })}
+                  />
+                </label>
+              </>
             )}
 
-            <div className={styles.fieldRow}>
+            {framing.kind === "delimiter" && (
+              <>
+                <label className={styles.fieldRow}>
+                  <span>{t("plotter.startHex")}</span>
+                  <input
+                    type="text"
+                    data-testid="plotter-start-hex"
+                    className="liquid-glass-input"
+                    placeholder={t("plotter.hexOptional")}
+                    value={framing.startHex ?? ""}
+                    disabled={running}
+                    onChange={event => setFraming({ ...framing, startHex: event.target.value })}
+                  />
+                </label>
+                <label className={styles.fieldRow}>
+                  <span>{t("plotter.endHex")}</span>
+                  <input
+                    type="text"
+                    data-testid="plotter-end-hex"
+                    className="liquid-glass-input"
+                    value={framing.endHex}
+                    disabled={running}
+                    onChange={event => setFraming({ ...framing, endHex: event.target.value })}
+                  />
+                </label>
+                <label className={styles.fieldRow}>
+                  <span>{t("plotter.maxFrameBytes")}</span>
+                  <input
+                    type="number"
+                    min={16}
+                    max={65536}
+                    data-testid="plotter-max-frame-bytes"
+                    className="liquid-glass-input"
+                    value={framing.maxBytes}
+                    disabled={running}
+                    onChange={event => setFraming({ ...framing, maxBytes: Number(event.target.value) })}
+                  />
+                </label>
+              </>
+            )}
+
+            {framing.kind === "fixed_length" && (
+              <>
+                <label className={styles.fieldRow}>
+                  <span>{t("plotter.frameBytes")}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={4096}
+                    data-testid="plotter-frame-bytes"
+                    className="liquid-glass-input"
+                    value={framing.length}
+                    disabled={running}
+                    onChange={event => setFraming({ ...framing, length: Number(event.target.value) })}
+                  />
+                </label>
+                <label className={styles.fieldRow}>
+                  <span>{t("plotter.syncHeader")}</span>
+                  <input
+                    type="text"
+                    data-testid="plotter-sync-header"
+                    className="liquid-glass-input"
+                    placeholder={t("plotter.hexOptional")}
+                    value={framing.syncHeaderHex ?? ""}
+                    disabled={running}
+                    onChange={event => setFraming({ ...framing, syncHeaderHex: event.target.value })}
+                  />
+                </label>
+              </>
+            )}
+
+            <label className={styles.fieldRow}>
               <span>{t("plotter.extractor")}</span>
               <select
                 className="liquid-glass-input liquid-glass-select"
+                data-testid="plotter-extractor-kind"
                 value={extractor.kind}
                 disabled={running}
+                aria-label={t("plotter.extractor")}
                 onChange={event => handleExtractorKindChange(event.target.value as ExtractorConfig["kind"])}
               >
                 <option value="key_value">{t("plotter.extractorKeyValue")}</option>
@@ -448,60 +561,373 @@ export default function SignalPlotterPanel({
                 <option value="regex">{t("plotter.extractorRegex")}</option>
                 <option value="binary_offset">{t("plotter.extractorBinaryOffset")}</option>
               </select>
-            </div>
+            </label>
 
             {extractor.kind === "key_value" && (
-              <div className={styles.fieldRow}>
-                <span>{t("plotter.kvKeys")}</span>
-                <input
-                  type="text"
-                  className="liquid-glass-input"
-                  placeholder={t("plotter.kvKeysPlaceholder")}
-                  value={keysText}
-                  disabled={running}
-                  onChange={event => {
-                    const val = event.target.value;
-                    setKeysText(val);
-                    const parsed = val.split(",").map(s => s.trim()).filter(Boolean);
-                    setExtractor({
-                      kind: "key_value",
-                      autoDiscover: parsed.length === 0,
-                      keys: parsed,
-                    });
-                  }}
-                />
-              </div>
+              <>
+                <label className={styles.checkRow}>
+                  <input
+                    type="checkbox"
+                    checked={extractor.autoDiscover}
+                    disabled={running}
+                    onChange={event => {
+                      const autoDiscover = event.target.checked;
+                      setExtractor(prev => (prev.kind === "key_value"
+                        ? {
+                          kind: "key_value",
+                          autoDiscover,
+                          keys: autoDiscover ? [] : (prev.keys.length > 0 ? prev.keys : ["ch1"]),
+                        }
+                        : prev));
+                    }}
+                  />
+                  <span>{t("plotter.autoDiscover")}</span>
+                </label>
+                {!extractor.autoDiscover && (
+                  <fieldset className={styles.mappingList} disabled={running}>
+                    {extractor.keys.map((key, index) => (
+                      <MappingCard
+                        key={index}
+                        title={t("plotter.mappingN", { count: index + 1 })}
+                        removeLabel={t("plotter.removeMapping", { count: index + 1 })}
+                        canRemove={extractor.keys.length > 1}
+                        onRemove={() => setExtractor(prev => (prev.kind === "key_value" ? removeExtractorMapping(prev, index) : prev))}
+                      >
+                        <MappingField label={t("plotter.keyName")}>
+                          <input
+                            type="text"
+                            className="liquid-glass-input"
+                            placeholder={t("plotter.kvKeysPlaceholder")}
+                            value={key}
+                            onChange={event => setExtractor(prev => (prev.kind === "key_value"
+                              ? { ...prev, keys: prev.keys.map((item, row) => (row === index ? event.target.value : item)) }
+                              : prev))}
+                          />
+                        </MappingField>
+                      </MappingCard>
+                    ))}
+                    <GlassButton
+                      size="sm"
+                      variant="ghost"
+                      data-testid="plotter-add-mapping"
+                      disabled={running || extractor.keys.length >= MAX_SIGNAL_CHANNELS}
+                      onClick={() => setExtractor(prev => (prev.kind === "key_value" ? addExtractorMapping(prev) : prev))}
+                    >
+                      {t("plotter.addMapping")}
+                    </GlassButton>
+                  </fieldset>
+                )}
+              </>
+            )}
+
+            {extractor.kind === "csv" && (
+              <>
+                <label className={styles.fieldRow}>
+                  <span>{t("plotter.csvDelimiter")}</span>
+                  <input
+                    type="text"
+                    className="liquid-glass-input"
+                    value={extractor.delimiter}
+                    disabled={running}
+                    onChange={event => setExtractor({ ...extractor, delimiter: event.target.value })}
+                  />
+                </label>
+                <fieldset className={styles.mappingList} disabled={running}>
+                  {extractor.columns.map((column, index) => (
+                    <MappingCard
+                      key={index}
+                      title={t("plotter.mappingN", { count: index + 1 })}
+                      removeLabel={t("plotter.removeMapping", { count: index + 1 })}
+                      canRemove={extractor.columns.length > 1}
+                      onRemove={() => setExtractor(prev => (prev.kind === "csv" ? removeExtractorMapping(prev, index) : prev))}
+                    >
+                      <MappingField label={t("plotter.columnIndex")}>
+                        <input
+                          type="number"
+                          min={0}
+                          className="liquid-glass-input"
+                          value={column.index}
+                          onChange={event => updateCsvColumn(index, { index: Number(event.target.value) })}
+                        />
+                      </MappingField>
+                      <MappingField label={t("plotter.channelName")}>
+                        <input
+                          type="text"
+                          className="liquid-glass-input"
+                          value={column.name}
+                          onChange={event => updateCsvColumn(index, { name: event.target.value })}
+                        />
+                      </MappingField>
+                      <MappingField label={t("plotter.scale")}>
+                        <input
+                          type="number"
+                          step="any"
+                          className="liquid-glass-input"
+                          value={column.scale}
+                          onChange={event => updateCsvColumn(index, { scale: Number(event.target.value) })}
+                        />
+                      </MappingField>
+                      <MappingField label={t("plotter.offset")}>
+                        <input
+                          type="number"
+                          step="any"
+                          className="liquid-glass-input"
+                          value={column.offset}
+                          onChange={event => updateCsvColumn(index, { offset: Number(event.target.value) })}
+                        />
+                      </MappingField>
+                    </MappingCard>
+                  ))}
+                  <GlassButton
+                    size="sm"
+                    variant="ghost"
+                    data-testid="plotter-add-mapping"
+                    disabled={running || extractor.columns.length >= MAX_SIGNAL_CHANNELS}
+                    onClick={() => setExtractor(prev => (prev.kind === "csv" ? addExtractorMapping(prev) : prev))}
+                  >
+                    {t("plotter.addMapping")}
+                  </GlassButton>
+                </fieldset>
+              </>
+            )}
+
+            {extractor.kind === "json" && (
+              <fieldset className={styles.mappingList} disabled={running}>
+                {extractor.fields.map((field, index) => (
+                  <MappingCard
+                    key={index}
+                    title={t("plotter.mappingN", { count: index + 1 })}
+                    removeLabel={t("plotter.removeMapping", { count: index + 1 })}
+                    canRemove={extractor.fields.length > 1}
+                    onRemove={() => setExtractor(prev => (prev.kind === "json" ? removeExtractorMapping(prev, index) : prev))}
+                  >
+                    <MappingField label={t("plotter.jsonPath")}>
+                      <input
+                        type="text"
+                        className="liquid-glass-input"
+                        value={field.path}
+                        onChange={event => updateJsonField(index, { path: event.target.value })}
+                      />
+                    </MappingField>
+                    <MappingField label={t("plotter.channelName")}>
+                      <input
+                        type="text"
+                        className="liquid-glass-input"
+                        value={field.name}
+                        onChange={event => updateJsonField(index, { name: event.target.value })}
+                      />
+                    </MappingField>
+                    <MappingField label={t("plotter.scale")}>
+                      <input
+                        type="number"
+                        step="any"
+                        className="liquid-glass-input"
+                        value={field.scale}
+                        onChange={event => updateJsonField(index, { scale: Number(event.target.value) })}
+                      />
+                    </MappingField>
+                    <MappingField label={t("plotter.offset")}>
+                      <input
+                        type="number"
+                        step="any"
+                        className="liquid-glass-input"
+                        value={field.offset}
+                        onChange={event => updateJsonField(index, { offset: Number(event.target.value) })}
+                      />
+                    </MappingField>
+                  </MappingCard>
+                ))}
+                <GlassButton
+                  size="sm"
+                  variant="ghost"
+                  data-testid="plotter-add-mapping"
+                  disabled={running || extractor.fields.length >= MAX_SIGNAL_CHANNELS}
+                  onClick={() => setExtractor(prev => (prev.kind === "json" ? addExtractorMapping(prev) : prev))}
+                >
+                  {t("plotter.addMapping")}
+                </GlassButton>
+              </fieldset>
             )}
 
             {extractor.kind === "regex" && (
-              <div className={styles.fieldRow}>
-                <span>{t("plotter.regexPattern")}</span>
-                <input
-                  type="text"
-                  className="liquid-glass-input"
-                  value={regexPattern}
-                  disabled={running}
-                  onChange={event => {
-                    const pat = event.target.value;
-                    setRegexPattern(pat);
-                    setExtractor({ ...extractor, pattern: pat });
-                  }}
-                />
+              <>
+                <label className={styles.fieldRow}>
+                  <span>{t("plotter.regexPattern")}</span>
+                  <input
+                    type="text"
+                    className="liquid-glass-input"
+                    value={extractor.pattern}
+                    disabled={running}
+                    onChange={event => setExtractor({ ...extractor, pattern: event.target.value })}
+                  />
+                </label>
+                <fieldset className={styles.mappingList} disabled={running}>
+                  {extractor.channels.map((channel, index) => (
+                    <MappingCard
+                      key={index}
+                      title={t("plotter.mappingN", { count: index + 1 })}
+                      removeLabel={t("plotter.removeMapping", { count: index + 1 })}
+                      canRemove={extractor.channels.length > 1}
+                      onRemove={() => setExtractor(prev => (prev.kind === "regex" ? removeExtractorMapping(prev, index) : prev))}
+                    >
+                      <MappingField label={t("plotter.captureGroup")}>
+                        <input
+                          type="number"
+                          min={1}
+                          className="liquid-glass-input"
+                          value={channel.group}
+                          onChange={event => updateRegexChannel(index, { group: Number(event.target.value) })}
+                        />
+                      </MappingField>
+                      <MappingField label={t("plotter.channelName")}>
+                        <input
+                          type="text"
+                          className="liquid-glass-input"
+                          value={channel.name}
+                          onChange={event => updateRegexChannel(index, { name: event.target.value })}
+                        />
+                      </MappingField>
+                      <MappingField label={t("plotter.scale")}>
+                        <input
+                          type="number"
+                          step="any"
+                          className="liquid-glass-input"
+                          value={channel.scale}
+                          onChange={event => updateRegexChannel(index, { scale: Number(event.target.value) })}
+                        />
+                      </MappingField>
+                      <MappingField label={t("plotter.offset")}>
+                        <input
+                          type="number"
+                          step="any"
+                          className="liquid-glass-input"
+                          value={channel.offset}
+                          onChange={event => updateRegexChannel(index, { offset: Number(event.target.value) })}
+                        />
+                      </MappingField>
+                    </MappingCard>
+                  ))}
+                  <GlassButton
+                    size="sm"
+                    variant="ghost"
+                    data-testid="plotter-add-mapping"
+                    disabled={running || extractor.channels.length >= MAX_SIGNAL_CHANNELS}
+                    onClick={() => setExtractor(prev => (prev.kind === "regex" ? addExtractorMapping(prev) : prev))}
+                  >
+                    {t("plotter.addMapping")}
+                  </GlassButton>
+                </fieldset>
+              </>
+            )}
+
+            {extractor.kind === "binary_offset" && (
+              <fieldset className={styles.mappingList} disabled={running}>
+                {extractor.fields.map((field, index) => (
+                  <MappingCard
+                    key={index}
+                    title={t("plotter.mappingN", { count: index + 1 })}
+                    removeLabel={t("plotter.removeMapping", { count: index + 1 })}
+                    canRemove={extractor.fields.length > 1}
+                    onRemove={() => setExtractor(prev => (prev.kind === "binary_offset" ? removeExtractorMapping(prev, index) : prev))}
+                  >
+                    <MappingField label={t("plotter.byteOffset")}>
+                      <input
+                        type="number"
+                        min={0}
+                        className="liquid-glass-input"
+                        value={field.offset}
+                        onChange={event => updateBinaryField(index, { offset: Number(event.target.value) })}
+                      />
+                    </MappingField>
+                    <MappingField label={t("plotter.dataType")}>
+                      <select
+                        className="liquid-glass-input liquid-glass-select"
+                        value={field.dataType}
+                        onChange={event => updateBinaryField(index, { dataType: event.target.value as BinaryDataType })}
+                      >
+                        {BINARY_DATA_TYPES.map(dataType => (
+                          <option key={dataType} value={dataType}>{dataType.toUpperCase()}</option>
+                        ))}
+                      </select>
+                    </MappingField>
+                    <MappingField label={t("plotter.byteOrder")}>
+                      <select
+                        className="liquid-glass-input liquid-glass-select"
+                        value={field.endian}
+                        onChange={event => updateBinaryField(index, { endian: event.target.value as BinaryEndian })}
+                      >
+                        {BINARY_ENDIANS.map(endian => (
+                          <option key={endian} value={endian}>
+                            {endian === "little" ? t("plotter.littleEndian") : t("plotter.bigEndian")}
+                          </option>
+                        ))}
+                      </select>
+                    </MappingField>
+                    <MappingField label={t("plotter.channelName")}>
+                      <input
+                        type="text"
+                        className="liquid-glass-input"
+                        value={field.name}
+                        onChange={event => updateBinaryField(index, { name: event.target.value })}
+                      />
+                    </MappingField>
+                    <MappingField label={t("plotter.scale")}>
+                      <input
+                        type="number"
+                        step="any"
+                        className="liquid-glass-input"
+                        value={field.scale}
+                        onChange={event => updateBinaryField(index, { scale: Number(event.target.value) })}
+                      />
+                    </MappingField>
+                    <MappingField label={t("plotter.offset")}>
+                      <input
+                        type="number"
+                        step="any"
+                        className="liquid-glass-input"
+                        value={field.offsetValue}
+                        onChange={event => updateBinaryField(index, { offsetValue: Number(event.target.value) })}
+                      />
+                    </MappingField>
+                  </MappingCard>
+                ))}
+                <GlassButton
+                  size="sm"
+                  variant="ghost"
+                  data-testid="plotter-add-mapping"
+                  disabled={running || extractor.fields.length >= MAX_SIGNAL_CHANNELS}
+                  onClick={() => setExtractor(prev => (prev.kind === "binary_offset" ? addExtractorMapping(prev) : prev))}
+                >
+                  {t("plotter.addMapping")}
+                </GlassButton>
+              </fieldset>
+            )}
+
+            {validationErrors.length > 0 && (
+              <div className={styles.validationBox} role="alert" data-testid="plotter-validation-errors">
+                <strong>{t("plotter.validationTitle")}</strong>
+                <ul>
+                  {validationErrors.map(code => (
+                    <li key={code}>{t(`plotter.validation.${code}`, { defaultValue: code })}</li>
+                  ))}
+                </ul>
               </div>
             )}
 
             <div className={styles.saveRow}>
               <input
                 type="text"
+                data-testid="plotter-save-name"
                 className={`${styles.saveInput} liquid-glass-input`}
                 placeholder={t("plotter.saveProfilePlaceholder")}
+                aria-label={t("plotter.saveProfilePlaceholder")}
                 value={customName}
                 onChange={event => setCustomName(event.target.value)}
               />
               <GlassButton
                 size="sm"
                 variant="secondary"
-                disabled={!customName.trim()}
+                disabled={!customName.trim() || validationErrors.length > 0}
                 onClick={() => void handleSaveProfile()}
               >
                 {t("plotter.saveProfile")}

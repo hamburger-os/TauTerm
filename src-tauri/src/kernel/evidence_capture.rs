@@ -29,15 +29,47 @@ use crate::transport::{ClockDomain, DataPlaneEvent, DataPlaneSubscription, Event
 
 pub const EVIDENCE_CAPTURE_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_CAPTURE_MAX_BYTES: u64 = 256 * 1024 * 1024;
-pub const MIN_CAPTURE_MAX_BYTES: u64 = 64 * 1024;
-pub const MAX_CAPTURE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const MIN_CAPTURE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_CAPTURE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+pub const CAPTURE_MAX_BYTES_PRESETS: [u64; 4] = [
+    64 * 1024 * 1024,
+    128 * 1024 * 1024,
+    256 * 1024 * 1024,
+    512 * 1024 * 1024,
+];
 pub const EVIDENCE_SUBSCRIPTION_CAPACITY: usize = 1024;
 const SIDE_EVENT_CHANNEL_CAPACITY: usize = 256;
 const MAX_LOADED_REPLAYS: usize = 8;
 const MAX_RECENT_PATHS: usize = 32;
-const MAX_REPLAY_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const END_RECORD_RESERVE_BYTES: u64 = 1024;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const POLL_SLICE: Duration = Duration::from_millis(25);
+
+/// Bounds exposed to the UI so capture presets and validation share one backend source of truth.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/core/generated/")]
+pub struct EvidenceCaptureLimits {
+    #[ts(type = "number")]
+    pub min_bytes: u64,
+    #[ts(type = "number")]
+    pub max_bytes: u64,
+    #[ts(type = "number")]
+    pub default_bytes: u64,
+    #[ts(type = "number[]")]
+    pub preset_bytes: Vec<u64>,
+}
+
+impl EvidenceCaptureLimits {
+    pub fn current() -> Self {
+        Self {
+            min_bytes: MIN_CAPTURE_MAX_BYTES,
+            max_bytes: MAX_CAPTURE_MAX_BYTES,
+            default_bytes: DEFAULT_CAPTURE_MAX_BYTES,
+            preset_bytes: CAPTURE_MAX_BYTES_PRESETS.to_vec(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +191,21 @@ pub struct ReplayEventsPage {
     pub total_matching: usize,
     pub offset: usize,
     pub limit: usize,
+}
+
+/// Ordered stream input reconstructed from an archive for offline signal extraction.
+/// Gaps are first-class so the framer resets instead of stitching bytes across a discontinuity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayStreamEvent {
+    Data {
+        mono_ns: u64,
+        bytes: Vec<u8>,
+    },
+    Gap {
+        mono_ns: u64,
+        dropped_events: u64,
+        dropped_bytes: u64,
+    },
 }
 
 /// On-disk JSONL line envelope (`schemaVersion: 1`).
@@ -289,6 +336,8 @@ struct CaptureCounters {
     total_bytes: AtomicU64,
     gap_count: AtomicU64,
     marker_count: AtomicU64,
+    pending_side_gap_events: AtomicU64,
+    pending_side_gap_bytes: AtomicU64,
     truncated: AtomicBool,
     end_reason: Mutex<Option<String>>,
 }
@@ -300,9 +349,25 @@ impl CaptureCounters {
             total_bytes: AtomicU64::new(0),
             gap_count: AtomicU64::new(0),
             marker_count: AtomicU64::new(0),
+            pending_side_gap_events: AtomicU64::new(0),
+            pending_side_gap_bytes: AtomicU64::new(0),
             truncated: AtomicBool::new(false),
             end_reason: Mutex::new(None),
         }
+    }
+
+    fn record_side_gap(&self, events: u64, bytes: u64) {
+        self.pending_side_gap_events
+            .fetch_add(events, Ordering::Relaxed);
+        self.pending_side_gap_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn take_side_gap(&self) -> (u64, u64) {
+        (
+            self.pending_side_gap_events.swap(0, Ordering::AcqRel),
+            self.pending_side_gap_bytes.swap(0, Ordering::AcqRel),
+        )
     }
 }
 
@@ -461,6 +526,10 @@ impl EvidenceCaptureManager {
             ));
         }
         Ok(value)
+    }
+
+    pub fn limits() -> EvidenceCaptureLimits {
+        EvidenceCaptureLimits::current()
     }
 
     /// Start an evidence capture session. Returns [`StartedCapture`] so the caller
@@ -713,19 +782,21 @@ impl EvidenceCaptureManager {
         operation: &str,
         payload: Value,
     ) {
-        let side_tx = self.active.lock().ok().and_then(|active| {
+        let target = self.active.lock().ok().and_then(|active| {
             let entry = active.get(session_id)?;
             if entry.runtime_id != runtime_id || entry.done_flag.load(Ordering::Acquire) {
                 return None;
             }
-            Some(entry.side_tx.clone())
+            Some((entry.side_tx.clone(), entry.counters.clone()))
         });
-        if let Some(tx) = side_tx {
-            let _ = tx.try_send(CaptureSideEvent::Control {
+        if let Some((tx, counters)) = target {
+            if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(CaptureSideEvent::Control {
                 operation: operation.to_string(),
                 payload,
                 timestamp: EventTimestamp::now_host(),
-            });
+            }) {
+                counters.record_side_gap(1, 0);
+            }
         }
     }
 
@@ -743,14 +814,15 @@ impl EvidenceCaptureManager {
         if payload.is_empty() {
             return;
         }
-        let side_tx = self.active.lock().ok().and_then(|active| {
+        let target = self.active.lock().ok().and_then(|active| {
             let entry = active.get(session_id)?;
             if entry.runtime_id != runtime_id || entry.done_flag.load(Ordering::Acquire) {
                 return None;
             }
-            Some(entry.side_tx.clone())
+            Some((entry.side_tx.clone(), entry.counters.clone()))
         });
-        if let Some(tx) = side_tx {
+        if let Some((tx, counters)) = target {
+            let payload_len = payload.len() as u64;
             let timestamp = EventTimestamp::now_host();
             let event = if is_tx {
                 CaptureSideEvent::Tx {
@@ -767,7 +839,9 @@ impl EvidenceCaptureManager {
                     timestamp,
                 }
             };
-            let _ = tx.try_send(event);
+            if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(event) {
+                counters.record_side_gap(1, payload_len);
+            }
         }
     }
 
@@ -826,9 +900,9 @@ impl EvidenceCaptureManager {
             .is_some()
     }
 
-    /// Decode all `rx` frames from a loaded replay into `(mono_ns, raw_bytes)` for offline
-    /// signal extraction.
-    pub fn replay_rx_frames(&self, replay_id: &str) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    /// Reconstruct ordered RX data and explicit gaps from a loaded replay for offline signal
+    /// extraction. TX/control/marker records are intentionally excluded.
+    pub fn replay_stream_events(&self, replay_id: &str) -> Result<Vec<ReplayStreamEvent>, String> {
         let replays = self
             .replays
             .lock()
@@ -836,20 +910,56 @@ impl EvidenceCaptureManager {
         let loaded = replays
             .get(replay_id)
             .ok_or_else(|| format!("replay session not found: {replay_id}"))?;
-        let mut frames = Vec::new();
+        let mut events = Vec::new();
         for item in &loaded.events {
-            if item.kind != "rx" {
-                continue;
-            }
-            if let Some(b64) = item.payload_b64.as_deref() {
-                if let Ok(bytes) = STANDARD.decode(b64.as_bytes()) {
-                    if !bytes.is_empty() {
-                        frames.push((item.mono_ns, bytes));
+            match item.kind.as_str() {
+                "rx" => {
+                    if let Some(b64) = item.payload_b64.as_deref() {
+                        if let Ok(bytes) = STANDARD.decode(b64.as_bytes()) {
+                            if !bytes.is_empty() {
+                                events.push(ReplayStreamEvent::Data {
+                                    mono_ns: item.mono_ns,
+                                    bytes,
+                                });
+                            }
+                        }
                     }
                 }
+                "gap" => events.push(ReplayStreamEvent::Gap {
+                    mono_ns: item.mono_ns,
+                    dropped_events: item.dropped_events.unwrap_or(0),
+                    dropped_bytes: item.dropped_bytes.unwrap_or(0),
+                }),
+                _ => {}
             }
         }
-        Ok(frames)
+        Ok(events)
+    }
+
+    /// Return the complete marker + gap index for a loaded replay, in archive order. Unlike the
+    /// paginated timeline/table reads this deliberately has no 2000-record cap because the replay
+    /// overlay uses it to jump anywhere in a long archive.
+    pub fn read_replay_highlights(&self, replay_id: &str) -> Result<ReplayEventsPage, String> {
+        let replays = self
+            .replays
+            .lock()
+            .map_err(|error| format!("replay store lock poisoned: {error}"))?;
+        let loaded = replays
+            .get(replay_id)
+            .ok_or_else(|| format!("replay session not found: {replay_id}"))?;
+        let events: Vec<ReplayEventItem> = loaded
+            .events
+            .iter()
+            .filter(|item| item.kind == "marker" || item.kind == "gap")
+            .cloned()
+            .collect();
+        let total_matching = events.len();
+        Ok(ReplayEventsPage {
+            events,
+            total_matching,
+            offset: 0,
+            limit: total_matching,
+        })
     }
 
     pub fn read_replay_events(
@@ -950,13 +1060,30 @@ fn write_jsonl_line(
     record: &WireRecord,
     total_bytes: &AtomicU64,
 ) -> Result<u64, std::io::Error> {
-    let mut line = serde_json::to_vec(record)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    line.push(b'\n');
+    let line = encode_jsonl_line(record)?;
     writer.write_all(&line)?;
     let written = line.len() as u64;
     total_bytes.fetch_add(written, Ordering::Relaxed);
     Ok(written)
+}
+
+fn encode_jsonl_line(record: &WireRecord) -> Result<Vec<u8>, std::io::Error> {
+    let mut line = serde_json::to_vec(record)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+fn flush_if_due(
+    writer: &mut BufWriter<File>,
+    last_flush: &mut Instant,
+    force: bool,
+) -> Result<(), std::io::Error> {
+    if force || last_flush.elapsed() >= FLUSH_INTERVAL {
+        writer.flush()?;
+        *last_flush = Instant::now();
+    }
+    Ok(())
 }
 
 fn run_capture_writer(
@@ -986,7 +1113,7 @@ fn run_capture_writer(
 
     let mut seq: u64 = 0;
     let mut last_flush = Instant::now();
-    let end_reason: String;
+    let mut end_reason: String;
 
     if write_jsonl_line(&mut writer, &header, &entry.counters.total_bytes).is_err()
         || writer.flush().is_err()
@@ -1001,13 +1128,26 @@ fn run_capture_writer(
                         record: WireRecord,
                         immediate_flush: bool|
      -> Result<bool, std::io::Error> {
-        write_jsonl_line(writer, &record, &entry.counters.total_bytes)?;
-        entry.counters.total_events.fetch_add(1, Ordering::Relaxed);
-        if immediate_flush || last_flush.elapsed() >= FLUSH_INTERVAL {
-            writer.flush()?;
-            *last_flush = Instant::now();
+        let line = encode_jsonl_line(&record)?;
+        let bytes = line.len() as u64;
+        let current = entry.counters.total_bytes.load(Ordering::Relaxed);
+        // Reserve room for the End sentinel so a capture that reaches its configured limit is
+        // still a complete, replayable JSONL archive (no partial line, no oversized archive).
+        if current
+            .saturating_add(bytes)
+            .saturating_add(END_RECORD_RESERVE_BYTES)
+            > entry.max_bytes
+        {
+            return Ok(true);
         }
-        Ok(entry.counters.total_bytes.load(Ordering::Relaxed) >= entry.max_bytes)
+        writer.write_all(&line)?;
+        entry
+            .counters
+            .total_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        entry.counters.total_events.fetch_add(1, Ordering::Relaxed);
+        flush_if_due(writer, last_flush, immediate_flush)?;
+        Ok(false)
     };
 
     'capture: loop {
@@ -1082,6 +1222,36 @@ fn run_capture_writer(
                 ),
             };
             match write_record(&mut writer, &mut last_flush, record, flush_now) {
+                Ok(true) => {
+                    entry.counters.truncated.store(true, Ordering::Release);
+                    end_reason = "size_limit_truncated".to_string();
+                    break 'capture;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    end_reason = "io_error".to_string();
+                    break 'capture;
+                }
+            }
+        }
+
+        // Side-channel producers (RTT bytes, peer TX, serial control) are non-blocking. If their
+        // bounded queue was full, surface the dropped count as an explicit gap now that the writer
+        // is draining again instead of silently losing those records.
+        let (pending_side_events, pending_side_bytes) = entry.counters.take_side_gap();
+        if pending_side_events > 0 || pending_side_bytes > 0 {
+            seq += 1;
+            entry.counters.gap_count.fetch_add(1, Ordering::Relaxed);
+            let timestamp = EventTimestamp::now_host();
+            let record = WireRecord::Gap {
+                seq,
+                wall_ns: timestamp.wall_unix_ns,
+                mono_ns: timestamp.mono_ns,
+                dropped_events: pending_side_events,
+                dropped_bytes: pending_side_bytes,
+                reason: "side_channel_backpressure".to_string(),
+            };
+            match write_record(&mut writer, &mut last_flush, record, true) {
                 Ok(true) => {
                     entry.counters.truncated.store(true, Ordering::Release);
                     end_reason = "size_limit_truncated".to_string();
@@ -1182,9 +1352,10 @@ fn run_capture_writer(
                     break;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if last_flush.elapsed() >= FLUSH_INTERVAL {
-                        let _ = writer.flush();
-                        last_flush = Instant::now();
+                    if let Err(error) = flush_if_due(&mut writer, &mut last_flush, false) {
+                        log::error!("evidence capture periodic flush failed: {error}");
+                        end_reason = "io_error".to_string();
+                        break;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1277,9 +1448,10 @@ fn run_capture_writer(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if last_flush.elapsed() >= FLUSH_INTERVAL {
-                        let _ = writer.flush();
-                        last_flush = Instant::now();
+                    if let Err(error) = flush_if_due(&mut writer, &mut last_flush, false) {
+                        log::error!("evidence capture periodic flush failed: {error}");
+                        end_reason = "io_error".to_string();
+                        break;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1290,22 +1462,82 @@ fn run_capture_writer(
         }
     }
 
-    // Write explicit End sentinel and flush to disk.
-    seq += 1;
-    let ended = EventTimestamp::now_host();
-    let end_record = WireRecord::End {
-        seq,
-        wall_ns: ended.wall_unix_ns,
-        mono_ns: ended.mono_ns,
-        reason: end_reason.clone(),
-        total_events: entry.counters.total_events.load(Ordering::Relaxed),
-        total_bytes: entry.counters.total_bytes.load(Ordering::Relaxed),
-        gap_count: entry.counters.gap_count.load(Ordering::Relaxed),
-    };
-    let _ = write_jsonl_line(&mut writer, &end_record, &entry.counters.total_bytes);
-    let _ = writer.flush();
-    if let Ok(inner) = writer.into_inner() {
-        let _ = inner.sync_data();
+    // Surface gaps that became known only as the subscription ended. A full subscriber queue at
+    // close carries its unreported dropped counts in `BacklogExceeded`; never let those disappear
+    // with the detached channel.
+    if end_reason != "io_error" && end_reason != "size_limit_truncated" {
+        let mut trailing_gaps: Vec<(u64, u64, &'static str)> = Vec::new();
+        let (side_events, side_bytes) = entry.counters.take_side_gap();
+        if side_events > 0 || side_bytes > 0 {
+            trailing_gaps.push((side_events, side_bytes, "side_channel_backpressure"));
+        }
+        if let Some((events, bytes)) = subscription
+            .as_ref()
+            .and_then(|sub| sub.disconnect_reason())
+            .map(|reason| reason.unreported_gap_counts())
+            .filter(|(events, bytes)| *events > 0 || *bytes > 0)
+        {
+            trailing_gaps.push((events, bytes, "subscriber_backlog_overflow"));
+        }
+        for (events, bytes, reason) in trailing_gaps {
+            seq += 1;
+            entry.counters.gap_count.fetch_add(1, Ordering::Relaxed);
+            let timestamp = EventTimestamp::now_host();
+            let record = WireRecord::Gap {
+                seq,
+                wall_ns: timestamp.wall_unix_ns,
+                mono_ns: timestamp.mono_ns,
+                dropped_events: events,
+                dropped_bytes: bytes,
+                reason: reason.to_string(),
+            };
+            match write_record(&mut writer, &mut last_flush, record, true) {
+                Ok(true) => {
+                    entry.counters.truncated.store(true, Ordering::Release);
+                    end_reason = "size_limit_truncated".to_string();
+                    break;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    log::error!("evidence capture trailing gap write failed: {error}");
+                    end_reason = "io_error".to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    // Write the explicit End sentinel and durably flush it. Every failure here must override the
+    // apparent stop reason so a capture with missing/unflushed tail data is never reported as a
+    // successful user/session stop.
+    if end_reason != "io_error" {
+        seq += 1;
+        let ended = EventTimestamp::now_host();
+        let end_record = WireRecord::End {
+            seq,
+            wall_ns: ended.wall_unix_ns,
+            mono_ns: ended.mono_ns,
+            reason: end_reason.clone(),
+            total_events: entry.counters.total_events.load(Ordering::Relaxed),
+            total_bytes: entry.counters.total_bytes.load(Ordering::Relaxed),
+            gap_count: entry.counters.gap_count.load(Ordering::Relaxed),
+        };
+        let end_result = (|| -> Result<(), std::io::Error> {
+            let line = encode_jsonl_line(&end_record)?;
+            writer.write_all(&line)?;
+            entry
+                .counters
+                .total_bytes
+                .fetch_add(line.len() as u64, Ordering::Relaxed);
+            writer.flush()?;
+            let inner = writer.into_inner().map_err(|error| error.into_error())?;
+            inner.sync_data()?;
+            Ok(())
+        })();
+        if let Err(error) = end_result {
+            log::error!("evidence capture End/flush/sync failed: {error}");
+            end_reason = "io_error".to_string();
+        }
     }
 
     finalize_capture(&entry, &active_map, end_reason, on_finished);
@@ -1345,9 +1577,9 @@ fn load_capture_file(path: &Path, loaded_order: u64) -> Result<LoadedReplay, Str
     if !metadata.is_file() {
         return Err("capture path is not a regular file".into());
     }
-    if metadata.len() > MAX_REPLAY_FILE_BYTES {
+    if metadata.len() > MAX_CAPTURE_MAX_BYTES {
         return Err(format!(
-            "capture file exceeds maximum replay size ({MAX_REPLAY_FILE_BYTES} bytes)"
+            "capture file exceeds maximum replay size ({MAX_CAPTURE_MAX_BYTES} bytes)"
         ));
     }
     let file = File::open(path).map_err(|error| format!("cannot open capture file: {error}"))?;
@@ -1731,6 +1963,16 @@ mod tests {
             .unwrap();
         assert_eq!(markers_only.total_matching, 1);
         assert_eq!(markers_only.events[0].label.as_deref(), Some("Reset pulse"));
+        let highlights = mgr.read_replay_highlights(&opened.replay_id).unwrap();
+        assert_eq!(highlights.total_matching, 1);
+        assert_eq!(highlights.events[0].kind, "marker");
+        let stream_events = mgr.replay_stream_events(&opened.replay_id).unwrap();
+        assert!(
+            stream_events
+                .iter()
+                .any(|event| matches!(event, ReplayStreamEvent::Data { .. })),
+            "replay stream extraction must include RX data and stay ordered"
+        );
 
         runtime.join();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1753,7 +1995,7 @@ mod tests {
                     encoding: "utf-8".into(),
                     app_version: "0.7.1".into(),
                     path: path.clone(),
-                    max_bytes: 512,
+                    max_bytes: 4096,
                 },
                 None,
                 None,
@@ -1761,7 +2003,7 @@ mod tests {
             .unwrap();
         let done = started_trunc.done_fn;
 
-        for i in 0..20 {
+        for i in 0..100 {
             mgr.record_external_bytes_if_active(
                 "s-trunc",
                 RuntimeId(2),
@@ -1779,6 +2021,18 @@ mod tests {
         assert!(done(), "capture should auto-stop at size limit");
         assert!(!mgr.is_active("s-trunc"));
 
+        let archived_bytes = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            archived_bytes <= 4096,
+            "the writer must stop before crossing maxBytes: {archived_bytes}"
+        );
+        let opened_before_tail = mgr.open_replay(&path).unwrap();
+        assert_eq!(
+            opened_before_tail.end_reason.as_deref(),
+            Some("size_limit_truncated")
+        );
+        assert!(opened_before_tail.total_events > 0);
+
         // Append a simulated crash-truncated trailing line and verify replay still opens cleanly.
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         writeln!(file, "{{\"type\":\"rx\",\"seq\":999").unwrap();
@@ -1789,5 +2043,40 @@ mod tests {
         assert_eq!(opened.skipped_corrupt_lines, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_limits_are_validated_and_exposed_as_one_source() {
+        let limits = EvidenceCaptureManager::limits();
+        assert_eq!(limits.min_bytes, 64 * 1024 * 1024);
+        assert_eq!(limits.max_bytes, 512 * 1024 * 1024);
+        assert_eq!(limits.default_bytes, 256 * 1024 * 1024);
+        assert_eq!(
+            limits.preset_bytes,
+            vec![
+                64 * 1024 * 1024,
+                128 * 1024 * 1024,
+                256 * 1024 * 1024,
+                512 * 1024 * 1024
+            ]
+        );
+        assert!(EvidenceCaptureManager::validate_max_bytes(None).is_ok());
+        assert!(EvidenceCaptureManager::validate_max_bytes(Some(limits.min_bytes)).is_ok());
+        assert!(EvidenceCaptureManager::validate_max_bytes(Some(limits.max_bytes)).is_ok());
+        assert!(EvidenceCaptureManager::validate_max_bytes(Some(limits.min_bytes - 1)).is_err());
+        assert!(EvidenceCaptureManager::validate_max_bytes(Some(limits.max_bytes + 1)).is_err());
+        assert_eq!(
+            EvidenceCaptureManager::validate_max_bytes(Some(128 * 1024 * 1024)).unwrap(),
+            128 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn side_channel_gap_counters_survive_until_the_writer_consumes_them() {
+        let counters = CaptureCounters::new();
+        counters.record_side_gap(2, 130);
+        counters.record_side_gap(1, 8);
+        assert_eq!(counters.take_side_gap(), (3, 138));
+        assert_eq!(counters.take_side_gap(), (0, 0));
     }
 }
