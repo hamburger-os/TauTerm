@@ -12,6 +12,7 @@ import { formatAppError } from "../../utils/appError";
 import styles from "./SerialControlPanel.module.css";
 
 const MODEM_POLL_INTERVAL_MS = 250;
+const MODEM_POLL_FAILURE_THRESHOLD = 3;
 const BREAK_DURATIONS = [100, 250, 500] as const;
 
 interface SerialLineState {
@@ -74,8 +75,10 @@ export default function SerialControlPanel({
   const [breakDurationMs, setBreakDurationMs] = useState<number>(250);
   const [busy, setBusy] = useState(false);
   const [modemStatus, setModemStatus] = useState<SerialModemStatus | null>(null);
+  const [modemStatusUnavailable, setModemStatusUnavailable] = useState(false);
 
   const pollInFlightRef = useRef(false);
+  const pollFailuresRef = useRef(0);
   const mountedRef = useRef(true);
   const runtimeIdRef = useRef(runtimeId);
   runtimeIdRef.current = runtimeId;
@@ -89,6 +92,8 @@ export default function SerialControlPanel({
 
   // Restore or reset line state when connection or runtime generation changes.
   useEffect(() => {
+    pollFailuresRef.current = 0;
+    setModemStatusUnavailable(false);
     if (!isConnected || !runtimeId) {
       if (runtimeId) lineStateByRuntime.delete(runtimeId);
       setDtr(false);
@@ -97,6 +102,7 @@ export default function SerialControlPanel({
       setModemStatus(null);
       return;
     }
+    setModemStatus(null);
     const saved = readLineState(runtimeId);
     setDtr(saved.dtr);
     setRts(saved.rts);
@@ -139,6 +145,16 @@ export default function SerialControlPanel({
     if (!expanded || !isConnected || !isActiveTab || !runtimeId || transferExclusive) return;
     let cancelled = false;
     const targetRuntimeId = runtimeId;
+    pollFailuresRef.current = 0;
+
+    const recordPollFailure = () => {
+      if (cancelled || !mountedRef.current || runtimeIdRef.current !== targetRuntimeId) return;
+      pollFailuresRef.current += 1;
+      if (pollFailuresRef.current >= MODEM_POLL_FAILURE_THRESHOLD) {
+        setModemStatus(null);
+        setModemStatusUnavailable(true);
+      }
+    };
 
     const pollOnce = async () => {
       if (cancelled || pollInFlightRef.current) return;
@@ -149,11 +165,19 @@ export default function SerialControlPanel({
           runtimeId: targetRuntimeId,
           request: { op: "read_modem_status" } satisfies SerialControlRequest,
         });
-        if (!cancelled && mountedRef.current && runtimeIdRef.current === targetRuntimeId && res.modemStatus) {
-          setModemStatus(res.modemStatus);
+        if (!cancelled && mountedRef.current && runtimeIdRef.current === targetRuntimeId) {
+          if (res.modemStatus) {
+            pollFailuresRef.current = 0;
+            setModemStatusUnavailable(false);
+            setModemStatus(res.modemStatus);
+          } else {
+            recordPollFailure();
+          }
         }
       } catch {
         // Transient busy (e.g., X/Y/ZModem lease) or disconnect; next tick retries cleanly.
+        // Repeated failures surface an explicit unavailable state instead of stale/low inputs.
+        recordPollFailure();
       } finally {
         pollInFlightRef.current = false;
       }
@@ -320,22 +344,41 @@ export default function SerialControlPanel({
 
         <div className={styles.section}>
           <div className={styles.sectionLabel}>{t("serial.controlLines.inputs")}</div>
-          <div className={styles.inputGrid}>
+          <div
+            className={styles.inputGrid}
+            role="group"
+            aria-label={t("serial.controlLines.inputs")}
+          >
             {indicators.map(item => {
-              const active = Boolean(modemStatus?.[item.key]);
+              const rawState = modemStatus?.[item.key];
+              const active: boolean | null = typeof rawState === "boolean" ? rawState : null;
+              const stateLabel = `${item.label}: ${active === null
+                ? t("serial.controlLines.unknown")
+                : active
+                  ? t("serial.controlLines.high")
+                  : t("serial.controlLines.low")}`;
+              const dataState = active === null ? "unknown" : active ? "true" : "false";
               return (
                 <div
                   key={item.key}
                   className={`${styles.indicator} liquid-control-surface`}
-                  data-active={active ? "true" : "false"}
-                  title={`${item.label}: ${active ? t("serial.controlLines.high") : t("serial.controlLines.low")}`}
+                  data-active={dataState}
+                  title={stateLabel}
+                  role="img"
+                  aria-label={stateLabel}
                 >
-                  <span className={styles.stateDot} data-active={active ? "true" : "false"} />
+                  <span className={styles.stateDot} data-active={dataState} />
                   <span className={styles.indicatorName}>{item.label}</span>
+                  {active === null && <span className={styles.indicatorUnknown}>—</span>}
                 </div>
               );
             })}
           </div>
+          {modemStatusUnavailable && (
+            <div className={styles.hint} role="status" data-testid="serial-modem-unavailable">
+              {t("serial.controlLines.modemStatusUnavailable")}
+            </div>
+          )}
         </div>
       </div>
     </RightSidebarPanel>

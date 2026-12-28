@@ -107,6 +107,17 @@ impl ScriptInput {
         self.state.borrow().handlers.len()
     }
 
+    /// Drop buffered line state after an upstream RX discontinuity.
+    ///
+    /// A partial line read before the gap must not be completed by bytes received after it, and a
+    /// line that was being discarded for exceeding the limit must not keep swallowing the next
+    /// line. Chunk handlers are stateless per chunk and need no reset.
+    pub(super) fn reset_framing(&self) {
+        let mut state = self.state.borrow_mut();
+        state.line.clear();
+        state.discarding = false;
+    }
+
     pub(super) fn feed(&self, lua: &Lua, exec: &ScriptExecution, bytes: &[u8]) -> mlua::Result<()> {
         let chunks: Vec<_> = self
             .state
@@ -183,5 +194,71 @@ impl ScriptInput {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::script_engine::sandbox::create_sandboxed_lua;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Arc};
+
+    fn test_input() -> (Lua, ScriptExecution, ScriptInput, mpsc::Receiver<String>) {
+        let lua = create_sandboxed_lua().expect("lua");
+        lua.globals()
+            .set(
+                "log",
+                lua.create_function(|_, _: mlua::String| Ok(()))
+                    .expect("log"),
+            )
+            .expect("log global");
+        let execution =
+            ScriptExecution::new(&lua, Arc::new(AtomicBool::new(false))).expect("execution");
+        let input = ScriptInput::new(&lua).expect("input");
+        let (tx, rx) = mpsc::channel();
+        let collect = lua
+            .create_function(move |_, line: mlua::String| {
+                let _ = tx.send(line.to_string_lossy());
+                Ok(())
+            })
+            .expect("collector");
+        lua.globals().set("collect_line", collect).expect("global");
+        lua.load("on_line(collect_line)").exec().expect("handler");
+        (lua, execution, input, rx)
+    }
+
+    #[test]
+    fn gap_reset_discards_a_partial_line_instead_of_stitching_post_gap_bytes() {
+        let (lua, execution, input, lines) = test_input();
+        input
+            .feed(&lua, &execution, b"pre-gap partial")
+            .expect("partial line");
+        input.reset_framing();
+        input
+            .feed(&lua, &execution, b"post-gap line\n")
+            .expect("post-gap line");
+
+        assert_eq!(
+            lines.try_iter().collect::<Vec<_>>(),
+            vec!["post-gap line".to_string()]
+        );
+    }
+
+    #[test]
+    fn gap_reset_stops_oversized_line_discard_from_swallowing_the_next_line() {
+        let (lua, execution, input, lines) = test_input();
+        input
+            .feed(&lua, &execution, &vec![b'x'; MAX_LINE_BYTES + 1])
+            .expect("oversized line");
+        input.reset_framing();
+        input
+            .feed(&lua, &execution, b"fresh line\n")
+            .expect("fresh line");
+
+        assert_eq!(
+            lines.try_iter().collect::<Vec<_>>(),
+            vec!["fresh line".to_string()]
+        );
     }
 }

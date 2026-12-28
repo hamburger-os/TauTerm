@@ -14,7 +14,19 @@ export const REPLAY_FILTER_KINDS: readonly ReplayEventKind[] = [
   "gap",
   "marker",
   "control",
+  "end",
 ];
+
+/**
+ * Translate the selected filter chips into the backend `kinds` argument.
+ * `null` means "no kind restriction"; a subset must still carry `end` explicitly.
+ */
+export function resolveReplayKindFilter(
+  selected: ReadonlySet<ReplayEventKind>,
+): ReplayEventKind[] | null {
+  const active = REPLAY_FILTER_KINDS.filter(kind => selected.has(kind));
+  return active.length === REPLAY_FILTER_KINDS.length ? null : [...active];
+}
 
 export type ReplaySpeed = 0.5 | 1 | 2 | 5 | "instant";
 
@@ -99,15 +111,38 @@ export function bytesToHexPreview(bytes: Uint8Array, maxBytes = 64): string {
   return bytes.length > limit ? `${parts.join(" ")} …` : parts.join(" ");
 }
 
-/** Render a compact single-line printable preview of raw frame bytes. */
-export function bytesToTextPreview(bytes: Uint8Array, maxChars = 120): string {
+/**
+ * Render a compact single-line printable preview of raw frame bytes.
+ *
+ * `sourceTruncated` tells the preview that the caller decoded only a prefix of the payload, so
+ * it can add the ellipsis even when the decoded multi-byte prefix contains fewer characters than
+ * `maxChars`. A partial trailing UTF-8 sequence at that prefix boundary is dropped instead of
+ * being rendered as a replacement character; invalid bytes elsewhere keep the lossy fallback.
+ */
+export function bytesToTextPreview(bytes: Uint8Array, maxChars = 120, sourceTruncated = false): string {
   if (bytes.length === 0) return "";
   let text = "";
+  let decoded = false;
   try {
-    text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    if (!sourceTruncated) {
+      text = decoder.decode(bytes);
+      decoded = true;
+    } else {
+      for (let trim = 0; trim <= Math.min(3, bytes.length); trim += 1) {
+        try {
+          text = decoder.decode(bytes.subarray(0, bytes.length - trim));
+          decoded = true;
+          break;
+        } catch {
+          // The prefix may end inside a multi-byte UTF-8 sequence; retry without those bytes.
+        }
+      }
+    }
   } catch {
-    text = Array.from(bytes, b => String.fromCharCode(b)).join("");
+    // Invalid UTF-8 falls back to the lossy decoder below.
   }
+  if (!decoded) text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
   let out = "";
   for (let i = 0; i < text.length && out.length < maxChars; i += 1) {
     const code = text.charCodeAt(i);
@@ -117,7 +152,7 @@ export function bytesToTextPreview(bytes: Uint8Array, maxChars = 120): string {
     else if (code < 32 || code === 127) out += "·";
     else out += text[i];
   }
-  if (text.length > maxChars) out += "…";
+  if (sourceTruncated || text.length > maxChars) out += "…";
   return out;
 }
 
@@ -143,6 +178,90 @@ export function clampReplayCursor(index: number, total: number): number {
   return Math.max(-1, Math.min(total - 1, Math.floor(index)));
 }
 
+export type ReplayCursorPlacement =
+  | { kind: "start" }
+  | { kind: "end" }
+  | { kind: "first" }
+  | { kind: "index"; index: number }
+  | { kind: "seq"; seq: number };
+
+/** Resolve a pending cursor placement against the events of the window that just loaded. */
+export function resolveReplayCursorPlacement(
+  placement: ReplayCursorPlacement,
+  events: readonly ReplayEventLike[],
+): number {
+  if (placement.kind === "start") return -1;
+  if (events.length === 0) return -1;
+  if (placement.kind === "end") return events.length - 1;
+  if (placement.kind === "first") return 0;
+  if (placement.kind === "index") {
+    return Math.min(Math.max(placement.index, 0), events.length - 1);
+  }
+  return events.findIndex(item => item.seq === placement.seq);
+}
+
+/** Offset of the next unloaded window, derived from the currently loaded window. */
+export function nextReplayWindowOffset(
+  loadedOffset: number,
+  loadedCount: number,
+  totalEvents: number,
+): number | null {
+  if (!Number.isFinite(loadedOffset) || !Number.isFinite(loadedCount)) return null;
+  if (loadedOffset < 0 || loadedCount <= 0) return null;
+  const next = loadedOffset + loadedCount;
+  return next < totalEvents ? next : null;
+}
+
+/** Offset of the previous paged window when stepping backwards through an archive. */
+export function previousReplayWindowOffset(loadedOffset: number, windowSize: number): number {
+  if (!Number.isFinite(loadedOffset) || !Number.isFinite(windowSize)) return 0;
+  return Math.max(0, loadedOffset - Math.max(1, windowSize));
+}
+
+/**
+ * Initial paged-window offset to load for a seq jump, clamped to the archive's last window.
+ * Skipped corrupt lines and size-limit truncation leave gaps in seq numbering, so a 1-based
+ * estimate can overshoot `totalEvents` (for example an END record with seq = totalEvents + 1).
+ * The clamped offset is always a loadable page; the loader still resolves the exact index with
+ * `locateReplayEventIndex` once the page arrives.
+ */
+export function replayWindowOffsetForSeq(
+  seq: number,
+  windowSize: number,
+  totalEvents: number,
+): number {
+  if (!Number.isFinite(totalEvents) || totalEvents <= 0) return 0;
+  if (!Number.isFinite(windowSize) || windowSize <= 0) return 0;
+  const size = Math.max(1, Math.floor(windowSize));
+  const lastOffset = Math.floor((Math.ceil(totalEvents) - 1) / size) * size;
+  if (!Number.isFinite(seq) || seq <= 1) return 0;
+  const estimate = Math.floor((seq - 1) / size) * size;
+  return Math.min(Math.max(0, estimate), lastOffset);
+}
+
+/**
+ * Find the exact zero-based index of `targetSeq` using ordered sequence reads.
+ * Sequence numbers strictly increase in archive order, so a binary search resolves
+ * jumps precisely even when skipped corrupt lines left gaps in the numbering.
+ */
+export async function locateReplayEventIndex(
+  totalEvents: number,
+  targetSeq: number,
+  readSeqAt: (index: number) => Promise<number | null>,
+): Promise<number> {
+  let low = 0;
+  let high = Math.max(-1, Math.floor(totalEvents) - 1);
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const seq = await readSeqAt(mid);
+    if (seq === null) return -1;
+    if (seq === targetSeq) return mid;
+    if (seq < targetSeq) low = mid + 1;
+    else high = mid - 1;
+  }
+  return -1;
+}
+
 /**
  * Collect ordered byte payloads for events in `(fromExclusive, toInclusive]`.
  * Pass `fromExclusive = -1` to rebuild from the start of the loaded window.
@@ -165,6 +284,103 @@ export function collectReplayChunksRange(
     if (bytes.length > 0) chunks.push(bytes);
   }
   return chunks;
+}
+
+export interface ReplayTerminalPage {
+  /** Global event index of the first event in this page. */
+  offset: number;
+  events: readonly ReplayEventLike[];
+}
+
+/**
+ * Collect ordered byte payloads for a global range `(fromExclusive, toInclusive]` across the
+ * loaded terminal history pages. Passing `-1` for `fromExclusive` rebuilds the history up to
+ * `toInclusive`; an incremental append only decodes the newly reached tail.
+ */
+export function collectReplayChunksFromPages(
+  pages: readonly ReplayTerminalPage[],
+  fromExclusive: number,
+  toInclusive: number,
+  includeTx: boolean,
+): Uint8Array[] {
+  const chunks: Uint8Array[] = [];
+  for (const page of pages) {
+    if (page.events.length === 0) continue;
+    const pageEnd = page.offset + page.events.length - 1;
+    if (pageEnd <= fromExclusive || page.offset > toInclusive) continue;
+    const localFrom = Math.max(-1, fromExclusive - page.offset);
+    const localTo = Math.min(page.events.length - 1, toInclusive - page.offset);
+    if (localTo < 0) continue;
+    chunks.push(...collectReplayChunksRange(page.events, localFrom, localTo, includeTx));
+  }
+  return chunks;
+}
+
+export interface ReplayTerminalSyncState {
+  pages: readonly ReplayTerminalPage[];
+  /** Global index of the last event that belongs in the terminal; `-1` is before the first event. */
+  cursor: number;
+  includeTx: boolean;
+}
+
+export interface ReplayTerminalSyncPlan {
+  mode: "incremental" | "rebuild";
+  fromExclusive: number;
+  toInclusive: number;
+}
+
+/**
+ * Decide whether terminal history can continue from the last rendered cursor or needs an
+ * explicit clear + rebuild. Append detection relies on the previously rendered pages being
+ * a prefix of the new history, so an unrelated window replacement never aliases rendered output.
+ */
+export function planReplayTerminalSync(input: {
+  previous: ReplayTerminalSyncState | null;
+  next: ReplayTerminalSyncState;
+  appendedFromPages?: number | null;
+  forceReset?: boolean;
+}): ReplayTerminalSyncPlan {
+  const { previous, next, appendedFromPages = null, forceReset = false } = input;
+  if (
+    !forceReset
+    && previous
+    && previous.includeTx === next.includeTx
+    && next.cursor >= previous.cursor
+  ) {
+    const sameHistory = previous.pages === next.pages;
+    const appendedToPrevious =
+      appendedFromPages !== null
+      && appendedFromPages > 0
+      && appendedFromPages === previous.pages.length
+      && next.pages.length > previous.pages.length
+      && next.pages[appendedFromPages - 1] === previous.pages[appendedFromPages - 1]
+      && next.pages[appendedFromPages].offset
+        === previous.pages[appendedFromPages - 1].offset
+          + previous.pages[appendedFromPages - 1].events.length;
+    if (sameHistory || appendedToPrevious) {
+      return { mode: "incremental", fromExclusive: previous.cursor, toInclusive: next.cursor };
+    }
+  }
+  return { mode: "rebuild", fromExclusive: -1, toInclusive: next.cursor };
+}
+
+export type ReplayPlaybackAction = "advance-window" | "batch-end" | "wait" | "done";
+
+/**
+ * Decide how the playback loop should advance. Instant playback batches the rest of the
+ * loaded window into one cursor update and jumps straight to the end of the next window.
+ */
+export function nextReplayPlaybackAction(input: {
+  speed: ReplaySpeed;
+  cursorIndex: number;
+  windowLength: number;
+  hasNextWindow: boolean;
+}): ReplayPlaybackAction {
+  const { speed, cursorIndex, windowLength, hasNextWindow } = input;
+  if (windowLength <= 0) return "done";
+  if (cursorIndex >= windowLength - 1) return hasNextWindow ? "advance-window" : "done";
+  if (speed === "instant") return "batch-end";
+  return "wait";
 }
 
 /**

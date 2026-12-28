@@ -30,6 +30,7 @@ import {
   canPersistWorkspaceLayout,
   classifyPersistedWorkspaceLayout,
   invalidLayoutBackupKey,
+  invalidLayoutBackupPayload,
   parsePersistedWorkspaceLayout,
   planWorkspaceRestore,
   serializeWorkspaceLayout,
@@ -211,7 +212,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
   const [workspaceLayoutInvalid, setWorkspaceLayoutInvalid] = useState(false);
   const [restoreComplete, setRestoreComplete] = useState(false);
   const parsedRef = useRef<ParsedWorkspaceLayout | null>(null);
-  const layoutReadRef = useRef<Promise<string | null> | null>(null);
+  const layoutReadRef = useRef<Promise<unknown> | null>(null);
   const restoreCacheRef = useRef<RestorePlanCache | null>(null);
   const previousTabsRef = useRef<TabInfo[]>([]);
   const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -234,7 +235,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     const startup = async () => {
       try {
-        const promise = layoutReadRef.current ??= invoke<string | null>("get_config", { key: WORKSPACE_LAYOUT_KEY });
+        const promise = layoutReadRef.current ??= invoke<unknown>("get_config", { key: WORKSPACE_LAYOUT_KEY });
         const rawLayout = await promise;
         if (cancelled) return;
 
@@ -252,7 +253,9 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
           return;
         }
 
-        parsedRef.current = parsePersistedWorkspaceLayout(rawLayout);
+        parsedRef.current = parsePersistedWorkspaceLayout(
+          typeof rawLayout === "string" ? rawLayout : null,
+        );
         setWorkspaceLayoutInvalid(false);
         setLayoutLoadStatus("ready");
       } catch (error) {
@@ -270,13 +273,14 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
   }, [reportError]);
 
   const resetInvalidWorkspaceLayout = useCallback(async () => {
-    const raw = await (layoutReadRef.current ?? invoke<string | null>("get_config", { key: WORKSPACE_LAYOUT_KEY }));
-    if (typeof raw === "string" && raw.length > 0) {
+    const raw = await (layoutReadRef.current ?? invoke<unknown>("get_config", { key: WORKSPACE_LAYOUT_KEY }));
+    const backupPayload = invalidLayoutBackupPayload(raw);
+    if (backupPayload) {
       // Never overwrite an earlier recovery backup: use a timestamped key when one already exists.
       const baseBackupKey = INVALID_WORKSPACE_LAYOUT_BACKUP_KEY;
       const existingBackup = await invoke<unknown>("get_config", { key: baseBackupKey });
       const backupKey = invalidLayoutBackupKey(existingBackup);
-      await invoke("set_config", { key: backupKey, value: raw });
+      await invoke("set_config", { key: backupKey, value: backupPayload.value });
     }
     await invoke("delete_config", { key: WORKSPACE_LAYOUT_KEY });
     // The user may have opened sessions or split panes while recovery was pending; resetting must

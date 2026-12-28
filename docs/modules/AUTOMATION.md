@@ -51,7 +51,7 @@ flowchart LR
   Multi --> TargetIo["protocol-owned target"]
 ```
 
-普通流式 Session 的接收方向由 `SessionDataPlane` subscription 分发，脚本启动使用确认订阅屏障并在脚本 worker 线程等待 actor 安装订阅者后才报告运行态，避免启动瞬间的数据被在途传输读取越过，同时不阻塞 Tauri 主线程或持有 `SessionStore` 锁等待。多路 Container Session 可以提供自己的 `AutomationRx`，但必须保持有界、独立订阅和明确来源选择；公共脚本引擎不解释协议 Channel。
+普通流式 Session 的接收方向由 `SessionDataPlane` subscription 分发，脚本启动使用确认订阅屏障并在脚本 worker 线程等待 actor 安装订阅者后才报告运行态，避免启动瞬间的数据被在途传输读取越过，同时不阻塞 Tauri 主线程或持有 `SessionStore` 锁等待。**DataPlane 驱动**的自动化订阅使用明确的 EmitGap 策略：上游 `Gap`（包括网络聚合丢弃与独占传输租约边界）作为 `AutomationRxEvent::Gap` 交给脚本引擎，行缓冲立即丢弃未完成的行并记录丢失，不能把断点两侧字节拼成一条伪行；无状态 chunk 处理器无需重置。多路 Container Session 可以提供自己的 `AutomationRx`，但必须保持有界、独立订阅和明确来源选择；它们不自动继承上述 DataPlane Gap 合同，RTT 自有源的当前边界见 [RTT.md](RTT.md#历史日志与丢失语义)，公共脚本引擎不解释协议 Channel。
 
 ## 设计边界
 

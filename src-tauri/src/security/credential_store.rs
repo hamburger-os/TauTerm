@@ -9,8 +9,10 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use zeroize::{Zeroize, Zeroizing};
+
+use keyring_core as keyring;
 
 /// Keyring namespace reserved for `CredentialStore::with_data_dir`, which exists for tests and
 /// tools that inject an explicit vault directory. It is intentionally distinct from every
@@ -24,6 +26,48 @@ const T_COST: u32 = 3;
 const P_COST: u32 = 1;
 const SALT: usize = 16;
 const NONCE_LEN: usize = 12;
+
+/// The process-wide native credential store is created once, on first use.
+///
+/// This mirrors the previous keyring 4 `v1` setup, but links keyring-core directly to one explicit
+/// platform store instead of pulling the wrapper's zbus 5 Linux backend. A failed initialization
+/// keeps the encrypted-vault fallback active for the rest of the process; the original error is
+/// logged once and returned if a caller tries to address the unavailable store.
+static NATIVE_STORE_INIT: LazyLock<Result<(), String>> = LazyLock::new(|| {
+    let result = init_native_store();
+    if let Err(error) = &result {
+        log::warn!("系统原生安全凭据存储初始化失败，将使用加密 vault 回退: {error}");
+    }
+    result
+});
+
+fn init_native_store() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let store =
+            windows_native_keyring_store::Store::new().map_err(|error| error.to_string())?;
+        keyring::set_default_store(store);
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let store = apple_native_keyring_store::keychain::Store::new()
+            .map_err(|error| error.to_string())?;
+        keyring::set_default_store(store);
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let store =
+            zbus_secret_service_keyring_store::Store::new().map_err(|error| error.to_string())?;
+        keyring::set_default_store(store);
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Err("native credential storage is unsupported on this platform".to_string())
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum CredentialType {
@@ -329,9 +373,14 @@ impl CredentialStore {
         }
     }
     fn native_available() -> bool {
-        keyring::Entry::store_status().is_ok()
+        NATIVE_STORE_INIT.is_ok()
     }
     fn entry(&self, a: &str) -> Result<keyring::Entry, CredentialStoreError> {
+        if let Err(error) = &*NATIVE_STORE_INIT {
+            return Err(CredentialStoreError::Backend(format!(
+                "系统原生安全凭据存储不可用: {error}"
+            )));
+        }
         keyring::Entry::new(&self.service, a).map_err(be)
     }
     fn native_store(&self, a: &str, s: &Stored) -> Result<(), CredentialStoreError> {

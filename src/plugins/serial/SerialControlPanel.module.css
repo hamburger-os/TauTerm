@@ -78,8 +78,18 @@
   border-color: var(--color-success);
 }
 
+.indicator[data-active="unknown"] {
+  color: var(--text-muted);
+  border-style: dashed;
+}
+
 .indicatorName {
   font-weight: 600;
+}
+
+.indicatorUnknown {
+  color: var(--text-muted);
+  font-weight: 500;
 }
 
 .stateDot {
@@ -92,6 +102,12 @@
 
 .stateDot[data-active="true"] {
   background: var(--color-success);
+}
+
+.stateDot[data-active="unknown"] {
+  background: transparent;
+  border: 1px dashed var(--text-muted);
+  box-sizing: border-box;
 }
 
 .hint {

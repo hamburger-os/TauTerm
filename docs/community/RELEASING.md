@@ -70,7 +70,7 @@ After the release PR is merged:
 3. enter the full version such as `0.7.0` or `0.7.0-rc.1`;
 4. start the workflow.
 
-Do not create the tag manually. The workflow verifies that the selected commit is still current `master`, validates version/CHANGELOG metadata, and then runs the permanent qualification set against that exact source SHA before any package build starts:
+Do not create the tag manually. The workflow verifies that the selected commit is still current `master`, validates version/CHANGELOG metadata, and then runs the permanent qualification set against that exact source SHA. The quality, TRDP Native, Runtime E2E, dependency security, performance and reliability gates block the platform build jobs; package-level lifecycle verification runs in parallel after `prepare`, builds its own installers, and gates assembly and publication:
 
 - normal cross-platform CI quality gate;
 - TRDP Native/interoperability gate;

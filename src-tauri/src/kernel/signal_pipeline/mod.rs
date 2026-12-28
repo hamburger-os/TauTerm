@@ -33,6 +33,7 @@ enum PipelineSideMessage {
         t_ms: f64,
         bytes: Vec<u8>,
         gap_epoch: u64,
+        source_channel: u32,
     },
     StructuredSample {
         t_ms: f64,
@@ -85,6 +86,26 @@ fn apply_side_gap_epoch(
     true
 }
 
+/// Reset framing when a multiplexed source (for example an RTT automation receive channel)
+/// switches to a different channel. Bytes from two channels must never be joined into one frame.
+fn apply_source_channel_switch(
+    framer: &mut ByteFramer,
+    last_source: &mut Option<u32>,
+    incoming_source: u32,
+    framer_drops: &AtomicU64,
+) -> bool {
+    if last_source.is_some_and(|previous| previous == incoming_source) {
+        return false;
+    }
+    let switched = last_source.replace(incoming_source).is_some();
+    if !switched {
+        return false;
+    }
+    framer.reset_on_gap();
+    framer_drops.store(framer.dropped_frames(), Ordering::Relaxed);
+    true
+}
+
 impl ActivePipeline {
     fn dropped_total(&self) -> u64 {
         self.framer_drops
@@ -127,6 +148,9 @@ pub struct SignalPipelineManager {
     active: Arc<Mutex<HashMap<String, Arc<ActivePipeline>>>>,
     retained: Arc<Mutex<HashMap<String, RetainedEntry>>>,
     next_id: AtomicU64,
+    /// Serializes start/stop for the manager so concurrent starts cannot overwrite and orphan a
+    /// live pipeline entry (and its DataPlane subscription).
+    lifecycle: Mutex<()>,
 }
 
 impl Default for SignalPipelineManager {
@@ -164,6 +188,7 @@ impl SignalPipelineManager {
             active: Arc::new(Mutex::new(HashMap::new())),
             retained: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
+            lifecycle: Mutex::new(()),
         }
     }
 
@@ -181,8 +206,12 @@ impl SignalPipelineManager {
         let mut framer = ByteFramer::new(&framing)?;
         let compiled_extractor = CompiledExtractor::compile(&extractor)?;
 
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Stop any existing pipeline on the same session cleanly before starting the new one.
-        let _ = self.stop_live(&session_id, None);
+        let _ = self.stop_live_locked(&session_id, None);
         self.drop_retained(&session_id);
 
         let pipeline_id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -233,6 +262,7 @@ impl SignalPipelineManager {
                 let mut last_push = Instant::now();
                 let mut dirty = false;
                 let mut last_raw_gap_epoch = 0_u64;
+                let mut last_source_channel: Option<u32> = None;
 
                 let process_bytes = |framer: &mut ByteFramer,
                                      dirty: &mut bool,
@@ -270,7 +300,16 @@ impl SignalPipelineManager {
                                 t_ms,
                                 bytes,
                                 gap_epoch,
+                                source_channel,
                             } => {
+                                if apply_source_channel_switch(
+                                    &mut framer,
+                                    &mut last_source_channel,
+                                    source_channel,
+                                    &worker_framer_drops,
+                                ) {
+                                    dirty = true;
+                                }
                                 if apply_side_gap_epoch(
                                     &mut framer,
                                     &mut last_raw_gap_epoch,
@@ -346,7 +385,16 @@ impl SignalPipelineManager {
                                 t_ms,
                                 bytes,
                                 gap_epoch,
+                                source_channel,
                             }) => {
+                                if apply_source_channel_switch(
+                                    &mut framer,
+                                    &mut last_source_channel,
+                                    source_channel,
+                                    &worker_framer_drops,
+                                ) {
+                                    dirty = true;
+                                }
                                 if apply_side_gap_epoch(
                                     &mut framer,
                                     &mut last_raw_gap_epoch,
@@ -470,6 +518,14 @@ impl SignalPipelineManager {
     }
 
     pub fn stop_live(&self, session_id: &str, expected_runtime_id: Option<RuntimeId>) -> bool {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.stop_live_locked(session_id, expected_runtime_id)
+    }
+
+    fn stop_live_locked(&self, session_id: &str, expected_runtime_id: Option<RuntimeId>) -> bool {
         let entry = {
             let Ok(mut active) = self.active.lock() else {
                 return false;
@@ -516,6 +572,10 @@ impl SignalPipelineManager {
 
     /// Signal and join all live workers (called from `RunEvent::Exit`).
     pub fn shutdown_all(&self) {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entries: Vec<Arc<ActivePipeline>> = {
             let Ok(mut active) = self.active.lock() else {
                 return;
@@ -603,6 +663,7 @@ impl SignalPipelineManager {
         &self,
         session_id: &str,
         runtime_id: RuntimeId,
+        source_channel: u32,
         bytes: &[u8],
     ) {
         if bytes.is_empty() {
@@ -627,6 +688,7 @@ impl SignalPipelineManager {
                 t_ms,
                 bytes: bytes.to_vec(),
                 gap_epoch,
+                source_channel,
             }) {
                 gap_drops.fetch_add(1, Ordering::Relaxed);
                 side_gap_epoch.fetch_add(1, Ordering::AcqRel);
@@ -727,11 +789,44 @@ impl SignalPipelineManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{
+        BlockingByteStream, DataPlaneRuntime, ReadStatus, SubscriptionFilter, TransportError,
+    };
     use model::{
         BinaryDataType, BinaryEndian, BinaryFieldSpec, CsvColumnSpec, JsonFieldSpec,
         RegexChannelSpec, MAX_RING_POINTS_PER_CHANNEL,
     };
+    use std::collections::BTreeSet;
     use uuid::Uuid;
+
+    struct ControlledRxStream {
+        rx: mpsc::Receiver<Vec<u8>>,
+    }
+
+    impl BlockingByteStream for ControlledRxStream {
+        fn read(&mut self, buf: &mut [u8]) -> Result<ReadStatus, TransportError> {
+            match self.rx.recv_timeout(Duration::from_millis(2)) {
+                Ok(data) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    Ok(ReadStatus::Data(n))
+                }
+                Err(_) => Ok(ReadStatus::Idle),
+            }
+        }
+
+        fn write_all(&mut self, _data: &[u8]) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
 
     fn analyze_frames(
         source_id: &str,
@@ -1055,5 +1150,121 @@ mod tests {
             "post-gap bytes must not stitch onto the discarded pre-gap partial frame"
         );
         assert!(framer_drops.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn rtt_source_channel_switch_discards_partial_frame_before_new_channel_bytes() {
+        let mut framer = ByteFramer::new(&FramingMode::FixedLength {
+            length: 2,
+            sync_header_hex: None,
+        })
+        .unwrap();
+        let framer_drops = AtomicU64::new(0);
+        let mut last_source = None;
+
+        assert!(!apply_source_channel_switch(
+            &mut framer,
+            &mut last_source,
+            0,
+            &framer_drops
+        ));
+        framer.push(&[0x01], |_| {});
+        assert!(!apply_source_channel_switch(
+            &mut framer,
+            &mut last_source,
+            0,
+            &framer_drops
+        ));
+        assert!(apply_source_channel_switch(
+            &mut framer,
+            &mut last_source,
+            1,
+            &framer_drops
+        ));
+        assert!(framer_drops.load(Ordering::Relaxed) >= 1);
+
+        let mut frames = Vec::new();
+        framer.push(&[0x02, 0x03], |frame| frames.push(frame.to_vec()));
+        assert_eq!(
+            frames,
+            vec![vec![0x02, 0x03]],
+            "channel 1 bytes must not complete a channel 0 partial frame"
+        );
+    }
+
+    #[test]
+    fn concurrent_start_live_never_orphans_a_worker_or_subscription() {
+        for round in 0..8 {
+            let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>();
+            let runtime = DataPlaneRuntime::spawn(Box::new(ControlledRxStream { rx: data_rx }));
+            let subscriptions: Vec<_> = (0..2)
+                .map(|_| {
+                    runtime
+                        .handle
+                        .subscribe_with_filter(
+                            format!("concurrent-start-{round}"),
+                            8,
+                            SubscriptionFilter::signal_rx(),
+                        )
+                        .unwrap()
+                })
+                .collect();
+            let manager = Arc::new(SignalPipelineManager::new());
+            let (batch_tx, batch_rx) = mpsc::channel::<(u64, SignalBatchPayload)>();
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let mut handles = Vec::new();
+            for (tag, subscription) in subscriptions.into_iter().enumerate() {
+                let manager = Arc::clone(&manager);
+                let barrier = Arc::clone(&barrier);
+                let batch_tx = batch_tx.clone();
+                let session_id = format!("concurrent-{round}");
+                handles.push(std::thread::spawn(move || {
+                    let on_batch: BatchEmitHook = Box::new(move |payload| {
+                        let _ = batch_tx.send((tag as u64, payload));
+                    });
+                    barrier.wait();
+                    manager.start_live(
+                        session_id,
+                        RuntimeId(1),
+                        FramingMode::PassThrough,
+                        ExtractorConfig::KeyValue {
+                            auto_discover: true,
+                            keys: Vec::new(),
+                        },
+                        Some(subscription),
+                        on_batch,
+                    )
+                }));
+            }
+            barrier.wait();
+            for handle in handles {
+                handle.join().unwrap().unwrap();
+            }
+            // Discard any final/inactive batches emitted while the loser was stopped.
+            while batch_rx.try_recv().is_ok() {}
+
+            data_tx.send(b"temp=1\n".to_vec()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut emitting_tags = BTreeSet::new();
+            while Instant::now() < deadline && emitting_tags.is_empty() {
+                match batch_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok((tag, payload)) if payload.active => {
+                        emitting_tags.insert(tag);
+                    }
+                    Ok(_) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            assert_eq!(
+                emitting_tags.len(),
+                1,
+                "round {round}: concurrent starts must leave exactly one live worker (saw {emitting_tags:?})"
+            );
+
+            manager.stop_live(&format!("concurrent-{round}"), Some(RuntimeId(1)));
+            assert!(manager.active.lock().unwrap().is_empty());
+            runtime.join();
+        }
     }
 }

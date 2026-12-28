@@ -15,7 +15,9 @@ import {
   addExtractorMapping,
   defaultExtractorForKind,
   defaultFramingForKind,
+  formatNumericDraft,
   mergeExtractorProfiles,
+  parseNumericDraft,
   removeExtractorMapping,
   sanitizeStoredProfiles,
   validateExtractorConfig,
@@ -35,6 +37,61 @@ interface SignalPlotterPanelProps {
   sessionId: string;
   isConnected: boolean;
   visible?: boolean;
+}
+
+interface NumericFieldProps
+  extends Omit<React.InputHTMLAttributes<HTMLInputElement>, "type" | "value" | "onChange"> {
+  value: number;
+  onValueChange: (value: number) => void;
+  integer?: boolean;
+}
+
+/**
+ * Editable numeric field that keeps a raw text draft while focused so partial
+ * input such as "-", "0." or "1e-" never snaps back to 0. A finite number is
+ * committed as soon as the draft parses; invalid drafts revert on blur and leave
+ * the last valid value for backend validation.
+ */
+function NumericField({ value, onValueChange, integer = false, ...inputProps }: NumericFieldProps) {
+  const [draft, setDraft] = useState(() => formatNumericDraft(value));
+  const focusedRef = useRef(false);
+
+  useEffect(() => {
+    if (!focusedRef.current) setDraft(formatNumericDraft(value));
+  }, [value]);
+
+  const invalidDraft = draft.trim() !== "" && parseNumericDraft(draft, integer) === null;
+
+  return (
+    <input
+      {...inputProps}
+      type="text"
+      inputMode={integer ? "numeric" : "decimal"}
+      autoComplete="off"
+      spellCheck={false}
+      aria-invalid={invalidDraft || undefined}
+      value={draft}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onChange={event => {
+        const raw = event.target.value;
+        setDraft(raw);
+        const parsed = parseNumericDraft(raw, integer);
+        if (parsed !== null) onValueChange(parsed);
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        const parsed = parseNumericDraft(draft, integer);
+        if (parsed === null) {
+          setDraft(formatNumericDraft(value));
+          return;
+        }
+        setDraft(formatNumericDraft(parsed));
+        if (parsed !== value) onValueChange(parsed);
+      }}
+    />
+  );
 }
 
 function MappingField({ label, children }: { label: string; children: React.ReactNode }) {
@@ -460,15 +517,13 @@ export default function SignalPlotterPanel({
                 </label>
                 <label className={styles.fieldRow}>
                   <span>{t("plotter.maxFrameBytes")}</span>
-                  <input
-                    type="number"
-                    min={16}
-                    max={65536}
+                  <NumericField
+                    integer
                     data-testid="plotter-max-frame-bytes"
                     className="liquid-glass-input"
                     value={framing.maxBytes}
                     disabled={running}
-                    onChange={event => setFraming({ ...framing, maxBytes: Number(event.target.value) })}
+                    onValueChange={value => setFraming({ ...framing, maxBytes: value })}
                   />
                 </label>
               </>
@@ -501,15 +556,13 @@ export default function SignalPlotterPanel({
                 </label>
                 <label className={styles.fieldRow}>
                   <span>{t("plotter.maxFrameBytes")}</span>
-                  <input
-                    type="number"
-                    min={16}
-                    max={65536}
+                  <NumericField
+                    integer
                     data-testid="plotter-max-frame-bytes"
                     className="liquid-glass-input"
                     value={framing.maxBytes}
                     disabled={running}
-                    onChange={event => setFraming({ ...framing, maxBytes: Number(event.target.value) })}
+                    onValueChange={value => setFraming({ ...framing, maxBytes: value })}
                   />
                 </label>
               </>
@@ -519,15 +572,13 @@ export default function SignalPlotterPanel({
               <>
                 <label className={styles.fieldRow}>
                   <span>{t("plotter.frameBytes")}</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={4096}
+                  <NumericField
+                    integer
                     data-testid="plotter-frame-bytes"
                     className="liquid-glass-input"
                     value={framing.length}
                     disabled={running}
-                    onChange={event => setFraming({ ...framing, length: Number(event.target.value) })}
+                    onValueChange={value => setFraming({ ...framing, length: value })}
                   />
                 </label>
                 <label className={styles.fieldRow}>
@@ -642,12 +693,11 @@ export default function SignalPlotterPanel({
                       onRemove={() => setExtractor(prev => (prev.kind === "csv" ? removeExtractorMapping(prev, index) : prev))}
                     >
                       <MappingField label={t("plotter.columnIndex")}>
-                        <input
-                          type="number"
-                          min={0}
+                        <NumericField
+                          integer
                           className="liquid-glass-input"
                           value={column.index}
-                          onChange={event => updateCsvColumn(index, { index: Number(event.target.value) })}
+                          onValueChange={value => updateCsvColumn(index, { index: value })}
                         />
                       </MappingField>
                       <MappingField label={t("plotter.channelName")}>
@@ -659,21 +709,17 @@ export default function SignalPlotterPanel({
                         />
                       </MappingField>
                       <MappingField label={t("plotter.scale")}>
-                        <input
-                          type="number"
-                          step="any"
+                        <NumericField
                           className="liquid-glass-input"
                           value={column.scale}
-                          onChange={event => updateCsvColumn(index, { scale: Number(event.target.value) })}
+                          onValueChange={value => updateCsvColumn(index, { scale: value })}
                         />
                       </MappingField>
                       <MappingField label={t("plotter.offset")}>
-                        <input
-                          type="number"
-                          step="any"
+                        <NumericField
                           className="liquid-glass-input"
                           value={column.offset}
-                          onChange={event => updateCsvColumn(index, { offset: Number(event.target.value) })}
+                          onValueChange={value => updateCsvColumn(index, { offset: value })}
                         />
                       </MappingField>
                     </MappingCard>
@@ -718,21 +764,17 @@ export default function SignalPlotterPanel({
                       />
                     </MappingField>
                     <MappingField label={t("plotter.scale")}>
-                      <input
-                        type="number"
-                        step="any"
+                      <NumericField
                         className="liquid-glass-input"
                         value={field.scale}
-                        onChange={event => updateJsonField(index, { scale: Number(event.target.value) })}
+                        onValueChange={value => updateJsonField(index, { scale: value })}
                       />
                     </MappingField>
                     <MappingField label={t("plotter.offset")}>
-                      <input
-                        type="number"
-                        step="any"
+                      <NumericField
                         className="liquid-glass-input"
                         value={field.offset}
-                        onChange={event => updateJsonField(index, { offset: Number(event.target.value) })}
+                        onValueChange={value => updateJsonField(index, { offset: value })}
                       />
                     </MappingField>
                   </MappingCard>
@@ -771,12 +813,11 @@ export default function SignalPlotterPanel({
                       onRemove={() => setExtractor(prev => (prev.kind === "regex" ? removeExtractorMapping(prev, index) : prev))}
                     >
                       <MappingField label={t("plotter.captureGroup")}>
-                        <input
-                          type="number"
-                          min={1}
+                        <NumericField
+                          integer
                           className="liquid-glass-input"
                           value={channel.group}
-                          onChange={event => updateRegexChannel(index, { group: Number(event.target.value) })}
+                          onValueChange={value => updateRegexChannel(index, { group: value })}
                         />
                       </MappingField>
                       <MappingField label={t("plotter.channelName")}>
@@ -788,21 +829,17 @@ export default function SignalPlotterPanel({
                         />
                       </MappingField>
                       <MappingField label={t("plotter.scale")}>
-                        <input
-                          type="number"
-                          step="any"
+                        <NumericField
                           className="liquid-glass-input"
                           value={channel.scale}
-                          onChange={event => updateRegexChannel(index, { scale: Number(event.target.value) })}
+                          onValueChange={value => updateRegexChannel(index, { scale: value })}
                         />
                       </MappingField>
                       <MappingField label={t("plotter.offset")}>
-                        <input
-                          type="number"
-                          step="any"
+                        <NumericField
                           className="liquid-glass-input"
                           value={channel.offset}
-                          onChange={event => updateRegexChannel(index, { offset: Number(event.target.value) })}
+                          onValueChange={value => updateRegexChannel(index, { offset: value })}
                         />
                       </MappingField>
                     </MappingCard>
@@ -831,12 +868,11 @@ export default function SignalPlotterPanel({
                     onRemove={() => setExtractor(prev => (prev.kind === "binary_offset" ? removeExtractorMapping(prev, index) : prev))}
                   >
                     <MappingField label={t("plotter.byteOffset")}>
-                      <input
-                        type="number"
-                        min={0}
+                      <NumericField
+                        integer
                         className="liquid-glass-input"
                         value={field.offset}
-                        onChange={event => updateBinaryField(index, { offset: Number(event.target.value) })}
+                        onValueChange={value => updateBinaryField(index, { offset: value })}
                       />
                     </MappingField>
                     <MappingField label={t("plotter.dataType")}>
@@ -872,21 +908,17 @@ export default function SignalPlotterPanel({
                       />
                     </MappingField>
                     <MappingField label={t("plotter.scale")}>
-                      <input
-                        type="number"
-                        step="any"
+                      <NumericField
                         className="liquid-glass-input"
                         value={field.scale}
-                        onChange={event => updateBinaryField(index, { scale: Number(event.target.value) })}
+                        onValueChange={value => updateBinaryField(index, { scale: value })}
                       />
                     </MappingField>
                     <MappingField label={t("plotter.offset")}>
-                      <input
-                        type="number"
-                        step="any"
+                      <NumericField
                         className="liquid-glass-input"
                         value={field.offsetValue}
-                        onChange={event => updateBinaryField(index, { offsetValue: Number(event.target.value) })}
+                        onValueChange={value => updateBinaryField(index, { offsetValue: value })}
                       />
                     </MappingField>
                   </MappingCard>

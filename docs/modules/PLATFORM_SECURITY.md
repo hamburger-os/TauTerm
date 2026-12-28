@@ -26,7 +26,7 @@ Rust 的 `PlatformProfile`（`src-tauri/src/platform_profile.rs`，IPC `get_plat
 
 凭据 vault 目录与 keyring service 由运行时身份决定，见“开发与 E2E 数据隔离”。
 
-会话凭据引用由宿主统一拥有，持久化形态为 `tauterm-credential:<pluginId>:<assetId>:<purpose>:<generation>`（SSH 用途为 `login`，FTP 为 `workspace`）。`src-tauri/src/security/credential_ref.rs` 是生成、解析、归属判断、按资产前缀删除与从参数/定义中收集引用的唯一实现；插件只拥有凭据类型/值校验和用途选择，不自行拼接或解析账号。无法按该格式解析的旧式（如 `ssh-session:`、`ftp-session:`）或外来账号既不被当作会话凭据，也不会被新前缀回收。保存资产的 `plugin_id` 不可原地修改，跨插件只能新建资产，因此不存在“切换插件后解除旧实例绑定并退役旧凭据”的原地流程；删除资产只清理该插件资产前缀下的宿主引用，不触碰其它凭据或整个 vault。资产保存/导入/删除时的凭据写入编排、stage→commit→retirement 顺序、in-flight pin、孤儿清理与显式吊销（含尚未读取秘密与已读取秘密连接的区别）由 [SESSION_LIBRARY](SESSION_LIBRARY.md#凭据协调) 拥有；本模块只拥有宿主引用的格式、归属、代次与按资产前缀删除的实现边界。原生 keyring 自身在 credential/index 更新发生部分失败时尝试恢复旧 secret/index 状态。D14 保留旧会话库文件，不清空整份凭据库；新资产不继承旧引用。
+会话凭据引用由宿主统一拥有，持久化形态为 `tauterm-credential:<pluginId>:<assetId>:<purpose>:<generation>`（SSH 用途为 `login`，FTP 为 `workspace`）。`src-tauri/src/security/credential_ref.rs` 是生成、解析、归属判断、按资产前缀删除与从参数/定义中收集引用的唯一实现；插件只拥有凭据类型/值校验和用途选择，不自行拼接或解析账号。无法按该格式解析的旧式（如 `ssh-session:`、`ftp-session:`）或外来账号既不被当作会话凭据，也不会被新前缀回收。保存资产的 `plugin_id` 不可原地修改，跨插件只能新建资产，因此不存在“切换插件后解除旧实例绑定并退役旧凭据”的原地流程；删除资产只清理该插件资产前缀下的宿主引用，不触碰其它凭据或整个 vault。资产保存/导入/删除时的凭据写入编排、stage→commit→retirement 顺序、in-flight pin、孤儿清理与显式吊销（含尚未读取秘密与已读取秘密连接的区别）由 [SESSION_LIBRARY](SESSION_LIBRARY.md#凭据协调) 拥有；本模块只拥有宿主引用的格式、归属、代次与按资产前缀删除的实现边界。原生凭据后端由 `keyring-core` 直接组合平台 store（Windows 原生凭据存储、macOS Keychain、Linux Secret Service，后者经 zbus 6），初始化失败时记录告警并保持加密 vault 回退；原生 keyring 自身在 credential/index 更新发生部分失败时尝试恢复旧 secret/index 状态。D14 保留旧会话库文件，不清空整份凭据库；新资产不继承旧引用。
 
 SSH 的保存资产只保存宿主引用（用途 `login`），不保存密码、私钥正文或 passphrase。保存时若提供新的明文秘密，插件为其生成新代次；无新秘密的编辑只保留引用，并要求该引用来自已提交旧行、属于当前资产、仍可从存储读取、与 `auth_method` 匹配，且主机、端口、用户名与认证方式与已提交旧行的范围一致；任一不满足（包括目标/用户迁移或认证方式变化）都必须重新输入秘密。连接时由 Rust 后端从安全存储注入短生命周期认证材料；临时 SSH 实例把一次性明文准备在内存凭据对象中，不写库、不进入参数/事件也不写凭据存储，断开/退出即丢失，不能隐式重连。WebView 的 Session 状态和重新打开的配置表单不回填秘密，也不暴露可返回凭据明文的通用 Tauri command。删除资产后关联实例转为临时，宿主按 `tauterm-credential:ssh:<assetId>:` 前缀回收该资产所有代次，旧引用删除后无法被隐式重连使用。
 
@@ -38,7 +38,7 @@ FTPS 自测时，客户端连接同一会话中正在监听的回环端点，并
 
 ### WebView 文件访问边界
 
-主 WebView 不拥有通用文件系统读写 capability，也不注册 `tauri-plugin-fs` 作为前端直接文件通道。Session Library 交换（导出/导入预览/重预览/应用）、Evidence Capture 抓包保存/回放打开/副本导出与 Command Set 导入导出统一由 Rust 后端直接打开系统原生文件对话框并暂存选定路径，WebView 不向后端传入任意本地文件路径；其余 SFTP、Serial transfer、配置、日志和诊断文件读写同样由 Rust 受控命令/服务完成。`scripts/check-tauri-blocking-contract.mjs` 同时阻止同步命令与未包裹 `spawn_blocking` 的 async 命令直接执行阻塞 I/O。
+主 WebView 不拥有通用文件系统读写 capability，也不注册 `tauri-plugin-fs` 作为前端直接文件通道。Session Library 交换（导出/导入预览/重预览/应用）、Evidence Capture 抓包保存/回放打开/副本导出与 Command Set 导入导出统一由 Rust 后端直接打开系统原生文件对话框并暂存选定路径，WebView 不向后端传入任意本地文件路径。**尚未完成同一迁移的已知边界**：WebView 仍持有 `dialog:allow-open` / `dialog:allow-save`，文件传输（源文件与下载目录）、TRDP 文件导入/导出与 journald 导出等入口仍把 JS 选定路径回传后端；它们依赖 Tauri 对话框的用户选择语义，不是与 WebView 隔离的 Rust 暂存边界，属于后续版本必须收敛的文件访问债（见 [TESTING](../community/TESTING.md#v072-独立设计审查未覆盖项)）。`scripts/check-tauri-blocking-contract.mjs` 只静态检查命令体直接出现的阻塞 I/O；helper 间接调用的阻塞路径仍须人工核对，不能把门禁通过当作完整覆盖证明。
 
 需要新增前端文件访问能力时，必须先证明 Rust 边界无法合理承载，并为实际目录设置最小 scope；禁止恢复全盘通配形式的 WebView 文件权限。
 

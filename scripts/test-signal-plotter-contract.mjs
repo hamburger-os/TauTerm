@@ -3,7 +3,9 @@
  * Data Foundation & Signal Quick Plotter contract tests.
  *
  * Verifies built-in ExtractorProfiles, viewport/zoom/pan/nearest-sample math,
- * zero-idle-subscription collapsed panel invariant, and Rust native CSV export boundary.
+ * numeric draft parsing, theme-aware palette contrast and dash encoding,
+ * accessible canvas invariants, zero-idle-subscription collapsed panel invariant,
+ * and the Rust native CSV export boundary.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -14,15 +16,19 @@ import {
   BUILTIN_EXTRACTOR_PROFILES,
   MAX_SIGNAL_CHANNELS,
   PLOT_CHANNEL_COLORS,
+  PLOT_CHANNEL_COLORS_LIGHT,
+  PLOT_CHANNEL_DASHES,
   addExtractorMapping,
   computeAutoViewport,
   defaultExtractorForKind,
   defaultFramingForKind,
   findNearestSample,
+  formatNumericDraft,
   formatSignalValue,
   formatTimeTickMs,
   mergeExtractorProfiles,
   panTimeRange,
+  parseNumericDraft,
   parseHexSequence,
   removeExtractorMapping,
   sanitizeStoredProfiles,
@@ -36,7 +42,59 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // 1. Built-in presets & palette
 assert.equal(BUILTIN_EXTRACTOR_PROFILES.length, 4);
 assert.equal(PLOT_CHANNEL_COLORS.length, 8);
+assert.equal(PLOT_CHANNEL_COLORS_LIGHT.length, 8);
+assert.equal(PLOT_CHANNEL_DASHES.length, 8);
+assert.equal(
+  new Set(PLOT_CHANNEL_DASHES.map(pattern => pattern.join(","))).size,
+  8,
+  "every series index needs a distinct dash pattern",
+);
 assert.equal(BUILTIN_EXTRACTOR_PROFILES[0].extractor.kind, "key_value");
+
+function relativeLuminance(hex) {
+  const channels = hex.replace("#", "").match(/../g).map(value => parseInt(value, 16) / 255);
+  const linear = channels.map(value => (
+    value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
+  ));
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+function contrastRatio(first, second) {
+  const a = relativeLuminance(first);
+  const b = relativeLuminance(second);
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
+for (const [index, color] of PLOT_CHANNEL_COLORS_LIGHT.entries()) {
+  for (const surface of ["#F5F8FA", "#FFFFFF"]) {
+    const ratio = contrastRatio(color, surface);
+    assert.ok(
+      ratio >= 3,
+      `light series ${index} (${color}) needs >=3:1 contrast on ${surface}, got ${ratio.toFixed(2)}`,
+    );
+  }
+}
+for (const [index, color] of PLOT_CHANNEL_COLORS.entries()) {
+  const ratio = contrastRatio(color, "#15181D");
+  assert.ok(
+    ratio >= 3,
+    `dark series ${index} (${color}) needs >=3:1 contrast on #15181D, got ${ratio.toFixed(2)}`,
+  );
+}
+
+// Numeric text drafts keep partial input ("-", "0.") while committing finite values.
+assert.equal(formatNumericDraft(-1.5), "-1.5");
+assert.equal(parseNumericDraft("-1.5"), -1.5);
+assert.equal(parseNumericDraft("0.5"), 0.5);
+assert.equal(parseNumericDraft("0."), 0);
+assert.equal(parseNumericDraft("1e-3"), 0.001);
+assert.equal(parseNumericDraft("-"), null);
+assert.equal(parseNumericDraft(""), null);
+assert.equal(parseNumericDraft("1e"), null);
+assert.equal(parseNumericDraft("abc"), null);
+assert.equal(parseNumericDraft("0x10"), null);
+assert.equal(parseNumericDraft("1.5", true), null);
+assert.equal(parseNumericDraft("-3", true), -3);
 
 const personal = sanitizeStoredProfiles([
   {
@@ -189,6 +247,29 @@ assert.match(panelSource, /defaultExpanded=\{false\}/, "SignalPlotterPanel must 
 assert.match(panelSource, /validateFramingConfig/, "panel must validate framing before start/save");
 assert.match(panelSource, /validateExtractorConfig/, "panel must validate extractor before start/save");
 assert.match(panelSource, /addExtractorMapping/, "panel must expose mapping add/remove controls");
+assert.match(panelSource, /function NumericField/, "panel must use editable numeric drafts");
+assert.match(panelSource, /parseNumericDraft/, "panel must commit numeric fields through the shared parser");
+assert.doesNotMatch(panelSource, /type="number"/, "panel numeric fields must not regress to type=number");
+
+const panelCss = readFileSync(
+  path.join(ROOT, "src", "components", "Tools", "SignalPlotterPanel.module.css"),
+  "utf8",
+);
+assert.match(panelCss, /container-type:\s*inline-size/, "plotter panel declares a size container");
+assert.match(panelCss, /@container\s*\(max-width:/, "narrow plotter panel must adapt via container query");
+
+const canvasSource = readFileSync(
+  path.join(ROOT, "src", "components", "Tools", "SignalPlotterCanvas.tsx"),
+  "utf8",
+);
+assert.match(canvasSource, /aria-pressed=\{!hidden\}/, "channel toggles must expose pressed state");
+assert.match(canvasSource, /role="img"/, "plot canvas needs an accessible role");
+assert.match(canvasSource, /aria-label=\{t\("plotter\.title"\)\}/, "plot canvas needs an accessible name");
+assert.match(canvasSource, /onKeyDown=\{handleKeyDown\}/, "plot canvas must support keyboard zoom/reset/pan");
+assert.match(canvasSource, /setLineDash\(/, "plot series need a non-color dash encoding");
+assert.match(canvasSource, /strokeDasharray=/, "channel legend swatches must mirror the dash encoding");
+assert.match(canvasSource, /PLOT_CHANNEL_COLORS_LIGHT/, "canvas must use the light-surface palette on Frosted");
+assert.match(canvasSource, /allChannelsHidden/, "all-hidden state must be handled explicitly");
 
 const replaySource = readFileSync(
   path.join(ROOT, "src", "components", "Capture", "CaptureReplayOverlay.tsx"),
@@ -202,4 +283,4 @@ const rustSignalCmdSource = readFileSync(
 );
 assert.match(rustSignalCmdSource, /blocking_save_file/, "CSV export must use Rust native file dialog");
 
-console.log("[check:signal-plotter] OK (presets + viewport/zoom/pan + offline replay + zero-idle invariants passed)");
+console.log("[check:signal-plotter] OK (presets + viewport/zoom/pan + offline replay + palette/numeric/a11y + zero-idle invariants passed)");

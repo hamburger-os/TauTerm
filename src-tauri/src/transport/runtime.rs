@@ -16,6 +16,7 @@ const COMMAND_CAPACITY: usize = 256;
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 const STARTUP_BUFFER_LIMIT: usize = 64 * 1024;
 const SUBSCRIPTION_CAPACITY: usize = 256;
+const EXCLUSIVE_LEASE_GAP_REASON: &str = "exclusive_lease";
 
 static MONO_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -82,6 +83,17 @@ impl SubscriptionFilter {
     /// Signal-extraction path: RX-only stream that emits explicit `Gap` events on backlog
     /// pressure instead of detaching and killing the live plotter.
     pub const fn signal_rx() -> Self {
+        Self {
+            rx: true,
+            tx: false,
+            overflow: OverflowPolicy::EmitGap,
+        }
+    }
+
+    /// Automation receive path (scripts, auto-reply): RX-only stream that keeps the consumer
+    /// attached across backlog pressure and receives explicit `Gap` discontinuities so line
+    /// framing can reset instead of stitching across loss.
+    pub const fn automation_rx() -> Self {
         Self {
             rx: true,
             tx: false,
@@ -226,6 +238,12 @@ struct RuntimeSubscriber {
     filter: SubscriptionFilter,
     pending_gap_events: u64,
     pending_gap_bytes: u64,
+    /// Forced discontinuity marker (zero dropped counts, e.g. an exclusive-lease boundary) that
+    /// could not be queued because the bounded channel was full. It is retried ahead of later
+    /// data while capacity is available; if pressure persists, dropped counts are aggregated in
+    /// the pending Gap and the subscription is detached with `BacklogExceeded` rather than
+    /// pretending the stream stayed continuous.
+    pending_discontinuity: Option<&'static str>,
     sender: mpsc::SyncSender<DataPlaneEvent>,
     disconnect_reason: Arc<Mutex<Option<DataPlaneSubscriptionEnd>>>,
 }
@@ -344,6 +362,37 @@ impl DataPlaneHandle {
             consumer,
             SUBSCRIPTION_CAPACITY,
             SubscriptionFilter::presentation(),
+            true,
+        )?;
+        Ok((
+            subscription,
+            confirmation.expect("confirmed subscription always returns a confirmation"),
+        ))
+    }
+
+    /// Subscribe to the automation receive path without waiting. Unlike the presentation path,
+    /// backlog pressure becomes explicit `Gap` events instead of detaching the consumer.
+    pub fn subscribe_automation(
+        &self,
+        consumer: impl Into<String>,
+    ) -> Result<DataPlaneSubscription, TransportError> {
+        self.subscribe_inner(
+            consumer,
+            SUBSCRIPTION_CAPACITY,
+            SubscriptionFilter::automation_rx(),
+            false,
+        )
+    }
+
+    /// Confirmed-deferred variant of [`subscribe_automation`] for worker-owned waits.
+    pub fn subscribe_automation_confirmed_deferred(
+        &self,
+        consumer: impl Into<String>,
+    ) -> Result<(DataPlaneSubscription, SubscriptionConfirmation), TransportError> {
+        let (subscription, confirmation) = self.enqueue_subscription(
+            consumer,
+            SUBSCRIPTION_CAPACITY,
+            SubscriptionFilter::automation_rx(),
             true,
         )?;
         Ok((
@@ -1033,6 +1082,19 @@ fn deliver_to_subscriber(
 ) -> bool {
     // A transport Gap already aggregates many dropped events. If it cannot be queued, its full
     // counts must be carried into the pending gap instead of being counted as one ordinary event.
+    // A zero-count Gap is a forced discontinuity marker (for example an exclusive-lease
+    // boundary): it has nothing to aggregate and is retried before later data while capacity is
+    // available. Under sustained pressure its loss is covered by the pending overflow gap and,
+    // at close, by BacklogExceeded detach accounting instead of silent continuity.
+    let forced_discontinuity = match &event {
+        DataPlaneEvent::Gap {
+            dropped_events: 0,
+            dropped_bytes: 0,
+            reason,
+            ..
+        } => Some(*reason),
+        _ => None,
+    };
     let (incoming_gap_events, incoming_gap_bytes) = match &event {
         DataPlaneEvent::Gap {
             dropped_events,
@@ -1043,6 +1105,10 @@ fn deliver_to_subscriber(
             (1, payload_bytes)
         }
     };
+
+    // Discontinuities deferred while the bounded channel was full must be visible before this
+    // event. If they still cannot be queued, account this event as dropped and keep them pending
+    // so no later bytes can slip past an unseen Gap.
     if subscriber.pending_gap_events > 0 {
         let gap = DataPlaneEvent::Gap {
             dropped_events: subscriber.pending_gap_events,
@@ -1062,6 +1128,35 @@ fn deliver_to_subscriber(
                 subscriber.pending_gap_bytes = subscriber
                     .pending_gap_bytes
                     .saturating_add(incoming_gap_bytes);
+                if forced_discontinuity.is_some() {
+                    subscriber.pending_discontinuity = forced_discontinuity;
+                }
+                return true;
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+    if let Some(reason) = subscriber.pending_discontinuity {
+        let marker = DataPlaneEvent::Gap {
+            dropped_events: 0,
+            dropped_bytes: 0,
+            reason,
+            timestamp,
+        };
+        match subscriber.sender.try_send(marker) {
+            Ok(()) => subscriber.pending_discontinuity = None,
+            Err(mpsc::TrySendError::Full(_)) => {
+                // This event cannot be queued ahead of the pending marker either. Keep both the
+                // marker and the event's drop count pending instead of losing the discontinuity.
+                subscriber.pending_gap_events = subscriber
+                    .pending_gap_events
+                    .saturating_add(incoming_gap_events);
+                subscriber.pending_gap_bytes = subscriber
+                    .pending_gap_bytes
+                    .saturating_add(incoming_gap_bytes);
+                if forced_discontinuity.is_some() {
+                    subscriber.pending_discontinuity = forced_discontinuity;
+                }
                 return true;
             }
             Err(mpsc::TrySendError::Disconnected(_)) => return false,
@@ -1089,12 +1184,16 @@ fn deliver_to_subscriber(
                 false
             }
             OverflowPolicy::EmitGap => {
-                subscriber.pending_gap_events = subscriber
-                    .pending_gap_events
-                    .saturating_add(incoming_gap_events);
-                subscriber.pending_gap_bytes = subscriber
-                    .pending_gap_bytes
-                    .saturating_add(incoming_gap_bytes);
+                if let Some(reason) = forced_discontinuity {
+                    subscriber.pending_discontinuity = Some(reason);
+                } else {
+                    subscriber.pending_gap_events = subscriber
+                        .pending_gap_events
+                        .saturating_add(incoming_gap_events);
+                    subscriber.pending_gap_bytes = subscriber
+                        .pending_gap_bytes
+                        .saturating_add(incoming_gap_bytes);
+                }
                 true
             }
         },
@@ -1115,24 +1214,39 @@ fn try_flush_pending_gap(
     subscriber: &mut RuntimeSubscriber,
     timestamp: EventTimestamp,
 ) -> GapFlushOutcome {
-    if subscriber.pending_gap_events == 0 {
-        return GapFlushOutcome::Flushed;
-    }
-    let event = DataPlaneEvent::Gap {
-        dropped_events: subscriber.pending_gap_events,
-        dropped_bytes: subscriber.pending_gap_bytes,
-        reason: "subscriber_backlog_overflow",
-        timestamp,
-    };
-    match subscriber.sender.try_send(event) {
-        Ok(()) => {
-            subscriber.pending_gap_events = 0;
-            subscriber.pending_gap_bytes = 0;
-            GapFlushOutcome::Flushed
+    if subscriber.pending_gap_events > 0 {
+        let event = DataPlaneEvent::Gap {
+            dropped_events: subscriber.pending_gap_events,
+            dropped_bytes: subscriber.pending_gap_bytes,
+            reason: "subscriber_backlog_overflow",
+            timestamp,
+        };
+        match subscriber.sender.try_send(event) {
+            Ok(()) => {
+                subscriber.pending_gap_events = 0;
+                subscriber.pending_gap_bytes = 0;
+            }
+            Err(mpsc::TrySendError::Full(_)) => return GapFlushOutcome::Full,
+            Err(mpsc::TrySendError::Disconnected(_)) => return GapFlushOutcome::Disconnected,
         }
-        Err(mpsc::TrySendError::Full(_)) => GapFlushOutcome::Full,
-        Err(mpsc::TrySendError::Disconnected(_)) => GapFlushOutcome::Disconnected,
     }
+    if let Some(reason) = subscriber.pending_discontinuity.take() {
+        let event = DataPlaneEvent::Gap {
+            dropped_events: 0,
+            dropped_bytes: 0,
+            reason,
+            timestamp,
+        };
+        match subscriber.sender.try_send(event) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                subscriber.pending_discontinuity = Some(reason);
+                return GapFlushOutcome::Full;
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return GapFlushOutcome::Disconnected,
+        }
+    }
+    GapFlushOutcome::Flushed
 }
 
 fn detach_subscriber_with_backlog_reason(subscriber: &RuntimeSubscriber, phase: &str) {
@@ -1227,6 +1341,40 @@ fn publish_gap_data(
                 timestamp,
             },
             dropped_bytes,
+            timestamp,
+        )
+    });
+}
+
+/// Publish a forced discontinuity marker to continuity-preserving RX subscribers.
+///
+/// Unlike [`publish_gap_data`], zero counts are meaningful here: the reason alone tells the
+/// consumer that the stream is discontinuous even though the shared actor can neither observe nor
+/// attribute the bytes moved by another owner (for example an exclusive transfer lease). Only
+/// `EmitGap` subscribers opt into continuity accounting; detach-policy presentation subscribers
+/// ignore `Gap` and keep their existing byte-stream contract. Boundaries are published
+/// conservatively even if a lease ends up moving no bytes: resetting framing at an ownership
+/// transition is safer than treating an unattributable gap as contiguous data.
+fn publish_discontinuity(state: &mut RuntimeLoopState, reason: &'static str) {
+    if !state.subscribers.iter().any(|subscriber| {
+        subscriber.filter.rx && subscriber.filter.overflow == OverflowPolicy::EmitGap
+    }) {
+        return;
+    }
+    let timestamp = EventTimestamp::now_host();
+    state.subscribers.retain_mut(|subscriber| {
+        if !subscriber.filter.rx || subscriber.filter.overflow != OverflowPolicy::EmitGap {
+            return true;
+        }
+        deliver_to_subscriber(
+            subscriber,
+            DataPlaneEvent::Gap {
+                dropped_events: 0,
+                dropped_bytes: 0,
+                reason,
+                timestamp,
+            },
+            0,
             timestamp,
         )
     });
@@ -1523,6 +1671,7 @@ fn handle_command(
                 filter,
                 pending_gap_events: 0,
                 pending_gap_bytes: 0,
+                pending_discontinuity: None,
                 sender: subscriber,
                 disconnect_reason,
             };
@@ -1633,6 +1782,12 @@ fn handle_command(
                 }
                 state.exclusive = None;
                 state.exclusive_active.store(false, Ordering::Release);
+            } else {
+                // The shared actor stops reading/writing while the lease owns the driver, so any
+                // bytes the lease moves are invisible to evidence/signal/automation subscribers.
+                // Mark the ownership boundary so those consumers reset framing instead of
+                // treating pre-lease and post-lease bytes as one contiguous stream.
+                publish_discontinuity(state, EXCLUSIVE_LEASE_GAP_REASON);
             }
             CommandOutcome::Continue
         }
@@ -1668,6 +1823,7 @@ fn handle_command(
             restore_unconsumed_bytes(state, prefetched);
             state.exclusive = None;
             state.exclusive_active.store(false, Ordering::Release);
+            publish_discontinuity(state, EXCLUSIVE_LEASE_GAP_REASON);
 
             if state.shutdown_pending {
                 let result = driver
@@ -1938,6 +2094,36 @@ mod tests {
         }
     }
 
+    struct ChannelStream {
+        chunks: mpsc::Receiver<Vec<u8>>,
+    }
+
+    impl BlockingByteStream for ChannelStream {
+        fn read(&mut self, buf: &mut [u8]) -> Result<ReadStatus, TransportError> {
+            match self.chunks.recv_timeout(Duration::from_millis(2)) {
+                Ok(bytes) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(ReadStatus::Data(n))
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(ReadStatus::Idle),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Ok(ReadStatus::Eof),
+            }
+        }
+
+        fn write_all(&mut self, _data: &[u8]) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
     struct CountingStream {
         reads: Arc<AtomicU64>,
         writes: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -2069,6 +2255,7 @@ mod tests {
                 filter: SubscriptionFilter::presentation(),
                 pending_gap_events: 0,
                 pending_gap_bytes: 0,
+                pending_discontinuity: None,
                 sender: subscriber_tx,
                 disconnect_reason: Arc::new(Mutex::new(None)),
             }],
@@ -2105,7 +2292,8 @@ mod tests {
         }
     }
 
-    fn close_state_with_capacity(
+    fn state_with_subscriber(
+        filter: SubscriptionFilter,
         capacity_messages: usize,
     ) -> (
         RuntimeLoopState,
@@ -2118,11 +2306,12 @@ mod tests {
             RuntimeLoopState {
                 subscribers: vec![RuntimeSubscriber {
                     id: 77,
-                    consumer: "evidence-test".into(),
+                    consumer: "test-subscriber".into(),
                     capacity_messages,
-                    filter: SubscriptionFilter::evidence(),
+                    filter,
                     pending_gap_events: 0,
                     pending_gap_bytes: 0,
+                    pending_discontinuity: None,
                     sender: subscriber_tx,
                     disconnect_reason: reason.clone(),
                 }],
@@ -2142,6 +2331,16 @@ mod tests {
             subscriber_rx,
             reason,
         )
+    }
+
+    fn close_state_with_capacity(
+        capacity_messages: usize,
+    ) -> (
+        RuntimeLoopState,
+        mpsc::Receiver<DataPlaneEvent>,
+        Arc<Mutex<Option<DataPlaneSubscriptionEnd>>>,
+    ) {
+        state_with_subscriber(SubscriptionFilter::evidence(), capacity_messages)
     }
 
     #[test]
@@ -2252,6 +2451,182 @@ mod tests {
     }
 
     #[test]
+    fn automation_subscription_reports_backlog_gap_instead_of_detaching() {
+        let (mut state, subscriber_rx, reason) =
+            state_with_subscriber(SubscriptionFilter::automation_rx(), 2);
+        publish_shared_data(&mut state, vec![1]);
+        publish_shared_data(&mut state, vec![2]);
+        publish_shared_data(&mut state, vec![3]);
+        assert_eq!(
+            state.subscribers.len(),
+            1,
+            "automation RX keeps the consumer attached across backlog pressure"
+        );
+        assert_eq!(state.subscribers[0].pending_gap_events, 1);
+        assert!(reason.lock().unwrap().is_none());
+
+        assert!(matches!(
+            subscriber_rx.try_recv().unwrap(),
+            DataPlaneEvent::Data { payload, .. } if payload.as_ref() == [1]
+        ));
+        assert!(matches!(
+            subscriber_rx.try_recv().unwrap(),
+            DataPlaneEvent::Data { payload, .. } if payload.as_ref() == [2]
+        ));
+
+        // Freeing space lets the pending overflow gap flush ahead of the next accepted event.
+        publish_shared_data(&mut state, vec![4]);
+        assert!(matches!(
+            subscriber_rx.try_recv().unwrap(),
+            DataPlaneEvent::Gap {
+                dropped_events: 1,
+                dropped_bytes: 1,
+                reason: "subscriber_backlog_overflow",
+                ..
+            }
+        ));
+        assert!(matches!(
+            subscriber_rx.try_recv().unwrap(),
+            DataPlaneEvent::Data { payload, .. } if payload.as_ref() == [4]
+        ));
+        assert_eq!(state.subscribers.len(), 1);
+    }
+
+    #[test]
+    fn subscribe_automation_keeps_the_consumer_attached_and_reports_backlog_gap() {
+        let (input_tx, input_rx) = mpsc::channel();
+        let runtime = DataPlaneRuntime::spawn(Box::new(ChannelStream { chunks: input_rx }));
+        let subscription = runtime.handle.subscribe_automation("script:test").unwrap();
+        for index in 0..300u16 {
+            input_tx.send(index.to_le_bytes().to_vec()).unwrap();
+        }
+        // Let the actor publish well past the bounded subscriber capacity while the script worker
+        // is not draining.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            subscription.disconnect_reason().is_none(),
+            "automation RX must not be detached by backlog pressure"
+        );
+
+        let mut saw_gap = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !saw_gap {
+            match subscription.recv_timeout(Duration::from_millis(100)) {
+                Ok(DataPlaneEvent::Gap { .. }) => saw_gap = true,
+                Ok(_) => {}
+                Err(_) => {
+                    // One more accepted event flushes the pending backlog gap before itself.
+                    let _ = input_tx.send(vec![0xEE]);
+                }
+            }
+        }
+        assert!(saw_gap, "automation RX must report backlog pressure as Gap");
+        drop(subscription);
+        runtime.join();
+    }
+
+    #[test]
+    fn forced_discontinuity_is_delayed_not_lost_when_the_bounded_channel_is_full() {
+        let (mut state, subscriber_rx, _reason) =
+            state_with_subscriber(SubscriptionFilter::automation_rx(), 2);
+        publish_shared_data(&mut state, vec![1]);
+        publish_shared_data(&mut state, vec![2]);
+        publish_discontinuity(&mut state, "exclusive_lease");
+        assert_eq!(
+            state.subscribers[0].pending_discontinuity,
+            Some("exclusive_lease"),
+            "a full channel must defer the boundary marker, not drop it"
+        );
+        assert_eq!(state.subscribers[0].pending_gap_events, 0);
+        assert!(matches!(
+            subscriber_rx.try_recv().unwrap(),
+            DataPlaneEvent::Data { payload, .. } if payload.as_ref() == [1]
+        ));
+        assert!(matches!(
+            subscriber_rx.try_recv().unwrap(),
+            DataPlaneEvent::Data { payload, .. } if payload.as_ref() == [2]
+        ));
+
+        // The first event accepted after the boundary must follow the deferred marker.
+        publish_shared_data(&mut state, vec![3]);
+        assert!(matches!(
+            subscriber_rx.try_recv().unwrap(),
+            DataPlaneEvent::Gap {
+                dropped_events: 0,
+                dropped_bytes: 0,
+                reason: "exclusive_lease",
+                ..
+            }
+        ));
+        assert!(matches!(
+            subscriber_rx.try_recv().unwrap(),
+            DataPlaneEvent::Data { payload, .. } if payload.as_ref() == [3]
+        ));
+        assert_eq!(state.subscribers[0].pending_discontinuity, None);
+    }
+
+    #[test]
+    fn pending_overflow_gap_and_boundary_marker_flush_in_order() {
+        let (mut state, subscriber_rx, _reason) =
+            state_with_subscriber(SubscriptionFilter::automation_rx(), 1);
+        publish_shared_data(&mut state, vec![1]);
+        publish_discontinuity(&mut state, "exclusive_lease");
+        // The marker cannot be queued; this event is dropped and accounted as pending gap while
+        // the boundary stays pending for the next flush attempt.
+        publish_shared_data(&mut state, vec![2]);
+        assert_eq!(state.subscribers[0].pending_gap_events, 1);
+        assert_eq!(
+            state.subscribers[0].pending_discontinuity,
+            Some("exclusive_lease")
+        );
+        assert!(matches!(
+            subscriber_rx.try_recv().unwrap(),
+            DataPlaneEvent::Data { payload, .. } if payload.as_ref() == [1]
+        ));
+
+        let timestamp = EventTimestamp::now_host();
+        assert!(matches!(
+            try_flush_pending_gap(&mut state.subscribers[0], timestamp),
+            GapFlushOutcome::Full
+        ));
+        assert_eq!(state.subscribers[0].pending_gap_events, 0);
+        assert_eq!(
+            state.subscribers[0].pending_discontinuity,
+            Some("exclusive_lease"),
+            "the boundary marker must survive a full-queue flush attempt"
+        );
+        assert!(matches!(
+            subscriber_rx.try_recv().unwrap(),
+            DataPlaneEvent::Gap {
+                dropped_events: 1,
+                dropped_bytes: 1,
+                reason: "subscriber_backlog_overflow",
+                ..
+            }
+        ));
+        assert!(matches!(
+            try_flush_pending_gap(&mut state.subscribers[0], timestamp),
+            GapFlushOutcome::Flushed
+        ));
+        assert_eq!(state.subscribers[0].pending_discontinuity, None);
+        assert!(matches!(
+            subscriber_rx.try_recv().unwrap(),
+            DataPlaneEvent::Gap {
+                dropped_events: 0,
+                dropped_bytes: 0,
+                reason: "exclusive_lease",
+                ..
+            }
+        ));
+
+        publish_shared_data(&mut state, vec![3]);
+        assert!(matches!(
+            subscriber_rx.try_recv().unwrap(),
+            DataPlaneEvent::Data { payload, .. } if payload.as_ref() == [3]
+        ));
+    }
+
+    #[test]
     fn startup_gap_is_delivered_to_the_first_evidence_subscriber() {
         let mut state = close_state_with_capacity(4).0;
         state.subscribers.clear();
@@ -2319,6 +2694,57 @@ mod tests {
         match subscription.recv_timeout(Duration::from_secs(1)).unwrap() {
             DataPlaneEvent::Data { payload, .. } => assert_eq!(payload.as_ref(), &[0x15]),
             other => panic!("unexpected event: {other:?}"),
+        }
+        runtime.join();
+    }
+
+    #[test]
+    fn exclusive_lease_boundaries_are_visible_to_continuity_subscribers_in_order() {
+        let (input_tx, input_rx) = mpsc::channel();
+        let runtime = DataPlaneRuntime::spawn(Box::new(ChannelStream { chunks: input_rx }));
+        let subscription = runtime
+            .handle
+            .subscribe_with_filter("evidence", 16, SubscriptionFilter::evidence())
+            .unwrap();
+
+        input_tx.send(b"before".to_vec()).unwrap();
+        match subscription.recv_timeout(Duration::from_secs(1)).unwrap() {
+            DataPlaneEvent::Data { payload, .. } => assert_eq!(payload.as_ref(), b"before"),
+            other => panic!("unexpected pre-lease event: {other:?}"),
+        }
+
+        let mut lease = runtime.handle.acquire_exclusive("evidence-test").unwrap();
+        match subscription.recv_timeout(Duration::from_secs(1)).unwrap() {
+            DataPlaneEvent::Gap {
+                dropped_events: 0,
+                dropped_bytes: 0,
+                reason: "exclusive_lease",
+                ..
+            } => {}
+            other => panic!("expected acquire boundary gap, got {other:?}"),
+        }
+
+        // While the lease owns the driver, bytes it reads are invisible to the shared actor.
+        input_tx.send(b"leased".to_vec()).unwrap();
+        let mut leased = [0u8; 6];
+        assert_eq!(lease.read(&mut leased).unwrap(), 6);
+        assert_eq!(&leased, b"leased");
+        lease.release().unwrap();
+
+        match subscription.recv_timeout(Duration::from_secs(1)).unwrap() {
+            DataPlaneEvent::Gap {
+                dropped_events: 0,
+                dropped_bytes: 0,
+                reason: "exclusive_lease",
+                ..
+            } => {}
+            other => panic!("expected release boundary gap, got {other:?}"),
+        }
+
+        input_tx.send(b"after".to_vec()).unwrap();
+        match subscription.recv_timeout(Duration::from_secs(1)).unwrap() {
+            DataPlaneEvent::Data { payload, .. } => assert_eq!(payload.as_ref(), b"after"),
+            other => panic!("unexpected post-lease event: {other:?}"),
         }
         runtime.join();
     }

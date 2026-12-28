@@ -24,6 +24,7 @@ import {
   canPersistWorkspaceLayout,
   classifyPersistedWorkspaceLayout,
   invalidLayoutBackupKey,
+  invalidLayoutBackupPayload,
   parsePersistedWorkspaceLayout,
   planWorkspaceRestore,
   serializeWorkspaceLayout,
@@ -59,8 +60,15 @@ assert.equal(canPersistWorkspaceLayout("ready", "error", false), false, "library
 
 // Three-way classification: absent / valid v2 / invalid.
 // Any non-v2 or malformed payload stays fail-closed so autosave never overwrites it.
+assert.equal(classifyPersistedWorkspaceLayout(undefined), "absent");
 assert.equal(classifyPersistedWorkspaceLayout(null), "absent");
 assert.equal(classifyPersistedWorkspaceLayout(""), "absent");
+// A present non-string value is corrupt/foreign evidence, not a fresh install: treating
+// it as absent would let the first autosave overwrite it without a backup or banner.
+assert.equal(classifyPersistedWorkspaceLayout({ version: 2 }), "invalid", "object payload stays fail-closed");
+assert.equal(classifyPersistedWorkspaceLayout(7), "invalid", "numeric payload stays fail-closed");
+assert.equal(classifyPersistedWorkspaceLayout(["layout"]), "invalid", "array payload stays fail-closed");
+assert.equal(classifyPersistedWorkspaceLayout(true), "invalid", "boolean payload stays fail-closed");
 assert.equal(classifyPersistedWorkspaceLayout("{broken"), "invalid");
 assert.equal(classifyPersistedWorkspaceLayout('{"version":1,"root":{}}'), "invalid", "non-v2 payload stays fail-closed");
 assert.equal(classifyPersistedWorkspaceLayout('{"version":3,"root":null}'), "invalid", "unknown layout versions stay fail-closed");
@@ -71,6 +79,16 @@ assert.equal(INVALID_WORKSPACE_LAYOUT_BACKUP_KEY, "workspace.layout.invalid.back
 assert.equal(invalidLayoutBackupKey(null), INVALID_WORKSPACE_LAYOUT_BACKUP_KEY);
 assert.equal(invalidLayoutBackupKey(undefined), INVALID_WORKSPACE_LAYOUT_BACKUP_KEY);
 assert.equal(invalidLayoutBackupKey("old-backup", 1234), `${INVALID_WORKSPACE_LAYOUT_BACKUP_KEY}.1234`);
+// Reset must preserve the exact present invalid payload, not only string-shaped values.
+assert.equal(invalidLayoutBackupPayload(null), null);
+assert.equal(invalidLayoutBackupPayload(undefined), null);
+for (const raw of ['{"version":1,"root":{}}', { version: 2, root: null }, 7, ["layout"], true]) {
+  assert.deepEqual(
+    invalidLayoutBackupPayload(raw),
+    { value: raw },
+    `reset must back up ${JSON.stringify(raw)} verbatim`,
+  );
+}
 
 const freshV2 = serializeWorkspaceLayout(createInitialSplitLayout("p1"), () => null);
 assert.equal(classifyPersistedWorkspaceLayout(freshV2), "valid");
@@ -91,6 +109,9 @@ assert.notEqual(resetBlockStart, -1, "SplitLayoutContext must define the explici
 assert.notEqual(resetBlockEnd, -1, "recovery action must precede the startup restore effect");
 const resetBlock = splitLayoutContext.slice(resetBlockStart, resetBlockEnd);
 assert.match(resetBlock, /invalidLayoutBackupKey\(existingBackup\)/, "recovery must preserve earlier backups with a timestamped key");
+assert.match(resetBlock, /invalidLayoutBackupPayload\(raw\)/, "recovery must decide backup presence for every payload shape");
+assert.match(resetBlock, /value: backupPayload\.value/, "recovery must pass the raw payload, not only strings");
+assert.doesNotMatch(resetBlock, /typeof raw === "string"/, "recovery must not skip backups for non-string payloads");
 assert.match(resetBlock, /await invoke\("delete_config", \{ key: WORKSPACE_LAYOUT_KEY \}\);/, "recovery must remove the active layout key");
 assert.match(
   resetBlock,

@@ -30,6 +30,15 @@ impl From<TransportError> for SessionIoError {
 /// protocol-specific source identities remain owned by the plugin that selects the active target.
 pub enum AutomationRxEvent {
     Data(Vec<u8>),
+    /// RX continuity was broken: bytes between the previous and the next `Data` event were
+    /// dropped, or the stream framing is discontinuous even though no bytes were lost (for
+    /// example the exclusive-driver lease boundary of a transfer). Consumers must drop any
+    /// partial line/frame state instead of stitching pre-gap bytes onto post-gap bytes.
+    Gap {
+        dropped_events: u64,
+        dropped_bytes: u64,
+        reason: &'static str,
+    },
     Closed,
 }
 
@@ -314,7 +323,19 @@ impl AutomationRx for DataPlaneAutomationRx {
                 DataPlaneEvent::Data { payload, .. } => {
                     return Ok(AutomationRxEvent::Data(payload.to_vec()));
                 }
-                DataPlaneEvent::Tx { .. } | DataPlaneEvent::Gap { .. } => continue,
+                DataPlaneEvent::Gap {
+                    dropped_events,
+                    dropped_bytes,
+                    reason,
+                    ..
+                } => {
+                    return Ok(AutomationRxEvent::Gap {
+                        dropped_events,
+                        dropped_bytes,
+                        reason,
+                    });
+                }
+                DataPlaneEvent::Tx { .. } => continue,
                 DataPlaneEvent::Closed(_) => return Ok(AutomationRxEvent::Closed),
             }
         }
@@ -339,8 +360,14 @@ impl AutomationIo for SessionIo {
     }
 
     fn subscribe(&self, consumer: &str) -> Result<Box<dyn AutomationRx>, SessionIoError> {
+        let primary = self
+            .primary
+            .as_ref()
+            .ok_or(SessionIoError::NoPrimaryDataPlane)?;
         Ok(Box::new(DataPlaneAutomationRx {
-            subscription: SessionIo::subscribe(self, consumer)?,
+            subscription: primary
+                .subscribe_automation(consumer)
+                .map_err(SessionIoError::from)?,
         }))
     }
 
@@ -353,7 +380,7 @@ impl AutomationIo for SessionIo {
             .as_ref()
             .ok_or(SessionIoError::NoPrimaryDataPlane)?;
         let (subscription, confirmation) = primary
-            .subscribe_confirmed_deferred(consumer)
+            .subscribe_automation_confirmed_deferred(consumer)
             .map_err(SessionIoError::from)?;
         Ok((
             Box::new(DataPlaneAutomationRx { subscription }),
@@ -365,7 +392,106 @@ impl AutomationIo for SessionIo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{TransportError, TransportErrorKind};
+    use crate::transport::{
+        BlockingByteStream, DataPlaneRuntime, ReadStatus, TransportError, TransportErrorKind,
+    };
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct GatedScriptedStream {
+        ready: Arc<AtomicBool>,
+        reads: VecDeque<ReadStatus>,
+    }
+
+    impl BlockingByteStream for GatedScriptedStream {
+        fn read(&mut self, buf: &mut [u8]) -> Result<ReadStatus, TransportError> {
+            if !self.ready.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+                return Ok(ReadStatus::Idle);
+            }
+            match self.reads.pop_front().unwrap_or(ReadStatus::Idle) {
+                ReadStatus::Data(n) => {
+                    for (index, byte) in buf.iter_mut().take(n).enumerate() {
+                        *byte = index as u8 + 1;
+                    }
+                    Ok(ReadStatus::Data(n))
+                }
+                other => Ok(other),
+            }
+        }
+
+        fn write_all(&mut self, _data: &[u8]) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    fn recv_automation_event(rx: &mut dyn AutomationRx) -> AutomationRxEvent {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match rx.try_recv() {
+                Ok(event) => return event,
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("automation RX ended before the expected event: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn automation_rx_forwards_gap_discontinuity_before_later_data() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let runtime = DataPlaneRuntime::spawn(Box::new(GatedScriptedStream {
+            ready: ready.clone(),
+            reads: VecDeque::from([
+                ReadStatus::Gap {
+                    dropped_events: 2,
+                    dropped_bytes: 5,
+                    reason: "network_aggregate_backpressure",
+                },
+                ReadStatus::Data(3),
+            ]),
+        }));
+        let io = SessionIo::new(Some(runtime.handle.clone()), None, "utf-8");
+        let (mut rx, barrier) = io
+            .subscribe_with_barrier("script:test")
+            .expect("automation subscription");
+        barrier.wait().expect("subscription installed");
+        // Only start the scripted reads after the subscription is live, so the gap travels as a
+        // live Gap event with its original reason instead of a startup-buffer summary.
+        ready.store(true, Ordering::Release);
+
+        match recv_automation_event(rx.as_mut()) {
+            AutomationRxEvent::Gap {
+                dropped_events,
+                dropped_bytes,
+                reason,
+            } => {
+                assert_eq!((dropped_events, dropped_bytes), (2, 5));
+                assert_eq!(reason, "network_aggregate_backpressure");
+            }
+            AutomationRxEvent::Data(_) | AutomationRxEvent::Closed => {
+                panic!("gap must surface before later automation data")
+            }
+        }
+        match recv_automation_event(rx.as_mut()) {
+            AutomationRxEvent::Data(payload) => assert_eq!(payload, vec![1, 2, 3]),
+            AutomationRxEvent::Gap { .. } | AutomationRxEvent::Closed => {
+                panic!("expected post-gap data event")
+            }
+        }
+        drop(rx);
+        runtime.join();
+    }
 
     #[test]
     fn transport_send_error_does_not_duplicate_frontend_context() {

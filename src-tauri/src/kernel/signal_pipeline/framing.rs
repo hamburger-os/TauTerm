@@ -52,6 +52,11 @@ pub struct ByteFramer {
     mode: CompiledFraming,
     buf: Vec<u8>,
     dropped_frames: u64,
+    /// After an oversized `Line` or headerless `Delimiter` frame overflowed before its terminator
+    /// arrived, discard bytes until that terminator is seen instead of treating the remainder as
+    /// a new frame. Start-delimited frames instead drop the partial frame and resync on the next
+    /// start marker.
+    discarding: bool,
 }
 
 impl ByteFramer {
@@ -137,6 +142,7 @@ impl ByteFramer {
             mode: compiled,
             buf: Vec::new(),
             dropped_frames: 0,
+            discarding: false,
         })
     }
 
@@ -147,6 +153,7 @@ impl ByteFramer {
     pub fn clear(&mut self) {
         self.buf.clear();
         self.dropped_frames = 0;
+        self.discarding = false;
     }
 
     /// A transport gap is an explicit discontinuity: discard any partial frame without touching
@@ -155,6 +162,7 @@ impl ByteFramer {
     pub fn reset_on_gap(&mut self) {
         let had_partial = !self.buf.is_empty();
         self.buf.clear();
+        self.discarding = false;
         if had_partial {
             self.dropped_frames = self.dropped_frames.saturating_add(1);
         }
@@ -178,6 +186,11 @@ impl ByteFramer {
                 self.buf.extend_from_slice(chunk);
                 loop {
                     if let Some(pos) = find_subslice(&self.buf, &delim) {
+                        if self.discarding {
+                            self.buf.drain(..pos + delim.len());
+                            self.discarding = false;
+                            continue;
+                        }
                         let mut frame = self.buf[..pos].to_vec();
                         // Strip trailing '\r' when using '\n' delimiter on CRLF lines.
                         if delim == b"\n" && frame.last() == Some(&b'\r') {
@@ -190,8 +203,16 @@ impl ByteFramer {
                             on_frame(&frame);
                         }
                     } else {
-                        if self.buf.len() > limit {
+                        if self.discarding {
+                            // The oversized line continues; keep only a bounded empty buffer until
+                            // its terminator arrives.
                             self.buf.clear();
+                            break;
+                        }
+                        let partial_delim = trailing_prefix_len(&self.buf, &delim);
+                        if self.buf.len().saturating_sub(partial_delim) > limit {
+                            self.buf.clear();
+                            self.discarding = true;
                             self.dropped_frames = self.dropped_frames.saturating_add(1);
                         }
                         break;
@@ -220,13 +241,16 @@ impl ByteFramer {
                                     let frame =
                                         self.buf[search_from..search_from + rel_end].to_vec();
                                     self.buf.drain(..search_from + rel_end + end.len());
+                                    self.discarding = false;
                                     if frame.len() > limit {
                                         self.dropped_frames = self.dropped_frames.saturating_add(1);
                                     } else if !frame.is_empty() {
                                         on_frame(&frame);
                                     }
                                 } else {
-                                    if self.buf.len() > limit {
+                                    let payload = &self.buf[search_from..];
+                                    let partial_end = trailing_prefix_len(payload, &end);
+                                    if payload.len().saturating_sub(partial_end) > limit {
                                         self.buf.clear();
                                         self.dropped_frames = self.dropped_frames.saturating_add(1);
                                     }
@@ -244,6 +268,11 @@ impl ByteFramer {
                             }
                         }
                     } else if let Some(end_pos) = find_subslice(&self.buf, &end) {
+                        if self.discarding {
+                            self.buf.drain(..end_pos + end.len());
+                            self.discarding = false;
+                            continue;
+                        }
                         let frame = self.buf[..end_pos].to_vec();
                         self.buf.drain(..end_pos + end.len());
                         if frame.len() > limit {
@@ -252,8 +281,14 @@ impl ByteFramer {
                             on_frame(&frame);
                         }
                     } else {
-                        if self.buf.len() > limit {
+                        if self.discarding {
                             self.buf.clear();
+                            break;
+                        }
+                        let partial_end = trailing_prefix_len(&self.buf, &end);
+                        if self.buf.len().saturating_sub(partial_end) > limit {
+                            self.buf.clear();
+                            self.discarding = true;
                             self.dropped_frames = self.dropped_frames.saturating_add(1);
                         }
                         break;
@@ -299,6 +334,20 @@ impl ByteFramer {
             }
         }
     }
+}
+
+/// Length of a suffix of `haystack` that is a proper prefix of `needle`.
+///
+/// Used so the byte limit applies to the payload, not to the bytes of a delimiter that happen to
+/// be split across two reads.
+fn trailing_prefix_len(haystack: &[u8], needle: &[u8]) -> usize {
+    let max = needle.len().saturating_sub(1).min(haystack.len());
+    for len in (1..=max).rev() {
+        if haystack.ends_with(&needle[..len]) {
+            return len;
+        }
+    }
+    0
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -384,5 +433,95 @@ mod tests {
         framer.reset_on_gap();
         assert_eq!(framer.dropped_frames(), 0);
         assert_eq!(collect(&mut framer, b"def"), vec![b"def".to_vec()]);
+    }
+
+    #[test]
+    fn line_overflow_discards_until_delimiter_instead_of_emitting_its_tail() {
+        let mut framer = ByteFramer::new(&FramingMode::Line {
+            delimiter: "\n".into(),
+            max_bytes: 16,
+        })
+        .unwrap();
+        assert!(collect(&mut framer, b"01234567890123456789").is_empty());
+        assert_eq!(framer.dropped_frames(), 1);
+        // The remainder of the oversized line must be skipped, not emitted as a frame.
+        assert_eq!(
+            collect(&mut framer, b"tail\nnext\n"),
+            vec![b"next".to_vec()]
+        );
+        assert_eq!(framer.dropped_frames(), 1);
+    }
+
+    #[test]
+    fn delimiter_without_start_overflow_discards_until_end() {
+        let mut framer = ByteFramer::new(&FramingMode::Delimiter {
+            start_hex: None,
+            end_hex: "0D 0A".into(),
+            max_bytes: 16,
+        })
+        .unwrap();
+        assert!(collect(&mut framer, b"12345678901234567890").is_empty());
+        assert_eq!(framer.dropped_frames(), 1);
+        assert_eq!(
+            collect(&mut framer, b"tail\r\nok\r\n"),
+            vec![b"ok".to_vec()]
+        );
+        assert_eq!(framer.dropped_frames(), 1);
+    }
+
+    #[test]
+    fn line_delimiter_split_at_limit_does_not_drop_a_valid_frame() {
+        let mut framer = ByteFramer::new(&FramingMode::Line {
+            delimiter: "\r\n".into(),
+            max_bytes: 16,
+        })
+        .unwrap();
+        assert!(collect(&mut framer, b"1234567890123456\r").is_empty());
+        assert_eq!(
+            collect(&mut framer, b"\n"),
+            vec![b"1234567890123456".to_vec()]
+        );
+        assert_eq!(framer.dropped_frames(), 0);
+    }
+
+    #[test]
+    fn delimiter_start_limit_is_measured_on_payload_and_chunk_independent() {
+        let mut framer = ByteFramer::new(&FramingMode::Delimiter {
+            start_hex: Some("AA 55".into()),
+            end_hex: "0D 0A".into(),
+            max_bytes: 16,
+        })
+        .unwrap();
+        // Payload of exactly maxBytes with a partial end delimiter at the chunk boundary.
+        let mut first = vec![0xAA, 0x55];
+        first.extend_from_slice(&[0x41; 16]);
+        first.push(0x0D);
+        assert!(collect(&mut framer, &first).is_empty());
+        assert_eq!(collect(&mut framer, &[0x0A]), vec![vec![0x41; 16]]);
+        assert_eq!(framer.dropped_frames(), 0);
+
+        // One byte over the payload limit must still be rejected when split across chunks.
+        let mut too_long = vec![0xAA, 0x55];
+        too_long.extend_from_slice(&[0x42; 16]);
+        assert!(collect(&mut framer, &too_long).is_empty());
+        assert_eq!(
+            collect(&mut framer, &[0x43, 0x0D, 0x0A]),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(framer.dropped_frames(), 1);
+    }
+
+    #[test]
+    fn reset_on_gap_clears_discarding_state_without_double_counting() {
+        let mut framer = ByteFramer::new(&FramingMode::Line {
+            delimiter: "\n".into(),
+            max_bytes: 16,
+        })
+        .unwrap();
+        assert!(collect(&mut framer, b"12345678901234567890").is_empty());
+        assert_eq!(framer.dropped_frames(), 1);
+        framer.reset_on_gap();
+        assert_eq!(framer.dropped_frames(), 1);
+        assert_eq!(collect(&mut framer, b"abc\n"), vec![b"abc".to_vec()]);
     }
 }

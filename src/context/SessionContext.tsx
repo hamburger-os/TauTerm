@@ -801,26 +801,31 @@ export function SessionProvider({ children }: { children: ReactNode }) {
    * keeps ordering while still allowing callers to await their own write.
    */
   const txQueuesRef = useRef<Map<string, Promise<unknown>>>(new Map());
+  const enqueueSessionWrite = useCallback(
+    (sessionId: string, run: () => Promise<void>): Promise<void> => {
+      const previous = txQueuesRef.current.get(sessionId) ?? Promise.resolve();
+      const next = previous.catch(() => undefined).then(run);
+      // Keep the chain alive after a rejection; the caller still observes its own failure.
+      txQueuesRef.current.set(sessionId, next.catch(() => undefined));
+      return next;
+    },
+    [],
+  );
   const sendData = useCallback((sessionId: string, data: string | Uint8Array): Promise<void> => {
     const tab = tabsRef.current.find(item => item.id === sessionId);
     if (!tab || tab.state !== "connected") return Promise.resolve();
-    const previous = txQueuesRef.current.get(sessionId) ?? Promise.resolve();
-    const next = previous
-      .catch(() => undefined)
-      .then(async () => {
+    return enqueueSessionWrite(sessionId, async () => {
+      try {
         await writeData(sessionId, data, tab);
-      })
-      .catch((error) => {
+      } catch (error) {
         dispatch({
           type: "SET_ERROR",
           error: i18n.t("session.sendFailed", { error: formatAppError(error) }),
         });
         throw error;
-      });
-    // Keep the chain alive after a rejection; the caller still observes its own failure.
-    txQueuesRef.current.set(sessionId, next.catch(() => undefined));
-    return next;
-  }, [writeData]);
+      }
+    });
+  }, [enqueueSessionWrite, writeData]);
 
   const setActiveTab = useCallback((sessionId: string | null, options: { notifyBackend?: boolean } = {}) => {
     dispatch({ type: "SET_ACTIVE", id: sessionId });
@@ -953,30 +958,32 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return getSessionRuntimeId(sessionId) === runtimeId;
   }, [getSessionRuntimeId]);
 
-  const sendToTarget = useCallback(async (sessionId: string, data: string | Uint8Array) => {
-    const tab = tabsRef.current.find(item => item.id === sessionId);
-    if (!tab?.runtimeId || tab.state !== "connected") return;
-    const plugin = pluginRegistry.get(tab.pluginId);
-    try {
-      if (plugin?.sendData) {
-        await plugin.sendData({
-          sessionId,
-          runtimeId: tab.runtimeId,
-          params: tab.params ?? {},
-          data,
-          sendDefault: (targetId, payload) => writeData(targetId, payload, tab),
+  const sendToTarget = useCallback((sessionId: string, data: string | Uint8Array) => {
+    return enqueueSessionWrite(sessionId, async () => {
+      const tab = tabsRef.current.find(item => item.id === sessionId);
+      if (!tab?.runtimeId || tab.state !== "connected") return;
+      const plugin = pluginRegistry.get(tab.pluginId);
+      try {
+        if (plugin?.sendData) {
+          await plugin.sendData({
+            sessionId,
+            runtimeId: tab.runtimeId,
+            params: tab.params ?? {},
+            data,
+            sendDefault: (targetId, payload) => writeData(targetId, payload, tab),
+          });
+        } else {
+          await writeData(sessionId, data, tab);
+        }
+      } catch (error) {
+        dispatch({
+          type: "SET_ERROR",
+          error: i18n.t("session.sendFailed", { error: formatAppError(error) }),
         });
-      } else {
-        await writeData(sessionId, data, tab);
+        throw error;
       }
-    } catch (error) {
-      dispatch({
-        type: "SET_ERROR",
-        error: i18n.t("session.sendFailed", { error: formatAppError(error) }),
-      });
-      throw error;
-    }
-  }, [writeData]);
+    });
+  }, [enqueueSessionWrite, writeData]);
 
   const updateSessionStats = useCallback((sessionId: string, txBytes: number, rxBytes: number, rxPackets?: number, txPackets?: number) => {
     const tab = tabsRef.current.find(item => item.id === sessionId);

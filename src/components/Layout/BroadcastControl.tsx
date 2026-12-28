@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useBroadcast } from "../../context/BroadcastContext";
+import { getTabStops, isTabKey, modalDialogSelector } from "../../utils/dom";
 import Icon from "../common/Icon";
 import GlassButton from "../common/GlassButton";
 import styles from "./BroadcastControl.module.css";
@@ -59,15 +60,40 @@ export default function BroadcastControl() {
       setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      // A modal opened above the popover (for example Command Palette) owns the focus trap.
+      if (document.querySelector(modalDialogSelector)) return;
       if (event.key === "Escape") {
         event.preventDefault();
         setOpen(false);
         triggerRef.current?.focus();
+        return;
+      }
+      if (!isTabKey(event)) return;
+      const popover = popoverRef.current;
+      if (!popover) return;
+      const controls = getTabStops(popover);
+      if (controls.length === 0) {
+        event.preventDefault();
+        popover.focus();
+        return;
+      }
+      const activeElement = document.activeElement as HTMLElement | null;
+      const index = activeElement ? controls.indexOf(activeElement) : -1;
+      if (event.shiftKey) {
+        if (index <= 0) {
+          event.preventDefault();
+          controls[controls.length - 1].focus();
+        }
+      } else if (index === -1 || index === controls.length - 1) {
+        event.preventDefault();
+        controls[0].focus();
       }
     };
     document.addEventListener("mousedown", onMouseDown);
     document.addEventListener("keydown", onKeyDown);
+    const frame = requestAnimationFrame(() => popoverRef.current?.focus());
     return () => {
+      cancelAnimationFrame(frame);
       document.removeEventListener("mousedown", onMouseDown);
       document.removeEventListener("keydown", onKeyDown);
     };
@@ -83,6 +109,11 @@ export default function BroadcastControl() {
         onClick={handleToggleOpen}
         aria-expanded={open}
         aria-haspopup="dialog"
+        aria-label={
+          isBroadcasting
+            ? t("broadcast.activeTooltip", { count: activeTargetTabs.length })
+            : t("broadcast.title")
+        }
         title={isBroadcasting ? t("broadcast.activeTooltip", { count: activeTargetTabs.length }) : t("broadcast.title")}
       >
         <Icon name="send" size="sm" />
@@ -113,6 +144,7 @@ export default function BroadcastControl() {
           style={{ top: popoverPos.top, right: popoverPos.right }}
           role="dialog"
           aria-label={t("broadcast.title")}
+          tabIndex={-1}
           data-testid="broadcast-popover"
         >
           <div className={styles.popoverHeader}>
@@ -128,6 +160,7 @@ export default function BroadcastControl() {
                   data-testid="broadcast-enable"
                   checked={isBroadcasting}
                   disabled={eligibleTabs.length === 0}
+                  aria-label={t("broadcast.enableToggle")}
                   onChange={event => setActive(event.target.checked)}
                 />
                 <div />

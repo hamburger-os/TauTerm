@@ -64,7 +64,10 @@ telnet = "0.2.5"
 socket2 = "0.6"
 async-trait = "0.1"
 crc32fast = "1.5.0"
-keyring = "4.1.6"
+# Native credential storage is composed from the stable keyring-core API plus one explicit
+# platform store per OS. The old keyring 4 convenience wrapper pulled the zbus 5 Secret Service
+# stack on Linux; zbus 5 is affected by RUSTSEC-2026-0724 (fixed in 6.9.0).
+keyring-core = "1.1"
 aes-gcm = "0.11"
 argon2 = "0.5"
 base64 = "0.22"
@@ -79,10 +82,12 @@ quick-xml = "0.41"
 probe-rs = { version = "=0.32.0", features = ["object"] }
 tauri-plugin-clipboard-manager = "2"
 # Single-instance gate: identifier-scoped lock plus restore/focus of the existing main window
-# (see `src/single_instance.rs`).
-tauri-plugin-single-instance = "2"
+# (see `src/single_instance.rs`). The vendored 2.5.5 backport carries the upstream zbus 6 Linux
+# implementation until the plugin publishes that change; see its VENDOR-NOTES.md.
+tauri-plugin-single-instance = { path = "vendor/tauri-plugin-single-instance" }
 
 [target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1.1"
 windows-sys = { version = "0.59", features = [
   "Win32_Devices_Communication",
   "Win32_Foundation",
@@ -106,6 +111,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.2", default-features = false, features = ["keychain"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "2.0.0", features = ["crypto-rust"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -57,6 +57,17 @@ export function invalidLayoutBackupKey(existingBackup: unknown, now = Date.now()
     : INVALID_WORKSPACE_LAYOUT_BACKUP_KEY;
 }
 
+/**
+ * The value that must be preserved under the backup key before an invalid layout is reset.
+ *
+ * Only a genuinely missing payload returns null; every present value (including non-string
+ * corrupt shapes) is backed up verbatim so recovery never discards it just because it is not
+ * the expected string.
+ */
+export function invalidLayoutBackupPayload(raw: unknown): { value: unknown } | null {
+  return raw === null || raw === undefined ? null : { value: raw };
+}
+
 /** Maximum recursion depth that can still yield a valid tree under the Pane cap. */
 const MAX_WORKSPACE_TREE_DEPTH = MAX_WORKSPACE_PANES;
 
@@ -225,9 +236,15 @@ export type PersistedWorkspaceLayoutKind = "absent" | "valid" | "invalid";
  * Distinguish "no layout has ever been saved" (safe to start fresh), a valid
  * v2 layout, and a corrupted/unsupported payload, which must block autosave so
  * this process never overwrites the on-disk evidence with a default pane.
+ *
+ * Only a missing/null/empty value is `absent`. Any other non-string runtime
+ * payload (an object, number, array, boolean) is `invalid`: it is not evidence
+ * of a fresh profile, and treating it as absent would let autosave overwrite it
+ * without a backup or recovery banner.
  */
-export function classifyPersistedWorkspaceLayout(raw: string | null): PersistedWorkspaceLayoutKind {
-  if (typeof raw !== "string" || raw.length === 0) return "absent";
+export function classifyPersistedWorkspaceLayout(raw: unknown): PersistedWorkspaceLayoutKind {
+  if (raw === null || raw === undefined || raw === "") return "absent";
+  if (typeof raw !== "string") return "invalid";
   return parsePersistedWorkspaceLayout(raw) ? "valid" : "invalid";
 }
 

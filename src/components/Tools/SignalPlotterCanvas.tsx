@@ -8,6 +8,8 @@ import {
   formatTimeTickMs,
   panTimeRange,
   PLOT_CHANNEL_COLORS,
+  PLOT_CHANNEL_COLORS_LIGHT,
+  PLOT_CHANNEL_DASHES,
   zoomTimeRange,
 } from "../../core/signal-plotter";
 import { useTheme } from "../../context/ThemeContext";
@@ -38,6 +40,10 @@ export default function SignalPlotterCanvas({
 }: SignalPlotterCanvasProps) {
   const { t } = useTranslation();
   const { theme } = useTheme();
+  const palette = useMemo(
+    () => (theme === "frosted" ? PLOT_CHANNEL_COLORS_LIGHT : PLOT_CHANNEL_COLORS),
+    [theme],
+  );
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -48,6 +54,8 @@ export default function SignalPlotterCanvas({
   const dragRef = useRef<{ startX: number; origMin: number; origMax: number } | null>(null);
 
   const channels = batch?.channels ?? [];
+  const allChannelsHidden =
+    channels.length > 0 && channels.every(channel => hiddenChannels.has(channel.name));
 
   const fullExtent = useMemo(() => {
     let min = Infinity;
@@ -199,10 +207,11 @@ export default function SignalPlotterCanvas({
 
     channels.forEach((ch, idx) => {
       if (hiddenChannels.has(ch.name) || ch.points.length === 0) return;
-      const color = PLOT_CHANNEL_COLORS[idx % PLOT_CHANNEL_COLORS.length];
+      const color = palette[idx % palette.length];
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.5;
       ctx.lineJoin = "round";
+      ctx.setLineDash([...PLOT_CHANNEL_DASHES[idx % PLOT_CHANNEL_DASHES.length]]);
       ctx.beginPath();
       let started = false;
       for (let i = 0; i < ch.points.length; i += 1) {
@@ -217,6 +226,7 @@ export default function SignalPlotterCanvas({
         }
       }
       ctx.stroke();
+      ctx.setLineDash([]);
     });
 
     // Hover crosshair + sample dots
@@ -238,7 +248,7 @@ export default function SignalPlotterCanvas({
         if (!nearest) return;
         const px = toX(nearest.tMs);
         const py = toY(nearest.value);
-        ctx.fillStyle = PLOT_CHANNEL_COLORS[idx % PLOT_CHANNEL_COLORS.length];
+        ctx.fillStyle = palette[idx % palette.length];
         ctx.beginPath();
         ctx.arc(px, py, 3, 0, Math.PI * 2);
         ctx.fill();
@@ -247,7 +257,7 @@ export default function SignalPlotterCanvas({
 
     ctx.restore();
     ctx.restore();
-  }, [canvasWidth, height, channels, hiddenChannels, viewport, theme, hoverX]);
+  }, [canvasWidth, height, channels, hiddenChannels, viewport, theme, palette, hoverX]);
 
   const handleMouseDown = useCallback((event: React.MouseEvent<HTMLCanvasElement>) => {
     if (event.button !== 0 || !viewport || !xOverride) return;
@@ -287,6 +297,35 @@ export default function SignalPlotterCanvas({
     });
   }, []);
 
+  // Keyboard equivalent for wheel zoom / drag pan / double-click reset.
+  const handleKeyDown = useCallback((event: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (!viewport || !fullExtent) return;
+    if (event.key === "+" || event.key === "=" || event.key === "Add") {
+      event.preventDefault();
+      event.stopPropagation();
+      setXOverride(zoomTimeRange(viewport.xMin, viewport.xMax, fullExtent.xMin, fullExtent.xMax, 0.5, 0.78));
+      return;
+    }
+    if (event.key === "-" || event.key === "_" || event.key === "Subtract") {
+      event.preventDefault();
+      event.stopPropagation();
+      setXOverride(zoomTimeRange(viewport.xMin, viewport.xMax, fullExtent.xMin, fullExtent.xMax, 0.5, 1.28));
+      return;
+    }
+    if (event.key === "0" || event.key === "Home") {
+      event.preventDefault();
+      event.stopPropagation();
+      setXOverride(null);
+      return;
+    }
+    if (xOverride && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      event.preventDefault();
+      event.stopPropagation();
+      const direction = event.key === "ArrowLeft" ? -1 : 1;
+      setXOverride(panTimeRange(viewport.xMin, viewport.xMax, fullExtent.xMin, fullExtent.xMax, direction * 0.1));
+    }
+  }, [fullExtent, viewport, xOverride]);
+
   const hoverReadout = useMemo(() => {
     if (hoverX === null || !viewport) return null;
     const plotW = Math.max(10, canvasWidth - PAD_LEFT - PAD_RIGHT);
@@ -295,14 +334,14 @@ export default function SignalPlotterCanvas({
     const items = channels
       .map((ch, idx) => ({
         name: ch.name,
-        color: PLOT_CHANNEL_COLORS[idx % PLOT_CHANNEL_COLORS.length],
+        color: palette[idx % palette.length],
         hidden: hiddenChannels.has(ch.name),
         sample: findNearestSample(ch.points, targetMs),
       }))
       .filter(item => !item.hidden && item.sample !== null);
     if (items.length === 0) return null;
     return { targetMs, items };
-  }, [hoverX, viewport, canvasWidth, channels, hiddenChannels]);
+  }, [hoverX, viewport, canvasWidth, channels, hiddenChannels, palette]);
 
   return (
     <div className={styles.root}>
@@ -311,16 +350,22 @@ export default function SignalPlotterCanvas({
           ref={canvasRef}
           className={styles.canvas}
           style={{ width: canvasWidth, height }}
+          role="img"
+          aria-label={t("plotter.title")}
+          tabIndex={0}
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
           onMouseLeave={handleMouseLeave}
+          onKeyDown={handleKeyDown}
           onDoubleClick={() => setXOverride(null)}
         />
 
         {!viewport && (
           <div className={styles.emptyOverlay}>
-            {emptyMessage ?? t("plotter.emptyHint")}
+            {allChannelsHidden
+              ? t("plotter.allChannelsHidden")
+              : (emptyMessage ?? t("plotter.emptyHint"))}
           </div>
         )}
 
@@ -354,7 +399,8 @@ export default function SignalPlotterCanvas({
       {channels.length > 0 && (
         <div className={styles.statsList}>
           {channels.map((ch, idx) => {
-            const color = PLOT_CHANNEL_COLORS[idx % PLOT_CHANNEL_COLORS.length];
+            const color = palette[idx % palette.length];
+            const dash = PLOT_CHANNEL_DASHES[idx % PLOT_CHANNEL_DASHES.length];
             const hidden = hiddenChannels.has(ch.name);
             return (
               <button
@@ -362,10 +408,24 @@ export default function SignalPlotterCanvas({
                 type="button"
                 className={`${styles.statRow} liquid-interactive-row ${hidden ? styles.statHidden : ""}`}
                 onClick={() => toggleChannel(ch.name)}
+                aria-pressed={!hidden}
                 title={t("plotter.toggleChannelHint")}
               >
                 <span className={styles.statName}>
-                  <span className={styles.dot} style={{ background: color }} />
+                  <span className={styles.lineSwatch} aria-hidden="true">
+                    <svg width="22" height="8" viewBox="0 0 22 8" focusable="false">
+                      <line
+                        x1="1"
+                        y1="4"
+                        x2="21"
+                        y2="4"
+                        stroke={color}
+                        strokeWidth="2"
+                        strokeLinecap="butt"
+                        strokeDasharray={dash.length > 0 ? dash.join(" ") : undefined}
+                      />
+                    </svg>
+                  </span>
                   <span className={styles.nameText}>{ch.name}</span>
                 </span>
                 <span className={styles.statLatest}>{formatSignalValue(ch.latest)}</span>

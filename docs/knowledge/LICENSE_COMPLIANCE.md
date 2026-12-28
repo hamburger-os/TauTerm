@@ -52,6 +52,17 @@ TauTerm 使用修改过的 vendored `riperf3 0.8.0`。
 
 Apache 2.0 要求修改文件保留明显修改声明等条件；TauTerm 通过 vendored fork 的修改记录保持可追溯性，但新增 patch 时仍应检查具体文件 notice 要求。
 
+## Apache-2.0 OR MIT / tauri-plugin-single-instance
+
+TauTerm 使用带有上游 zbus 6 Linux 迁移补丁的 vendored `tauri-plugin-single-instance 2.5.5`，并将 Linux 依赖提升到 `zbus 6.9` 以清除 `RUSTSEC-2026-0724`。
+
+- Upstream: https://github.com/tauri-apps/plugins-workspace
+- 上游补丁: [tauri-apps/plugins-workspace#3759](https://github.com/tauri-apps/plugins-workspace/pull/3759)（commit `f88a7fd`）
+- 本地 license: `src-tauri/vendor/tauri-plugin-single-instance/LICENSE_APACHE-2.0`、`LICENSE_MIT`
+- 修改说明: `src-tauri/vendor/tauri-plugin-single-instance/VENDOR-NOTES.md`
+
+这是临时依赖回移：上游发布支持 `zbus >= 6.9` 的版本后应删除 vendored 目录、恢复 crates.io 依赖并重新运行许可证与安全门禁。
+
 ## Lua 5.4
 
 - Lua license: https://www.lua.org/license.html

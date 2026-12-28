@@ -294,12 +294,19 @@ mod tests {
         let manifest = include_str!("../Cargo.toml");
         let lock = include_str!("../Cargo.lock");
         assert!(
-            manifest.contains("tauri-plugin-single-instance = \"2\""),
-            "Cargo.toml must depend on the official v2 single-instance plugin"
+            manifest.contains(
+                "tauri-plugin-single-instance = { path = \"vendor/tauri-plugin-single-instance\" }"
+            ),
+            "Cargo.toml must use the reviewed official v2 single-instance plugin backport"
         );
         assert!(
             lock.contains("name = \"tauri-plugin-single-instance\""),
             "Cargo.lock must pin the single-instance plugin version"
+        );
+        assert!(
+            include_str!("../vendor/tauri-plugin-single-instance/VENDOR-NOTES.md")
+                .contains("tauri-apps/plugins-workspace#3759"),
+            "the vendored plugin must retain its upstream zbus 6 patch provenance"
         );
     }
 }
