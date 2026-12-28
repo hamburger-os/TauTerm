@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -546,11 +546,188 @@ impl ActiveCapture {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReplayRow {
+    start: u32,
+    end: u32,
+    kind: &'static str,
+}
+
+impl ReplayRow {
+    fn decode(self, bytes: &[u8]) -> ReplayEventItem {
+        // Indexes refer to the exact immutable bytes validated at open, never a reopened path.
+        let record: WireRecord =
+            serde_json::from_slice(&bytes[self.start as usize..self.end as usize])
+                .expect("indexed replay record was already validated");
+        match record {
+            WireRecord::Meta { .. } => unreachable!("metadata is never indexed as an event"),
+            WireRecord::Rx {
+                seq,
+                wall_ns,
+                mono_ns,
+                payload_b64,
+                channel,
+                peer,
+            } => ReplayEventItem {
+                seq,
+                kind: "rx".into(),
+                wall_ns,
+                mono_ns,
+                payload_b64: Some(payload_b64),
+                channel,
+                peer,
+                dropped_events: None,
+                dropped_bytes: None,
+                reason: None,
+                source: None,
+                label: None,
+                rule_id: None,
+                operation: None,
+                payload: None,
+            },
+            WireRecord::Tx {
+                seq,
+                wall_ns,
+                mono_ns,
+                payload_b64,
+                channel,
+                peer,
+            } => ReplayEventItem {
+                seq,
+                kind: "tx".into(),
+                wall_ns,
+                mono_ns,
+                payload_b64: Some(payload_b64),
+                channel,
+                peer,
+                dropped_events: None,
+                dropped_bytes: None,
+                reason: None,
+                source: None,
+                label: None,
+                rule_id: None,
+                operation: None,
+                payload: None,
+            },
+            WireRecord::Gap {
+                seq,
+                wall_ns,
+                mono_ns,
+                dropped_events,
+                dropped_bytes,
+                reason,
+            } => ReplayEventItem {
+                seq,
+                kind: "gap".into(),
+                wall_ns,
+                mono_ns,
+                payload_b64: None,
+                channel: None,
+                peer: None,
+                dropped_events: Some(dropped_events),
+                dropped_bytes: Some(dropped_bytes),
+                reason: Some(reason),
+                source: None,
+                label: None,
+                rule_id: None,
+                operation: None,
+                payload: None,
+            },
+            WireRecord::Marker {
+                seq,
+                wall_ns,
+                mono_ns,
+                source,
+                label,
+                rule_id,
+            } => ReplayEventItem {
+                seq,
+                kind: "marker".into(),
+                wall_ns,
+                mono_ns,
+                payload_b64: None,
+                channel: None,
+                peer: None,
+                dropped_events: None,
+                dropped_bytes: None,
+                reason: None,
+                source: Some(source),
+                label: Some(label),
+                rule_id,
+                operation: None,
+                payload: None,
+            },
+            WireRecord::Control {
+                seq,
+                wall_ns,
+                mono_ns,
+                operation,
+                payload,
+            } => ReplayEventItem {
+                seq,
+                kind: "control".into(),
+                wall_ns,
+                mono_ns,
+                payload_b64: None,
+                channel: None,
+                peer: None,
+                dropped_events: None,
+                dropped_bytes: None,
+                reason: None,
+                source: None,
+                label: None,
+                rule_id: None,
+                operation: Some(operation),
+                payload: Some(payload),
+            },
+            WireRecord::End {
+                seq,
+                wall_ns,
+                mono_ns,
+                reason,
+                ..
+            } => ReplayEventItem {
+                seq,
+                kind: "end".into(),
+                wall_ns,
+                mono_ns,
+                payload_b64: None,
+                channel: None,
+                peer: None,
+                dropped_events: None,
+                dropped_bytes: None,
+                reason: Some(reason),
+                source: None,
+                label: None,
+                rule_id: None,
+                operation: None,
+                payload: None,
+            },
+        }
+    }
+}
+
+pub(crate) struct CaptureExport {
+    pub path: PathBuf,
+    snapshot: Option<Arc<LoadedReplay>>,
+}
+
+impl CaptureExport {
+    pub fn write_to(&self, output: &mut impl Write) -> std::io::Result<()> {
+        if let Some(replay) = &self.snapshot {
+            output.write_all(&replay.bytes)
+        } else {
+            std::io::copy(&mut File::open(&self.path)?, output).map(|_| ())
+        }
+    }
+}
+
 struct LoadedReplay {
     replay_id: String,
     path: PathBuf,
     meta: ReplayMeta,
-    events: Vec<ReplayEventItem>,
+    bytes: Vec<u8>,
+    events: Vec<ReplayRow>,
     gap_count: u64,
     marker_count: u64,
     end_reason: Option<String>,
@@ -560,13 +737,20 @@ struct LoadedReplay {
     loaded_order: u64,
 }
 
+impl LoadedReplay {
+    fn retained_bytes(&self) -> u64 {
+        self.bytes.capacity() as u64
+            + self.events.capacity() as u64 * std::mem::size_of::<ReplayRow>() as u64
+    }
+}
+
 pub type CaptureFinishedHook =
     Box<dyn FnOnce(EvidenceCaptureStatus, Option<ActivityLease>) + Send + 'static>;
 
 pub struct EvidenceCaptureManager {
     active: Arc<Mutex<HashMap<String, Arc<ActiveCapture>>>>,
     recent_paths: Mutex<HashMap<String, (u64, PathBuf)>>,
-    replays: Mutex<HashMap<String, LoadedReplay>>,
+    replays: Mutex<HashMap<String, Arc<LoadedReplay>>>,
     next_replay_order: AtomicU64,
 }
 
@@ -613,12 +797,21 @@ impl EvidenceCaptureManager {
         }
     }
 
-    pub fn lookup_known_path(&self, id: &str) -> Option<PathBuf> {
-        if let Ok(replays) = self.replays.lock() {
-            if let Some(found) = replays.get(id) {
-                return Some(found.path.clone());
-            }
+    /// Pin the displayed archive across the save dialog, even if the replay closes.
+    pub(crate) fn export_source(&self, id: &str) -> Option<CaptureExport> {
+        if let Some(snapshot) = self.replays.lock().ok()?.get(id).cloned() {
+            return Some(CaptureExport {
+                path: snapshot.path.clone(),
+                snapshot: Some(snapshot),
+            });
         }
+        self.lookup_known_path(id).map(|path| CaptureExport {
+            path,
+            snapshot: None,
+        })
+    }
+
+    pub fn lookup_known_path(&self, id: &str) -> Option<PathBuf> {
         if let Ok(recent) = self.recent_paths.lock() {
             if let Some((_, path)) = recent.get(id) {
                 return Some(path.clone());
@@ -675,7 +868,7 @@ impl EvidenceCaptureManager {
         subscription: Option<DataPlaneSubscription>,
         on_finished: Option<CaptureFinishedHook>,
     ) -> Result<StartedCapture, String> {
-        // Verify no active capture exists before touching or truncating the filesystem path.
+        // Reject duplicate starts before touching the filesystem.
         {
             let active = self
                 .active
@@ -693,9 +886,8 @@ impl EvidenceCaptureManager {
                 .map_err(|error| format!("create capture directory failed: {error}"))?;
         }
         let file = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .open(&meta.path)
             .map_err(|error| format!("open capture file failed: {error}"))?;
 
@@ -1025,7 +1217,14 @@ impl EvidenceCaptureManager {
             .replays
             .lock()
             .map_err(|error| format!("replay store lock poisoned: {error}"))?;
-        while replays.len() >= MAX_LOADED_REPLAYS {
+        // Bound retained snapshots as well as their count. An individual archive
+        // within the file limit always fits on its own, including its row index.
+        while !replays.is_empty()
+            && (replays.len() >= MAX_LOADED_REPLAYS
+                || replays.values().map(|r| r.retained_bytes()).sum::<u64>()
+                    + loaded.retained_bytes()
+                    > MAX_CAPTURE_MAX_BYTES)
+        {
             let victim = replays
                 .iter()
                 .min_by_key(|(_, item)| item.loaded_order)
@@ -1037,7 +1236,7 @@ impl EvidenceCaptureManager {
                 None => break,
             }
         }
-        replays.insert(loaded.replay_id.clone(), loaded);
+        replays.insert(loaded.replay_id.clone(), Arc::new(loaded));
         Ok(summary)
     }
 
@@ -1049,58 +1248,59 @@ impl EvidenceCaptureManager {
             .is_some()
     }
 
+    fn replay(&self, replay_id: &str) -> Result<Arc<LoadedReplay>, String> {
+        self.replays
+            .lock()
+            .map_err(|error| format!("replay store lock poisoned: {error}"))?
+            .get(replay_id)
+            .cloned()
+            .ok_or_else(|| format!("replay session not found: {replay_id}"))
+    }
+
     /// Reconstruct ordered RX data and explicit gaps from a loaded replay for offline signal
     /// extraction. TX/control/marker records are intentionally excluded.
-    pub fn replay_stream_events(&self, replay_id: &str) -> Result<Vec<ReplayStreamEvent>, String> {
-        let replays = self
-            .replays
-            .lock()
-            .map_err(|error| format!("replay store lock poisoned: {error}"))?;
-        let loaded = replays
-            .get(replay_id)
-            .ok_or_else(|| format!("replay session not found: {replay_id}"))?;
-        let mut events = Vec::new();
-        for item in &loaded.events {
-            match item.kind.as_str() {
-                "rx" => {
-                    if let Some(b64) = item.payload_b64.as_deref() {
-                        if let Ok(bytes) = STANDARD.decode(b64.as_bytes()) {
-                            if !bytes.is_empty() {
-                                events.push(ReplayStreamEvent::Data {
-                                    mono_ns: item.mono_ns,
-                                    bytes,
-                                });
-                            }
-                        }
-                    }
-                }
-                "gap" => events.push(ReplayStreamEvent::Gap {
-                    mono_ns: item.mono_ns,
-                    dropped_events: item.dropped_events.unwrap_or(0),
-                    dropped_bytes: item.dropped_bytes.unwrap_or(0),
-                }),
-                _ => {}
+    pub fn replay_stream_events(
+        &self,
+        replay_id: &str,
+    ) -> Result<impl Iterator<Item = ReplayStreamEvent> + 'static, String> {
+        let loaded = self.replay(replay_id)?;
+        Ok((0..loaded.events.len()).filter_map(move |index| {
+            let row = loaded.events[index];
+            if !matches!(row.kind, "rx" | "gap") {
+                return None;
             }
-        }
-        Ok(events)
+            let item = row.decode(&loaded.bytes);
+            let mono_ns = item.mono_ns;
+            if let Some(b64) = item.payload_b64 {
+                return match STANDARD.decode(b64) {
+                    Ok(bytes) => {
+                        (!bytes.is_empty()).then_some(ReplayStreamEvent::Data { mono_ns, bytes })
+                    }
+                    Err(_) => Some(ReplayStreamEvent::Gap {
+                        mono_ns,
+                        dropped_events: 1,
+                        dropped_bytes: 0,
+                    }),
+                };
+            }
+            Some(ReplayStreamEvent::Gap {
+                mono_ns,
+                dropped_events: item.dropped_events.unwrap_or(0),
+                dropped_bytes: item.dropped_bytes.unwrap_or(0),
+            })
+        }))
     }
 
     /// Return the complete marker + gap index for a loaded replay, in archive order. Unlike the
     /// paginated timeline/table reads this deliberately has no 2000-record cap because the replay
     /// overlay uses it to jump anywhere in a long archive.
     pub fn read_replay_highlights(&self, replay_id: &str) -> Result<ReplayEventsPage, String> {
-        let replays = self
-            .replays
-            .lock()
-            .map_err(|error| format!("replay store lock poisoned: {error}"))?;
-        let loaded = replays
-            .get(replay_id)
-            .ok_or_else(|| format!("replay session not found: {replay_id}"))?;
+        let loaded = self.replay(replay_id)?;
         let events: Vec<ReplayEventItem> = loaded
             .events
             .iter()
             .filter(|item| item.kind == "marker" || item.kind == "gap")
-            .cloned()
+            .map(|row| row.decode(&loaded.bytes))
             .collect();
         let total_matching = events.len();
         Ok(ReplayEventsPage {
@@ -1119,25 +1319,36 @@ impl EvidenceCaptureManager {
         offset: usize,
         limit: usize,
     ) -> Result<ReplayEventsPage, String> {
-        let replays = self
-            .replays
-            .lock()
-            .map_err(|error| format!("replay store lock poisoned: {error}"))?;
-        let loaded = replays
-            .get(replay_id)
-            .ok_or_else(|| format!("replay session not found: {replay_id}"))?;
+        let loaded = self.replay(replay_id)?;
         let limit = limit.clamp(1, 2000);
         let q = query
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let mut matching: Vec<&ReplayEventItem> = Vec::new();
-        for item in &loaded.events {
+        if q.is_none() && kinds.is_none_or(|filter| filter.is_empty()) {
+            let events = loaded
+                .events
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|row| row.decode(&loaded.bytes))
+                .collect();
+            return Ok(ReplayEventsPage {
+                events,
+                total_matching: loaded.events.len(),
+                offset,
+                limit,
+            });
+        }
+        let mut total_matching = 0;
+        let mut events = Vec::with_capacity(limit);
+        for row in &loaded.events {
             if let Some(filter_kinds) = kinds {
-                if !filter_kinds.is_empty() && !filter_kinds.iter().any(|k| k == &item.kind) {
+                if !filter_kinds.is_empty() && !filter_kinds.iter().any(|k| k == row.kind) {
                     continue;
                 }
             }
+            let item = row.decode(&loaded.bytes);
             if let Some(needle) = &q {
                 let matched = item
                     .label
@@ -1170,30 +1381,18 @@ impl EvidenceCaptureManager {
                     continue;
                 }
             }
-            matching.push(item);
+            if total_matching >= offset && events.len() < limit {
+                events.push(item);
+            }
+            total_matching += 1;
         }
 
-        let total_matching = matching.len();
-        let slice = if offset >= total_matching {
-            Vec::new()
-        } else {
-            matching[offset..total_matching.min(offset + limit)]
-                .iter()
-                .map(|item| (*item).clone())
-                .collect()
-        };
-
         Ok(ReplayEventsPage {
-            events: slice,
+            events,
             total_matching,
             offset,
             limit,
         })
-    }
-
-    pub fn replay_file_path(&self, replay_id: &str) -> Option<PathBuf> {
-        let replays = self.replays.lock().ok()?;
-        replays.get(replay_id).map(|item| item.path.clone())
     }
 }
 
@@ -1785,10 +1984,16 @@ fn load_capture_file(path: &Path, loaded_order: u64) -> Result<LoadedReplay, Str
         ));
     }
     let file = File::open(path).map_err(|error| format!("cannot open capture file: {error}"))?;
-    let reader = BufReader::new(file);
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_CAPTURE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read capture: {error}"))?;
+    if bytes.len() as u64 > MAX_CAPTURE_MAX_BYTES {
+        return Err("capture grew beyond the replay size limit".into());
+    }
 
     let mut meta: Option<ReplayMeta> = None;
-    let mut events: Vec<ReplayEventItem> = Vec::new();
+    let mut events: Vec<ReplayRow> = Vec::new();
     let mut gap_count: u64 = 0;
     let mut marker_count: u64 = 0;
     let mut end_reason: Option<String> = None;
@@ -1797,22 +2002,14 @@ fn load_capture_file(path: &Path, loaded_order: u64) -> Result<LoadedReplay, Str
     let mut last_mono_ns: u64 = 0;
     let mut skipped_corrupt_lines: usize = 0;
 
-    for (line_idx, line_result) in reader.lines().enumerate() {
-        let line = match line_result {
-            Ok(text) => text,
-            Err(error) => {
-                if line_idx == 0 {
-                    return Err(format!("failed to read capture header: {error}"));
-                }
-                skipped_corrupt_lines += 1;
-                break;
-            }
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    let mut position = 0;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let line_start = position;
+        position += line.len();
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let parsed: WireRecord = match serde_json::from_str(trimmed) {
+        let parsed: WireRecord = match serde_json::from_slice(line) {
             Ok(record) => record,
             Err(error) => {
                 if meta.is_none() {
@@ -1859,182 +2056,45 @@ fn load_capture_file(path: &Path, loaded_order: u64) -> Result<LoadedReplay, Str
                     max_bytes,
                 });
             }
-            WireRecord::Rx {
-                seq,
-                wall_ns,
-                mono_ns,
-                payload_b64,
-                channel,
-                peer,
-            } => {
-                first_mono_ns.get_or_insert(mono_ns);
-                last_mono_ns = last_mono_ns.max(mono_ns);
-                events.push(ReplayEventItem {
-                    seq,
-                    kind: "rx".into(),
-                    wall_ns,
-                    mono_ns,
-                    payload_b64: Some(payload_b64),
-                    channel,
-                    peer,
-                    dropped_events: None,
-                    dropped_bytes: None,
-                    reason: None,
-                    source: None,
-                    label: None,
-                    rule_id: None,
-                    operation: None,
-                    payload: None,
-                });
-            }
-            WireRecord::Tx {
-                seq,
-                wall_ns,
-                mono_ns,
-                payload_b64,
-                channel,
-                peer,
-            } => {
-                first_mono_ns.get_or_insert(mono_ns);
-                last_mono_ns = last_mono_ns.max(mono_ns);
-                events.push(ReplayEventItem {
-                    seq,
-                    kind: "tx".into(),
-                    wall_ns,
-                    mono_ns,
-                    payload_b64: Some(payload_b64),
-                    channel,
-                    peer,
-                    dropped_events: None,
-                    dropped_bytes: None,
-                    reason: None,
-                    source: None,
-                    label: None,
-                    rule_id: None,
-                    operation: None,
-                    payload: None,
-                });
-            }
-            WireRecord::Gap {
-                seq,
-                wall_ns,
-                mono_ns,
-                dropped_events,
-                dropped_bytes,
-                reason,
-            } => {
-                gap_count += 1;
-                first_mono_ns.get_or_insert(mono_ns);
-                last_mono_ns = last_mono_ns.max(mono_ns);
-                events.push(ReplayEventItem {
-                    seq,
-                    kind: "gap".into(),
-                    wall_ns,
-                    mono_ns,
-                    payload_b64: None,
-                    channel: None,
-                    peer: None,
-                    dropped_events: Some(dropped_events),
-                    dropped_bytes: Some(dropped_bytes),
-                    reason: Some(reason),
-                    source: None,
-                    label: None,
-                    rule_id: None,
-                    operation: None,
-                    payload: None,
-                });
-            }
-            WireRecord::Marker {
-                seq,
-                wall_ns,
-                mono_ns,
-                source,
-                label,
-                rule_id,
-            } => {
-                marker_count += 1;
-                first_mono_ns.get_or_insert(mono_ns);
-                last_mono_ns = last_mono_ns.max(mono_ns);
-                events.push(ReplayEventItem {
-                    seq,
-                    kind: "marker".into(),
-                    wall_ns,
-                    mono_ns,
-                    payload_b64: None,
-                    channel: None,
-                    peer: None,
-                    dropped_events: None,
-                    dropped_bytes: None,
-                    reason: None,
-                    source: Some(source),
-                    label: Some(label),
-                    rule_id,
-                    operation: None,
-                    payload: None,
-                });
-            }
-            WireRecord::Control {
-                seq,
-                wall_ns,
-                mono_ns,
-                operation,
-                payload,
-            } => {
-                first_mono_ns.get_or_insert(mono_ns);
-                last_mono_ns = last_mono_ns.max(mono_ns);
-                events.push(ReplayEventItem {
-                    seq,
-                    kind: "control".into(),
-                    wall_ns,
-                    mono_ns,
-                    payload_b64: None,
-                    channel: None,
-                    peer: None,
-                    dropped_events: None,
-                    dropped_bytes: None,
-                    reason: None,
-                    source: None,
-                    label: None,
-                    rule_id: None,
-                    operation: Some(operation),
-                    payload: Some(payload),
-                });
-            }
-            WireRecord::End {
-                seq,
-                wall_ns,
-                mono_ns,
-                reason,
-                ..
-            } => {
-                end_reason = Some(reason.clone());
-                first_mono_ns.get_or_insert(mono_ns);
-                last_mono_ns = last_mono_ns.max(mono_ns);
-                let item = ReplayEventItem {
-                    seq,
-                    kind: "end".into(),
-                    wall_ns,
-                    mono_ns,
-                    payload_b64: None,
-                    channel: None,
-                    peer: None,
-                    dropped_events: None,
-                    dropped_bytes: None,
-                    reason: Some(reason),
-                    source: None,
-                    label: None,
-                    rule_id: None,
-                    operation: None,
-                    payload: None,
-                };
-                if let Some(index) = last_end_index {
-                    // A durability failure can append a corrective io_error End after the
-                    // original; present one End row carrying the final observed reason.
-                    events[index] = item;
-                } else {
-                    last_end_index = Some(events.len());
-                    events.push(item);
+            record => {
+                if meta.is_none() {
+                    return Err("expected capture metadata before events".into());
                 }
+                let (kind, mono_ns) = match record {
+                    WireRecord::Rx { mono_ns, .. } => ("rx", mono_ns),
+                    WireRecord::Tx { mono_ns, .. } => ("tx", mono_ns),
+                    WireRecord::Marker { mono_ns, .. } => {
+                        marker_count += 1;
+                        ("marker", mono_ns)
+                    }
+                    WireRecord::Gap { mono_ns, .. } => {
+                        gap_count += 1;
+                        ("gap", mono_ns)
+                    }
+                    WireRecord::Control { mono_ns, .. } => ("control", mono_ns),
+                    WireRecord::End {
+                        mono_ns, reason, ..
+                    } => {
+                        end_reason = Some(reason);
+                        ("end", mono_ns)
+                    }
+                    WireRecord::Meta { .. } => unreachable!(),
+                };
+                first_mono_ns.get_or_insert(mono_ns);
+                last_mono_ns = last_mono_ns.max(mono_ns);
+                let row = ReplayRow {
+                    start: line_start as u32,
+                    end: position as u32,
+                    kind,
+                };
+                if kind == "end" {
+                    if let Some(index) = last_end_index {
+                        events[index] = row;
+                        continue;
+                    }
+                    last_end_index = Some(events.len());
+                }
+                events.push(row);
             }
         }
     }
@@ -2048,6 +2108,7 @@ fn load_capture_file(path: &Path, loaded_order: u64) -> Result<LoadedReplay, Str
         replay_id: Uuid::new_v4().to_string(),
         path: path.to_path_buf(),
         meta,
+        bytes,
         events,
         gap_count,
         marker_count,
@@ -2096,6 +2157,93 @@ mod tests {
         fn shutdown(&mut self) -> Result<(), TransportError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn indexed_archive_pages_are_stable_and_filtered_without_reopening_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.jsonl");
+        let mut writer = BufWriter::new(File::create(&path).unwrap());
+        let meta = WireRecord::Meta {
+            schema_version: EVIDENCE_CAPTURE_SCHEMA_VERSION,
+            capture_id: "test".into(),
+            started_wall_ns: 0,
+            clock_domain: "test".into(),
+            session_id: "s".into(),
+            plugin_id: "serial".into(),
+            session_name: "test".into(),
+            endpoint: "test".into(),
+            encoding: "utf-8".into(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            max_bytes: MAX_CAPTURE_MAX_BYTES,
+        };
+        writeln!(writer, "{}", serde_json::to_string(&meta).unwrap()).unwrap();
+        for seq in 1..=10_001 {
+            let record = WireRecord::Rx {
+                seq,
+                wall_ns: 0,
+                mono_ns: seq,
+                payload_b64: if seq == 5_000 {
+                    "invalid!".into()
+                } else {
+                    "YWJj".into()
+                },
+                channel: None,
+                peer: None,
+            };
+            writeln!(writer, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+        }
+        drop(writer);
+        let manager = EvidenceCaptureManager::new();
+        let opened = manager.open_replay(&path).unwrap();
+        let id = &opened.replay_id;
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"replaced").unwrap();
+        let page = manager
+            .read_replay_events(id, None, None, 10_000, 2_000)
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].seq, 10_001);
+        let page = manager
+            .read_replay_events(id, None, Some("ABC"), 4999, 1)
+            .unwrap();
+        assert_eq!(page.total_matching, 10_000);
+        assert_eq!(page.events[0].seq, 5001);
+        let mut stream = manager.replay_stream_events(id).unwrap();
+        let export = manager.export_source(id).unwrap();
+        manager.close_replay(id);
+        let mut copy = Vec::new();
+        export.write_to(&mut copy).unwrap();
+        assert_eq!(copy, original);
+        assert!(matches!(
+            stream.nth(4999),
+            Some(ReplayStreamEvent::Gap { .. })
+        ));
+        assert_eq!(stream.count(), 5001);
+    }
+
+    #[test]
+    fn capture_cannot_truncate_an_existing_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.jsonl");
+        std::fs::write(&path, b"original").unwrap();
+        let result = EvidenceCaptureManager::new().start_capture(
+            CaptureStartMetadata {
+                session_id: "s".into(),
+                runtime_id: RuntimeId(1),
+                plugin_id: "serial".into(),
+                session_name: "test".into(),
+                endpoint: "test".into(),
+                encoding: "utf-8".into(),
+                app_version: env!("CARGO_PKG_VERSION").into(),
+                path: path.clone(),
+                max_bytes: DEFAULT_CAPTURE_MAX_BYTES,
+            },
+            None,
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
     }
 
     #[test]
@@ -2181,7 +2329,10 @@ mod tests {
         let highlights = mgr.read_replay_highlights(&opened.replay_id).unwrap();
         assert_eq!(highlights.total_matching, 1);
         assert_eq!(highlights.events[0].kind, "marker");
-        let stream_events = mgr.replay_stream_events(&opened.replay_id).unwrap();
+        let stream_events = mgr
+            .replay_stream_events(&opened.replay_id)
+            .unwrap()
+            .collect::<Vec<_>>();
         assert!(
             stream_events
                 .iter()
@@ -2333,7 +2484,7 @@ mod tests {
 
         let (batch, _) = SignalPipelineManager::analyze_offline(
             "side-gap",
-            &inputs,
+            inputs,
             &FramingMode::Line {
                 delimiter: "\n".into(),
                 max_bytes: 64,
@@ -2532,7 +2683,10 @@ mod tests {
         assert_eq!(opened.skipped_corrupt_lines, 1);
         assert_eq!(opened.total_events, 1);
         assert!(opened.end_reason.is_none());
-        let stream = mgr.replay_stream_events(&opened.replay_id).unwrap();
+        let stream = mgr
+            .replay_stream_events(&opened.replay_id)
+            .unwrap()
+            .collect::<Vec<_>>();
         assert_eq!(stream.len(), 1);
         match &stream[0] {
             ReplayStreamEvent::Data { bytes, .. } => assert_eq!(bytes, b"first"),

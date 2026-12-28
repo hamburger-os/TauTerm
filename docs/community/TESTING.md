@@ -93,17 +93,24 @@ Pre-release worktree on top of `f473b8d`, whose tree matches merged PR #249. The
 - **Local NSIS build (non-authoritative):** `npm run tauri -- build --bundles nsis` on the final reviewed tree with a fresh ephemeral updater test key and NSIS 3.13 produced `TauTerm_0.7.2_x64-setup.exe` (**17,172,780 bytes**, SHA-256 `E396607EE5578FBDE6ECCF9A3D29832C076014C89A03E4B2E035EF4338FBF18B`, FileVersion/ProductVersion `0.7.2`, Authenticode status `NotSigned`) plus a 436-byte `.sig`; release-profile compilation emitted no warnings and the generated dependency notice covered 924 packages / 440 texts. The ephemeral key deliberately does not match the production updater public key and the installer was not installed; neither artifact is shippable.
 - **Not covered by this local preflight:** exact-SHA hosted gates listed above; install/upgrade/uninstall lifecycle execution of the local installer (this session is non-elevated; the installed 0.7.0 and `TauTermService` were left untouched); a real packaged 0.7.1 → 0.7.2 profile upgrade or 0.6.x → 0.7.2 recovery walkthrough; physical serial/RTT/TRDP hardware and real COM pairs; a complete Linux/macOS desktop build/run; and a manual visual desktop walkthrough (Computer Use app consent was not granted in this session; real-WebView automation covered the UI interactions above). Authenticode/notarization remain disabled as documented. `build:release` (which also runs `rustup update stable` and `npm ci`) was not invoked as a single wrapper; its constituent static gates and the NSIS build were run directly. No release tag, production updater signing or GitHub Release publication was performed.
 
+### v0.7.2 合并审查前的 Windows 与 WSL 本地复核（2026-12-28）
+
+基于 `94dbf4e` 的候选工作树，以下数字对应合并审查前的本地构建。最终提交以托管验证为准。
+
+- Windows 的 fmt、Clippy（警告视为错误）通过。Rust 主测试集通过 862 项，另一个测试集通过 3 项，1 项文档示例保持忽略。本轮较早的 Release 构建完成一小时 I/O 生命周期测试，共 2,425,347 次循环。
+- WSL Ubuntu 22.04 使用独立的运行库、D-Bus 会话和临时密钥环。全量 Rust 测试通过 828 项，另有 1 项文档示例忽略。默认忽略的两项 I/O 测试在调试模式单独通过，120 秒内完成 81,889 次生命周期循环。该结果不涵盖 Linux 图形界面和安装包。
+- Windows 安装验证脚本通过 22 项纯逻辑检查、152 项隔离归属模拟。模拟不涉及实际驱动安装或服务替换。
+- WebView2 159 隔离应用修正测试清理时序后连续三轮常规各 30 项、服务不可用故障注入 2 项通过，日志门禁确认无跳过。渲染性能门禁通过。万条会话库大幅滚动的 P95 在三轮独立测量中从 66.8、66.1、66.5 ms 降至 33.1、33.4、33.2 ms，三轮均通过原 60 ms 预算。平铺、标签、搜索也通过各自预算。
+- 生产依赖树与本机 RustSec 缓存检查通过，RustSec 有 18 项允许的警告。未向 npm 提交依赖数据，不能据此确认最新公告。当前机器已有 0.7.0 且进程未提权，未完成 0.7.1 原地升级、卸载、驱动归属与真实硬件验收。测试包未生成更新签名，不得发布。
+
 ### v0.7.2 独立设计审查未覆盖项
 
-2026-12-27 对本候选树做了独立的后端数据完整性、后端架构/生命周期/安全、前端体验/主题/性能与发布就绪度审查。发布阻断的依赖公告与本次新功能中确认的缺陷已在本地修复（记录见上一节与 CHANGELOG）；以下问题**没有被本次修复关闭**，作为已知边界保留，不能被宿主门禁通过或发布文案掩盖。**本节是这些评审残留风险的登记与所有者**：已有模块契约所有者的条目只链接到该模块文档，由拥有者描述细节；尚无独立所有者的事项由本节直接定义。
+本节记录复核后仍待验证的边界。模块设计由对应文档维护，发布历史见 [CHANGELOG](../../CHANGELOG.md)。
 
-- **网络 aggregate ingress（High，既有架构债）。** 机制与边界见 [NETWORK.md](../modules/NETWORK.md#设计边界)。
 - **证据覆盖、回放与阻塞/文件边界（Medium/High）。** 见 [OBSERVABILITY_TOOLS.md](../modules/OBSERVABILITY_TOOLS.md#设计边界)、[PLATFORM_SECURITY.md](../modules/PLATFORM_SECURITY.md#webview-文件访问边界) 与 [CORE.md](../modules/CORE.md)。
-- **生命周期与重试边界（Medium，既有）。** Inline 传输任务缺少 panic 时的 RAII 槽位/终止事件守卫；后台清理重试耗尽后会丢弃未确认资源；因未完成工作被拒绝的断连回收不会在工作结算后自动重试；定义写入对齐只按 runtime 身份围栏，未绑定到保存资产；updater 把空/多 endpoint 列表归为 custom。以上均未在 v0.7.2 关闭。
-- **RTT 自动化 Gap 边界（Medium）。** 见 [RTT.md](../modules/RTT.md#历史日志与丢失语义)。
-- **SearchBar 历史重绘 guard 边界（Low）。** 行文本 guard 只覆盖 anchor 上方最多一个 viewport；若特殊序列在单次解析中改写远高于 viewport 的历史行，仍可能依赖下一次全量重扫或显式刷新。
-- **前端遗留打磨项（Low）。** 波形图拖拽缺少 pointer capture/window 失焦清理，存储的畸形 ExtractorProfile 深度校验、capture limits 加载失败重试、最近抓包会话/时间标识、发送历史与 Highlight 对话框的部分可访问性、内置方案名称本地化等未全部完成。
-- **npm 审计残留 moderate。** 官方 registry 的 `npm audit --omit=dev --audit-level=high` 通过；唯一 moderate 通报是 `i18next <26.3.4`（deepExtend 继承内建对象 DoS），修复需要跨 major 升级（npm 建议 27.2.17）；当前配置初始化不接收攻击者控制的嵌套对象，本次不改动 i18next 主版本，留待依赖升级窗口处理。
+- **真实故障与大档案验证。** 已有模拟关闭失败、会话清理重试和万条档案测试。尚未在真实设备上注入串口销毁失败或进程强制终止失败，也没有对真实 SSH 服务器的通道启动停滞、原生文件对话框取消、512 MB 档案回退及 TX 重绘做端到端测量。
+- **持续输出下的终端搜索。** [历史核对](../modules/UI_FOUNDATION.md)等待空闲，持续输出期间远端历史行的改写可能暂未反映在结果中。
+- **npm 审计残留 moderate。** 此前在线审计记录的 moderate 通报是 `i18next <26.3.4`（deepExtend 继承内建对象 DoS），修复需要跨 major 升级（npm 建议 27.2.17）；当前配置初始化不接收攻击者控制的嵌套对象，本次不改动 i18next 主版本，留待依赖升级窗口处理。
 
 Runtime E2E is a separate PR workflow because it builds and starts the real desktop application.
 

@@ -1874,3 +1874,35 @@ fn remove_disconnected_session_reclaims_closed_handle_and_rejects_live_session()
     assert!(store.get_session(&id).is_none());
     assert!(!store.remove_disconnected_session(&id));
 }
+
+#[test]
+fn background_failures_are_parked_and_retried_at_shutdown() {
+    struct BusyService(std::sync::atomic::AtomicUsize);
+    impl SessionService for BusyService {
+        fn try_shutdown(&self) -> Result<(), String> {
+            if self.0.fetch_add(1, Ordering::SeqCst) < 3 {
+                Err("busy".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let mut store = SessionStore::new();
+    let id = uuid::Uuid::new_v4().to_string();
+    let identity =
+        try_create_test_container(&mut store, &id, "test", serde_json::json!({})).unwrap();
+    let cleanup = store.close_if_current(&identity).unwrap();
+    cleanup.blocking.as_ref().unwrap().lock().unwrap().service =
+        Some(Arc::new(BusyService(0.into())));
+    cleanup.schedule();
+    assert_eq!(store.background_cleanup_failures().len(), 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while store.pending_exit_cleanup_count() == 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut pending = store.take_pending_exit_cleanups();
+    assert_eq!(pending[0].attempts(), 3);
+    tauri::async_runtime::block_on(pending[0].attempt()).unwrap();
+    assert!(store.background_cleanup_failures().is_empty());
+}

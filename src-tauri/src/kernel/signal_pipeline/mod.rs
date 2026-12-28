@@ -735,7 +735,7 @@ impl SignalPipelineManager {
     /// Run the canonical Framing + Extractor pipeline offline over ordered RX data and gaps.
     pub fn analyze_offline(
         source_id: &str,
-        events: &[SignalInputEvent],
+        events: impl IntoIterator<Item = SignalInputEvent>,
         framing: &FramingMode,
         extractor: &ExtractorConfig,
         max_points: usize,
@@ -746,7 +746,8 @@ impl SignalPipelineManager {
         let mut extracted = Vec::<(String, f64)>::with_capacity(8);
         let mut gap_drops = 0_u64;
 
-        let base_mono = events.first().map_or(0, |event| match event {
+        let mut events = events.into_iter().peekable();
+        let base_mono = events.peek().map_or(0, |event| match event {
             SignalInputEvent::Data { mono_ns, .. } | SignalInputEvent::Gap { mono_ns, .. } => {
                 *mono_ns
             }
@@ -755,7 +756,7 @@ impl SignalPipelineManager {
             match event {
                 SignalInputEvent::Data { mono_ns, bytes } => {
                     let t_ms = mono_ns.saturating_sub(base_mono) as f64 / 1_000_000.0;
-                    framer.push(bytes, |frame| {
+                    framer.push(&bytes, |frame| {
                         store.total_frames = store.total_frames.saturating_add(1);
                         if compiled_extractor.extract(frame, &mut extracted).is_ok() {
                             for (ch, val) in &extracted {
@@ -767,7 +768,7 @@ impl SignalPipelineManager {
                     });
                 }
                 SignalInputEvent::Gap { dropped_events, .. } => {
-                    gap_drops = gap_drops.saturating_add(*dropped_events);
+                    gap_drops = gap_drops.saturating_add(dropped_events);
                     framer.reset_on_gap();
                 }
             }
@@ -840,7 +841,7 @@ mod tests {
             .cloned()
             .map(|(mono_ns, bytes)| SignalInputEvent::Data { mono_ns, bytes })
             .collect();
-        SignalPipelineManager::analyze_offline(source_id, &events, framing, extractor, max_points)
+        SignalPipelineManager::analyze_offline(source_id, events, framing, extractor, max_points)
     }
 
     #[test]
@@ -1054,7 +1055,7 @@ mod tests {
         ];
         let (batch, _) = SignalPipelineManager::analyze_offline(
             "gap-fixed",
-            &events,
+            events,
             &FramingMode::FixedLength {
                 length: 2,
                 sync_header_hex: None,
@@ -1102,7 +1103,7 @@ mod tests {
         ];
         let (batch, _) = SignalPipelineManager::analyze_offline(
             "gap-line",
-            &events,
+            events,
             &FramingMode::Line {
                 delimiter: "\n".into(),
                 max_bytes: 1024,

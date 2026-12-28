@@ -27,6 +27,12 @@ pub trait SessionService: Send + Sync {
     /// and both methods can be retried after a panic.
     fn prepare_data_plane_shutdown(&self) {}
     fn shutdown(&self) {}
+
+    /// Services with fallible teardown keep their resources until a retry succeeds.
+    fn try_shutdown(&self) -> Result<(), String> {
+        self.shutdown();
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

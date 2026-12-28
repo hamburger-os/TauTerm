@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useId, useState, useCallback, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../context/SessionContext";
@@ -56,6 +56,8 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const repeatTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const repeatRunIdRef = useRef(0);
+  const historyId = useId();
+  const historyRef = useRef<HTMLDivElement>(null);
   const historyBtnRef = useRef<HTMLButtonElement>(null);
   const historyIndexRef = useRef<number>(-1);
   const historyDraftRef = useRef<{ text: string; sendMode: SendMode; newlineMode: NewlineMode }>({
@@ -94,7 +96,8 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
 
     try {
       if (effectiveBroadcastRef.current && broadcastRef.current) {
-        await broadcastRef.current.dispatchBroadcast(data, sessionId);
+        const result = await broadcastRef.current.dispatchBroadcast(data, sessionId);
+        if (!result.sentCount) return;
       } else {
         await sendToTarget(sessionId, data);
       }
@@ -118,11 +121,7 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
 
     if (!isActive || !isConnected || !repeatEnabled || repeatInterval < 50) return;
 
-    const initialPayload = buildSendPayload(inputRefForRepeat.current, sendMode, newlineMode);
-    if (initialPayload !== null) {
-      recordHistory(inputRefForRepeat.current);
-    }
-
+    let lastRecorded: string | undefined;
     const scheduleNext = () => {
       if (repeatRunIdRef.current !== runId) return;
       repeatTimerRef.current = setTimeout(() => { void sendOnce(); }, repeatInterval);
@@ -135,10 +134,15 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
 
       if (data !== null) {
         try {
+          let sent = true;
           if (effectiveBroadcastRef.current && broadcastRef.current) {
-            await broadcastRef.current.dispatchBroadcast(data, sessionId);
+            sent = (await broadcastRef.current.dispatchBroadcast(data, sessionId)).sentCount > 0;
           } else {
             await sendToTarget(sessionId, data);
+          }
+          if (sent && currentInput !== lastRecorded) {
+            recordHistory(currentInput);
+            lastRecorded = currentInput;
           }
         } catch (e) {
           if (repeatRunIdRef.current === runId) {
@@ -347,16 +351,28 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
   // 点击下拉框外部时关闭
   useEffect(() => {
     if (!showOptions) return;
-    const handleClickOutside = (e: MouseEvent) => {
-      if (historyBtnRef.current && !historyBtnRef.current.contains(e.target as Node)) {
-        const dropdown = document.querySelector(`.${styles.historyDropdown}`);
-        if (dropdown && !dropdown.contains(e.target as Node)) {
-          setShowOptions(false);
-        }
+    historyRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    const dismissOutside = (event: Event) => {
+      const target = event.target as Node;
+      if (!historyBtnRef.current?.contains(target) && !historyRef.current?.contains(target)) {
+        setShowOptions(false);
       }
     };
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
+    const dismissEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setShowOptions(false);
+      historyBtnRef.current?.focus();
+    };
+    document.addEventListener("mousedown", dismissOutside);
+    document.addEventListener("focusin", dismissOutside);
+    document.addEventListener("keydown", dismissEscape, true);
+    return () => {
+      document.removeEventListener("mousedown", dismissOutside);
+      document.removeEventListener("focusin", dismissOutside);
+      document.removeEventListener("keydown", dismissEscape, true);
+    };
   }, [showOptions]);
 
   return (
@@ -439,6 +455,12 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
         <div className={styles.historyWrap}>
           <button
             ref={historyBtnRef}
+            data-testid="send-history"
+            type="button"
+            aria-label={t("sendBar.sendHistory")}
+            aria-haspopup="dialog"
+            aria-controls={showOptions ? historyId : undefined}
+            aria-expanded={showOptions}
             className={`${styles.historyBtn} liquid-glass-button`}
             onClick={handleToggleHistory}
             title={t("sendBar.sendHistory")}
@@ -448,7 +470,7 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
           </button>
         </div>
         {showOptions && sendHistory.length > 0 && createPortal(
-          <div className={`${styles.historyDropdown} liquid-glass-float`} style={dropdownStyle}>
+          <div id={historyId} ref={historyRef} role="dialog" aria-label={t("sendBar.sendHistory")} className={`${styles.historyDropdown} liquid-glass-float`} style={dropdownStyle}>
             <div className={styles.historyTitle}>{t("sendBar.sendHistory")}</div>
             <div className={styles.historyList}>
               {sendHistory.map((entry, i) => (
@@ -471,7 +493,7 @@ export default function BasicSend({ sessionId, isActive, onSendingChange }: Basi
                     className={`${styles.historySaveBtn} liquid-glass-ghost-button`}
                     onClick={() => { void handlePromoteHistoryToCommand(entry); }}
                     title={t("sendBar.saveToCommandSet")}
-                    aria-label={t("sendBar.saveToCommandSet")}
+                    aria-label={t("sendBar.saveToCommandSet") + " · " + entry.text.slice(0, 80)}
                   >
                     <Icon name="plus" size="xs" />
                   </button>

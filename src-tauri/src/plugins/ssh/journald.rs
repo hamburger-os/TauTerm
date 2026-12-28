@@ -386,7 +386,12 @@ pub struct JournaldQueryResponse {
 /// （`journald_permission_denied`）。其余非零退出（包括 journalctl 自身的普通失败、
 /// 无效过滤条件）只能归为 `journald_failed`，具体 stderr 进入 detail。
 pub(crate) fn journalctl_exit_error(output: &ExecOutput) -> AppError {
-    let status = output.exit_status.unwrap_or(u32::MAX);
+    let Some(status) = output.exit_status else {
+        return AppError::new(
+            "journald_connection_error",
+            output.failure_message("journalctl"),
+        );
+    };
     let code = match status {
         127 => "journald_not_installed",
         126 => "journald_permission_denied",
@@ -503,7 +508,7 @@ async fn run_journalctl(
     let output = exec::run(session, &command, &limits)
         .await
         .map_err(exec_error)?;
-    if output.exit_status.unwrap_or(0) != 0 {
+    if output.exit_status != Some(0) {
         return Err(journalctl_exit_error(&output));
     }
     Ok(output)
@@ -688,7 +693,11 @@ pub async fn start_journald_stream(
     let operation = guard.state();
 
     let command = build_command("journalctl", &build_stream_args(filters));
-    let mut channel = match exec::open_channel(session).await {
+    let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
+    let mut channel = match tokio::time::timeout_at(deadline, exec::open_channel(session))
+        .await
+        .map_err(|_| exec_error(exec::ExecError::Timeout))?
+    {
         Ok(channel) => channel,
         Err(error) => {
             drop(guard);
@@ -705,7 +714,10 @@ pub async fn start_journald_stream(
             "journald stream was cancelled before the remote command started",
         ));
     }
-    if let Err(error) = exec::start(&mut channel, &command).await {
+    if let Err(error) = tokio::time::timeout_at(deadline, exec::start(&mut channel, &command))
+        .await
+        .map_err(|_| exec_error(exec::ExecError::Timeout))?
+    {
         let _ = channel.close().await;
         drop(guard);
         return Err(exec_error(error));
@@ -771,7 +783,7 @@ pub async fn start_journald_stream(
                         Some(ChannelMsg::Close) | None => {
                             flush_partial_line(&mut line_buffer, &mut batch, &sid.session_id);
                             emit_stream_batch(&app_handle, &sid, &mut batch);
-                            if exit_status.unwrap_or(0) != 0 {
+                            if exit_status != Some(0) {
                                 let output = ExecOutput {
                                     stdout: Vec::new(),
                                     stderr,
@@ -833,16 +845,22 @@ async fn run_journald_export_task(
     operation: &OperationState,
 ) -> ExportOutcome {
     let temporary_path = format!("{}.{}.tmp", target_path, uuid::Uuid::new_v4());
-    let mut temp_guard = TempExportFile {
-        path: temporary_path.clone(),
-        keep: false,
-    };
-    let mut file = match tokio::fs::File::create(&temporary_path).await {
+    let file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)
+        .await
+    {
         Ok(file) => file,
         Err(error) => {
             return ExportOutcome::Error(export_io_error("create export file failed", &error));
         }
     };
+    let mut temp_guard = TempExportFile {
+        path: temporary_path.clone(),
+        keep: false,
+    };
+    let mut file = file;
     if let Err(error) = file.write_all(b"[\n").await {
         return ExportOutcome::Error(export_io_error("write export file failed", &error));
     }
@@ -923,14 +941,8 @@ async fn run_journald_export_task(
     if operation.is_cancelled() {
         return ExportOutcome::Cancelled;
     }
-    if let Err(first_error) = tokio::fs::rename(&temporary_path, target_path).await {
-        let _ = tokio::fs::remove_file(target_path).await;
-        if let Err(second_error) = tokio::fs::rename(&temporary_path, target_path).await {
-            return ExportOutcome::Error(export_io_error(
-                format!("save export file failed (initial rename: {first_error})"),
-                &second_error,
-            ));
-        }
+    if let Err(error) = tokio::fs::rename(&temporary_path, target_path).await {
+        return ExportOutcome::Error(export_io_error("save export file failed", &error));
     }
     temp_guard.keep = true;
     ExportOutcome::Complete { total }
@@ -942,7 +954,6 @@ pub async fn start_journald_export(
     app_handle: AppHandle,
     identity: RuntimeIdentity,
     filters: &JournaldQueryFilters,
-    file_path: String,
     completion: Option<Arc<AtomicBool>>,
 ) -> Result<(), AppError> {
     let guard = runtime
@@ -952,7 +963,31 @@ pub async fn start_journald_export(
     let session = session.clone();
     let filters = filters.clone();
     let sid = identity;
-    let target_path = file_path;
+    let dialog_app = app_handle.clone();
+    let selected = tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt as _;
+        dialog_app
+            .dialog()
+            .file()
+            .set_file_name(format!(
+                "journald_export_{}.json",
+                chrono::Local::now().format("%Y%m%d_%H%M%S")
+            ))
+            .add_filter("JSON", &["json"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|error| AppError::internal(error.to_string()))?;
+    let Some(selected) = selected.filter(|_| !operation.is_cancelled()) else {
+        drop(guard);
+        emit_export_cancelled(&app_handle, &sid);
+        return Ok(());
+    };
+    let target_path = selected
+        .into_path()
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .ok_or_else(|| AppError::internal("invalid local export path"))?;
 
     tokio::spawn(async move {
         let outcome = run_journald_export_task(
@@ -1164,6 +1199,9 @@ mod tests {
     #[test]
     fn journalctl_exit_status_classifies_without_reading_stderr_text() {
         // 状态码是唯一分类依据；stderr 文案刻意与状态码相反，仍必须按状态码归类。
+        let interrupted = journalctl_exit_error(&output(None, ""));
+        assert_eq!(interrupted.code, "journald_connection_error");
+        assert!(!interrupted.detail.contains("4294967295"));
         let missing = journalctl_exit_error(&output(Some(127), "Permission denied"));
         assert_eq!(missing.code, "journald_not_installed");
         assert!(missing.detail.contains("127"));

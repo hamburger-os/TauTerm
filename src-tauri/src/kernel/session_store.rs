@@ -54,7 +54,8 @@ impl SubConnectionCleanup {
         let mut errors = Vec::new();
         if let Some(data_plane) = self.data_plane.as_mut() {
             match catch_unwind(AssertUnwindSafe(|| data_plane.shutdown())) {
-                Ok(()) => {
+                Ok(Err(error)) => errors.push(error.to_string()),
+                Ok(Ok(())) => {
                     self.data_plane = None;
                     log::debug!("子连接 DataPlane 已清理: {}", self.channel_id);
                 }
@@ -134,7 +135,8 @@ impl BlockingCleanup {
         }
         if let Some(data_plane) = self.data_plane.as_mut() {
             match catch_unwind(AssertUnwindSafe(|| data_plane.shutdown())) {
-                Ok(()) => self.data_plane = None,
+                Ok(Ok(())) => self.data_plane = None,
+                Ok(Err(error)) => errors.push(error.to_string()),
                 Err(payload) => errors.push(format!(
                     "会话 {} DataPlane 清理 panic: {}",
                     identity.session_id,
@@ -156,8 +158,9 @@ impl BlockingCleanup {
             self.teardown_delay_done = true;
         }
         if let Some(service) = self.service.as_ref() {
-            match catch_unwind(AssertUnwindSafe(|| service.shutdown())) {
-                Ok(()) => self.service = None,
+            match catch_unwind(AssertUnwindSafe(|| service.try_shutdown())) {
+                Ok(Ok(())) => self.service = None,
+                Ok(Err(error)) => errors.push(error),
                 Err(payload) => errors.push(format!(
                     "会话 {} 服务关闭 panic: {}",
                     identity.session_id,
@@ -236,6 +239,14 @@ impl PendingExitCleanup {
     }
 }
 
+/// A running entry owns its resources in the task. A failed entry hands them back
+/// to the next ordered shutdown. Cleanup owners hold only a weak back-reference.
+#[derive(Default)]
+struct BackgroundCleanups {
+    running: HashSet<RuntimeIdentity>,
+    failed: Vec<PendingExitCleanup>,
+}
+
 /// Runtime resources detached atomically from the SessionStore. Shutdown and joins must run
 /// after releasing its lock; protocol-owned resources remain opaque capabilities here.
 ///
@@ -244,6 +255,7 @@ impl PendingExitCleanup {
 /// later call can retry them instead of reporting success early.
 #[must_use = "Session cleanup must be awaited or scheduled outside the SessionStore lock"]
 pub struct SessionCleanup {
+    background: std::sync::Weak<Mutex<BackgroundCleanups>>,
     identity: RuntimeIdentity,
     blocking: Option<Arc<Mutex<BlockingCleanup>>>,
     transfers: Vec<tokio::task::JoinHandle<()>>,
@@ -326,19 +338,31 @@ impl SessionCleanup {
     }
 
     /// For synchronous lifecycle callbacks; the scheduled task owns all detached resources.
-    pub fn schedule(mut self) {
+    pub fn schedule(self) {
+        let identity = self.identity.clone();
+        let background = self.background.clone();
+        if let Some(owner) = background.upgrade() {
+            owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .running
+                .insert(identity.clone());
+        }
         tauri::async_runtime::spawn(async move {
-            // Background lifecycle callbacks have no caller to retry them. Try a few times so a
-            // transient transfer join timeout is not detached on the first miss; a permanently
-            // stuck resource is still reported as an error instead of being ignored.
-            for attempt in 1..=3 {
-                match self.finish_retryable().await {
-                    Ok(()) => return,
-                    Err(error) if attempt == 3 => log::error!("{error}"),
-                    Err(error) => {
-                        log::warn!("后台会话清理未完成（第 {attempt} 次），将重试: {error}");
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
+            let mut pending = PendingExitCleanup::new(self);
+            while let Err(error) = pending.attempt().await {
+                if pending.attempts() >= 3 {
+                    log::error!("后台会话清理等待退出重试: {error}");
+                    break;
+                }
+                log::warn!("后台会话清理未完成，将重试: {error}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            if let Some(owner) = background.upgrade() {
+                let mut state = owner.lock().unwrap_or_else(|e| e.into_inner());
+                state.running.remove(&identity);
+                if pending.last_error().is_some() {
+                    state.failed.push(pending);
                 }
             }
         });
@@ -708,14 +732,18 @@ impl Drop for ActiveSessionHandle {
             script.cancel();
         }
         if let Some(data_plane) = &self.data_plane {
-            data_plane.request_shutdown();
+            if let Err(error) = data_plane.request_shutdown() {
+                log::error!("{error}");
+            }
         }
         for sub in &mut self.sub_connections {
             if let Some(flag) = &sub.stats_cancel_flag {
                 flag.store(true, Ordering::SeqCst);
             }
             if let Some(data_plane) = &sub.data_plane {
-                data_plane.request_shutdown();
+                if let Err(error) = data_plane.request_shutdown() {
+                    log::error!("{error}");
+                }
             }
             if let Some(script) = &sub.script {
                 script.cancel();
@@ -767,6 +795,7 @@ pub struct SessionStore {
     /// Cleanups detached by an earlier exit shutdown that have not completed yet. They stay owned
     /// by the store so a later call can retry them before reporting success.
     pending_exit_cleanups: Vec<PendingExitCleanup>,
+    background: Arc<Mutex<BackgroundCleanups>>,
 }
 
 const DEFAULT_MAX_ACTIVE_ROOT_SESSIONS: usize = 64;
@@ -853,6 +882,7 @@ impl SessionStore {
             draining_roots: HashSet::new(),
             guard_revision: 0,
             pending_exit_cleanups: Vec::new(),
+            background: Arc::default(),
         }
     }
 
@@ -873,6 +903,8 @@ impl SessionStore {
     /// ownership to the caller, which must return unfinished entries with
     /// [`SessionStore::restore_pending_exit_cleanups`].
     pub fn take_pending_exit_cleanups(&mut self) -> Vec<PendingExitCleanup> {
+        let mut background = self.background.lock().unwrap_or_else(|e| e.into_inner());
+        self.pending_exit_cleanups.append(&mut background.failed);
         std::mem::take(&mut self.pending_exit_cleanups)
     }
 
@@ -881,7 +913,7 @@ impl SessionStore {
     /// the guard revision so confirmations bound to the previous cleanup state become stale.
     pub fn restore_pending_exit_cleanups(&mut self, pending: Vec<PendingExitCleanup>) {
         let changed = !self.pending_exit_cleanups.is_empty() || !pending.is_empty();
-        self.pending_exit_cleanups = pending;
+        self.pending_exit_cleanups.extend(pending);
         if changed {
             self.bump_guard_revision();
         }
@@ -897,6 +929,26 @@ impl SessionStore {
     /// Number of detached exit cleanups still waiting for completion (tests/diagnostics).
     pub fn pending_exit_cleanup_count(&self) -> usize {
         self.pending_exit_cleanups.len()
+            + self
+                .background
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .failed
+                .len()
+    }
+
+    pub fn background_cleanup_failures(&self) -> Vec<ShutdownFailure> {
+        let background = self.background.lock().unwrap_or_else(|e| e.into_inner());
+        background
+            .running
+            .iter()
+            .map(|id| id.session_id.as_str())
+            .chain(background.failed.iter().map(PendingExitCleanup::session_id))
+            .map(|id| ShutdownFailure {
+                session_id: id.to_owned(),
+                message: "background cleanup still pending".into(),
+            })
+            .collect()
     }
 
     /// Number of live (`Connected`/`Connecting`) child channels currently attached to a root
@@ -1563,6 +1615,7 @@ impl SessionStore {
             flag.store(true, Ordering::SeqCst);
         }
         let cleanup = SessionCleanup {
+            background: Arc::downgrade(&self.background),
             identity: RuntimeIdentity {
                 session_id: session_id.to_string(),
                 runtime_id: handle.runtime_id,

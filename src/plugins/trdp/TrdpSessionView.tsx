@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { useOfflineCapture } from "./useOfflineCapture";
+import { open } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../context/SessionContext";
 import { useUnsavedDraft } from "../../context/UnsavedDraftContext";
@@ -27,7 +28,6 @@ import {
   workspaceFromDraft,
   type CaptureFlowSummary,
   type CaptureInterface,
-  type CaptureResult,
   type CaptureSummary,
   type DecodedDataset,
   type EncodedDataset,
@@ -101,7 +101,10 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
   const [captureSource, setCaptureSource] = useState<"offline" | "live" | null>(null);
   const [captureRunning, setCaptureRunning] = useState(false);
   const captureRunningRef = useRef(false);
-  const [captureTransitioning, setCaptureTransitioning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [liveTransitioning, setCaptureTransitioning] = useState(false);
+  const { opening, openOffline } = useOfflineCapture(sessionId, tab?.runtimeId, captureIdRef, captureRunningRef, setError);
+  const captureTransitioning = opening || liveTransitioning;
   const captureTransitioningRef = useRef(false);
   const viewMountedRef = useRef(true);
 
@@ -154,7 +157,6 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
   const [selectedPacket, setSelectedPacket] = useState<TrdpEvent | null>(null);
   const mdRequestStartedUs = useRef(new Map<string, number>());
   const [structuredEditor, setStructuredEditor] = useState<StructuredEditor | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [selectedPdObjectId, setSelectedPdObjectId] = useState<string | null>(null);
   const [selectedMdObjectId, setSelectedMdObjectId] = useState<string | null>(null);
   const [pdFilter, setPdFilter] = useState<"all" | "publisher" | "subscriber" | "request">("all");
@@ -589,6 +591,7 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
       offset,
       limit: count,
     });
+    if (!viewMountedRef.current || captureIdRef.current !== id) return;
     setPacketPage(page);
     setPagedPackets(packets.slice().reverse());
     setSelectedPacket(null);
@@ -746,38 +749,36 @@ export default function TrdpSessionView({ sessionId }: { sessionId: string }) {
 
   async function openCapture() {
     if (captureRunning || captureTransitioning) return;
-    const path = await open({ multiple: false, filters: [{ name: "Packet Capture", extensions: ["pcap", "pcapng"] }] });
-    if (typeof path !== "string") return;
     const pdPort = paramNumber(params, "pd_port", 17224);
-    const mdPorts = [...new Set([paramNumber(params, "md_udp_port", 17225), paramNumber(params, "md_tcp_port", 17225)])];
-    const expectedCycles = Object.fromEntries(expectedCycleByComId);
-    const result = await invoke<CaptureResult>("trdp_open_capture", {
-      path,
+    await openOffline({
       pdPorts: [pdPort],
-      mdPorts,
-      expectedCycles,
+      mdPorts: [...new Set([paramNumber(params, "md_udp_port", 17225), paramNumber(params, "md_tcp_port", 17225)])],
+      expectedCycles: Object.fromEntries(expectedCycleByComId),
+    }, async result => {
+      adoptCapture(result.capture_id);
+      setCaptureSource("offline");
+      updateCaptureRunning(false);
+      setCaptureFrameCount(result.frame_count);
+      setCapturePacketCount(result.packet_count);
+      setCaptureDroppedFrames(result.dropped_frames);
+      setCaptureFlows(result.flows.map(flowRowFromSummary));
+      setEvents(result.packets.slice(-5000));
+      setPacketPage(0);
+      setPagedPackets(result.packets.slice(-PACKET_PAGE_SIZE).reverse());
+      setSelectedPacket(null);
+      setDecoded(null);
+      setPage("analysis");
+      await loadOfflinePacketPage(0, result.capture_id, result.packet_count);
     });
-    adoptCapture(result.capture_id);
-    setCaptureSource("offline");
-    updateCaptureRunning(false);
-    setCaptureFrameCount(result.frame_count);
-    setCapturePacketCount(result.packet_count);
-    setCaptureDroppedFrames(result.dropped_frames);
-    setCaptureFlows(result.flows.map(flowRowFromSummary));
-    setEvents(result.packets.slice(-5000));
-    setPacketPage(0);
-    setPagedPackets(result.packets.slice(-PACKET_PAGE_SIZE).reverse());
-    setSelectedPacket(null);
-    setDecoded(null);
-    setPage("analysis");
-    await loadOfflinePacketPage(0, result.capture_id, result.packet_count);
   }
 
   async function saveCapture() {
     if (!captureId) return;
-    const path = await save({ filters: [{ name: "PCAPNG", extensions: ["pcapng"] }] });
-    if (!path) return;
-    await invoke("trdp_save_capture", { path, captureId });
+    try {
+      await invoke("trdp_save_capture", { captureId });
+    } catch (cause) {
+      setError(formatAppError(cause));
+    }
   }
 
   async function importXml() {

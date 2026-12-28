@@ -412,49 +412,59 @@ impl AggregateQueue {
         }
     }
 
-    /// Push TCP peer RX. Waits a bounded time for capacity so TCP bytes are preserved under
-    /// transient load; a stalled consumer turns into an explicit gap + connection close. Once the
-    /// stream is corrupted, no further TCP bytes are enqueued after the gap: their counts are
-    /// folded into that trailing gap so accepted data is delivered before the gap and close.
-    fn push_lossless(&self, payload: Vec<u8>) -> bool {
+    #[cfg(test)]
+    fn push_lossless(&self, mut data: Vec<u8>) -> bool {
+        let deadline = Instant::now() + self.push_timeout;
+        loop {
+            match self.offer_tcp(data, deadline) {
+                Ok(accepted) => return accepted,
+                Err(pending) => data = pending,
+            }
+        }
+    }
+
+    /// Wait at most one actor slice. A full queue returns ownership to the peer
+    /// so a write from the root can be acknowledged before the root drains RX.
+    fn offer_tcp(&self, payload: Vec<u8>, deadline: Instant) -> Result<bool, Vec<u8>> {
         if payload.is_empty() {
-            return true;
+            return Ok(true);
         }
         let capacity = self.capacity;
         let bytes = payload.len() as u64;
         let mut inner = match self.inner.lock() {
             Ok(inner) => inner,
-            Err(_) => return false,
+            Err(_) => return Ok(false),
         };
-        let deadline = Instant::now() + self.push_timeout;
-        while inner.data_count >= capacity && !inner.closed && !inner.tcp_corrupted {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            let (guard, _) = match self.space_ready.wait_timeout(inner, remaining) {
-                Ok(result) => result,
-                Err(_) => return false,
+        if inner.data_count >= capacity && !inner.closed && !inner.tcp_corrupted {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(2));
+            let Ok((guard, _)) = self.space_ready.wait_timeout(inner, wait) else {
+                return Ok(false);
             };
             inner = guard;
         }
         if inner.closed {
-            return false;
+            return Ok(false);
         }
         if inner.tcp_corrupted {
             Self::record_gap_locked(&mut inner, 1, bytes);
             self.data_ready.notify_one();
-            return false;
+            return Ok(false);
         }
         if inner.data_count >= capacity {
+            if Instant::now() < deadline {
+                return Err(payload);
+            }
             Self::record_gap_locked(&mut inner, 1, bytes);
             inner.tcp_corrupted = true;
             self.data_ready.notify_one();
-            return false;
+            return Ok(false);
         }
         inner.entries.push_back(AggregateEntry::Data(payload));
         inner.data_count += 1;
         self.data_ready.notify_one();
-        true
+        Ok(true)
     }
 
     /// Push UDP datagram RX. UDP has no ordered stream to corrupt; a full bounded queue becomes
@@ -740,6 +750,49 @@ fn client_limit_reached(max_clients: usize, connected_peers: usize) -> bool {
     max_clients > 0 && connected_peers >= max_clients
 }
 
+/// Mirror at the socket boundary, before the peer actor fans out to optional UI subscribers.
+struct PeerIngress {
+    driver: TcpDriver,
+    aggregate: Arc<AggregateQueue>,
+    published: Arc<AtomicBool>,
+    pending: Option<(Vec<u8>, Instant)>,
+}
+
+impl BlockingByteStream for PeerIngress {
+    fn read(&mut self, buf: &mut [u8]) -> Result<ReadStatus, TransportError> {
+        if !self.published.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+            return Ok(ReadStatus::Idle);
+        }
+        if let Some((data, deadline)) = self.pending.take() {
+            if let Err(data) = self.aggregate.offer_tcp(data, deadline) {
+                self.pending = Some((data, deadline));
+                return Ok(ReadStatus::Idle);
+            }
+        }
+        let status = self.driver.read(buf)?;
+        if let ReadStatus::Data(n) = status {
+            let deadline = Instant::now() + self.aggregate.push_timeout;
+            if let Err(data) = self.aggregate.offer_tcp(buf[..n].to_vec(), deadline) {
+                self.pending = Some((data, deadline));
+            }
+        }
+        Ok(status)
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        self.driver.write_all(data)
+    }
+
+    fn flush(&mut self) -> Result<(), TransportError> {
+        self.driver.flush()
+    }
+
+    fn shutdown(&mut self) -> Result<(), TransportError> {
+        self.driver.shutdown()
+    }
+}
+
 fn register_tcp_peer(
     app: &tauri::AppHandle,
     parent_identity: &RuntimeIdentity,
@@ -758,7 +811,13 @@ fn register_tcp_peer(
         .local_addr()
         .map(|value| value.to_string())
         .unwrap_or_else(|_| "unknown".to_string());
-    let runtime = DataPlaneRuntime::spawn(Box::new(driver));
+    let published = Arc::new(AtomicBool::new(false));
+    let runtime = DataPlaneRuntime::spawn(Box::new(PeerIngress {
+        driver,
+        aggregate,
+        published: published.clone(),
+        pending: None,
+    }));
     let channel_id = uuid::Uuid::new_v4().to_string();
     let child_identity = parent_identity.for_session(channel_id.clone());
     let index = core.next_peer_index.fetch_add(1, Ordering::Relaxed);
@@ -793,11 +852,9 @@ fn register_tcp_peer(
     let encoding_log = encoding.clone();
     let data_mode_log = data_mode.clone();
     let on_data: Box<dyn Fn(RuntimeIdentity, Vec<u8>) + Send> = Box::new(move |identity, data| {
-        let mirror_payload = data.clone();
         let should_log = crate::kernel::log_engine::session_log_is_active(&identity.session_id);
         let log_payload = if should_log { Some(data.clone()) } else { None };
         batcher.push(identity.clone(), data);
-        aggregate.push_lossless(mirror_payload);
         if let Some(payload) = log_payload {
             crate::kernel::log_engine::try_send_session_log(
                 &log_tx,
@@ -938,6 +995,7 @@ fn register_tcp_peer(
         .lock()
         .map_err(|error| error.to_string())?
         .activate_data_plane(&child_identity)?;
+    published.store(true, Ordering::Release);
     Ok(channel_id)
 }
 
@@ -1217,6 +1275,81 @@ mod tests {
         assert!(!client_limit_reached(0, 10_000));
         assert!(!client_limit_reached(3, 2));
         assert!(client_limit_reached(3, 3));
+    }
+
+    #[test]
+    fn peer_ingress_mirrors_without_a_display_subscriber() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let aggregate = Arc::new(AggregateQueue::new(4, Duration::from_millis(20)));
+        let published = Arc::new(AtomicBool::new(false));
+        let mut peer = PeerIngress {
+            published: published.clone(),
+            pending: None,
+            driver: TcpDriver::from_stream(stream, &TcpConnectConfig::default()).unwrap(),
+            aggregate: aggregate.clone(),
+        };
+        sender.write_all(b"ab").unwrap();
+        sender.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut buf = [0; 1];
+        assert_eq!(peer.read(&mut buf).unwrap(), ReadStatus::Idle);
+        assert!(matches!(
+            aggregate.pop_timeout(Duration::ZERO),
+            AggregatePop::Timeout
+        ));
+        published.store(true, Ordering::Release);
+        for byte in b"ab" {
+            assert_eq!(peer.read(&mut buf).unwrap(), ReadStatus::Data(1));
+            assert_eq!(buf[0], *byte);
+            assert!(matches!(
+                aggregate.pop_timeout(Duration::ZERO),
+                AggregatePop::Data(data) if data == buf
+            ));
+        }
+        assert_eq!(peer.read(&mut buf).unwrap(), ReadStatus::Eof);
+        assert!(matches!(
+            aggregate.pop_timeout(Duration::ZERO),
+            AggregatePop::Timeout
+        ));
+    }
+
+    #[test]
+    fn peer_can_ack_a_reply_while_its_root_queue_is_full() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let aggregate = Arc::new(AggregateQueue::new(1, Duration::from_secs(2)));
+        let mut peer = PeerIngress {
+            driver: TcpDriver::from_stream(stream, &TcpConnectConfig::default()).unwrap(),
+            aggregate: aggregate.clone(),
+            published: Arc::new(AtomicBool::new(true)),
+            pending: None,
+        };
+        assert!(aggregate.push_lossless(vec![1]));
+        client.write_all(&[2]).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut buf = [0; 1];
+        assert_eq!(peer.read(&mut buf).unwrap(), ReadStatus::Data(1));
+        assert_eq!(peer.read(&mut buf).unwrap(), ReadStatus::Idle);
+        peer.write_all(b"r").unwrap();
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, *b"r");
+        assert!(
+            matches!(aggregate.pop_timeout(Duration::ZERO), AggregatePop::Data(data) if data == [1])
+        );
+        assert_eq!(peer.read(&mut buf).unwrap(), ReadStatus::Eof);
+        assert!(
+            matches!(aggregate.pop_timeout(Duration::ZERO), AggregatePop::Data(data) if data == [2])
+        );
+        assert!(!aggregate.tcp_corrupted());
     }
 
     #[test]

@@ -2175,3 +2175,28 @@ fn post_commit_emission_failure_keeps_the_committed_result() {
     assert_eq!(returned.removed_tag_count, 1);
     assert_eq!(returned.removed_template_count, 1);
 }
+
+#[test]
+fn definition_commit_does_not_align_a_different_asset_on_the_same_runtime() {
+    let mut store = SessionStore::new();
+    let id = uuid::Uuid::new_v4().to_string();
+    let original = serde_json::json!({"objects":[]});
+    let runtime = bind_plugin_instance(
+        &mut store,
+        &id,
+        "trdp",
+        Some("asset-b"),
+        original.clone(),
+        2,
+    );
+    align_committed_definition(
+        &mut store,
+        &id,
+        runtime,
+        "asset-a",
+        &serde_json::json!({"stale":true}),
+        3,
+    );
+    assert_eq!(store.instance_definition(&id), Some((original, 2)));
+    assert!(write_temporary_instance_definition(&mut store, &id, runtime, 2, Value::Null).is_err());
+}

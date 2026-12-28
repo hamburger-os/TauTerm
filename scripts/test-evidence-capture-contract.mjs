@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import {
   MAX_REPLAY_STEP_DELAY_MS,
   REPLAY_FILTER_KINDS,
+  appendReplayPage,
   buildProtocolInspectPayload,
   bytesToHexPreview,
   bytesToTextPreview,
@@ -576,6 +577,25 @@ assert.match(
   "seq jump estimates must be clamped against the archive size before requestWindow",
 );
 
+{
+  let pages = [];
+  for (let i = 0; i < 500; ++i) {
+    const next = appendReplayPage(pages, { offset: i, events: [historyPage0.events[0]] });
+    assert.ok(next.length <= 4);
+    if (i > 0) {
+      const plan = planReplayTerminalSync({
+        previous: { pages, cursor: i - 1, includeTx: false },
+        next: { pages: next, cursor: i, includeTx: false },
+        appendedFromPages: pages.length,
+      });
+      assert.equal(plan.mode, "incremental");
+      assert.equal(plan.fromExclusive, i - 1);
+    }
+    pages = next;
+  }
+  assert.equal(pages[0].offset, 496);
+}
+
 // 7b. Terminal incremental append (F4) and instant batching (F8)
 assert.match(replaySource, /planReplayTerminalSync\(/, "terminal sync must plan incremental vs rebuild explicitly");
 assert.match(replaySource, /collectReplayChunksFromPages\(/, "terminal history pages must be rendered by range");
@@ -592,7 +612,7 @@ assert.doesNotMatch(
 assert.match(replaySource, /nextReplayPlaybackAction\(/, "playback decisions must be centralized and testable");
 assert.match(
   replaySource,
-  /speed === "instant" \? \{ kind: "end" \} : \{ kind: "first" \}/,
+  /speed === "instant" \? \{ kind: "end" \} : \{ kind: "start" \}/,
   "instant auto-advance must jump directly to the end of the next window",
 );
 assert.match(

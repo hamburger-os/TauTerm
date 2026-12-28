@@ -68,7 +68,7 @@ iperf 是自包含测试 Session，承载测试配置、运行过程、结果和
 - TCP peer 使用公共 DataPlane/SessionIo 生命周期；父监听器关闭时级联清理 peer，单 peer 关闭不反向关闭监听器。
 - Network aggregate DataPlane 只为 Session 级脚本/自动回复提供统一接收与发送语义；来源地址、peer ID 等协议视图信息仍归 Network 模块。
 - Network Debug 的目标选择必须被手动发送和脚本共享；目标同步属于运行时副作用，只能发生在已连接 Network Debug 会话。
-- **已知 ingress 边界（v0.7.2）：** TCP peer 的展示 pump 与根 aggregate 镜像当前共用同一个订阅/回调链；若 UI 长时间阻塞导致 peer 展示订阅先被摘除，peer 后续读取的字节可能在到达 aggregate 前随连接终止丢失，且不会形成 aggregate Gap。彻底的入口隔离（aggregate 自有 EmitGap 订阅或 actor 级镜像通道）仍是后续架构项；root disconnect 收敛不代表该边界已关闭。
+- TCP peer 完成注册、发布和激活后才读取首包。套接字读取结果直接镜像给根 aggregate，不依赖展示订阅。根队列满时每个 peer 最多暂存一批，暂停后续读取并分段等待，期间仍可确认根发来的写操作。重试沿用首次入队的截止时间。
 - TFTP/iperf 的工作台可见性与常驻服务端连接状态分离；是否允许断连使用由插件的 Workspace contribution 声明，公共 Workspace 不写协议特例。
 - Network/TFTP/iperf 的私有工作台、状态展示和工具组件归各自 `src/plugins/<id>/` 所有；`src/components/` 只保留跨插件共享 UI。
 - TFTP 的保护策略以保守默认值、显式开关和就地风险确认为主；高风险组合必须清楚可见且在启动服务端前得到显式确认，但不额外弹出第二套确认窗口。

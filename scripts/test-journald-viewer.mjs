@@ -54,6 +54,11 @@ assert.match(
   /let outcome = run_journald_export_task[\s\S]*drop\(guard\);[\s\S]*match outcome/,
 );
 
+assert.doesNotMatch(source.client, /filePath/);
+assert.match(source.backend, /blocking_save_file/);
+assert.match(source.backend, /create_new\(true\)/);
+assert.doesNotMatch(source.backend, /remove_file\(target_path\)/);
+
 // IPC is batched on the Rust side; the frontend no longer consumes a per-entry event.
 assert.match(source.backend, /journald:batch/);
 assert.match(source.stream, /journald:batch/);

@@ -29,16 +29,13 @@ pub struct ExecOutput {
 impl ExecOutput {
     pub fn failure_message(&self, command: &str) -> String {
         let stderr = String::from_utf8_lossy(&self.stderr).trim().to_string();
+        let Some(status) = self.exit_status else {
+            return format!("{command} closed without an exit status: {stderr}");
+        };
         if stderr.is_empty() {
-            format!(
-                "{command} exited with status {}",
-                self.exit_status.unwrap_or(u32::MAX)
-            )
+            format!("{command} exited with status {status}")
         } else {
-            format!(
-                "{command} exited with status {}: {stderr}",
-                self.exit_status.unwrap_or(u32::MAX)
-            )
+            format!("{command} exited with status {status}: {stderr}")
         }
     }
 }
@@ -107,16 +104,8 @@ pub async fn run(
     command: &str,
     limits: &ExecLimits,
 ) -> Result<ExecOutput, ExecError> {
-    let mut channel = open(handle, command).await?;
-    collect(&mut channel, limits).await
-}
-
-/// 收集一条已打开的 exec 通道的完整输出。
-pub async fn collect(
-    channel: &mut Channel<Msg>,
-    limits: &ExecLimits,
-) -> Result<ExecOutput, ExecError> {
-    let collect = async {
+    let execute = async {
+        let mut channel = open(handle, command).await?;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut exit_status = None;
@@ -153,7 +142,7 @@ pub async fn collect(
         })
     };
 
-    tokio::time::timeout(limits.timeout, collect)
+    tokio::time::timeout(limits.timeout, execute)
         .await
         .map_err(|_| ExecError::Timeout)?
 }

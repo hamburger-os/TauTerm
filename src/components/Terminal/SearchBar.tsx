@@ -10,6 +10,7 @@ import {
   MAX_SEARCH_MATCHES,
   reconcileSearchMatchIndex,
   refreshSearchScan,
+  scanSettledHistory,
   searchRefreshDelayMs,
   type SearchMatch,
   type SearchScanState,
@@ -209,7 +210,30 @@ export default function SearchBar({
       setResults({ terminal, regex, matches: state.matches, truncated: state.truncated, stale: false });
     };
 
+    let verification: ReturnType<typeof setTimeout> | undefined;
+    const cancelVerification = () => clearTimeout(verification);
+    const verifyHistory = (state: SearchScanState) => {
+      if (!state.guardStartRow) return;
+      const scan = scanSettledHistory(terminal.buffer.active, regex);
+      const step = () => {
+        if (cancelled || scanStateRef.current !== state) return;
+        const result = scan.next();
+        if (!result.done) {
+          verification = setTimeout(step, 0);
+          return;
+        }
+        const checked = result.value;
+        if (checked.truncated !== state.truncated || checked.matches.length !== state.matches.length ||
+            checked.matches.some((match, index) => {
+              const old = state.matches[index];
+              return match.line !== old.line || match.col !== old.col || match.length !== old.length;
+            })) publish(checked, 0);
+      };
+      verification = setTimeout(step, 800);
+    };
+
     const runScan = (forceFull: boolean) => {
+      cancelVerification();
       if (cancelled) return;
       const active = terminal.buffer.active;
       const previous = scanStateRef.current;
@@ -241,6 +265,7 @@ export default function SearchBar({
       const automaticHeavyScan = !forceFull && previous !== null && (outcome.fullRescan || duration > 8);
       scanCostRef.current = automaticHeavyScan ? duration : 0;
       publish(outcome.state, outcome.droppedLeadingMatches);
+      if (!outcome.fullRescan) verifyHistory(outcome.state);
     };
 
     const scheduler = createSearchScanScheduler({
@@ -264,7 +289,7 @@ export default function SearchBar({
     };
 
     disposables.push(
-      terminal.onWriteParsed(() => scheduler.noteWrite()),
+      terminal.onWriteParsed(() => { cancelVerification(); scheduler.noteWrite(); }),
       terminal.buffer.onBufferChange(() => invalidateAndSchedule("reset")),
       terminal.onResize(() => invalidateAndSchedule("resize")),
       terminal.onScroll(() => {
@@ -282,6 +307,7 @@ export default function SearchBar({
 
     return () => {
       cancelled = true;
+      cancelVerification();
       scheduler.dispose();
       for (const disposable of disposables) disposable.dispose();
       disposeMarkers();

@@ -439,7 +439,6 @@ pub struct JournaldQueryRequest {
 pub struct JournaldExportRequest {
     pub session_id: String,
     pub runtime_id: crate::session::RuntimeId,
-    pub file_path: String,
     pub level: Option<String>,
     pub keyword: Option<String>,
     pub unit: Option<String>,
@@ -962,7 +961,6 @@ pub async fn start_journald_export(
     let JournaldExportRequest {
         session_id,
         runtime_id,
-        file_path,
         level,
         keyword,
         unit,
@@ -998,7 +996,6 @@ pub async fn start_journald_export(
             runtime_id,
         },
         &filters,
-        file_path,
         Some(completion),
     )
     .await;

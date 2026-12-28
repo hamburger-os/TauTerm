@@ -11,6 +11,7 @@ import {
   type ReactNode,
   type UIEvent as ReactUIEvent,
 } from "react";
+import { flushSync } from "react-dom";
 import type { LibraryRow } from "../../core/session-library-query";
 import styles from "./SessionLibrary.module.css";
 
@@ -85,8 +86,15 @@ const LibraryVirtualList = memo(forwardRef<LibraryVirtualListHandle, LibraryVirt
 
     const handleScroll = useCallback((event: ReactUIEvent<HTMLDivElement>) => {
       const next = event.currentTarget.scrollTop;
-      setScrollTop(prev => (prev === next ? prev : next));
-    }, []);
+      // A thumb jump beyond the mounted rows would paint an empty viewport
+      // before the deferred scroll update. Keep ordinary scrolling batched.
+      if (rows.length >= VIRTUAL_THRESHOLD &&
+          Math.abs(next - scrollTop) >= viewportHeight + OVERSCAN * LIBRARY_ROW_HEIGHT) {
+        flushSync(() => setScrollTop(next));
+      } else {
+        setScrollTop(next);
+      }
+    }, [rows.length, scrollTop, viewportHeight]);
 
     const virtual = rows.length >= VIRTUAL_THRESHOLD;
     const start = virtual ? Math.max(0, Math.floor(scrollTop / LIBRARY_ROW_HEIGHT) - OVERSCAN) : 0;

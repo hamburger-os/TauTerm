@@ -646,7 +646,11 @@ impl RttShared {
                 }
             },
         );
-        Ok(RttAutomationRx { subscription })
+        Ok(RttAutomationRx {
+            subscription,
+            next_offset: None,
+            pending: None,
+        })
     }
 }
 
@@ -1196,14 +1200,31 @@ impl RttRuntime {
 }
 
 struct RttAutomationRx {
+    next_offset: Option<u64>,
+    pending: Option<Vec<u8>>,
     subscription: ObservationSubscription<StoredRttChunk>,
 }
 
 impl AutomationRx for RttAutomationRx {
     fn try_recv(&mut self) -> Result<AutomationRxEvent, mpsc::TryRecvError> {
-        self.subscription
-            .try_recv()
-            .map(|chunk| AutomationRxEvent::Data(chunk.data))
+        if let Some(data) = self.pending.take() {
+            return Ok(AutomationRxEvent::Data(data));
+        }
+        let chunk = self.subscription.try_recv()?;
+        // Global sequence numbers include unrelated channels. Only this channel's
+        // byte offset identifies a real discontinuity after the subscription starts.
+        let next = chunk.channel_offset.saturating_add(chunk.data.len() as u64);
+        if let Some(expected) = self.next_offset.replace(next) {
+            if chunk.channel_offset != expected {
+                self.pending = Some(chunk.data);
+                return Ok(AutomationRxEvent::Gap {
+                    dropped_events: 1,
+                    dropped_bytes: chunk.channel_offset.saturating_sub(expected),
+                    reason: "rtt_automation_discontinuity",
+                });
+            }
+        }
+        Ok(AutomationRxEvent::Data(chunk.data))
     }
 }
 
@@ -1479,6 +1500,29 @@ mod tests {
             subscription.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn automation_gap_precedes_post_loss_bytes() {
+        let source = ObservationSource::new(1);
+        let mut rx = RttAutomationRx {
+            subscription: source.subscribe_filtered(|_| true, |_| {}),
+            next_offset: None,
+            pending: None,
+        };
+        source.publish(&chunk(1, 3));
+        source.publish(&chunk(2, 3));
+        assert!(matches!(rx.try_recv(), Ok(AutomationRxEvent::Data(_))));
+        source.publish(&chunk(3, 3));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AutomationRxEvent::Gap {
+                dropped_bytes: 3,
+                ..
+            })
+        ));
+        assert!(matches!(rx.try_recv(), Ok(AutomationRxEvent::Data(_))));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 
     #[test]

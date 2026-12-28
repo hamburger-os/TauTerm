@@ -626,6 +626,7 @@
     "ruleNamePlaceholder": "Rule name",
     "patternPlaceholder": "Text or regex pattern",
     "patternTooLong": "Pattern exceeds the 512-character limit",
+    "scope": "Highlight scope",
     "scopeMatch": "Match",
     "scopeLine": "Whole line",
     "color": "Highlight color",
@@ -713,6 +714,12 @@
     "markerJumpChip": "Marker #{{seq}}"
   },
   "plotter": {
+    "presets": {
+      "keyValue": "Key-Value Auto (k=v / k:v)",
+      "csv": "CSV 3-Channel (c0, c1, c2)",
+      "json": "JSON Sensor (temp / hum / volt)",
+      "binary": "Binary Fixed 4B (u16 LE × 2)"
+    },
     "title": "Quick Plotter",
     "profile": "Extractor profile",
     "start": "Start",
@@ -2794,6 +2801,7 @@
     "core_not_found": "The requested core was not found on the target.",
     "firmware_file_unavailable": "The firmware file is unavailable.",
     "firmware_artifact_invalid": "The firmware artifact is not valid.",
+    "rtt_automation_discontinuity": "RTT automation input was interrupted. Partial data was discarded.",
     "rtt_not_initialized": "The RTT runtime is not initialized.",
     "rtt_control_block_not_found": "No RTT control block was found in the target memory.",
     "rtt_multiple_control_blocks": "Multiple RTT control blocks were found. Use an exact address.",

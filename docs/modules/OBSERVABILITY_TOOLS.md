@@ -74,7 +74,7 @@ Session Data Log 与 System Log 的安全边界不同：Session Data Log 的用�
 - **单一容量合同与能力门禁**：容量只由后端 `evidence_capture_limits` 拥有：最小 64 MB、最大 512 MB、默认 256 MB、档位 64/128/256/512 MB。写入端在每条记录前检查大小并为 `end` 预留空间，保证文件不超过 `maxBytes`；回放上限复用同一常量，任何合法配置的抓包文件都可回放。只有 manifest 声明 `evidence_capture` 且确认真实字节源的插件（serial/ssh/telnet/network/local-shell/rtt）可以开始抓包；后端命令独立校验 capability，不依赖前端隐藏按钮。
 - **与展示路径解耦**：对于拥有主 `DataPlane` 的会话，抓包在 `spawn_blocking` worker 中通过 `SessionIo::subscribe_with_filter(..., SubscriptionFilter::evidence())` 以独立订阅者接入 RX/TX/Gap，并在 actor 确认订阅已安装后才调用 `start_capture`，因此抓包启动后的首批字节不会因注册竞态漏记，等待期间也不会持有 `SessionStore` 锁或阻塞 WebView 线程；对于 Network TCP 子对端转发 TX、UDP 直接发送、RTT 多通道和串口控制线事件，通过 `EvidenceCaptureManager` 侧通道按当前 `RuntimeId` 代次围栏写入。侧通道有界队列满时累计丢弃并在写线程可继续时落为显式 `gap`；订阅关闭时若仍有未交付的 transport Gap，`BacklogExceeded` 携带未上报计数并在写线程结束前落为 `gap`，不得随通道消失。
 - **有损工作保护**：运行中的抓包以 `evidence_capture` 活动租约向 `SessionStore` 注册，参与断开前与退出前的统一 WorkGuard 确认；排空或断开时会停止写线程、flush 并同步写入 `end` 尾记录后释放租约。
-- **独立只读回放器**：`CaptureReplayOverlay` 以受控只读模式打开抓包档案（打开/导出副本均由 Rust 原生文件对话框完成，WebView 不提交任意磁盘路径），仅对崩溃导致的尾部残缺行容错并显式告警；读取到第一条损坏行即停止加载其后记录，绝不在未记录缺口的情况下跨损坏行拼接 RX。时间轴以 2000 条窗口分页加载，导航以**已加载窗口**为真值：加载期间锁定翻页/跳转/播放并在成功后应用待跳转游标，Marker 与 Gap 通过全量索引精确跳转（跳过损坏行导致索引漂移时以序号定位）；追加窗口按增量继续终端回放而非重建全部历史，`instant` 速度以窗口为单位批量推进。复用 `TerminalSurface`（`inputEnabled={false}`）只读重放；事件表按类型（含 `end`）与关键词过滤分页，搜索输入经过防抖并显示等待状态，预览只解码所需 Base64 前缀并按页缓存；离线波形页的结果/错误绑定当前档案与提取规则签名，切换方案或分析失败时不保留旧曲线；支持单帧一键送入右侧 `Protocol Inspector`。短窗口下允许堆叠区域收缩并在对话框主体内滚动，保证事件表分页与跳转控件可达。
+- **独立只读回放器**：`CaptureReplayOverlay` 以受控只读模式打开抓包档案（打开/导出副本均由 Rust 原生文件对话框完成，WebView 不提交任意磁盘路径），仅对崩溃导致的尾部残缺行容错并显式告警；读取到第一条损坏行即停止加载其后记录，绝不在未记录缺口的情况下跨损坏行拼接 RX。后台保存不可变原始字节与行偏移索引，按页解析事件，离线波形逐条读取，损坏的 Base64 标记为缺口。时间轴以 2000 条窗口分页加载，最多保留最近四页，导航以**已加载窗口**为真值：加载期间锁定翻页/跳转/播放并在成功后应用待跳转游标，Marker 与 Gap 通过全量索引精确跳转（跳过损坏行导致索引漂移时以序号定位）；追加窗口按增量继续终端回放而非重建全部历史，`instant` 速度以窗口为单位批量推进。复用 `TerminalSurface`（`inputEnabled={false}`）只读重放；事件表按类型（含 `end`）与关键词过滤分页，搜索输入经过防抖并显示等待状态，预览只解码所需 Base64 前缀并按页缓存；离线波形页的结果/错误绑定当前档案与提取规则签名，切换方案或分析失败时不保留旧曲线；支持单帧一键送入右侧 `Protocol Inspector`。短窗口下允许堆叠区域收缩并在对话框主体内滚动，保证事件表分页与跳转控件可达。
 
 ### 共享信号提取管线与快捷波形图（Signal Pipeline & Quick Plotter）
 
@@ -164,9 +164,11 @@ flowchart TB
 
 ## 设计边界
 
+实时证据抓包只创建新文件，选择已有路径会拒绝启动。导出副本和波形 CSV 在写入完成后原子替换目标。回放中导出使用打开时的原始字节快照，保存期间关闭回放或替换源文件不会改变副本。最近抓包列表直接从对应文件复制。按时间回放跨页时沿用上一页末条的单调时间；瞬时模式仍整页推进。波形方案在加载时检查分帧、提取器及嵌套字段，丢弃无效或重复的方案。拖拽由发起操作的指针持有，失焦或取消时结束。
+
 - 高频数据批处理不能改变字节顺序和 Session 归属。
 - 丢包、队列满、磁盘失败或截断必须可观察，不能静默制造“完整数据”的假象。
-- Evidence Capture 的已知边界（v0.7.2）：TCP peer aggregate ingress 与展示 pump 共用订阅时的丢失窗口由 [NETWORK.md](NETWORK.md#设计边界) 拥有。Inline X/Y/ZModem 等独占传输期间，transfer 自身的字节不经过共享 DataPlane，因此证据只记录 `exclusive_lease` 边界 Gap，不包含传输载荷；独占交接/关闭时的自动 BREAK 清除也尚未写入 `control` 记录，后续版本如要求完整抓包需由传输层显式导出或建立独立证据旁路。证据/信号读取遇到长时间阻塞写时，订阅确认与关闭等待没有独立超时。回放器当前将档案（受 512 MB 上限约束）整体装载并按窗口查询；超大档案的内存与搜索成本仍是后续优化项。
+- Evidence Capture 的已知边界（v0.7.2）：Inline X/Y/ZModem 等独占传输期间，transfer 自身的字节不经过共享 DataPlane，因此证据只记录 `exclusive_lease` 边界 Gap，不包含传输载荷；独占交接/关闭时的自动 BREAK 清除也尚未写入 `control` 记录，后续版本如要求完整抓包需由传输层显式导出或建立独立证据旁路。订阅确认受 [传输层超时](TRANSPORT_RUNTIME.md) 约束。文件系统写入卡住时，等待写线程收尾仍无独立时限。回放器当前将档案（受 512 MB 上限约束）整体装载并按窗口查询；超大档案的内存与搜索成本仍是后续优化项。
 - 未启动 Session Log 的会话不能占用日志队列；能够提前判断的通信热路径还应避免构造日志 payload。
 - 活动日志文件只允许 append/flush/close/rotate，不允许 retention 或容量维护原地改写。
 - System Log 必须经过统一 sanitizer；Session Data Log 则保持真实线路字节，不把两种安全语义混为一谈。

@@ -89,14 +89,12 @@ export async function queryJournalHistory(
 export async function startJournalExport(
   sessionId: string,
   runtimeId: string,
-  filePath: string,
   filter: JournaldFilter,
 ): Promise<void> {
   await invoke<void>("start_journald_export", {
     request: {
       sessionId,
       runtimeId,
-      filePath,
       level: filter.level ?? null,
       keyword: keywordForBackend(filter),
       unit: filter.unit?.trim() || null,

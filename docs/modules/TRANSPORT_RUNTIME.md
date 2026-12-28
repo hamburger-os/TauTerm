@@ -52,6 +52,8 @@ Transport 不使用一个万能接口硬塞所有能力。基础语义分为：
 
 需要透明字节完整性的消费者必须让自己的下游阻塞与 DataPlane pump 隔离，并根据协议/线速选择有依据的有限 burst 容量；如果 subscription 本身仍被摘除，则把明确的终止原因作为自身失败向上层暴露，不能静默丢 chunk 后继续伪装正常。关闭广播同样使用非阻塞发送：先尝试交付所有已累计但未上报的 Gap，再发送 `Closed`；若队列仍满，消费者被摘除，但 `DataPlaneSubscriptionEnd::BacklogExceeded` 必须携带 `unreported_gap_events` / `unreported_gap_bytes`，消费者在 channel 断开后据此补记证据。Runtime 停止路径也先尝试交付 pending Gap，无法交付时同样转为带未上报计数的 `BacklogExceeded`；不能让 transport actor 在 shutdown 路径上阻塞或死锁。
 
+订阅使用非阻塞入队，队列满时立即返回 Busy。需要确认的订阅最多等待 5 秒，超时与通道关闭分别返回 Timeout 和 RemoteClosed。迟到的确认若无人接收，actor 移除对应订阅。
+
 普通共享写入和终端 resize 使用**确认式 ACK**：调用结果只在 transport actor 实际执行底层驱动操作后完成，因此 TX 日志、终端 TX 展示和错误返回不会把“已排队”误当成“已经写入设备”。Transport 同时提供同步与异步等待入口，但两者用途严格区分：同步入口只允许 worker / Rust 内部阻塞路径使用；WebView/Tauri 高频路径必须通过 `src-tauri/src/ipc_transport.rs` 的 async command 和 SessionIo async API 等待 ACK，绝不能让同步 Tauri command 在应用主线程上执行 `recv()`。
 
 async 前端路径只在短临界区完成命令排队，然后释放异步顺序锁并等待 actor ACK。队列已满、独占租约占用或 runtime 已退出会立即返回结构化错误；共享模式底层 write/resize 失败则同时完成当前 ACK 并让 actor 进入统一 `Closed` 生命周期，Session Runtime 随后产生结构化断开事件。因此既不会冻结 UI，也不会出现“前端显示发送成功、后台稍后才发现写失败”的双重事实源。

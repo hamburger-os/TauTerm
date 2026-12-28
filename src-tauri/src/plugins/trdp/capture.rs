@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -1365,13 +1365,14 @@ fn append_pcapng_option(output: &mut Vec<u8>, code: u16, value: &[u8]) {
 }
 
 struct PcapNgWriter {
-    writer: BufWriter<File>,
+    writer: BufWriter<atomic_write_file::AtomicWriteFile>,
     interfaces: Vec<(String, u32)>,
 }
 
 impl PcapNgWriter {
     fn new(path: &Path) -> Result<Self, String> {
-        let file = File::create(path).map_err(|error| format!("创建 pcapng 失败: {error}"))?;
+        let file = atomic_write_file::AtomicWriteFile::open(path)
+            .map_err(|error| format!("创建 pcapng 失败: {error}"))?;
         let mut writer = Self {
             writer: BufWriter::new(file),
             interfaces: Vec::new(),
@@ -1460,8 +1461,10 @@ impl PcapNgWriter {
             let _ = self.ensure_interface("capture", LINKTYPE_ETHERNET)?;
         }
         self.writer
-            .flush()
-            .map_err(|error| format!("刷新 pcapng 失败: {error}"))
+            .into_inner()
+            .map_err(|error| format!("刷新 pcapng 失败: {error}"))?
+            .commit()
+            .map_err(|error| format!("提交 pcapng 失败: {error}"))
     }
 }
 
@@ -1504,52 +1507,23 @@ pub fn trdp_save_capture(path: String, capture_id: String) -> Result<(), String>
     let destination = PathBuf::from(path);
     match source {
         SaveSource::Live(frames) => save_frames(&destination, frames),
-        SaveSource::Offline(source) => {
-            let same_file = fs::canonicalize(&source)
-                .ok()
-                .zip(fs::canonicalize(&destination).ok())
-                .is_some_and(|(left, right)| left == right);
-            if !same_file {
-                return convert_capture_to_pcapng(&source, &destination);
-            }
-
-            let file_name = destination
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("capture.pcapng");
-            let token = Uuid::new_v4();
-            let temporary = destination.with_file_name(format!(".{file_name}.tauterm-{token}.tmp"));
-            let backup = destination.with_file_name(format!(".{file_name}.tauterm-{token}.backup"));
-
-            convert_capture_to_pcapng(&source, &temporary)?;
-            fs::rename(&destination, &backup)
-                .map_err(|error| format!("暂存原抓包失败: {error}"))?;
-            match fs::rename(&temporary, &destination) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&backup);
-                    Ok(())
-                }
-                Err(error) => {
-                    let restore = fs::rename(&backup, &destination);
-                    let _ = fs::remove_file(&temporary);
-                    match restore {
-                        Ok(()) => Err(format!(
-                            "写回 pcapng 失败，原抓包已恢复: {error}"
-                        )),
-                        Err(restore_error) => Err(format!(
-                            "写回 pcapng 失败且自动恢复失败: {error}; 原文件保留于 {} ({restore_error})",
-                            backup.display()
-                        )),
-                    }
-                }
-            }
-        }
+        SaveSource::Offline(source) => convert_capture_to_pcapng(&source, &destination),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_conversion_preserves_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("saved.pcapng");
+        std::fs::write(&dest, b"original").unwrap();
+        assert!(convert_capture_to_pcapng(&dir.path().join("missing"), &dest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     fn default_ports() -> (Vec<u16>, Vec<u16>) {
         (vec![STANDARD_PD_PORT], vec![STANDARD_MD_PORT])

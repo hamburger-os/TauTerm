@@ -47,7 +47,7 @@ interface CaptureStatusContextValue {
   /** Active captures keyed by sessionId. */
   activeCaptures: Record<string, EvidenceCaptureStatus>;
   /** Recently stopped captures available for immediate Replay or Export Copy. */
-  recentCaptures: EvidenceCaptureStatus[];
+  recentCaptures: RecentCapture[];
 }
 
 const CaptureContext = createContext<CaptureContextValue | null>(null);
@@ -93,7 +93,7 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
   const { showToast } = useToast();
 
   const [activeCaptures, setActiveCaptures] = useState<Record<string, EvidenceCaptureStatus>>({});
-  const [recentCaptures, setRecentCaptures] = useState<EvidenceCaptureStatus[]>([]);
+  const [recentCaptures, setRecentCaptures] = useState<RecentCapture[]>([]);
   const [activeReplay, setActiveReplay] = useState<ReplayOpenResult | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -103,9 +103,10 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
   activeReplayRef.current = activeReplay;
 
   const pushRecent = useCallback((status: EvidenceCaptureStatus) => {
+    const finishedAt = Date.now();
     setRecentCaptures(prev => {
       const filtered = prev.filter(item => item.captureId !== status.captureId);
-      return [status, ...filtered].slice(0, MAX_RECENT_CAPTURES);
+      return [{ ...status, finishedAt: prev.find(item => item.captureId === status.captureId)?.finishedAt ?? finishedAt }, ...filtered].slice(0, MAX_RECENT_CAPTURES);
     });
   }, []);
 
@@ -406,3 +407,5 @@ export function useCaptureStatus(): CaptureStatusContextValue {
   if (!ctx) throw new Error("useCaptureStatus must be used within CaptureProvider");
   return ctx;
 }
+
+type RecentCapture = EvidenceCaptureStatus & { finishedAt: number };

@@ -141,7 +141,7 @@ worker 每个 tick 只处理有界数量的控制命令；Down 写入按固定 b
 2. **Session Data Log**：用户显式开启时进入公共 LogEngine，记录为 `[RX][RTT:n]` / `[TX][RTT:n]`；
 3. **presentation batch**：短周期批量发送 WebView。
 
-历史缓存具有 per-channel 与 per-session 总预算；超限只淘汰最老历史并累计 history eviction，这属于回放保留窗口前移，不属于采集丢失，因此不作为持续黄色告警展示。AutomationRx 队列过载只累计 automation loss，presentation queue 过载只累计 presentation loss；两者都不能被描述为原始 RTT 丢失或日志丢失。Session Data Log 自身的队列/磁盘损失继续由 LogEngine 健康状态负责。**已知边界：** RTT 自有的 `RttAutomationRx` 当前只向脚本交付 chunk，过载时不合成 `AutomationRxEvent::Gap`，也不会复位脚本行缓冲；因此跨丢弃的 RTT 行拼接风险尚未像 DataPlane 会话那样关闭（详见 [TESTING](../community/TESTING.md#v072-独立设计审查未覆盖项)）。
+历史缓存具有 per-channel 与 per-session 总预算；超限只淘汰最老历史并累计 history eviction，这属于回放保留窗口前移，不属于采集丢失，因此不作为持续黄色告警展示。AutomationRx 队列过载只累计 automation loss，presentation queue 过载只累计 presentation loss；两者都不能被描述为原始 RTT 丢失或日志丢失。Session Data Log 自身的队列/磁盘损失继续由 LogEngine 健康状态负责。RTT 自动化接收按订阅通道的字节偏移判断连续性。发现缺口时先交付一个 Gap，再交付缺口后的首块，避免脚本拼接不连续的行。其他通道穿插不会触发 Gap。
 
 两个历史预算必须使用不同名称，不能当成同一个常量：**Rust host history** 是采集与回放的权威，按 Up Channel 保留 256 KiB、全会话保留 2 MiB，超限淘汰最老 chunk；数值只由 Rust Runtime 的 `HISTORY_PER_CHANNEL_BYTES` / `HISTORY_PER_SESSION_BYTES` 拥有，并通过 snapshot 的 `history_limits`（`per_channel_bytes` / `per_session_bytes`）暴露给 WebView，前端不得在 TypeScript 中复制这些数字。**WebView presentation window** 是视图重挂载时的可见回放窗口，按 Channel 保留 512 KiB、全会话保留 2 MiB，只影响前端缓存，不替代 Rust 历史、日志或采集。两者用途与所有权不同，数值也不必一致；不能用前端窗口大小推断 host 历史容量。
 

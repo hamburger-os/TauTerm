@@ -16,6 +16,7 @@ import { pluginRegistry } from "../../core/plugin-registry";
 import { ASSET_KEYS, loadAsset, subscribeAsset } from "../SendBar/assetStore";
 import SignalPlotterCanvas from "../Tools/SignalPlotterCanvas";
 import {
+  appendReplayPage,
   buildProtocolInspectPayload,
   bytesToHexPreview,
   bytesToTextPreview,
@@ -56,7 +57,7 @@ const SEARCH_DEBOUNCE_MS = 250;
 
 interface ReplayTerminalHistory {
   pages: ReplayTerminalPage[];
-  /** Leading pages shared with the previously rendered history; `null` marks a fresh history. */
+  /** Previous page count for a contiguous append; `null` marks a fresh history. */
   appendedFromPages: number | null;
 }
 
@@ -421,7 +422,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
           && previous.offset + previous.events.length === targetOffset;
         if (append) {
           setTerminalHistory(current => ({
-            pages: [...current.pages, { offset: targetOffset, events: page.events }],
+            pages: appendReplayPage(current.pages, { offset: targetOffset, events: page.events }),
             appendedFromPages: current.pages.length,
           }));
         } else {
@@ -506,7 +507,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
     includeTx: false,
   });
 
-  const globalCursorIndex = cursorIndex >= 0 ? windowOffset + cursorIndex : -1;
+  const globalCursorIndex = windowOffset + cursorIndex;
 
   const latestSyncRef = useRef({
     pages: terminalHistory.pages,
@@ -585,7 +586,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
       if (nextWindowOffset !== null) {
         requestWindow(
           nextWindowOffset,
-          speed === "instant" ? { kind: "end" } : { kind: "first" },
+          speed === "instant" ? { kind: "end" } : { kind: "start" },
           { keepPlaying: true, appendHistory: true },
         );
       }
@@ -598,14 +599,17 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
       return;
     }
     const nextIdx = cursorIndex + 1;
-    const prevMono = cursorIndex >= 0 ? timelineEvents[cursorIndex].monoNs : timelineEvents[0].monoNs;
+    const previousPage = terminalHistory.pages[terminalHistory.pages.length - 2];
+    const prevMono = timelineEvents[cursorIndex]?.monoNs
+      ?? previousPage?.events[previousPage.events.length - 1]?.monoNs
+      ?? timelineEvents[0].monoNs;
     const nextMono = timelineEvents[nextIdx].monoNs;
     const delay = computePlaybackDelayMs(prevMono, nextMono, speed);
     const timer = window.setTimeout(() => {
       setCursorIndex(nextIdx);
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [playing, timelineLoading, cursorIndex, timelineEvents, speed, nextWindowOffset, requestWindow]);
+  }, [playing, timelineLoading, cursorIndex, timelineEvents, terminalHistory, speed, nextWindowOffset, requestWindow]);
 
   const handlePlayPause = useCallback(() => {
     if (playing) {
@@ -1050,7 +1054,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                   >
                     {allProfiles.map(profile => (
                       <option key={profile.id} value={profile.id}>
-                        {profile.name}
+                        {profile.builtin ? t(profile.name) : profile.name}
                       </option>
                     ))}
                   </select>

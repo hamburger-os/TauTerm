@@ -46,15 +46,15 @@ enum UpdaterMode {
 ///
 /// Stable builds embed the canonical `/releases/latest/download/latest.json` URL;
 /// prerelease builds are compiled with `src-tauri/tauri.prerelease.conf.json` and
-/// embed the dedicated `updater-prerelease` channel manifest. Any other endpoint
-/// list (including a single mirror that merely shares the path suffix) is a custom
-/// override and is never treated as either built-in channel.
+/// embed the dedicated `updater-prerelease` channel manifest. A single nonempty mirror is custom.
+/// Empty, blank or ambiguous lists disable updates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum UpdaterChannel {
     Stable,
     Prerelease,
     Custom,
+    Invalid,
 }
 
 impl UpdaterChannel {
@@ -64,8 +64,8 @@ impl UpdaterChannel {
         "https://github.com/hamburger-os/TauTerm/releases/download/updater-prerelease/prerelease.json";
 
     fn from_endpoints(endpoints: &[String]) -> Self {
-        if endpoints.len() != 1 {
-            return Self::Custom;
+        if endpoints.len() != 1 || endpoints[0].trim().is_empty() {
+            return Self::Invalid;
         }
         let endpoint = endpoints[0].trim().trim_end_matches('/');
         if endpoint == Self::STABLE_ENDPOINT {
@@ -86,6 +86,7 @@ impl UpdaterChannel {
             Self::Stable => !version.contains('-'),
             Self::Prerelease => version.contains('-'),
             Self::Custom => true,
+            Self::Invalid => false,
         }
     }
 }
@@ -179,7 +180,7 @@ impl UpdaterPolicy {
             .map(|entries| {
                 entries
                     .iter()
-                    .filter_map(|entry| entry.as_str().map(str::to_owned))
+                    .map(|entry| entry.as_str().unwrap_or_default().to_owned())
                     .collect()
             })
             .unwrap_or_default();
@@ -283,7 +284,7 @@ mod tests {
             UpdaterChannel::from_endpoints(std::slice::from_ref(&prerelease)),
             UpdaterChannel::Prerelease
         );
-        assert_eq!(UpdaterChannel::from_endpoints(&[]), UpdaterChannel::Custom);
+        assert_eq!(UpdaterChannel::from_endpoints(&[]), UpdaterChannel::Invalid);
         assert_eq!(
             UpdaterChannel::from_endpoints(&["https://example.invalid/latest.json".to_string()]),
             UpdaterChannel::Custom
@@ -307,10 +308,11 @@ mod tests {
             UpdaterChannel::from_endpoints(&[format!("{stable}/")]),
             UpdaterChannel::Stable
         );
+        assert!(!UpdaterChannel::from_endpoints(&[" ".into()]).accepts_version("0.7.2"));
         // Multiple endpoints are fallback lists, not an explicit channel choice.
         assert_eq!(
             UpdaterChannel::from_endpoints(&[stable, prerelease]),
-            UpdaterChannel::Custom
+            UpdaterChannel::Invalid
         );
     }
 

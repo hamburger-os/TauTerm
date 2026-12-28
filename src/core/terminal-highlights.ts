@@ -566,7 +566,7 @@ export interface SearchScanState {
   guardStartRow: number;
   /**
    * `translateToString()` of the rows immediately above the anchor when the scan finished.
-   * The cursor can only rewrite rows inside that bounded window (at most one viewport above
+   * The hot path checks this bounded window (at most one viewport above
    * the anchor), so comparing the guard on refresh catches intra-chunk and cursor-restored
    * rewrites that xterm's `onCursorMove` never reports (it only fires when the end-of-parse
    * cursor differs from the start).
@@ -612,8 +612,8 @@ function scanSearchRows(
   regex: RegExp,
   startRow: number,
   maxMatches: number,
+  endRow = buffer.length - 1,
 ): { scannedThroughRow: number; truncated: boolean } {
-  const endRow = buffer.length - 1;
   for (let row = Math.max(0, startRow); row <= endRow; row += 1) {
     const line = buffer.getLine(row);
     if (!line) continue;
@@ -650,7 +650,7 @@ function readBufferRowText(buffer: SearchBuffer, row: number): string {
 }
 
 /**
- * How far above the anchor the cursor could have rewritten since the previous scan: at most one
+ * How far above the anchor to check during streaming: one
  * viewport. `IBuffer.length - IBuffer.baseY` is the viewport height for normal buffers (scrollback
  * plus viewport minus scrollback) and for the alternate buffer (no scrollback).
  */
@@ -709,7 +709,25 @@ export function scanSearchBuffer(
 ): SearchScanState {
   const maxMatches = Math.max(0, options.maxMatches ?? MAX_SEARCH_MATCHES);
   const matches: SearchMatch[] = [];
-  const { scannedThroughRow, truncated } = scanSearchRows(matches, buffer, regex, 0, maxMatches);
+  const result = scanSearchRows(matches, buffer, regex, 0, maxMatches);
+  return completedSearch(buffer, matches, result);
+}
+
+/** Reconcile old rows after output settles, yielding between bounded chunks.
+ * The caller cancels on every write, resize and buffer switch. */
+export function* scanSettledHistory(buffer: SearchBuffer, regex: RegExp): Generator<void, SearchScanState> {
+  const matches: SearchMatch[] = [];
+  let result = { scannedThroughRow: -1, truncated: false };
+  for (let row = 0; row < buffer.length; row += 256) {
+    result = scanSearchRows(matches, buffer, regex, row, MAX_SEARCH_MATCHES, Math.min(row + 255, buffer.length - 1));
+    if (result.truncated) break;
+    yield;
+  }
+  return completedSearch(buffer, matches, result);
+}
+
+function completedSearch(buffer: SearchBuffer, matches: SearchMatch[],
+  { scannedThroughRow, truncated }: { scannedThroughRow: number; truncated: boolean }): SearchScanState {
   const endRow = buffer.length - 1;
   const anchorRow = clampBufferRow(buffer.baseY + buffer.cursorY, endRow);
   return {
@@ -729,7 +747,7 @@ export function scanSearchBuffer(
  * there. xterm shifts the marker on scrollback trims, so the roll amount rebases row-indexed
  * matches; then only rows at/after the anchor (the tail the cursor could have rewritten) and
  * any rows beyond a truncated scan frontier are rescanned. Rows above the anchor are guarded
- * by a bounded text fingerprint because the cursor can only rewrite rows within one viewport
+ * by a bounded text fingerprint covering common cursor rewrites within one viewport
  * above it, and xterm's `onCursorMove` is not reliable for intra-chunk rewrites (save/restore,
  * move-up-then-down). A changed guard, a disposed marker, the alternate buffer, or a buffer
  * that shrank need a full rescan. The caller also keeps a marker in scrollback

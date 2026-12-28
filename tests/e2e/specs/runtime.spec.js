@@ -252,15 +252,18 @@ async function removeSession(name) {
   const entry = await findSessionEntry(name);
   if (!entry) return;
   await sessionAction(name, "delete");
+  // Both dialog variants render the keep button. Choose only after React commits the dialog.
+  const keep = testId("delete-keep-config");
+  await keep.waitForDisplayed();
   const disconnectAndDelete = testId("delete-disconnect-and-delete");
   if (await disconnectAndDelete.isExisting()) {
     await disconnectAndDelete.click();
   } else {
-    const keep = testId("delete-keep-config");
-    await keep.waitForDisplayed();
     await keep.click();
   }
-  await browser.waitUntil(async () => !(await findSessionEntry(name)), { timeout: 10_000 });
+  await browser.waitUntil(async () => !(await findSessionEntry(name)) && (await runtimeSnapshot(name)) === null, {
+    timeout: 10_000, timeoutMsg: `Fixture asset or runtime still present: ${name}`,
+  });
 }
 
 async function expectSendBarDialogLayout(dialog, { editor = false } = {}) {
@@ -1218,6 +1221,19 @@ describe("TauTerm runtime smoke", () => {
       await send("tcp-first");
       await browser.waitUntil(() => peer.clients[0].received.includes("tcp-first"));
       await received("ECHO:tcp-first");
+      const history = await visibleTestId("send-history");
+      await history.waitForEnabled();
+      await history.click();
+      await browser.waitUntil(async () => browser.execute((button) => {
+        const popup = document.getElementById(button.getAttribute("aria-controls"));
+        return popup?.getAttribute("role") === "dialog"
+          && popup.contains(document.activeElement)
+          && document.activeElement.textContent.includes("tcp-first");
+      }, history));
+      await browser.keys("Escape");
+      await browser.waitUntil(async () => browser.execute((button) =>
+        document.activeElement === button && button.getAttribute("aria-expanded") === "false", history));
+
       peer.clients[0].socket.end();
       await (await visibleTestId("send-input")).waitForEnabled({ reverse: true });
       await sessionAction(name, "connect");

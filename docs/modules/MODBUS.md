@@ -182,7 +182,7 @@ TauTerm 处于预稳定阶段。本模块 schema 直接以当前模型为唯一�
 - UI 不解析 Modbus PDU；只渲染 semantic response 和 raw diagnostics。
 - Client 单事务串行化是当前契约；TCP stale TID 不污染当前事务。
 - RTU framing 同时遵守 t1.5/t3.5；ASCII framer 有界且可重同步；TCP 按 MBAP 增量拆帧。
-- Watch 属于 Session Runtime，切页不停止；Polling 不积压、不重入。
+- Watch 属于 Session Runtime，切页不停止；Polling 不积压、不重入。修改表格会替换不可变快照，只有定义未变的行保留缓存。每笔请求前与结果提交前都核对快照和停止状态，过期响应不进入表格或波形。停止命令在后台等待当前事务结束。
 - 写超时保留 outcome unknown。
 - Transaction history 通过 sequence cursor 增量读取，不以全量轮询做运行时数据总线。
 - 工程定义只能经宿主定义读写路径访问：读取以库为准并对齐实例快照，写入携带 `runtimeId` 与显式 `expectedRevision`；冲突停止自动保存并保留草稿，提供从库重新加载；Server 管理点修改不得把实时协议写入混入初始模型。

@@ -924,6 +924,7 @@ fn align_committed_definition(
     store: &mut SessionStore,
     session_id: &str,
     runtime_id: RuntimeId,
+    asset_id: &str,
     definition: &Value,
     revision: u64,
 ) {
@@ -934,7 +935,7 @@ fn align_committed_definition(
     if store.matches_runtime(&identity) {
         // The SQLite commit is the success boundary; alignment is best-effort if the runtime was
         // replaced while the commit was in flight.
-        let _ = store.set_instance_definition(session_id, definition.clone(), revision);
+        align_loaded_definition(store, session_id, asset_id, definition, revision);
     }
 }
 
@@ -950,7 +951,7 @@ fn write_temporary_instance_definition(
         session_id: session_id.to_string(),
         runtime_id,
     };
-    if !store.matches_runtime(&identity) {
+    if !store.matches_runtime(&identity) || store.instance_saved_session_id(session_id).is_some() {
         return Err(AppError::new(
             "session_runtime_changed",
             format!(
@@ -1104,11 +1105,12 @@ where
             detach: |asset_id: &str| {
                 store.borrow_mut().detach_saved_session(asset_id);
             },
-            align: |_asset_id: &str, definition: &Value, revision: u64| {
+            align: |asset_id: &str, definition: &Value, revision: u64| {
                 align_committed_definition(
                     &mut store.borrow_mut(),
                     session_id,
                     runtime_id,
+                    asset_id,
                     definition,
                     revision,
                 );
@@ -1156,10 +1158,10 @@ pub(crate) fn persist_instance_definition(
                     store.detach_saved_session(asset_id);
                 }
             },
-            align: |_asset_id: &str, updated: &Value, revision: u64| {
+            align: |asset_id: &str, updated: &Value, revision: u64| {
                 if let Ok(mut store) = state.session_store.lock() {
                     align_committed_definition(
-                        &mut store, session_id, runtime_id, updated, revision,
+                        &mut store, session_id, runtime_id, asset_id, updated, revision,
                     );
                 }
             },
