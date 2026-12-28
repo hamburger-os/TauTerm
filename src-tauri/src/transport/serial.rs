@@ -17,6 +17,11 @@ const SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(50);
 const SERIAL_BREAK_MIN_MS: u64 = 10;
 const SERIAL_BREAK_MAX_MS: u64 = 2_000;
 const SERIAL_BREAK_DEFAULT_MS: u64 = 250;
+/// Target wire time of one serial write/flush slice. A timed BREAK deadline is refreshed before
+/// and after every slice, so a long write cannot keep an expired BREAK asserted until the whole
+/// message has drained.
+const SERIAL_WRITE_SLICE_TARGET_MS: u64 = 10;
+const SERIAL_WRITE_SLICE_MAX_BYTES: usize = 4096;
 #[cfg(windows)]
 const SERIAL_WRITE_TIMEOUT_MARGIN_MS: u32 = 100;
 #[cfg(windows)]
@@ -135,6 +140,8 @@ pub fn open_serial(
         port,
         flow_control: config.flow_control,
         break_state: SerialBreakState::default(),
+        write_slice_bytes: serial_write_slice_bytes(config),
+        flush_pending: false,
     })
 }
 
@@ -169,7 +176,6 @@ fn validate_config(config: &SerialTransportConfig) -> Result<(), TransportError>
     }
 }
 
-#[cfg(windows)]
 fn serial_frame_bits(config: &SerialTransportConfig) -> u64 {
     let parity_bits = u64::from(config.parity != SerialParity::None);
     let stop_bits = match config.stop_bits {
@@ -177,6 +183,19 @@ fn serial_frame_bits(config: &SerialTransportConfig) -> u64 {
         SerialStopBits::Two => 2,
     };
     1 + u64::from(config.data_bits) + parity_bits + stop_bits
+}
+
+/// Bytes one write/flush slice may carry so its wire time stays near the target. The deadline is
+/// only refreshed between slices, so this bounds how long an expired timed BREAK can remain
+/// asserted while the actor is inside a slow write or flush.
+fn serial_write_slice_bytes(config: &SerialTransportConfig) -> usize {
+    let frame_bits = serial_frame_bits(config).max(1);
+    let baud = u64::from(config.baud_rate.max(1));
+    let bytes = baud
+        .saturating_mul(SERIAL_WRITE_SLICE_TARGET_MS)
+        .checked_div(frame_bits.saturating_mul(1000))
+        .unwrap_or(0);
+    bytes.clamp(1, SERIAL_WRITE_SLICE_MAX_BYTES as u64) as usize
 }
 
 #[cfg(windows)]
@@ -233,6 +252,8 @@ trait SerialLineControl {
     fn set_break_line(&mut self) -> Result<(), serialport::Error>;
     fn clear_break_line(&mut self) -> Result<(), serialport::Error>;
     fn read_modem_lines(&mut self) -> Result<SerialModemStatus, serialport::Error>;
+    fn write_data(&mut self, data: &[u8]) -> Result<(), std::io::Error>;
+    fn flush_data(&mut self) -> Result<(), std::io::Error>;
 }
 
 impl SerialLineControl for Box<dyn serialport::SerialPort> {
@@ -259,6 +280,14 @@ impl SerialLineControl for Box<dyn serialport::SerialPort> {
             ri: self.read_ring_indicator()?,
             cd: self.read_carrier_detect()?,
         })
+    }
+
+    fn write_data(&mut self, data: &[u8]) -> Result<(), std::io::Error> {
+        self.write_all(data)
+    }
+
+    fn flush_data(&mut self) -> Result<(), std::io::Error> {
+        self.flush()
     }
 }
 
@@ -450,15 +479,105 @@ fn clear_break_for_handoff(
     Ok(())
 }
 
+/// Perform the OS output drain that a previous [`flush_serial_data`] deferred because a timed
+/// BREAK was still asserted. The flush only runs once the deadline is gone, so an unbounded
+/// `FlushFileBuffers`/`tcdrain` wait can never extend the BREAK interval.
+fn settle_deferred_flush(
+    lines: &mut dyn SerialLineControl,
+    break_state: &SerialBreakState,
+    flush_pending: &mut bool,
+) -> Result<(), TransportError> {
+    if !*flush_pending || break_state.deadline.is_some() {
+        return Ok(());
+    }
+    *flush_pending = false;
+    lines
+        .flush_data()
+        .map_err(|error| TransportError::io("serial_flush", error))
+}
+
+fn refresh_and_settle_deferred_flush(
+    lines: &mut dyn SerialLineControl,
+    break_state: &mut SerialBreakState,
+    flush_pending: &mut bool,
+) -> Result<(), TransportError> {
+    refresh_serial_break(lines, break_state, Instant::now())?;
+    settle_deferred_flush(lines, break_state, flush_pending)
+}
+
+/// Submit `data` to the port.
+///
+/// Without a timed BREAK the whole buffer goes to the driver in one call, preserving the original
+/// Windows per-write timeout budget (frame-scaled for the complete buffer) and avoiding slice
+/// syscall overhead. Only while a timed BREAK is armed is the write split into bounded slices so
+/// the deadline can be refreshed between them; once the pulse is cleared, the remaining bytes are
+/// submitted as one whole-buffer write again. No slice performs an OS flush: `FlushFileBuffers`
+/// and `tcdrain` ignore write timeouts under flow control, so draining is handled separately by
+/// [`flush_serial_data`].
+fn write_serial_data(
+    lines: &mut dyn SerialLineControl,
+    break_state: &mut SerialBreakState,
+    flush_pending: &mut bool,
+    data: &[u8],
+    slice_bytes: usize,
+) -> Result<(), TransportError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let slice_bytes = slice_bytes.max(1);
+    let mut offset = 0;
+    while offset < data.len() {
+        refresh_and_settle_deferred_flush(lines, break_state, flush_pending)?;
+        let end = if break_state.deadline.is_some() {
+            offset + (data.len() - offset).min(slice_bytes)
+        } else {
+            data.len()
+        };
+        lines
+            .write_data(&data[offset..end])
+            .map_err(|error| TransportError::io("serial_write", error))?;
+        offset = end;
+        refresh_and_settle_deferred_flush(lines, break_state, flush_pending)?;
+    }
+    Ok(())
+}
+
+/// Drain the port's output. While a timed BREAK is armed the OS drain is deferred: a
+/// flow-controlled `FlushFileBuffers`/`tcdrain` can block without honoring write timeouts and
+/// would keep the BREAK asserted past its deadline. The pending drain is performed once by a
+/// later refresh after the pulse clears.
+fn flush_serial_data(
+    lines: &mut dyn SerialLineControl,
+    break_state: &mut SerialBreakState,
+    flush_pending: &mut bool,
+) -> Result<(), TransportError> {
+    // Refresh first so an expired pulse is cleared before deciding whether the flush may block.
+    refresh_serial_break(lines, break_state, Instant::now())?;
+    if break_state.deadline.is_some() {
+        *flush_pending = true;
+        return Ok(());
+    }
+    *flush_pending = false;
+    lines
+        .flush_data()
+        .map_err(|error| TransportError::io("serial_flush", error))
+}
+
 pub struct SerialDriver {
     port: Box<dyn serialport::SerialPort>,
     flow_control: SerialFlowControl,
     break_state: SerialBreakState,
+    write_slice_bytes: usize,
+    flush_pending: bool,
 }
 
 impl SerialDriver {
     fn refresh_break(&mut self) -> Result<(), TransportError> {
-        refresh_serial_break(&mut self.port, &mut self.break_state, Instant::now())
+        refresh_and_settle_deferred_flush(
+            &mut self.port,
+            &mut self.break_state,
+            &mut self.flush_pending,
+        )
     }
 }
 
@@ -481,15 +600,21 @@ impl BlockingByteStream for SerialDriver {
     }
 
     fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
-        self.port
-            .write_all(data)
-            .map_err(|error| TransportError::io("serial_write", error))
+        write_serial_data(
+            &mut self.port,
+            &mut self.break_state,
+            &mut self.flush_pending,
+            data,
+            self.write_slice_bytes,
+        )
     }
 
     fn flush(&mut self) -> Result<(), TransportError> {
-        self.port
-            .flush()
-            .map_err(|error| TransportError::io("serial_flush", error))
+        flush_serial_data(
+            &mut self.port,
+            &mut self.break_state,
+            &mut self.flush_pending,
+        )
     }
 
     fn control(
@@ -497,20 +622,30 @@ impl BlockingByteStream for SerialDriver {
         operation: &str,
         payload: TransportControlRequest,
     ) -> Result<TransportControlResponse, TransportError> {
-        dispatch_serial_control(
+        // Refresh before dispatch so the control operation sees the same break state as reads.
+        refresh_serial_break(&mut self.port, &mut self.break_state, Instant::now())?;
+        let result = dispatch_serial_control(
             &mut self.port,
             self.flow_control,
             &mut self.break_state,
             operation,
             payload,
-        )
+        );
+        // A control operation may have cleared an explicit hold or observed an expired pulse;
+        // a drain deferred during the asserted interval can now run outside it.
+        settle_deferred_flush(&mut self.port, &self.break_state, &mut self.flush_pending)?;
+        result
     }
 
     fn prepare_exclusive(&mut self) -> Result<(), TransportError> {
-        clear_break_for_handoff(&mut self.port, &mut self.break_state)
+        clear_break_for_handoff(&mut self.port, &mut self.break_state)?;
+        settle_deferred_flush(&mut self.port, &self.break_state, &mut self.flush_pending)
     }
 
     fn shutdown(&mut self) -> Result<(), TransportError> {
+        // Closing the port discards any deferred drain; never block shutdown on a flow-controlled
+        // flush for a session that is already ending.
+        self.flush_pending = false;
         clear_break_for_handoff(&mut self.port, &mut self.break_state)
     }
 }
@@ -609,6 +744,12 @@ mod tests {
         break_active: bool,
         break_transitions: Vec<bool>,
         modem: Option<SerialModemStatus>,
+        write_delay: Duration,
+        flush_delay: Duration,
+        events: Vec<String>,
+        writes: Vec<Vec<u8>>,
+        flush_calls: usize,
+        flush_while_break_active: Vec<bool>,
     }
 
     impl SerialLineControl for MockSerialLines {
@@ -625,12 +766,14 @@ mod tests {
         fn set_break_line(&mut self) -> Result<(), serialport::Error> {
             self.break_active = true;
             self.break_transitions.push(true);
+            self.events.push("set_break".into());
             Ok(())
         }
 
         fn clear_break_line(&mut self) -> Result<(), serialport::Error> {
             self.break_active = false;
             self.break_transitions.push(false);
+            self.events.push("clear_break".into());
             Ok(())
         }
 
@@ -641,6 +784,25 @@ mod tests {
                 ri: true,
                 cd: false,
             }))
+        }
+
+        fn write_data(&mut self, data: &[u8]) -> Result<(), std::io::Error> {
+            if !self.write_delay.is_zero() {
+                std::thread::sleep(self.write_delay);
+            }
+            self.writes.push(data.to_vec());
+            self.events.push(format!("write:{}", data.len()));
+            Ok(())
+        }
+
+        fn flush_data(&mut self) -> Result<(), std::io::Error> {
+            self.flush_calls += 1;
+            self.flush_while_break_active.push(self.break_active);
+            if !self.flush_delay.is_zero() {
+                std::thread::sleep(self.flush_delay);
+            }
+            self.events.push("flush".into());
+            Ok(())
         }
     }
 
@@ -899,5 +1061,257 @@ mod tests {
         assert!(!lines.break_active);
         assert!(!break_state.active);
         assert!(break_state.deadline.is_none());
+    }
+
+    #[test]
+    fn timed_break_is_released_between_write_slices_before_the_write_drains() {
+        // The first slice blocks longer than the pulse window, like a slow write on a low-baud
+        // port. Once the pulse clears, the remaining bytes go out as one whole-buffer write.
+        let mut lines = MockSerialLines {
+            write_delay: Duration::from_millis(30),
+            ..Default::default()
+        };
+        let mut break_state = SerialBreakState::default();
+        let mut flush_pending = false;
+        dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "pulse_break",
+            serde_json::json!({ "durationMs": 10 }),
+        )
+        .unwrap();
+        assert!(lines.break_active);
+
+        write_serial_data(
+            &mut lines,
+            &mut break_state,
+            &mut flush_pending,
+            &[1, 2, 3, 4, 5, 6],
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(lines.writes, vec![vec![1, 2], vec![3, 4, 5, 6]]);
+        assert!(!break_state.active);
+        assert!(!lines.break_active);
+        assert_eq!(
+            lines.flush_calls, 0,
+            "a timed-BREAK write must not run the unbounded OS flush per slice"
+        );
+        assert!(!flush_pending);
+        assert_eq!(
+            lines.break_transitions,
+            vec![true, false],
+            "the expired pulse must be cleared once, not re-asserted or cleared per slice"
+        );
+        let clear_at = lines
+            .events
+            .iter()
+            .position(|event| event == "clear_break")
+            .expect("clear event");
+        let second_write_at = lines
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event.starts_with("write:"))
+            .nth(1)
+            .map(|(index, _)| index)
+            .expect("second write event");
+        assert!(
+            clear_at < second_write_at,
+            "BREAK must be released after the first slice instead of waiting for the whole write: {:?}",
+            lines.events
+        );
+    }
+
+    #[test]
+    fn explicit_break_hold_is_not_released_by_write_slice_refreshes() {
+        let mut lines = MockSerialLines {
+            write_delay: Duration::from_millis(15),
+            ..Default::default()
+        };
+        let mut break_state = SerialBreakState::default();
+        let mut flush_pending = false;
+        dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "set_break",
+            serde_json::json!({ "active": true }),
+        )
+        .unwrap();
+
+        write_serial_data(
+            &mut lines,
+            &mut break_state,
+            &mut flush_pending,
+            &[1, 2, 3, 4],
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lines.writes,
+            vec![vec![1, 2, 3, 4]],
+            "an explicit hold never arms a timed deadline, so the write keeps the whole-buffer path"
+        );
+        assert!(lines.break_active);
+        assert!(break_state.active);
+        assert!(break_state.deadline.is_none());
+        assert_eq!(lines.break_transitions, vec![true]);
+        assert_eq!(lines.flush_calls, 0);
+    }
+
+    #[test]
+    fn timed_break_defers_os_flush_until_the_pulse_is_released() {
+        // FlushFileBuffers/tcdrain ignore write timeouts under flow control; a slow flush must
+        // never run while a timed BREAK is asserted or it would hold the line past its deadline.
+        let mut lines = MockSerialLines {
+            flush_delay: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let mut break_state = SerialBreakState::default();
+        let mut flush_pending = false;
+        dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "pulse_break",
+            serde_json::json!({ "durationMs": 100 }),
+        )
+        .unwrap();
+        assert!(lines.break_active);
+
+        let started = Instant::now();
+        flush_serial_data(&mut lines, &mut break_state, &mut flush_pending).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "flush must return without waiting for the 200 ms OS drain while BREAK is armed"
+        );
+        assert_eq!(lines.flush_calls, 0);
+        assert!(flush_pending, "the deferred OS drain must be remembered");
+
+        // A refresh before the deadline neither releases the pulse nor drains.
+        refresh_and_settle_deferred_flush(&mut lines, &mut break_state, &mut flush_pending)
+            .unwrap();
+        assert!(lines.break_active);
+        assert_eq!(lines.flush_calls, 0);
+        assert!(flush_pending);
+
+        std::thread::sleep(Duration::from_millis(120));
+        refresh_and_settle_deferred_flush(&mut lines, &mut break_state, &mut flush_pending)
+            .unwrap();
+        assert!(!lines.break_active);
+        assert_eq!(
+            lines.flush_calls, 1,
+            "the deferred drain must run exactly once after the pulse clears"
+        );
+        assert_eq!(
+            lines.flush_while_break_active,
+            vec![false],
+            "the OS drain must happen outside the asserted BREAK interval"
+        );
+        assert!(!flush_pending);
+
+        // Further refreshes must not repeat the deferred drain.
+        refresh_and_settle_deferred_flush(&mut lines, &mut break_state, &mut flush_pending)
+            .unwrap();
+        assert_eq!(lines.flush_calls, 1);
+        assert!(!flush_pending);
+    }
+
+    #[test]
+    fn flush_after_an_expired_pulse_clears_break_and_drains_once() {
+        let mut lines = MockSerialLines::default();
+        let mut break_state = SerialBreakState::default();
+        let mut flush_pending = false;
+        dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "pulse_break",
+            serde_json::json!({ "durationMs": 10 }),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+
+        flush_serial_data(&mut lines, &mut break_state, &mut flush_pending).unwrap();
+
+        assert!(!lines.break_active);
+        assert_eq!(lines.flush_calls, 1);
+        assert_eq!(lines.flush_while_break_active, vec![false]);
+        assert!(!flush_pending);
+    }
+
+    #[test]
+    fn normal_writes_stay_whole_buffer_with_the_original_timeout_budget() {
+        let mut lines = MockSerialLines::default();
+        let mut break_state = SerialBreakState::default();
+        let mut flush_pending = false;
+        // A 1 KiB YMODEM data frame (1029 bytes) with no timed BREAK must be submitted in a
+        // single write so the frame-scaled Windows COMMTIMEOUTS budget covers the whole frame
+        // instead of a small per-slice budget.
+        let frame = vec![0xA5u8; 1029];
+        write_serial_data(&mut lines, &mut break_state, &mut flush_pending, &frame, 9).unwrap();
+        assert_eq!(
+            lines.writes,
+            vec![frame.clone()],
+            "ordinary writes must not be sliced into small per-WriteFile timeout budgets"
+        );
+        assert_eq!(lines.events, vec!["write:1029"]);
+        assert_eq!(lines.flush_calls, 0);
+        assert!(!flush_pending);
+
+        // Explicit BREAK holds carry no timed deadline and keep the whole-buffer write path.
+        dispatch_serial_control(
+            &mut lines,
+            SerialFlowControl::None,
+            &mut break_state,
+            "set_break",
+            serde_json::json!({ "active": true }),
+        )
+        .unwrap();
+        lines.writes.clear();
+        lines.events.clear();
+        let second = vec![0x5Au8; 1024];
+        write_serial_data(&mut lines, &mut break_state, &mut flush_pending, &second, 9).unwrap();
+        assert_eq!(lines.writes, vec![second]);
+        assert!(lines.break_active);
+        assert!(break_state.deadline.is_none());
+        assert_eq!(lines.flush_calls, 0);
+    }
+
+    #[test]
+    fn write_slice_size_targets_a_bounded_wire_time() {
+        let config = SerialTransportConfig::default();
+        assert_eq!(serial_frame_bits(&config), 10);
+        assert_eq!(serial_write_slice_bytes(&config), 115);
+
+        let has_parity_and_two_stop_bits = SerialTransportConfig {
+            parity: SerialParity::Even,
+            stop_bits: SerialStopBits::Two,
+            ..Default::default()
+        };
+        assert_eq!(serial_frame_bits(&has_parity_and_two_stop_bits), 12);
+        assert_eq!(serial_write_slice_bytes(&has_parity_and_two_stop_bits), 96);
+
+        let slow = SerialTransportConfig {
+            baud_rate: 9_600,
+            ..Default::default()
+        };
+        assert_eq!(serial_write_slice_bytes(&slow), 9);
+
+        let very_slow = SerialTransportConfig {
+            baud_rate: 300,
+            ..Default::default()
+        };
+        assert_eq!(serial_write_slice_bytes(&very_slow), 1);
+        assert!(
+            serial_write_slice_bytes(&SerialTransportConfig {
+                baud_rate: 4_000_000,
+                ..Default::default()
+            }) <= SERIAL_WRITE_SLICE_MAX_BYTES
+        );
     }
 }

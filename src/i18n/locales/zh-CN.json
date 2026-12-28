@@ -135,7 +135,9 @@
       "breakRelease": "释放",
       "inputs": "输入状态",
       "high": "有效（高）",
-      "low": "无效（低）"
+      "low": "无效（低）",
+      "unknown": "未知",
+      "modemStatusUnavailable": "调制解调器输入状态不可用，请检查端口或连接。"
     }
   },
   "workGuard": {
@@ -593,7 +595,10 @@
     "invalidRegex": "正则无效",
     "previous": "上一个匹配",
     "next": "下一个匹配",
-    "terminalPlaceholder": "搜索终端内容..."
+    "terminalPlaceholder": "搜索终端内容...",
+    "refresh": "刷新结果",
+    "stale": "终端改写了较早的输出行，当前结果可能已过期，请刷新以更新。",
+    "truncated": "仅显示前 {{count}} 个匹配，请细化搜索条件查看更多结果。"
   },
   "highlights": {
     "title": "高亮与触发规则",
@@ -721,6 +726,7 @@
     "analyzingHint": "正在解析抓包档案...",
     "noOfflineSignals": "当前提取规则未从该档案中提取到有效数值点。",
     "toggleChannelHint": "点击切换曲线显示/隐藏",
+    "allChannelsHidden": "所有通道均已隐藏。点击下方通道即可重新显示。",
     "framesCount": "{{count}} 帧",
     "parseErrors": "{{count}} 解析错误",
     "droppedFrames": "{{count}} 丢帧",

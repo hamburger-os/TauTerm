@@ -23,7 +23,7 @@
 | `npm run build` | TypeScript 检查并生成前端生产资源，结尾以 `check:terminal-bundle` 加载真实压缩产物校验 xterm 解析管线（不能只靠源码级检查替代） |
 | `npm run test:e2e:build` | 构建独立测试标识的桌面应用；流程与外部驱动准备见 [测试文档](../community/TESTING.md#runtime-e2e) |
 | `npm run test:e2e` | 执行真实 WebView 的会话创建、回环收发、异常断开与重连回归 |
-| `npm run test:e2e:perf` | 在真实 WebView 中运行渲染/吞吐基准（10,000 行终端 flood 的解析/绘制耗时、rAF 帧间隔、SendBar 输入回显），写出带环境溯源的 measurement JSON；不改变默认 26 项与故障注入 2 项 E2E 选择（计数与已执行证据以 [测试文档](../community/TESTING.md#runtime-e2e) 为准），规则见 [测试文档](../community/TESTING.md#renderthroughput-performance-gate-real-webview) |
+| `npm run test:e2e:perf` | 在真实 WebView 中运行渲染/吞吐基准（10,000 行终端 flood 的解析/绘制耗时、rAF 帧间隔、SendBar 输入回显），写出带环境溯源的 measurement JSON；不改变默认 Runtime E2E 与故障注入 E2E 选择（测试计数与已执行证据以 [测试文档](../community/TESTING.md#runtime-e2e) 为准），规则见 [测试文档](../community/TESTING.md#renderthroughput-performance-gate-real-webview) |
 | `npm run perf:render` | 本地串联 `test:e2e:perf` 与 `scripts/check-render-perf.mjs`，对默认输出执行硬下限与同类环境基线相对回归门 |
 | `npm run check:render-perf` | 校验渲染/吞吐 gate 自身：缺失/过短/畸形/零样本测量、硬下限、相对回退、环境与 workload/基线不匹配、无基线类报告 `hard-floor-only` 以及 `record` 的拒绝规则 |
 | `npm run check:agents` | 校验根 `AGENTS.md`、`.agents/skills/*/SKILL.md` frontmatter、命名、行数与按需参考资料引用 |

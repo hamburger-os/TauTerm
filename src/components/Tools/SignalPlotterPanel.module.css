@@ -2,6 +2,8 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  container-type: inline-size;
 }
 
 .profileRow {
@@ -60,12 +62,13 @@
 .saveRow {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
   margin-top: 2px;
 }
 
 .saveInput {
-  flex: 1;
+  flex: 1 1 120px;
   min-width: 0;
   height: var(--select-height);
   padding: 0 7px;
@@ -154,4 +157,25 @@
 .validationBox ul {
   margin: 0;
   padding-left: 16px;
+}
+
+/*
+ * The right sidebar can be dragged down to 160px. At that width the default
+ * two-column mapping grid and inline save/delete actions clip the profile name
+ * input and primary actions; stack them while the plotter panel itself is narrow.
+ */
+@container (max-width: 230px) {
+  .fieldRow {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .mappingCard {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .saveInput {
+    flex-basis: 100%;
+  }
 }

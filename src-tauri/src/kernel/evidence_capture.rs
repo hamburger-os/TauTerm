@@ -8,12 +8,12 @@
 //! Active captures register as `evidence_capture` work in `SessionStore` so disconnect/exit
 //! WorkGuard protections flush and finalize the archive cleanly before closing a session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -287,6 +287,7 @@ enum WireRecord {
     },
 }
 
+#[derive(Debug)]
 pub enum CaptureSideEvent {
     Marker {
         source: String,
@@ -311,6 +312,141 @@ pub enum CaptureSideEvent {
         peer: Option<String>,
         timestamp: EventTimestamp,
     },
+    /// In-band discontinuity marker for side-channel overflow. It is ordered exactly at the drop
+    /// point so later records can never appear before the gap in the archive.
+    Gap {
+        dropped_events: u64,
+        dropped_bytes: u64,
+        reason: String,
+        timestamp: EventTimestamp,
+    },
+}
+
+struct SideEventQueueInner {
+    entries: VecDeque<CaptureSideEvent>,
+    /// Number of non-Gap records queued. Gap markers are bounded by `accepted + 1` and are allowed
+    /// to trail a full queue so the drop position is preserved in-band.
+    accepted: usize,
+    closed: bool,
+}
+
+/// Bounded multi-producer side-channel queue for evidence capture.
+///
+/// Ordering is carried in-band: when the accepted-record capacity is full, a drop is folded into a
+/// trailing `Gap` marker at that exact position. When the reader frees a slot later, the next
+/// record is appended after that marker, so the writer always sees pre-drop records, the Gap, and
+/// then post-drop records. `close()` stops new producers while keeping already-queued records
+/// available for the final drain.
+struct SideEventQueue {
+    inner: Mutex<SideEventQueueInner>,
+    ready: Condvar,
+    capacity: usize,
+}
+
+impl SideEventQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            inner: Mutex::new(SideEventQueueInner {
+                entries: VecDeque::new(),
+                accepted: 0,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            capacity,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SideEventQueueInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.ready.notify_all();
+    }
+
+    fn drop_counts(event: &CaptureSideEvent) -> (u64, u64) {
+        match event {
+            CaptureSideEvent::Rx { payload, .. } | CaptureSideEvent::Tx { payload, .. } => {
+                (1, payload.len() as u64)
+            }
+            CaptureSideEvent::Marker { .. }
+            | CaptureSideEvent::Control { .. }
+            | CaptureSideEvent::Gap { .. } => (1, 0),
+        }
+    }
+
+    fn record_drop_locked(
+        inner: &mut SideEventQueueInner,
+        dropped_events: u64,
+        dropped_bytes: u64,
+    ) {
+        if let Some(CaptureSideEvent::Gap {
+            dropped_events: current_events,
+            dropped_bytes: current_bytes,
+            ..
+        }) = inner.entries.back_mut()
+        {
+            *current_events = current_events.saturating_add(dropped_events);
+            *current_bytes = current_bytes.saturating_add(dropped_bytes);
+            return;
+        }
+        inner.entries.push_back(CaptureSideEvent::Gap {
+            dropped_events,
+            dropped_bytes,
+            reason: "side_channel_backpressure".to_string(),
+            timestamp: EventTimestamp::now_host(),
+        });
+    }
+
+    /// Enqueue `event`. Returns `true` when the event itself was queued. When the accepted-record
+    /// capacity is full: lossy events (`record_drop = true`) are folded into an in-band Gap and
+    /// return `false`; non-lossy events (markers) are rejected without recording a Gap.
+    fn push(&self, event: CaptureSideEvent, record_drop: bool) -> bool {
+        let (dropped_events, dropped_bytes) = Self::drop_counts(&event);
+        let mut inner = self.lock();
+        if inner.closed {
+            return false;
+        }
+        if inner.accepted < self.capacity {
+            inner.entries.push_back(event);
+            inner.accepted += 1;
+            drop(inner);
+            self.ready.notify_one();
+            return true;
+        }
+        if !record_drop {
+            return false;
+        }
+        Self::record_drop_locked(&mut inner, dropped_events, dropped_bytes);
+        drop(inner);
+        self.ready.notify_one();
+        false
+    }
+
+    fn pop_front_locked(inner: &mut SideEventQueueInner) -> Option<CaptureSideEvent> {
+        let event = inner.entries.pop_front()?;
+        if !matches!(event, CaptureSideEvent::Gap { .. }) {
+            inner.accepted = inner.accepted.saturating_sub(1);
+        }
+        Some(event)
+    }
+
+    fn try_pop(&self) -> Option<CaptureSideEvent> {
+        let mut inner = self.lock();
+        Self::pop_front_locked(&mut inner)
+    }
+
+    fn pop_timeout(&self, timeout: Duration) -> Option<CaptureSideEvent> {
+        let mut inner = self.lock();
+        if inner.entries.is_empty() && !inner.closed {
+            let (guard, _) = self.ready.wait_timeout(inner, timeout).ok()?;
+            inner = guard;
+        }
+        Self::pop_front_locked(&mut inner)
+    }
 }
 
 pub struct CaptureStartMetadata {
@@ -336,10 +472,9 @@ struct CaptureCounters {
     total_bytes: AtomicU64,
     gap_count: AtomicU64,
     marker_count: AtomicU64,
-    pending_side_gap_events: AtomicU64,
-    pending_side_gap_bytes: AtomicU64,
     truncated: AtomicBool,
     end_reason: Mutex<Option<String>>,
+    forced_end_reason: Mutex<Option<String>>,
 }
 
 impl CaptureCounters {
@@ -349,25 +484,25 @@ impl CaptureCounters {
             total_bytes: AtomicU64::new(0),
             gap_count: AtomicU64::new(0),
             marker_count: AtomicU64::new(0),
-            pending_side_gap_events: AtomicU64::new(0),
-            pending_side_gap_bytes: AtomicU64::new(0),
             truncated: AtomicBool::new(false),
             end_reason: Mutex::new(None),
+            forced_end_reason: Mutex::new(None),
         }
     }
 
-    fn record_side_gap(&self, events: u64, bytes: u64) {
-        self.pending_side_gap_events
-            .fetch_add(events, Ordering::Relaxed);
-        self.pending_side_gap_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
+    fn set_forced_end_reason(&self, reason: &'static str) {
+        if let Ok(mut slot) = self.forced_end_reason.lock() {
+            if slot.is_none() {
+                *slot = Some(reason.to_string());
+            }
+        }
     }
 
-    fn take_side_gap(&self) -> (u64, u64) {
-        (
-            self.pending_side_gap_events.swap(0, Ordering::AcqRel),
-            self.pending_side_gap_bytes.swap(0, Ordering::AcqRel),
-        )
+    fn take_forced_end_reason(&self) -> Option<String> {
+        self.forced_end_reason
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 }
 
@@ -379,7 +514,7 @@ struct ActiveCapture {
     max_bytes: u64,
     stop_flag: Arc<AtomicBool>,
     done_flag: Arc<AtomicBool>,
-    side_tx: mpsc::SyncSender<CaptureSideEvent>,
+    side_queue: Arc<SideEventQueue>,
     counters: Arc<CaptureCounters>,
     activity_lease: Mutex<Option<ActivityLease>>,
     join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -568,7 +703,7 @@ impl EvidenceCaptureManager {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let done_flag = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(CaptureCounters::new());
-        let (side_tx, side_rx) = mpsc::sync_channel(SIDE_EVENT_CHANNEL_CAPACITY);
+        let side_queue = Arc::new(SideEventQueue::new(SIDE_EVENT_CHANNEL_CAPACITY));
 
         let entry = Arc::new(ActiveCapture {
             capture_id: capture_id.clone(),
@@ -578,7 +713,7 @@ impl EvidenceCaptureManager {
             max_bytes: meta.max_bytes,
             stop_flag: stop_flag.clone(),
             done_flag: done_flag.clone(),
-            side_tx,
+            side_queue: side_queue.clone(),
             counters: counters.clone(),
             activity_lease: Mutex::new(None),
             join_handle: Mutex::new(None),
@@ -608,7 +743,7 @@ impl EvidenceCaptureManager {
                     thread_entry,
                     active_map,
                     subscription,
-                    side_rx,
+                    side_queue,
                     on_finished,
                 );
             })
@@ -669,6 +804,17 @@ impl EvidenceCaptureManager {
     pub fn stop_for_session_nonblocking(&self, session_id: &str) {
         if let Ok(active) = self.active.lock() {
             if let Some(entry) = active.get(session_id) {
+                entry.stop_flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Like [`Self::stop_for_session_nonblocking`], but records a specific end reason (for example
+    /// `session_closed` for an unexpected transport/probe loss instead of a user stop).
+    pub fn stop_for_session_with_reason(&self, session_id: &str, reason: &'static str) {
+        if let Ok(active) = self.active.lock() {
+            if let Some(entry) = active.get(session_id) {
+                entry.counters.set_forced_end_reason(reason);
                 entry.stop_flag.store(true, Ordering::Release);
             }
         }
@@ -749,7 +895,7 @@ impl EvidenceCaptureManager {
         if trimmed.is_empty() {
             return Err("marker label cannot be empty".into());
         }
-        let side_tx = {
+        let side_queue = {
             let active = self
                 .active
                 .lock()
@@ -761,16 +907,21 @@ impl EvidenceCaptureManager {
                         && expected_runtime_id.is_none_or(|rid| item.runtime_id == rid)
                 })
                 .ok_or_else(|| "no active evidence capture for this session".to_string())?;
-            entry.side_tx.clone()
+            entry.side_queue.clone()
         };
-        side_tx
-            .try_send(CaptureSideEvent::Marker {
+        if side_queue.push(
+            CaptureSideEvent::Marker {
                 source,
                 label: trimmed.chars().take(200).collect(),
                 rule_id,
                 timestamp: EventTimestamp::now_host(),
-            })
-            .map_err(|error| format!("capture marker queue rejected event: {error}"))
+            },
+            false,
+        ) {
+            Ok(())
+        } else {
+            Err("capture marker queue rejected event: side channel is full or the capture is stopping".into())
+        }
     }
 
     /// Best-effort hook for recording control-plane events (e.g., Serial DTR/RTS/BREAK) into an
@@ -787,16 +938,17 @@ impl EvidenceCaptureManager {
             if entry.runtime_id != runtime_id || entry.done_flag.load(Ordering::Acquire) {
                 return None;
             }
-            Some((entry.side_tx.clone(), entry.counters.clone()))
+            Some(entry.side_queue.clone())
         });
-        if let Some((tx, counters)) = target {
-            if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(CaptureSideEvent::Control {
-                operation: operation.to_string(),
-                payload,
-                timestamp: EventTimestamp::now_host(),
-            }) {
-                counters.record_side_gap(1, 0);
-            }
+        if let Some(queue) = target {
+            queue.push(
+                CaptureSideEvent::Control {
+                    operation: operation.to_string(),
+                    payload,
+                    timestamp: EventTimestamp::now_host(),
+                },
+                true,
+            );
         }
     }
 
@@ -819,10 +971,9 @@ impl EvidenceCaptureManager {
             if entry.runtime_id != runtime_id || entry.done_flag.load(Ordering::Acquire) {
                 return None;
             }
-            Some((entry.side_tx.clone(), entry.counters.clone()))
+            Some(entry.side_queue.clone())
         });
-        if let Some((tx, counters)) = target {
-            let payload_len = payload.len() as u64;
+        if let Some(queue) = target {
             let timestamp = EventTimestamp::now_host();
             let event = if is_tx {
                 CaptureSideEvent::Tx {
@@ -839,9 +990,7 @@ impl EvidenceCaptureManager {
                     timestamp,
                 }
             };
-            if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(event) {
-                counters.record_side_gap(1, payload_len);
-            }
+            queue.push(event, true);
         }
     }
 
@@ -1086,13 +1235,240 @@ fn flush_if_due(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordWriteOutcome {
+    Written,
+    SizeLimit,
+}
+
+/// Write one JSONL record, reserving space for the End sentinel. Counters advance only after the
+/// record was actually written so a size-limited record is never reported as present in the
+/// archive.
+fn write_capture_record(
+    writer: &mut BufWriter<File>,
+    last_flush: &mut Instant,
+    counters: &CaptureCounters,
+    max_bytes: u64,
+    record: WireRecord,
+    immediate_flush: bool,
+) -> Result<RecordWriteOutcome, std::io::Error> {
+    let line = encode_jsonl_line(&record)?;
+    let bytes = line.len() as u64;
+    let current = counters.total_bytes.load(Ordering::Relaxed);
+    if current
+        .saturating_add(bytes)
+        .saturating_add(END_RECORD_RESERVE_BYTES)
+        > max_bytes
+    {
+        return Ok(RecordWriteOutcome::SizeLimit);
+    }
+    writer.write_all(&line)?;
+    counters.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+    counters.total_events.fetch_add(1, Ordering::Relaxed);
+    match &record {
+        WireRecord::Marker { .. } => {
+            counters.marker_count.fetch_add(1, Ordering::Relaxed);
+        }
+        WireRecord::Gap { .. } => {
+            counters.gap_count.fetch_add(1, Ordering::Relaxed);
+        }
+        WireRecord::Meta { .. }
+        | WireRecord::Rx { .. }
+        | WireRecord::Tx { .. }
+        | WireRecord::Control { .. }
+        | WireRecord::End { .. } => {}
+    }
+    flush_if_due(writer, last_flush, immediate_flush)?;
+    Ok(RecordWriteOutcome::Written)
+}
+
+fn side_event_record(seq: u64, event: CaptureSideEvent) -> (WireRecord, bool) {
+    match event {
+        CaptureSideEvent::Marker {
+            source,
+            label,
+            rule_id,
+            timestamp,
+        } => (
+            WireRecord::Marker {
+                seq,
+                wall_ns: timestamp.wall_unix_ns,
+                mono_ns: timestamp.mono_ns,
+                source,
+                label,
+                rule_id,
+            },
+            true,
+        ),
+        CaptureSideEvent::Control {
+            operation,
+            payload,
+            timestamp,
+        } => (
+            WireRecord::Control {
+                seq,
+                wall_ns: timestamp.wall_unix_ns,
+                mono_ns: timestamp.mono_ns,
+                operation,
+                payload,
+            },
+            true,
+        ),
+        CaptureSideEvent::Rx {
+            payload,
+            channel,
+            peer,
+            timestamp,
+        } => (
+            WireRecord::Rx {
+                seq,
+                wall_ns: timestamp.wall_unix_ns,
+                mono_ns: timestamp.mono_ns,
+                payload_b64: STANDARD.encode(&payload),
+                channel,
+                peer,
+            },
+            false,
+        ),
+        CaptureSideEvent::Tx {
+            payload,
+            channel,
+            peer,
+            timestamp,
+        } => (
+            WireRecord::Tx {
+                seq,
+                wall_ns: timestamp.wall_unix_ns,
+                mono_ns: timestamp.mono_ns,
+                payload_b64: STANDARD.encode(&payload),
+                channel,
+                peer,
+            },
+            false,
+        ),
+        CaptureSideEvent::Gap {
+            dropped_events,
+            dropped_bytes,
+            reason,
+            timestamp,
+        } => (
+            WireRecord::Gap {
+                seq,
+                wall_ns: timestamp.wall_unix_ns,
+                mono_ns: timestamp.mono_ns,
+                dropped_events,
+                dropped_bytes,
+                reason,
+            },
+            true,
+        ),
+    }
+}
+
+fn write_side_event(
+    writer: &mut BufWriter<File>,
+    last_flush: &mut Instant,
+    counters: &CaptureCounters,
+    max_bytes: u64,
+    seq: &mut u64,
+    side: CaptureSideEvent,
+) -> Result<RecordWriteOutcome, std::io::Error> {
+    *seq = seq.saturating_add(1);
+    let (record, immediate_flush) = side_event_record(*seq, side);
+    write_capture_record(
+        writer,
+        last_flush,
+        counters,
+        max_bytes,
+        record,
+        immediate_flush,
+    )
+}
+
+/// Drain already-queued side records after `SideEventQueue::close`. Used both for the normal
+/// writer shutdown path and as the bounded close-time flush so accepted records are never lost
+/// with the queue.
+fn drain_remaining_side_events(
+    queue: &SideEventQueue,
+    writer: &mut BufWriter<File>,
+    last_flush: &mut Instant,
+    counters: &CaptureCounters,
+    max_bytes: u64,
+    seq: &mut u64,
+) -> Result<RecordWriteOutcome, std::io::Error> {
+    while let Some(side) = queue.try_pop() {
+        match write_side_event(writer, last_flush, counters, max_bytes, seq, side)? {
+            RecordWriteOutcome::Written => {}
+            outcome @ RecordWriteOutcome::SizeLimit => return Ok(outcome),
+        }
+    }
+    Ok(RecordWriteOutcome::Written)
+}
+
+/// Write the End sentinel only after prior buffered records are flushed and synced. A durability
+/// failure after the End line was written appends a corrective `io_error` End (best effort) so a
+/// later replay does not report a clean stop.
+fn write_end_and_sync(
+    writer: &mut BufWriter<File>,
+    counters: &CaptureCounters,
+    max_bytes: u64,
+    seq: u64,
+    end_reason: &str,
+) -> Result<(), std::io::Error> {
+    let ended = EventTimestamp::now_host();
+    let end_record = WireRecord::End {
+        seq,
+        wall_ns: ended.wall_unix_ns,
+        mono_ns: ended.mono_ns,
+        reason: end_reason.to_string(),
+        total_events: counters.total_events.load(Ordering::Relaxed),
+        total_bytes: counters.total_bytes.load(Ordering::Relaxed),
+        gap_count: counters.gap_count.load(Ordering::Relaxed),
+    };
+
+    writer.flush()?;
+    writer.get_ref().sync_data()?;
+
+    let line = encode_jsonl_line(&end_record)?;
+    writer.write_all(&line)?;
+    counters
+        .total_bytes
+        .fetch_add(line.len() as u64, Ordering::Relaxed);
+    writer.flush()?;
+    if let Err(error) = writer.get_ref().sync_data() {
+        let corrective = WireRecord::End {
+            seq: seq.saturating_add(1),
+            wall_ns: ended.wall_unix_ns,
+            mono_ns: ended.mono_ns,
+            reason: "io_error".to_string(),
+            total_events: counters.total_events.load(Ordering::Relaxed),
+            total_bytes: counters.total_bytes.load(Ordering::Relaxed),
+            gap_count: counters.gap_count.load(Ordering::Relaxed),
+        };
+        if let Ok(corrective_line) = encode_jsonl_line(&corrective) {
+            let current = counters.total_bytes.load(Ordering::Relaxed);
+            if current.saturating_add(corrective_line.len() as u64) <= max_bytes
+                && writer.write_all(&corrective_line).is_ok()
+            {
+                let _ = counters
+                    .total_bytes
+                    .fetch_add(corrective_line.len() as u64, Ordering::Relaxed);
+                let _ = writer.flush();
+                let _ = writer.get_ref().sync_data();
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn run_capture_writer(
     file: File,
     meta: CaptureStartMetadata,
     entry: Arc<ActiveCapture>,
     active_map: Arc<Mutex<HashMap<String, Arc<ActiveCapture>>>>,
     subscription: Option<DataPlaneSubscription>,
-    side_rx: mpsc::Receiver<CaptureSideEvent>,
+    side_queue: Arc<SideEventQueue>,
     on_finished: Option<CaptureFinishedHook>,
 ) {
     let mut writer = BufWriter::new(file);
@@ -1128,99 +1504,25 @@ fn run_capture_writer(
                         record: WireRecord,
                         immediate_flush: bool|
      -> Result<bool, std::io::Error> {
-        let line = encode_jsonl_line(&record)?;
-        let bytes = line.len() as u64;
-        let current = entry.counters.total_bytes.load(Ordering::Relaxed);
-        // Reserve room for the End sentinel so a capture that reaches its configured limit is
-        // still a complete, replayable JSONL archive (no partial line, no oversized archive).
-        if current
-            .saturating_add(bytes)
-            .saturating_add(END_RECORD_RESERVE_BYTES)
-            > entry.max_bytes
-        {
-            return Ok(true);
+        match write_capture_record(
+            writer,
+            last_flush,
+            &entry.counters,
+            entry.max_bytes,
+            record,
+            immediate_flush,
+        )? {
+            RecordWriteOutcome::Written => Ok(false),
+            RecordWriteOutcome::SizeLimit => Ok(true),
         }
-        writer.write_all(&line)?;
-        entry
-            .counters
-            .total_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
-        entry.counters.total_events.fetch_add(1, Ordering::Relaxed);
-        flush_if_due(writer, last_flush, immediate_flush)?;
-        Ok(false)
     };
 
     'capture: loop {
-        // Drain side events (markers, control events, external RX/TX) first.
-        while let Ok(side) = side_rx.try_recv() {
+        // Drain already-ordered side records (markers, controls, external RX/TX and in-band
+        // side-channel Gap markers) first.
+        while let Some(side) = side_queue.try_pop() {
             seq += 1;
-            let (record, flush_now) = match side {
-                CaptureSideEvent::Marker {
-                    source,
-                    label,
-                    rule_id,
-                    timestamp,
-                } => {
-                    entry.counters.marker_count.fetch_add(1, Ordering::Relaxed);
-                    (
-                        WireRecord::Marker {
-                            seq,
-                            wall_ns: timestamp.wall_unix_ns,
-                            mono_ns: timestamp.mono_ns,
-                            source,
-                            label,
-                            rule_id,
-                        },
-                        true,
-                    )
-                }
-                CaptureSideEvent::Control {
-                    operation,
-                    payload,
-                    timestamp,
-                } => (
-                    WireRecord::Control {
-                        seq,
-                        wall_ns: timestamp.wall_unix_ns,
-                        mono_ns: timestamp.mono_ns,
-                        operation,
-                        payload,
-                    },
-                    true,
-                ),
-                CaptureSideEvent::Rx {
-                    payload,
-                    channel,
-                    peer,
-                    timestamp,
-                } => (
-                    WireRecord::Rx {
-                        seq,
-                        wall_ns: timestamp.wall_unix_ns,
-                        mono_ns: timestamp.mono_ns,
-                        payload_b64: STANDARD.encode(&payload),
-                        channel,
-                        peer,
-                    },
-                    false,
-                ),
-                CaptureSideEvent::Tx {
-                    payload,
-                    channel,
-                    peer,
-                    timestamp,
-                } => (
-                    WireRecord::Tx {
-                        seq,
-                        wall_ns: timestamp.wall_unix_ns,
-                        mono_ns: timestamp.mono_ns,
-                        payload_b64: STANDARD.encode(&payload),
-                        channel,
-                        peer,
-                    },
-                    false,
-                ),
-            };
+            let (record, flush_now) = side_event_record(seq, side);
             match write_record(&mut writer, &mut last_flush, record, flush_now) {
                 Ok(true) => {
                     entry.counters.truncated.store(true, Ordering::Release);
@@ -1235,38 +1537,11 @@ fn run_capture_writer(
             }
         }
 
-        // Side-channel producers (RTT bytes, peer TX, serial control) are non-blocking. If their
-        // bounded queue was full, surface the dropped count as an explicit gap now that the writer
-        // is draining again instead of silently losing those records.
-        let (pending_side_events, pending_side_bytes) = entry.counters.take_side_gap();
-        if pending_side_events > 0 || pending_side_bytes > 0 {
-            seq += 1;
-            entry.counters.gap_count.fetch_add(1, Ordering::Relaxed);
-            let timestamp = EventTimestamp::now_host();
-            let record = WireRecord::Gap {
-                seq,
-                wall_ns: timestamp.wall_unix_ns,
-                mono_ns: timestamp.mono_ns,
-                dropped_events: pending_side_events,
-                dropped_bytes: pending_side_bytes,
-                reason: "side_channel_backpressure".to_string(),
-            };
-            match write_record(&mut writer, &mut last_flush, record, true) {
-                Ok(true) => {
-                    entry.counters.truncated.store(true, Ordering::Release);
-                    end_reason = "size_limit_truncated".to_string();
-                    break 'capture;
-                }
-                Ok(false) => {}
-                Err(_) => {
-                    end_reason = "io_error".to_string();
-                    break 'capture;
-                }
-            }
-        }
-
         if entry.stop_flag.load(Ordering::Acquire) {
-            end_reason = "user_stopped".to_string();
+            end_reason = entry
+                .counters
+                .take_forced_end_reason()
+                .unwrap_or_else(|| "user_stopped".to_string());
             break;
         }
 
@@ -1325,7 +1600,6 @@ fn run_capture_writer(
                     timestamp,
                 }) => {
                     seq += 1;
-                    entry.counters.gap_count.fetch_add(1, Ordering::Relaxed);
                     let record = WireRecord::Gap {
                         seq,
                         wall_ns: timestamp.wall_unix_ns,
@@ -1364,76 +1638,10 @@ fn run_capture_writer(
                 }
             }
         } else {
-            match side_rx.recv_timeout(POLL_SLICE) {
-                Ok(side) => {
+            match side_queue.pop_timeout(POLL_SLICE) {
+                Some(side) => {
                     seq += 1;
-                    let (record, flush_now) = match side {
-                        CaptureSideEvent::Marker {
-                            source,
-                            label,
-                            rule_id,
-                            timestamp,
-                        } => {
-                            entry.counters.marker_count.fetch_add(1, Ordering::Relaxed);
-                            (
-                                WireRecord::Marker {
-                                    seq,
-                                    wall_ns: timestamp.wall_unix_ns,
-                                    mono_ns: timestamp.mono_ns,
-                                    source,
-                                    label,
-                                    rule_id,
-                                },
-                                true,
-                            )
-                        }
-                        CaptureSideEvent::Control {
-                            operation,
-                            payload,
-                            timestamp,
-                        } => (
-                            WireRecord::Control {
-                                seq,
-                                wall_ns: timestamp.wall_unix_ns,
-                                mono_ns: timestamp.mono_ns,
-                                operation,
-                                payload,
-                            },
-                            true,
-                        ),
-                        CaptureSideEvent::Rx {
-                            payload,
-                            channel,
-                            peer,
-                            timestamp,
-                        } => (
-                            WireRecord::Rx {
-                                seq,
-                                wall_ns: timestamp.wall_unix_ns,
-                                mono_ns: timestamp.mono_ns,
-                                payload_b64: STANDARD.encode(&payload),
-                                channel,
-                                peer,
-                            },
-                            false,
-                        ),
-                        CaptureSideEvent::Tx {
-                            payload,
-                            channel,
-                            peer,
-                            timestamp,
-                        } => (
-                            WireRecord::Tx {
-                                seq,
-                                wall_ns: timestamp.wall_unix_ns,
-                                mono_ns: timestamp.mono_ns,
-                                payload_b64: STANDARD.encode(&payload),
-                                channel,
-                                peer,
-                            },
-                            false,
-                        ),
-                    };
+                    let (record, flush_now) = side_event_record(seq, side);
                     match write_record(&mut writer, &mut last_flush, record, flush_now) {
                         Ok(true) => {
                             entry.counters.truncated.store(true, Ordering::Release);
@@ -1447,17 +1655,37 @@ fn run_capture_writer(
                         }
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
+                None => {
                     if let Err(error) = flush_if_due(&mut writer, &mut last_flush, false) {
                         log::error!("evidence capture periodic flush failed: {error}");
                         end_reason = "io_error".to_string();
                         break;
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    end_reason = "user_stopped".to_string();
-                    break;
-                }
+            }
+        }
+    }
+
+    // Stop accepting new side records, then drain those already accepted while the subscription
+    // was still live. Records queued before Closed/Disconnected must not disappear with the queue.
+    side_queue.close();
+    if end_reason != "io_error" && end_reason != "size_limit_truncated" {
+        match drain_remaining_side_events(
+            &side_queue,
+            &mut writer,
+            &mut last_flush,
+            &entry.counters,
+            entry.max_bytes,
+            &mut seq,
+        ) {
+            Ok(RecordWriteOutcome::Written) => {}
+            Ok(RecordWriteOutcome::SizeLimit) => {
+                entry.counters.truncated.store(true, Ordering::Release);
+                end_reason = "size_limit_truncated".to_string();
+            }
+            Err(error) => {
+                log::error!("evidence capture trailing side-record write failed: {error}");
+                end_reason = "io_error".to_string();
             }
         }
     }
@@ -1466,22 +1694,13 @@ fn run_capture_writer(
     // close carries its unreported dropped counts in `BacklogExceeded`; never let those disappear
     // with the detached channel.
     if end_reason != "io_error" && end_reason != "size_limit_truncated" {
-        let mut trailing_gaps: Vec<(u64, u64, &'static str)> = Vec::new();
-        let (side_events, side_bytes) = entry.counters.take_side_gap();
-        if side_events > 0 || side_bytes > 0 {
-            trailing_gaps.push((side_events, side_bytes, "side_channel_backpressure"));
-        }
         if let Some((events, bytes)) = subscription
             .as_ref()
             .and_then(|sub| sub.disconnect_reason())
             .map(|reason| reason.unreported_gap_counts())
             .filter(|(events, bytes)| *events > 0 || *bytes > 0)
         {
-            trailing_gaps.push((events, bytes, "subscriber_backlog_overflow"));
-        }
-        for (events, bytes, reason) in trailing_gaps {
             seq += 1;
-            entry.counters.gap_count.fetch_add(1, Ordering::Relaxed);
             let timestamp = EventTimestamp::now_host();
             let record = WireRecord::Gap {
                 seq,
@@ -1489,52 +1708,34 @@ fn run_capture_writer(
                 mono_ns: timestamp.mono_ns,
                 dropped_events: events,
                 dropped_bytes: bytes,
-                reason: reason.to_string(),
+                reason: "subscriber_backlog_overflow".to_string(),
             };
             match write_record(&mut writer, &mut last_flush, record, true) {
                 Ok(true) => {
                     entry.counters.truncated.store(true, Ordering::Release);
                     end_reason = "size_limit_truncated".to_string();
-                    break;
                 }
                 Ok(false) => {}
                 Err(error) => {
                     log::error!("evidence capture trailing gap write failed: {error}");
                     end_reason = "io_error".to_string();
-                    break;
                 }
             }
         }
     }
 
-    // Write the explicit End sentinel and durably flush it. Every failure here must override the
-    // apparent stop reason so a capture with missing/unflushed tail data is never reported as a
-    // successful user/session stop.
+    // Ensure prior records are flushed and synced before writing End. Every failure here must
+    // override the apparent stop reason so a capture with missing/unflushed tail data is never
+    // reported as a successful user/session stop.
     if end_reason != "io_error" {
-        seq += 1;
-        let ended = EventTimestamp::now_host();
-        let end_record = WireRecord::End {
-            seq,
-            wall_ns: ended.wall_unix_ns,
-            mono_ns: ended.mono_ns,
-            reason: end_reason.clone(),
-            total_events: entry.counters.total_events.load(Ordering::Relaxed),
-            total_bytes: entry.counters.total_bytes.load(Ordering::Relaxed),
-            gap_count: entry.counters.gap_count.load(Ordering::Relaxed),
-        };
-        let end_result = (|| -> Result<(), std::io::Error> {
-            let line = encode_jsonl_line(&end_record)?;
-            writer.write_all(&line)?;
-            entry
-                .counters
-                .total_bytes
-                .fetch_add(line.len() as u64, Ordering::Relaxed);
-            writer.flush()?;
-            let inner = writer.into_inner().map_err(|error| error.into_error())?;
-            inner.sync_data()?;
-            Ok(())
-        })();
-        if let Err(error) = end_result {
+        let end_seq = seq.saturating_add(1);
+        if let Err(error) = write_end_and_sync(
+            &mut writer,
+            &entry.counters,
+            entry.max_bytes,
+            end_seq,
+            &end_reason,
+        ) {
             log::error!("evidence capture End/flush/sync failed: {error}");
             end_reason = "io_error".to_string();
         }
@@ -1549,6 +1750,7 @@ fn finalize_capture(
     end_reason: String,
     on_finished: Option<CaptureFinishedHook>,
 ) {
+    entry.side_queue.close();
     if let Ok(mut slot) = entry.counters.end_reason.lock() {
         *slot = Some(end_reason);
     }
@@ -1590,6 +1792,7 @@ fn load_capture_file(path: &Path, loaded_order: u64) -> Result<LoadedReplay, Str
     let mut gap_count: u64 = 0;
     let mut marker_count: u64 = 0;
     let mut end_reason: Option<String> = None;
+    let mut last_end_index: Option<usize> = None;
     let mut first_mono_ns: Option<u64> = None;
     let mut last_mono_ns: u64 = 0;
     let mut skipped_corrupt_lines: usize = 0;
@@ -1615,9 +1818,11 @@ fn load_capture_file(path: &Path, loaded_order: u64) -> Result<LoadedReplay, Str
                 if meta.is_none() {
                     return Err(format!("invalid capture header: {error}"));
                 }
-                // Tolerate a truncated/corrupt line (for example after an abrupt crash).
+                // A crash can truncate only the tail. Stop at the first corrupt line instead of
+                // continuing past a hole: replay and offline signal extraction must never join
+                // bytes from both sides of an unreadable record.
                 skipped_corrupt_lines += 1;
-                continue;
+                break;
             }
         };
 
@@ -1805,7 +2010,7 @@ fn load_capture_file(path: &Path, loaded_order: u64) -> Result<LoadedReplay, Str
                 end_reason = Some(reason.clone());
                 first_mono_ns.get_or_insert(mono_ns);
                 last_mono_ns = last_mono_ns.max(mono_ns);
-                events.push(ReplayEventItem {
+                let item = ReplayEventItem {
                     seq,
                     kind: "end".into(),
                     wall_ns,
@@ -1821,7 +2026,15 @@ fn load_capture_file(path: &Path, loaded_order: u64) -> Result<LoadedReplay, Str
                     rule_id: None,
                     operation: None,
                     payload: None,
-                });
+                };
+                if let Some(index) = last_end_index {
+                    // A durability failure can append a corrective io_error End after the
+                    // original; present one End row carrying the final observed reason.
+                    events[index] = item;
+                } else {
+                    last_end_index = Some(events.len());
+                    events.push(item);
+                }
             }
         }
     }
@@ -1849,6 +2062,8 @@ fn load_capture_file(path: &Path, loaded_order: u64) -> Result<LoadedReplay, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::signal_pipeline::model::{ExtractorConfig, FramingMode};
+    use crate::kernel::signal_pipeline::{SignalInputEvent, SignalPipelineManager};
     use crate::transport::{
         BlockingByteStream, DataPlaneRuntime, ReadStatus, SubscriptionFilter, TransportError,
     };
@@ -2072,11 +2287,346 @@ mod tests {
     }
 
     #[test]
-    fn side_channel_gap_counters_survive_until_the_writer_consumes_them() {
+    fn side_channel_overflow_gap_precedes_post_drop_events_and_resets_offline_framing() {
+        let queue = SideEventQueue::new(2);
+        let timestamp = EventTimestamp::now_host();
+        let rx = |payload: &[u8]| CaptureSideEvent::Rx {
+            payload: payload.to_vec(),
+            channel: None,
+            peer: None,
+            timestamp,
+        };
+        assert!(queue.push(rx(b"temp=1"), true));
+        assert!(queue.push(rx(b"rpm=2"), true));
+        assert!(!queue.push(rx(b",temp=2"), true));
+        let first = queue.try_pop().expect("first pre-drop event");
+        assert!(queue.push(rx(b"\ntemp=3\n"), true));
+        let mut ordered = vec![first];
+        while let Some(event) = queue.try_pop() {
+            ordered.push(event);
+        }
+        assert_eq!(ordered.len(), 4);
+
+        let mut inputs = Vec::new();
+        let mut gap = None;
+        for (index, event) in ordered.into_iter().enumerate() {
+            match event {
+                CaptureSideEvent::Rx { payload, .. } => inputs.push(SignalInputEvent::Data {
+                    mono_ns: index as u64,
+                    bytes: payload,
+                }),
+                CaptureSideEvent::Gap {
+                    dropped_events,
+                    dropped_bytes,
+                    ..
+                } => {
+                    gap = Some((dropped_events, dropped_bytes));
+                    inputs.push(SignalInputEvent::Gap {
+                        mono_ns: index as u64,
+                        dropped_events,
+                    });
+                }
+                other => panic!("unexpected side event: {other:?}"),
+            }
+        }
+        assert_eq!(gap, Some((1, 7)));
+
+        let (batch, _) = SignalPipelineManager::analyze_offline(
+            "side-gap",
+            &inputs,
+            &FramingMode::Line {
+                delimiter: "\n".into(),
+                max_bytes: 64,
+            },
+            &ExtractorConfig::KeyValue {
+                auto_discover: true,
+                keys: Vec::new(),
+            },
+            100,
+        )
+        .unwrap();
+        assert_eq!(batch.channels.len(), 1);
+        assert_eq!(batch.channels[0].name, "temp");
+        assert!((batch.channels[0].latest - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn closing_side_queue_preserves_queued_records_and_drains_them() {
+        let dir = std::env::temp_dir().join(format!("tauterm-cap-queue-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("queue.tauterm-capture.jsonl");
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let mut writer = BufWriter::new(file);
         let counters = CaptureCounters::new();
-        counters.record_side_gap(2, 130);
-        counters.record_side_gap(1, 8);
-        assert_eq!(counters.take_side_gap(), (3, 138));
-        assert_eq!(counters.take_side_gap(), (0, 0));
+        let mut seq = 0_u64;
+        let mut last_flush = Instant::now();
+        let queue = SideEventQueue::new(4);
+        let timestamp = EventTimestamp::now_host();
+        assert!(queue.push(
+            CaptureSideEvent::Marker {
+                source: "user".into(),
+                label: "queued marker".into(),
+                rule_id: None,
+                timestamp,
+            },
+            false,
+        ));
+        assert!(queue.push(
+            CaptureSideEvent::Control {
+                operation: "set_dtr".into(),
+                payload: serde_json::json!({ "asserted": true }),
+                timestamp,
+            },
+            true,
+        ));
+        queue.close();
+        assert!(!queue.push(
+            CaptureSideEvent::Rx {
+                payload: b"rx-after-close".to_vec(),
+                channel: None,
+                peer: None,
+                timestamp,
+            },
+            true,
+        ));
+        let outcome = drain_remaining_side_events(
+            &queue,
+            &mut writer,
+            &mut last_flush,
+            &counters,
+            1024 * 1024,
+            &mut seq,
+        )
+        .unwrap();
+        assert_eq!(outcome, RecordWriteOutcome::Written);
+        writer.flush().unwrap();
+        drop(writer);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let kinds: Vec<String> = text
+            .lines()
+            .map(|line| {
+                let value: Value = serde_json::from_str(line).unwrap();
+                value["type"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(kinds, vec!["marker".to_string(), "control".to_string()]);
+        assert!(!text.contains("rx-after-close"));
+        assert_eq!(counters.marker_count.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.total_events.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_limited_records_are_not_counted_as_written() {
+        let dir = std::env::temp_dir().join(format!("tauterm-cap-count-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("count.tauterm-capture.jsonl");
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let mut writer = BufWriter::new(file);
+        let counters = CaptureCounters::new();
+        let mut last_flush = Instant::now();
+        let marker = |seq: u64| WireRecord::Marker {
+            seq,
+            wall_ns: 1,
+            mono_ns: 1,
+            source: "user".into(),
+            label: "too large to fit".into(),
+            rule_id: None,
+        };
+        let outcome = write_capture_record(
+            &mut writer,
+            &mut last_flush,
+            &counters,
+            END_RECORD_RESERVE_BYTES + 8,
+            marker(1),
+            true,
+        )
+        .unwrap();
+        assert_eq!(outcome, RecordWriteOutcome::SizeLimit);
+        assert_eq!(counters.marker_count.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.total_events.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.total_bytes.load(Ordering::Relaxed), 0);
+
+        let outcome = write_capture_record(
+            &mut writer,
+            &mut last_flush,
+            &counters,
+            4096,
+            marker(1),
+            true,
+        )
+        .unwrap();
+        assert_eq!(outcome, RecordWriteOutcome::Written);
+        assert_eq!(counters.marker_count.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.total_events.load(Ordering::Relaxed), 1);
+        writer.flush().unwrap();
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_stops_at_mid_file_corruption_and_does_not_load_later_records() {
+        let dir = std::env::temp_dir().join(format!("tauterm-cap-mid-{}", Uuid::new_v4()));
+        let path = dir.join("mid.tauterm-capture.jsonl");
+        let mgr = EvidenceCaptureManager::new();
+        let started = mgr
+            .start_capture(
+                CaptureStartMetadata {
+                    session_id: "s-mid-corrupt".into(),
+                    runtime_id: RuntimeId(9),
+                    plugin_id: "network".into(),
+                    session_name: "UDP".into(),
+                    endpoint: "127.0.0.1:9000".into(),
+                    encoding: "utf-8".into(),
+                    app_version: "0.7.2".into(),
+                    path: path.clone(),
+                    max_bytes: DEFAULT_CAPTURE_MAX_BYTES,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let done = started.done_fn;
+        let payloads: [&[u8]; 3] = [b"first", b"second", b"third"];
+        for payload in payloads {
+            mgr.record_external_bytes_if_active(
+                "s-mid-corrupt",
+                RuntimeId(9),
+                false,
+                payload.to_vec(),
+                None,
+                None,
+            );
+        }
+        let _ = mgr
+            .stop_capture("s-mid-corrupt", Some(RuntimeId(9)))
+            .unwrap();
+        assert!(done());
+
+        let original = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = original.lines().collect();
+        assert!(lines.len() >= 5, "expected meta + 3 rx + end");
+        let mut corrupted = String::new();
+        for (index, line) in lines.iter().enumerate() {
+            if index == 2 {
+                corrupted.push_str("{\"type\":\"rx\",\"seq\":");
+            } else {
+                corrupted.push_str(line);
+            }
+            corrupted.push('\n');
+        }
+        std::fs::write(&path, corrupted).unwrap();
+
+        let opened = mgr.open_replay(&path).unwrap();
+        assert_eq!(opened.skipped_corrupt_lines, 1);
+        assert_eq!(opened.total_events, 1);
+        assert!(opened.end_reason.is_none());
+        let stream = mgr.replay_stream_events(&opened.replay_id).unwrap();
+        assert_eq!(stream.len(), 1);
+        match &stream[0] {
+            ReplayStreamEvent::Data { bytes, .. } => assert_eq!(bytes, b"first"),
+            other => panic!("unexpected replay event: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unexpected_rtt_stop_records_session_closed_end_reason() {
+        let dir = std::env::temp_dir().join(format!("tauterm-cap-rtt-{}", Uuid::new_v4()));
+        let path = dir.join("rtt.tauterm-capture.jsonl");
+        let mgr = EvidenceCaptureManager::new();
+        let started = mgr
+            .start_capture(
+                CaptureStartMetadata {
+                    session_id: "s-rtt-end".into(),
+                    runtime_id: RuntimeId(11),
+                    plugin_id: "rtt".into(),
+                    session_name: "RTT".into(),
+                    endpoint: "probe".into(),
+                    encoding: "utf-8".into(),
+                    app_version: "0.7.2".into(),
+                    path: path.clone(),
+                    max_bytes: DEFAULT_CAPTURE_MAX_BYTES,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let done = started.done_fn;
+        mgr.stop_for_session_with_reason("s-rtt-end", "session_closed");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done(), "RTT capture should stop promptly");
+        let opened = mgr.open_replay(&path).unwrap();
+        assert_eq!(opened.end_reason.as_deref(), Some("session_closed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_end_records_keep_only_the_final_io_error_reason() {
+        let dir = std::env::temp_dir().join(format!("tauterm-cap-ends-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ends.tauterm-capture.jsonl");
+        let meta = serde_json::json!({
+            "type": "meta",
+            "schemaVersion": 1,
+            "captureId": "capture-1",
+            "startedWallNs": 1,
+            "clockDomain": "host_monotonic",
+            "sessionId": "session-1",
+            "pluginId": "serial",
+            "sessionName": "Serial",
+            "endpoint": "COM3",
+            "encoding": "utf-8",
+            "appVersion": "0.7.2",
+            "maxBytes": DEFAULT_CAPTURE_MAX_BYTES,
+        });
+        let clean_end = serde_json::json!({
+            "type": "end",
+            "seq": 1,
+            "wallNs": 2,
+            "monoNs": 2,
+            "reason": "user_stopped",
+            "totalEvents": 0,
+            "totalBytes": 0,
+            "gapCount": 0,
+        });
+        let corrective_end = serde_json::json!({
+            "type": "end",
+            "seq": 2,
+            "wallNs": 3,
+            "monoNs": 3,
+            "reason": "io_error",
+            "totalEvents": 0,
+            "totalBytes": 0,
+            "gapCount": 0,
+        });
+        let file = format!("{meta}\n{clean_end}\n{corrective_end}\n");
+        std::fs::write(&path, file).unwrap();
+
+        let mgr = EvidenceCaptureManager::new();
+        let opened = mgr.open_replay(&path).unwrap();
+        assert_eq!(opened.total_events, 1);
+        assert_eq!(opened.end_reason.as_deref(), Some("io_error"));
+        let page = mgr
+            .read_replay_events(&opened.replay_id, None, None, 0, 10)
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].kind, "end");
+        assert_eq!(page.events[0].reason.as_deref(), Some("io_error"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

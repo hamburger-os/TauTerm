@@ -60,6 +60,14 @@ The vendored copy is intentionally not described as pristine upstream source; it
 >
 > THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+### tauri-plugin-single-instance 2.5.5 (TauTerm vendored backport)
+
+- **Purpose:** identifier-scoped single-instance gate and argument forwarding on Windows, Linux and macOS.
+- **Distribution form:** modified vendored Rust source under `src-tauri/vendor/tauri-plugin-single-instance/`.
+- **Upstream:** https://github.com/tauri-apps/plugins-workspace
+- **License:** Apache-2.0 OR MIT. License texts ship beside the source as `LICENSE_APACHE-2.0` and `LICENSE_MIT`.
+- **TauTerm modifications:** upstream Linux zbus 6 migration ([tauri-apps/plugins-workspace#3759](https://github.com/tauri-apps/plugins-workspace/pull/3759), commit `f88a7fd`), with the Linux dependency raised to `zbus 6.9` to clear `RUSTSEC-2026-0724`; details and upstream synchronization steps are in `src-tauri/vendor/tauri-plugin-single-instance/VENDOR-NOTES.md`.
+
 ### Lua 5.4 runtime
 
 TauTerm enables `mlua` with the `lua54` and `vendored` features, so a Lua 5.4 runtime is built into the application through the Cargo dependency chain. The exact resolved build source is recorded by `src-tauri/Cargo.lock` (currently `lua-src 547.0.0`).

@@ -36,6 +36,38 @@ export const PLOT_CHANNEL_COLORS: readonly string[] = [
   "#F472B6", // Rose Pink
 ];
 
+/**
+ * Light-surface (Frosted) categorical palette. Darker variants of the dark-theme
+ * series colors keep every curve above 4.4:1 non-text contrast on light glass
+ * (the target is 3:1); use only where the plot sits on a light surface.
+ */
+export const PLOT_CHANNEL_COLORS_LIGHT: readonly string[] = [
+  "#0B6FD8", // Blue
+  "#047A45", // Green
+  "#8A5A00", // Yellow / amber
+  "#C62828", // Red
+  "#6D4AC4", // Violet
+  "#0E7490", // Cyan
+  "#B45309", // Orange
+  "#BE185D", // Rose
+];
+
+/**
+ * Non-color series encoding paired with the palette index. Dash patterns keep
+ * curves distinguishable without relying on hue alone; values are line-dash
+ * lengths in canvas/CSS cells.
+ */
+export const PLOT_CHANNEL_DASHES: readonly (readonly number[])[] = [
+  [],
+  [7, 3],
+  [2, 3],
+  [9, 3, 2, 3],
+  [11, 4],
+  [5, 3, 2, 3],
+  [1, 3],
+  [12, 3, 2, 3, 2, 3],
+];
+
 export const BUILTIN_EXTRACTOR_PROFILES: readonly ExtractorProfile[] = [
   {
     id: "builtin-kv-auto",
@@ -509,4 +541,28 @@ export function formatTimeTickMs(tMs: number, spanMs: number): string {
   if (!Number.isFinite(tMs)) return "0s";
   if (spanMs < 2000) return `${Math.round(tMs)}ms`;
   return `${(tMs / 1000).toFixed(spanMs < 10_000 ? 2 : 1)}s`;
+}
+
+const DECIMAL_LITERAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const INTEGER_LITERAL_RE = /^[+-]?\d+$/;
+
+/** Format a committed numeric value as the editable text draft of a field. */
+export function formatNumericDraft(value: number): string {
+  return Number.isFinite(value) ? String(value) : "";
+}
+
+/**
+ * Parse an in-progress numeric text draft. Returns `null` for empty, incomplete
+ * ("-", "1e"), non-finite, or malformed input so controlled inputs can keep
+ * the user's draft instead of snapping back while they type. A trailing decimal
+ * point ("0.") is already a valid finite number and commits the corresponding value.
+ */
+export function parseNumericDraft(raw: string, integer = false): number | null {
+  const text = raw.trim();
+  if (!text) return null;
+  if (integer ? !INTEGER_LITERAL_RE.test(text) : !DECIMAL_LITERAL_RE.test(text)) {
+    return null;
+  }
+  const parsed = Number(text);
+  return Number.isFinite(parsed) ? parsed : null;
 }

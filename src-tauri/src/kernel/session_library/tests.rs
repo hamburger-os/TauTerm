@@ -3517,6 +3517,34 @@ fn reset_library_backs_up_first_then_clears_everything_atomically() {
 }
 
 #[test]
+fn reset_library_clears_nested_folders_children_before_parents() {
+    let (_dir, _db, library) = new_library();
+    let root = library.create_folder("Root", None).unwrap().value;
+    let child = library
+        .create_folder("Child", Some(&root.id))
+        .unwrap()
+        .value;
+    let grandchild = library
+        .create_folder("Grandchild", Some(&child.id))
+        .unwrap()
+        .value;
+    let mut input = base_input("Nested asset");
+    input.options.folder_id = Some(grandchild.id.clone());
+    input.options.tag_names = vec!["nested".into()];
+    input.plugin_id = "serial".into();
+    library.create_session(input).unwrap();
+
+    let reset = library
+        .reset_library()
+        .expect("a nested folder tree must not trip the self-referencing folder foreign key");
+    assert_eq!(reset.value.removed_folder_ids.len(), 3);
+    let after = library.snapshot().unwrap();
+    assert!(after.sessions.is_empty());
+    assert!(after.folders.is_empty());
+    assert!(after.tags.is_empty());
+}
+
+#[test]
 fn labels_are_stored_in_the_shared_nfc_collapsed_space_canonical_form() {
     let (_dir, _db, library) = new_library();
     // Decomposed e + combining acute, leading/trailing and repeated whitespace.

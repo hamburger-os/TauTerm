@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCapture, useCaptureStatus } from "../../context/CaptureContext";
 import { useSession } from "../../context/SessionContext";
 import { formatCaptureBytes } from "../../core/evidence-capture";
+import { getTabStops, isTabKey, modalDialogSelector } from "../../utils/dom";
 import type { EvidenceCaptureLimits } from "../../core/generated/EvidenceCaptureLimits";
 import { pluginRegistry } from "../../core/plugin-registry";
 import Icon from "../common/Icon";
@@ -95,10 +96,33 @@ export default function CaptureControl() {
       setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      // A modal opened above the popover (for example Command Palette) owns the focus trap.
+      if (document.querySelector(modalDialogSelector)) return;
       if (event.key === "Escape") {
         event.preventDefault();
         setOpen(false);
         triggerRef.current?.focus();
+        return;
+      }
+      if (!isTabKey(event)) return;
+      const popover = popoverRef.current;
+      if (!popover) return;
+      const controls = getTabStops(popover);
+      if (controls.length === 0) {
+        event.preventDefault();
+        popover.focus();
+        return;
+      }
+      const active = document.activeElement as HTMLElement | null;
+      const index = active ? controls.indexOf(active) : -1;
+      if (event.shiftKey) {
+        if (index <= 0) {
+          event.preventDefault();
+          controls[controls.length - 1].focus();
+        }
+      } else if (index === -1 || index === controls.length - 1) {
+        event.preventDefault();
+        controls[0].focus();
       }
     };
     document.addEventListener("mousedown", onMouseDown);
@@ -156,6 +180,15 @@ export default function CaptureControl() {
         onClick={handleToggleOpen}
         aria-expanded={open}
         aria-haspopup="dialog"
+        aria-label={
+          isRecordingCurrent
+            ? t("capture.recBadge", {
+              size: formatCaptureBytes(activeSessionCapture!.totalBytes),
+            })
+            : anyActiveCount > 0
+              ? `${t("capture.title")} (${anyActiveCount})`
+              : t("capture.title")
+        }
         title={isRecordingCurrent ? t("capture.recordingTooltip") : t("capture.title")}
       >
         {isRecordingCurrent ? (

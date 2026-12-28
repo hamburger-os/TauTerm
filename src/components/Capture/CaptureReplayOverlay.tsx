@@ -19,14 +19,25 @@ import {
   buildProtocolInspectPayload,
   bytesToHexPreview,
   bytesToTextPreview,
-  collectReplayChunksRange,
+  collectReplayChunksFromPages,
   computePlaybackDelayMs,
   decodeBase64Bytes,
   formatRelativeOffsetNs,
+  locateReplayEventIndex,
+  nextReplayPlaybackAction,
+  nextReplayWindowOffset,
+  planReplayTerminalSync,
+  previousReplayWindowOffset,
   REPLAY_FILTER_KINDS,
   REPLAY_SPEED_OPTIONS,
+  replayWindowOffsetForSeq,
+  resolveReplayCursorPlacement,
+  resolveReplayKindFilter,
+  type ReplayCursorPlacement,
   type ReplayEventKind,
   type ReplaySpeed,
+  type ReplayTerminalPage,
+  type ReplayTerminalSyncState,
 } from "../../core/evidence-capture";
 import { useCapture } from "../../context/CaptureContext";
 import { useSession } from "../../context/SessionContext";
@@ -41,13 +52,19 @@ import styles from "./CaptureReplayOverlay.module.css";
 
 const TIMELINE_WINDOW_LIMIT = 2000;
 const TABLE_PAGE_LIMIT = 200;
+const SEARCH_DEBOUNCE_MS = 250;
 
-type PendingCursor =
-  | { kind: "start" }
-  | { kind: "end" }
-  | { kind: "first" }
-  | { kind: "index"; index: number }
-  | { kind: "seq"; seq: number };
+interface ReplayTerminalHistory {
+  pages: ReplayTerminalPage[];
+  /** Leading pages shared with the previously rendered history; `null` marks a fresh history. */
+  appendedFromPages: number | null;
+}
+
+interface LoadWindowRequest {
+  replayId: string;
+  offset: number;
+  id: number;
+}
 
 interface CaptureReplayOverlayProps {
   replay: ReplayOpenResult;
@@ -68,6 +85,7 @@ interface ReplayTableRowProps {
   detail: string;
   timeLabel: string;
   isCurrent: boolean;
+  navigationDisabled: boolean;
   onJump: (seq: number) => void;
   onInspect: (event: ReplayEventItem) => void;
   inspectLabel: string;
@@ -79,24 +97,30 @@ const ReplayTableRow = memo(function ReplayTableRow({
   detail,
   timeLabel,
   isCurrent,
+  navigationDisabled,
   onJump,
   onInspect,
   inspectLabel,
   inspectShort,
 }: ReplayTableRowProps) {
   const isByteEvent = event.kind === "rx" || event.kind === "tx";
+  const activate = () => {
+    if (!navigationDisabled) onJump(event.seq);
+  };
   return (
     <tr
       className={`${styles.eventRow} liquid-interactive-row`}
       data-current={isCurrent}
-      tabIndex={0}
+      tabIndex={navigationDisabled ? -1 : 0}
       aria-current={isCurrent ? "true" : undefined}
-      onClick={() => onJump(event.seq)}
+      aria-disabled={navigationDisabled || undefined}
+      onClick={activate}
       onKeyDown={keyboardEvent => {
+        if (navigationDisabled) return;
         if ((keyboardEvent.target as HTMLElement).closest("button")) return;
         if (keyboardEvent.key === "Enter" || keyboardEvent.key === " ") {
           keyboardEvent.preventDefault();
-          onJump(event.seq);
+          activate();
         }
       }}
     >
@@ -139,12 +163,16 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
   useModalFocus(dialogRef, { open: true, busy: false, onDismiss: onClose, focusKey: replay.replayId });
 
   // ── Timeline state ───────────────────────────────────────────────
+  // `windowOffset` is the offset of the window currently loaded in state. It only advances
+  // after a page load succeeds, so every navigation handler and render works against the
+  // same loaded window instead of an optimistic, not-yet-fetched target.
   const [windowOffset, setWindowOffset] = useState(0);
+  const [loadRequest, setLoadRequest] = useState<LoadWindowRequest | null>(null);
   const [timelineEvents, setTimelineEvents] = useState<ReplayEventItem[]>([]);
-  const [terminalHistory, setTerminalHistory] = useState<{
-    events: ReplayEventItem[];
-    startOffset: number;
-  }>({ events: [], startOffset: 0 });
+  const [terminalHistory, setTerminalHistory] = useState<ReplayTerminalHistory>({
+    pages: [],
+    appendedFromPages: null,
+  });
   const [highlightEvents, setHighlightEvents] = useState<ReplayEventItem[]>([]);
   const [timelineLoading, setTimelineLoading] = useState(true);
   const [cursorIndex, setCursorIndex] = useState(-1);
@@ -157,18 +185,29 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
     () => new Set(REPLAY_FILTER_KINDS),
   );
   const [searchQuery, setSearchQuery] = useState("");
+  const [appliedSearchQuery, setAppliedSearchQuery] = useState("");
   const [tableOffset, setTableOffset] = useState(0);
   const [tablePage, setTablePage] = useState<ReplayEventsPage | null>(null);
+  const [tableLoading, setTableLoading] = useState(true);
   const [previewMode, setPreviewMode] = useState<"text" | "hex">("text");
 
   // ── Offline Signal Plotter state ─────────────────────────────────
   const [rightTab, setRightTab] = useState<"events" | "plot">("events");
   const [personalProfiles, setPersonalProfiles] = useState<ExtractorProfile[]>([]);
   const [plotProfileId, setPlotProfileId] = useState<string>(BUILTIN_EXTRACTOR_PROFILES[0].id);
-  const [plotBatch, setPlotBatch] = useState<SignalBatchPayload | null>(null);
+  const [plotResult, setPlotResult] = useState<{
+    signature: string;
+    batch: SignalBatchPayload;
+  } | null>(null);
+  const [plotFailure, setPlotFailure] = useState<{
+    signature: string;
+    message: string;
+  } | null>(null);
   const [plotBusy, setPlotBusy] = useState(false);
-  const pendingCursorRef = useRef<PendingCursor | null>(null);
+  const [plotExportBusy, setPlotExportBusy] = useState(false);
+  const pendingCursorRef = useRef<ReplayCursorPlacement | null>(null);
   const appendHistoryRef = useRef(false);
+  const loadingRef = useRef(true);
   const loadedWindowRef = useRef<{ offset: number; events: ReplayEventItem[] } | null>(null);
 
   const allProfiles = useMemo(
@@ -178,6 +217,14 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
   const activePlotProfile = useMemo(
     () => allProfiles.find(p => p.id === plotProfileId) ?? allProfiles[0],
     [allProfiles, plotProfileId],
+  );
+  const activePlotSignature = useMemo(
+    () => JSON.stringify({
+      id: activePlotProfile.id,
+      framing: activePlotProfile.framing,
+      extractor: activePlotProfile.extractor,
+    }),
+    [activePlotProfile],
   );
 
   // Load and subscribe to personal ExtractorProfiles when switching to the Signal Plot tab.
@@ -203,6 +250,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
     if (rightTab !== "plot") return;
     let cancelled = false;
     setPlotBusy(true);
+    setPlotFailure(null);
     void invoke<SignalBatchPayload>("signal_pipeline_analyze_replay", {
       replayId: replay.replayId,
       framing: activePlotProfile.framing,
@@ -210,19 +258,24 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
       maxPoints: 1000,
     })
       .then(result => {
-        if (!cancelled) setPlotBatch(result);
+        if (cancelled) return;
+        setPlotResult({ signature: activePlotSignature, batch: result });
+        setPlotFailure(null);
       })
       .catch(error => {
-        if (!cancelled) showToast("error", formatAppError(error));
+        if (cancelled) return;
+        const message = formatAppError(error);
+        setPlotFailure({ signature: activePlotSignature, message });
+        showToast("error", message);
       })
       .finally(() => {
         if (!cancelled) setPlotBusy(false);
       });
     return () => { cancelled = true; };
-  }, [rightTab, replay.replayId, activePlotProfile, showToast]);
+  }, [rightTab, replay.replayId, activePlotProfile, activePlotSignature, showToast]);
 
   const handleExportReplayCsv = useCallback(async () => {
-    setPlotBusy(true);
+    setPlotExportBusy(true);
     try {
       const rows = await invoke<number | null>("signal_pipeline_export_csv", {
         sessionId: null,
@@ -236,52 +289,58 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
     } catch (error) {
       showToast("error", formatAppError(error));
     } finally {
-      setPlotBusy(false);
+      setPlotExportBusy(false);
     }
   }, [replay.replayId, activePlotProfile, showToast, t]);
 
-  const applyCursorPlacement = useCallback((placement: PendingCursor, events: ReplayEventItem[]) => {
-    if (placement.kind === "start") {
-      setCursorIndex(-1);
-    } else if (placement.kind === "end") {
-      setCursorIndex(events.length > 0 ? events.length - 1 : -1);
-    } else if (placement.kind === "first") {
-      setCursorIndex(events.length > 0 ? 0 : -1);
-    } else if (placement.kind === "index") {
-      setCursorIndex(events.length > 0 ? Math.min(Math.max(placement.index, 0), events.length - 1) : -1);
-    } else {
-      const matched = events.findIndex(item => item.seq === placement.seq);
-      setCursorIndex(matched >= 0 ? matched : -1);
-    }
-  }, []);
-
   const requestWindow = useCallback((
     targetOffset: number,
-    placement: PendingCursor,
-    options?: { keepPlaying?: boolean; appendHistory?: boolean },
+    placement: ReplayCursorPlacement,
+    options?: { keepPlaying?: boolean; appendHistory?: boolean; reloadSameOffset?: boolean },
   ) => {
+    if (loadingRef.current || timelineLoading) return;
+    if (!Number.isFinite(targetOffset)) return;
     if (replay.totalEvents === 0 || targetOffset < 0 || targetOffset >= replay.totalEvents) return;
     if (!options?.keepPlaying) setPlaying(false);
-    if (targetOffset === windowOffset) {
-      applyCursorPlacement(placement, timelineEvents);
+    if (targetOffset === windowOffset && !options?.reloadSameOffset) {
+      setCursorIndex(resolveReplayCursorPlacement(placement, timelineEvents));
       return;
     }
     pendingCursorRef.current = placement;
     appendHistoryRef.current = options?.appendHistory ?? false;
+    loadingRef.current = true;
     setTimelineLoading(true);
-    setWindowOffset(targetOffset);
-  }, [applyCursorPlacement, replay.totalEvents, timelineEvents, windowOffset]);
+    setLoadRequest(previous => ({
+      replayId: replay.replayId,
+      offset: targetOffset,
+      id: (previous?.id ?? 0) + 1,
+    }));
+  }, [replay.replayId, replay.totalEvents, timelineEvents, timelineLoading, windowOffset]);
 
   // Reset pagination and terminal reconstruction when the archive changes.
   useEffect(() => {
     pendingCursorRef.current = null;
     appendHistoryRef.current = false;
     loadedWindowRef.current = null;
+    loadingRef.current = true;
     setWindowOffset(0);
     setTimelineEvents([]);
-    setTerminalHistory({ events: [], startOffset: 0 });
+    setTerminalHistory({ pages: [], appendedFromPages: null });
     setHighlightEvents([]);
+    setLoadRequest(previous => ({
+      replayId: replay.replayId,
+      offset: 0,
+      id: (previous?.id ?? 0) + 1,
+    }));
     setTableOffset(0);
+    setTablePage(null);
+    setTableLoading(true);
+    setSearchQuery("");
+    setAppliedSearchQuery("");
+    setPlotResult(null);
+    setPlotFailure(null);
+    setPlotBusy(false);
+    setPlotExportBusy(false);
     setPlaying(false);
     setCursorIndex(-1);
     setTimelineLoading(true);
@@ -302,62 +361,128 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
     return () => { cancelled = true; };
   }, [replay.replayId, showToast]);
 
-  // Load current timeline window. Playback state is preserved across automatic window advances.
+  // Load the requested window and apply its pending cursor placement only after it arrives.
+  // `windowOffset` advances here, so navigation always reads a loaded window. Playback state is
+  // preserved across automatic window advances.
   useEffect(() => {
+    if (!loadRequest || loadRequest.replayId !== replay.replayId) return;
     let cancelled = false;
+    loadingRef.current = true;
     setTimelineLoading(true);
-    void invoke<ReplayEventsPage>("evidence_capture_read_events", {
-      replayId: replay.replayId,
-      kinds: null,
-      query: null,
-      offset: windowOffset,
-      limit: TIMELINE_WINDOW_LIMIT,
-    })
-      .then(page => {
+
+    const fetchPage = (offset: number) =>
+      invoke<ReplayEventsPage>("evidence_capture_read_events", {
+        replayId: replay.replayId,
+        kinds: null,
+        query: null,
+        offset,
+        limit: TIMELINE_WINDOW_LIMIT,
+      });
+
+    const loadWindow = async () => {
+      try {
+        let targetOffset = loadRequest.offset;
+        let page = await fetchPage(targetOffset);
         if (cancelled) return;
-        setTimelineEvents(page.events);
+        const requested = pendingCursorRef.current;
+        let placement: ReplayCursorPlacement = requested ?? { kind: "end" };
+        if (requested?.kind === "seq" && !page.events.some(item => item.seq === requested.seq)) {
+          // Sequence numbers normally mirror the 1-based event index, but skipped corrupt lines
+          // can shift the real index below the estimated window. Resolve the target exactly.
+          const index = await locateReplayEventIndex(
+            replay.totalEvents,
+            requested.seq,
+            async probeIndex => {
+              if (cancelled) return null;
+              const probe = await invoke<ReplayEventsPage>("evidence_capture_read_events", {
+                replayId: replay.replayId,
+                kinds: null,
+                query: null,
+                offset: probeIndex,
+                limit: 1,
+              });
+              return probe.events[0]?.seq ?? null;
+            },
+          );
+          if (cancelled) return;
+          if (index >= 0) {
+            const locatedOffset = Math.floor(index / TIMELINE_WINDOW_LIMIT) * TIMELINE_WINDOW_LIMIT;
+            if (locatedOffset !== targetOffset) {
+              targetOffset = locatedOffset;
+              page = await fetchPage(targetOffset);
+              if (cancelled) return;
+            }
+            placement = { kind: "index", index: index - targetOffset };
+          }
+        }
         const previous = loadedWindowRef.current;
-        if (appendHistoryRef.current && previous && previous.offset + previous.events.length === windowOffset) {
+        const append = appendHistoryRef.current
+          && previous !== null
+          && previous.offset + previous.events.length === targetOffset;
+        if (append) {
           setTerminalHistory(current => ({
-            startOffset: current.startOffset,
-            events: [...current.events, ...page.events],
+            pages: [...current.pages, { offset: targetOffset, events: page.events }],
+            appendedFromPages: current.pages.length,
           }));
         } else {
-          setTerminalHistory({ events: page.events, startOffset: windowOffset });
+          setTerminalHistory({
+            pages: [{ offset: targetOffset, events: page.events }],
+            appendedFromPages: null,
+          });
         }
-        loadedWindowRef.current = { offset: windowOffset, events: page.events };
+        loadedWindowRef.current = { offset: targetOffset, events: page.events };
+        setTimelineEvents(page.events);
+        setWindowOffset(targetOffset);
+        setCursorIndex(resolveReplayCursorPlacement(placement, page.events));
         appendHistoryRef.current = false;
-        const placement = pendingCursorRef.current ?? { kind: "end" as const };
         pendingCursorRef.current = null;
-        applyCursorPlacement(placement, page.events);
-      })
-      .catch(error => {
+      } catch (error) {
+        if (cancelled) return;
+        appendHistoryRef.current = false;
+        pendingCursorRef.current = null;
+        setPlaying(false);
+        showToast("error", formatAppError(error));
+      } finally {
         if (!cancelled) {
-          setPlaying(false);
-          showToast("error", formatAppError(error));
+          loadingRef.current = false;
+          setTimelineLoading(false);
         }
-      })
-      .finally(() => {
-        if (!cancelled) setTimelineLoading(false);
-      });
-    return () => { cancelled = true; };
-  }, [replay.replayId, windowOffset, showToast, applyCursorPlacement]);
+      }
+    };
 
-  // Load filtered table page.
-  const activeKindsList = useMemo(
-    () => REPLAY_FILTER_KINDS.filter(kind => selectedKinds.has(kind)),
+    void loadWindow();
+    return () => {
+      cancelled = true;
+      loadingRef.current = false;
+    };
+  }, [loadRequest, replay.replayId, replay.totalEvents, showToast]);
+
+  // Debounce archive-wide search so every keystroke does not trigger a full backend scan.
+  const activeKindFilter = useMemo(
+    () => resolveReplayKindFilter(selectedKinds),
     [selectedKinds],
   );
+  const searchPending = searchQuery.trim() !== appliedSearchQuery;
+  const tableBusy = tableLoading || searchPending;
 
   useEffect(() => {
+    const nextQuery = searchQuery.trim();
+    if (nextQuery === appliedSearchQuery) return;
+    const timer = window.setTimeout(() => {
+      setTableOffset(0);
+      setAppliedSearchQuery(nextQuery);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, appliedSearchQuery]);
+
+  // Load the filtered table page; stale responses are ignored via the cancellation flag.
+  useEffect(() => {
     let cancelled = false;
-    const kindsArg =
-      activeKindsList.length === REPLAY_FILTER_KINDS.length ? null : activeKindsList;
-    const trimmed = searchQuery.trim();
+    setTableLoading(true);
     void invoke<ReplayEventsPage>("evidence_capture_read_events", {
       replayId: replay.replayId,
-      kinds: kindsArg,
-      query: trimmed.length > 0 ? trimmed : null,
+      kinds: activeKindFilter,
+      query: appliedSearchQuery.length > 0 ? appliedSearchQuery : null,
       offset: tableOffset,
       limit: TABLE_PAGE_LIMIT,
     })
@@ -366,67 +491,62 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
       })
       .catch(error => {
         if (!cancelled) showToast("error", formatAppError(error));
+      })
+      .finally(() => {
+        if (!cancelled) setTableLoading(false);
       });
     return () => { cancelled = true; };
-  }, [replay.replayId, activeKindsList, searchQuery, tableOffset, showToast]);
+  }, [replay.replayId, activeKindFilter, appliedSearchQuery, tableOffset, showToast]);
 
   // ── Read-only TerminalSurface data adapter ───────────────────────
   const termWriterRef = useRef<((data: Uint8Array | string) => void) | null>(null);
-  const renderedStateRef = useRef<{
-    eventsRef: ReplayEventItem[];
-    cursor: number;
-    includeTx: boolean;
-  }>({ eventsRef: [], cursor: -1, includeTx: false });
+  const renderedStateRef = useRef<ReplayTerminalSyncState>({
+    pages: [],
+    cursor: -1,
+    includeTx: false,
+  });
 
   const globalCursorIndex = cursorIndex >= 0 ? windowOffset + cursorIndex : -1;
-  const historyCursorIndex = (() => {
-    if (globalCursorIndex < 0 || terminalHistory.events.length === 0) return -1;
-    const relative = globalCursorIndex - terminalHistory.startOffset;
-    if (relative < 0) return -1;
-    return Math.min(relative, terminalHistory.events.length - 1);
-  })();
 
   const latestSyncRef = useRef({
-    timelineEvents: terminalHistory.events,
-    cursorIndex: historyCursorIndex,
+    pages: terminalHistory.pages,
+    cursor: globalCursorIndex,
     includeTx,
+    appendedFromPages: terminalHistory.appendedFromPages,
   });
   latestSyncRef.current = {
-    timelineEvents: terminalHistory.events,
-    cursorIndex: historyCursorIndex,
+    pages: terminalHistory.pages,
+    cursor: globalCursorIndex,
     includeTx,
+    appendedFromPages: terminalHistory.appendedFromPages,
   };
 
   const syncTerminal = useCallback((forceReset: boolean) => {
     const write = termWriterRef.current;
     if (!write) return;
-    const { timelineEvents: evs, cursorIndex: cursor, includeTx: withTx } = latestSyncRef.current;
-    const prev = renderedStateRef.current;
-
-    const incremental =
-      !forceReset
-      && prev.eventsRef === evs
-      && prev.includeTx === withTx
-      && cursor >= prev.cursor;
-
-    if (incremental) {
-      if (cursor > prev.cursor) {
-        const chunks = collectReplayChunksRange(evs, prev.cursor, cursor, withTx);
-        for (const chunk of chunks) write(chunk);
-      }
-    } else {
-      write("\x1bc");
-      if (cursor >= 0) {
-        const chunks = collectReplayChunksRange(evs, -1, cursor, withTx);
-        for (const chunk of chunks) write(chunk);
-      }
+    const { pages, cursor, includeTx: withTx, appendedFromPages } = latestSyncRef.current;
+    const plan = planReplayTerminalSync({
+      previous: renderedStateRef.current,
+      next: { pages, cursor, includeTx: withTx },
+      appendedFromPages,
+      forceReset,
+    });
+    if (plan.mode === "rebuild") write("\x1bc");
+    const chunks = collectReplayChunksFromPages(
+      pages,
+      plan.fromExclusive,
+      plan.toInclusive,
+      withTx,
+    );
+    for (const chunk of chunks) {
+      write(chunk);
     }
-    renderedStateRef.current = { eventsRef: evs, cursor, includeTx: withTx };
+    renderedStateRef.current = { pages, cursor, includeTx: withTx };
   }, []);
 
   useEffect(() => {
     syncTerminal(false);
-  }, [terminalHistory, historyCursorIndex, includeTx, syncTerminal]);
+  }, [terminalHistory, globalCursorIndex, includeTx, syncTerminal]);
 
   const terminalSource = useMemo<TerminalSurfaceSource>(() => ({
     input() {
@@ -442,23 +562,39 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
   }), [syncTerminal]);
 
   // ── Playback loop ────────────────────────────────────────────────
+  const nextWindowOffset = nextReplayWindowOffset(
+    windowOffset,
+    timelineEvents.length,
+    replay.totalEvents,
+  );
+
   useEffect(() => {
     if (!playing) return;
     if (timelineLoading) return;
-    if (timelineEvents.length === 0) {
+    const action = nextReplayPlaybackAction({
+      speed,
+      cursorIndex,
+      windowLength: timelineEvents.length,
+      hasNextWindow: nextWindowOffset !== null,
+    });
+    if (action === "done") {
       setPlaying(false);
       return;
     }
-    if (cursorIndex >= timelineEvents.length - 1) {
-      if (windowOffset + timelineEvents.length < replay.totalEvents) {
+    if (action === "advance-window") {
+      if (nextWindowOffset !== null) {
         requestWindow(
-          windowOffset + TIMELINE_WINDOW_LIMIT,
-          { kind: "first" },
+          nextWindowOffset,
+          speed === "instant" ? { kind: "end" } : { kind: "first" },
           { keepPlaying: true, appendHistory: true },
         );
-      } else {
-        setPlaying(false);
       }
+      return;
+    }
+    if (action === "batch-end") {
+      // Instant playback consumes the whole loaded window in one cursor update; the terminal
+      // then renders the newly reached range in archive order in a single sync pass.
+      setCursorIndex(timelineEvents.length - 1);
       return;
     }
     const nextIdx = cursorIndex + 1;
@@ -469,14 +605,14 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
       setCursorIndex(nextIdx);
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [playing, timelineLoading, cursorIndex, timelineEvents, windowOffset, speed, replay.totalEvents, requestWindow]);
+  }, [playing, timelineLoading, cursorIndex, timelineEvents, speed, nextWindowOffset, requestWindow]);
 
   const handlePlayPause = useCallback(() => {
     if (playing) {
       setPlaying(false);
       return;
     }
-    if (timelineEvents.length === 0 || timelineLoading) return;
+    if (timelineEvents.length === 0 || timelineLoading || loadingRef.current) return;
     if (globalCursorIndex >= replay.totalEvents - 1) {
       if (windowOffset !== 0) {
         requestWindow(0, { kind: "start" }, { keepPlaying: true });
@@ -488,6 +624,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
   }, [playing, timelineEvents.length, timelineLoading, globalCursorIndex, replay.totalEvents, windowOffset, requestWindow]);
 
   const handleStep = useCallback((delta: number) => {
+    if (loadingRef.current || timelineLoading || timelineEvents.length === 0) return;
     setPlaying(false);
     const target = globalCursorIndex < 0 ? (delta > 0 ? 0 : -1) : globalCursorIndex + delta;
     if (target < 0 || target >= replay.totalEvents) return;
@@ -497,7 +634,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
     } else {
       setCursorIndex(target - windowOffset);
     }
-  }, [globalCursorIndex, replay.totalEvents, requestWindow, windowOffset]);
+  }, [globalCursorIndex, replay.totalEvents, requestWindow, timelineEvents.length, timelineLoading, windowOffset]);
 
   const toggleKindFilter = useCallback((kind: ReplayEventKind) => {
     setTableOffset(0);
@@ -537,17 +674,28 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
   }, [sessionState.activeTabId, sessionState.tabs, showToast, t, onClose]);
 
   const handleJumpToSeq = useCallback((seq: number) => {
-    const idx = timelineEvents.findIndex(item => item.seq === seq);
+    if (loadingRef.current || timelineLoading) return;
     setPlaying(false);
-    if (idx >= 0) {
-      setCursorIndex(idx);
+    const localIndex = timelineEvents.findIndex(item => item.seq === seq);
+    if (localIndex >= 0) {
+      setCursorIndex(localIndex);
       return;
     }
-    const targetOffset = Math.floor(Math.max(0, seq - 1) / TIMELINE_WINDOW_LIMIT) * TIMELINE_WINDOW_LIMIT;
-    if (targetOffset !== windowOffset) {
-      requestWindow(targetOffset, { kind: "seq", seq }, { keepPlaying: false });
-    }
-  }, [timelineEvents, requestWindow, windowOffset]);
+    // The estimate normally hits the exact window. Skipped corrupt lines and truncated
+    // captures can leave seq gaps that overshoot the archive, so the estimate is clamped
+    // to the final loadable window; the loader then resolves the exact position with a
+    // binary search when the target is not in that page.
+    const targetOffset = replayWindowOffsetForSeq(
+      seq,
+      TIMELINE_WINDOW_LIMIT,
+      replay.totalEvents,
+    );
+    requestWindow(
+      targetOffset,
+      { kind: "seq", seq },
+      { keepPlaying: false, reloadSameOffset: true },
+    );
+  }, [timelineEvents, requestWindow, timelineLoading]);
 
   const baseMonoNs = replay.firstMonoNs;
   const currentEvent = cursorIndex >= 0 && cursorIndex < timelineEvents.length
@@ -559,12 +707,14 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
   const tableRows = useMemo(() => (tablePage?.events ?? []).map(event => {
     let detail = "";
     if ((event.kind === "rx" || event.kind === "tx") && event.payloadB64) {
-      // Decode one byte beyond the preview limit so the preview helper can still report that the
-      // payload was truncated (and text preview does not split at an invisible boundary).
-      const bytes = decodeBase64Bytes(event.payloadB64, previewMode === "hex" ? 49 : 111);
+      // Decode one byte beyond the hex preview limit (49 -> 48) and one beyond the 111-byte text
+      // prefix. The extra byte proves a multi-byte payload continues; bytesToTextPreview trims an
+      // incomplete boundary sequence and appends the ellipsis for a truncated source.
+      const textPreviewLimit = 111;
+      const bytes = decodeBase64Bytes(event.payloadB64, previewMode === "hex" ? 49 : textPreviewLimit + 1);
       detail = previewMode === "hex"
         ? bytesToHexPreview(bytes, 48)
-        : bytesToTextPreview(bytes, 110);
+        : bytesToTextPreview(bytes, 110, bytes.length > textPreviewLimit);
       if (event.channel) detail = `[${event.channel}] ${detail}`;
       else if (event.peer) detail = `[${event.peer}] ${detail}`;
     } else if (event.kind === "marker") {
@@ -589,10 +739,22 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
 
   const convertEol = pluginRegistry.get(replay.meta.pluginId)?.terminalBehavior?.convertEol !== false;
   const hasPrevWindow = windowOffset > 0;
-  const hasNextWindow = windowOffset + TIMELINE_WINDOW_LIMIT < replay.totalEvents;
+  const hasNextWindow = nextWindowOffset !== null;
   const tableTotal = tablePage?.totalMatching ?? 0;
   const hasPrevTablePage = tableOffset > 0;
   const hasNextTablePage = tableOffset + TABLE_PAGE_LIMIT < tableTotal;
+
+  // Offline plot results/errors are keyed to the active profile signature so a previous
+  // profile's curves can never masquerade as the current analysis.
+  const currentPlotBatch =
+    plotResult?.signature === activePlotSignature ? plotResult.batch : null;
+  const currentPlotFailure =
+    plotFailure?.signature === activePlotSignature ? plotFailure.message : null;
+  const plotAnalyzing =
+    rightTab === "plot"
+    && currentPlotFailure === null
+    && (plotBusy || currentPlotBatch === null);
+  const displayedPlotBatch = currentPlotFailure === null ? currentPlotBatch : null;
 
   return createPortal(
     <div
@@ -672,7 +834,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
               size="sm"
               variant="primary"
               data-testid="replay-play-toggle"
-              disabled={timelineLoading || timelineEvents.length === 0}
+              disabled={timelineEvents.length === 0 || (!playing && timelineLoading)}
               onClick={handlePlayPause}
               aria-pressed={playing}
             >
@@ -682,7 +844,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
             <GlassButton
               size="sm"
               variant="secondary"
-              disabled={timelineLoading || globalCursorIndex <= 0}
+              disabled={timelineLoading || timelineEvents.length === 0 || globalCursorIndex <= 0}
               onClick={() => handleStep(-1)}
               aria-label={t("capture.stepBack")}
               title={t("capture.stepBack")}
@@ -692,7 +854,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
             <GlassButton
               size="sm"
               variant="secondary"
-              disabled={timelineLoading || globalCursorIndex >= replay.totalEvents - 1}
+              disabled={timelineLoading || timelineEvents.length === 0 || globalCursorIndex >= replay.totalEvents - 1}
               onClick={() => handleStep(1)}
               aria-label={t("capture.stepForward")}
               title={t("capture.stepForward")}
@@ -739,6 +901,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
               disabled={timelineLoading || timelineEvents.length === 0}
               aria-label={t("capture.timelineScrub")}
               onChange={event => {
+                if (loadingRef.current || timelineLoading) return;
                 const target = Number(event.target.value);
                 setPlaying(false);
                 if (target < 0) {
@@ -762,9 +925,9 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                 <GlassButton
                   size="sm"
                   variant="ghost"
-                  disabled={!hasPrevWindow}
+                  disabled={timelineLoading || !hasPrevWindow}
                   onClick={() => requestWindow(
-                    Math.max(0, windowOffset - TIMELINE_WINDOW_LIMIT),
+                    previousReplayWindowOffset(windowOffset, TIMELINE_WINDOW_LIMIT),
                     { kind: "end" },
                     { keepPlaying: false },
                   )}
@@ -774,12 +937,15 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                 <GlassButton
                   size="sm"
                   variant="ghost"
-                  disabled={!hasNextWindow}
-                  onClick={() => requestWindow(
-                    windowOffset + TIMELINE_WINDOW_LIMIT,
-                    { kind: "first" },
-                    { keepPlaying: false, appendHistory: true },
-                  )}
+                  disabled={timelineLoading || !hasNextWindow}
+                  onClick={() => {
+                    if (nextWindowOffset === null) return;
+                    requestWindow(
+                      nextWindowOffset,
+                      { kind: "first" },
+                      { keepPlaying: false, appendHistory: true },
+                    );
+                  }}
                 >
                   {t("capture.nextWindow")}
                 </GlassButton>
@@ -793,6 +959,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                 <button
                   key={event.seq}
                   type="button"
+                  disabled={timelineLoading}
                   className={`${styles.jumpChip} ${event.kind === "gap" ? styles.jumpChipGap : styles.jumpChipMarker}`}
                   onClick={() => handleJumpToSeq(event.seq)}
                   title={event.kind === "gap"
@@ -859,7 +1026,12 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                 <GlassButton
                   size="sm"
                   variant="ghost"
-                  disabled={plotBusy || !plotBatch || plotBatch.channels.length === 0}
+                  disabled={
+                    plotExportBusy
+                    || plotAnalyzing
+                    || !displayedPlotBatch
+                    || displayedPlotBatch.channels.length === 0
+                  }
                   onClick={() => void handleExportReplayCsv()}
                 >
                   CSV
@@ -868,7 +1040,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
             </div>
 
             {rightTab === "plot" ? (
-              <div className={styles.offlinePlotWrap}>
+              <div className={styles.offlinePlotWrap} aria-busy={plotAnalyzing}>
                 <div className={styles.offlinePlotToolbar}>
                   <select
                     className={`${styles.offlineProfileSelect} liquid-glass-input liquid-glass-select`}
@@ -883,11 +1055,19 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                     ))}
                   </select>
                 </div>
-                <SignalPlotterCanvas
-                  batch={plotBatch}
-                  height={280}
-                  emptyMessage={plotBusy ? t("plotter.analyzingHint") : t("plotter.noOfflineSignals")}
-                />
+                {currentPlotFailure ? (
+                  <div className={styles.offlinePlotError} role="alert">
+                    {currentPlotFailure}
+                  </div>
+                ) : (
+                  <SignalPlotterCanvas
+                    batch={displayedPlotBatch}
+                    height={280}
+                    emptyMessage={plotAnalyzing
+                      ? t("plotter.analyzingHint")
+                      : t("plotter.noOfflineSignals")}
+                  />
+                )}
               </div>
             ) : (
             <>
@@ -915,10 +1095,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                   className={`${styles.searchInput} liquid-glass-input`}
                   placeholder={t("capture.searchEventsPlaceholder")}
                   value={searchQuery}
-                  onChange={event => {
-                    setTableOffset(0);
-                    setSearchQuery(event.target.value);
-                  }}
+                  onChange={event => setSearchQuery(event.target.value)}
                   aria-label={t("capture.searchEventsPlaceholder")}
                 />
                 <div className="liquid-selector-strip">
@@ -942,7 +1119,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
               </div>
             </div>
 
-            <div className={styles.tableWrap}>
+            <div className={styles.tableWrap} aria-busy={tableBusy}>
               <table className={styles.table}>
                 <thead>
                   <tr>
@@ -956,8 +1133,12 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                 <tbody>
                   {tableRows.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className={styles.emptyCell}>
-                        {t("capture.noMatchingEvents")}
+                      <td
+                        colSpan={5}
+                        className={styles.emptyCell}
+                        role={tableBusy ? "status" : undefined}
+                      >
+                        {tableBusy ? t("common.loading") : t("capture.noMatchingEvents")}
                       </td>
                     </tr>
                   ) : (
@@ -968,6 +1149,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                         detail={detail}
                         timeLabel={timeLabel}
                         isCurrent={currentEvent?.seq === event.seq}
+                        navigationDisabled={timelineLoading}
                         onJump={handleJumpToSeq}
                         onInspect={handleInspectEvent}
                         inspectLabel={t("capture.inspectFrame")}
@@ -980,18 +1162,25 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
             </div>
 
             <footer className={styles.tableFooter}>
-              <span>
-                {t("capture.pageSummary", {
-                  start: tableTotal === 0 ? 0 : tableOffset + 1,
-                  end: Math.min(tableTotal, tableOffset + TABLE_PAGE_LIMIT),
-                  total: tableTotal,
-                })}
+              <span className={styles.footerInfo}>
+                <span>
+                  {t("capture.pageSummary", {
+                    start: tableTotal === 0 ? 0 : tableOffset + 1,
+                    end: Math.min(tableTotal, tableOffset + TABLE_PAGE_LIMIT),
+                    total: tableTotal,
+                  })}
+                </span>
+                {tableBusy && tableRows.length > 0 && (
+                  <span className={styles.loadingHint} role="status">
+                    {t("common.loading")}
+                  </span>
+                )}
               </span>
               <div className={styles.pageBtns}>
                 <GlassButton
                   size="sm"
                   variant="ghost"
-                  disabled={!hasPrevTablePage}
+                  disabled={tableBusy || !hasPrevTablePage}
                   onClick={() => setTableOffset(prev => Math.max(0, prev - TABLE_PAGE_LIMIT))}
                 >
                   {t("capture.prevPage")}
@@ -999,7 +1188,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                 <GlassButton
                   size="sm"
                   variant="ghost"
-                  disabled={!hasNextTablePage}
+                  disabled={tableBusy || !hasNextTablePage}
                   onClick={() => setTableOffset(prev => prev + TABLE_PAGE_LIMIT)}
                 >
                   {t("capture.nextPage")}

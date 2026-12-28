@@ -223,7 +223,7 @@ Float、Card、Accent 也必须从同一 clear physics 派生，不能各自造�
 - **左侧一竖排四个模式切换按钮**
 - 右侧内容区
 - TargetBar 在需要时位于主体上方
-- 四个子视图保持 mounted，CSS 切换显示
+- 左侧模式列与右侧内容区的布局边界保持不变；模式挂载与跨模式状态所有权由 [AUTOMATION.md](../../../docs/modules/AUTOMATION.md) 拥有。
 
 禁止：
 

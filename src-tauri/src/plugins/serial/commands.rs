@@ -60,6 +60,21 @@ pub struct SerialControlResponse {
     pub modem_status: Option<SerialModemStatus>,
 }
 
+/// Evidence payload for a BREAK pulse boundary. The assertion record uses
+/// `break_active = true` at pulse start; the separate release record carries what `break_status`
+/// actually reports when the window ends (false, or true when an explicit BREAK hold outlived
+/// the pulse).
+fn break_pulse_evidence_payload(duration_ms: u64, break_active: bool) -> Option<Value> {
+    serde_json::to_value(SerialControlResponse {
+        dtr: None,
+        rts: None,
+        break_active: Some(break_active),
+        duration_ms: Some(duration_ms),
+        modem_status: None,
+    })
+    .ok()
+}
+
 pub(crate) fn session_connector(
     app: AppHandle,
     request: ConnectSessionRequest,
@@ -291,6 +306,16 @@ pub async fn serial_control(
         )
         .await
         .map_err(&map_control_err)?;
+        // Record the assertion at the moment the actor confirmed it, before the pulse window.
+        // The status query after the sleep is the release boundary, not the assertion time.
+        if let Some(event_payload) = break_pulse_evidence_payload(duration_ms, true) {
+            state.evidence_capture.record_control_if_active(
+                &session_id,
+                runtime_id,
+                "pulse_break",
+                event_payload,
+            );
+        }
         tokio::time::sleep(std::time::Duration::from_millis(duration_ms + 25)).await;
         let break_active = match io
             .control_async("break_status", serde_json::json!({}))
@@ -312,11 +337,11 @@ pub async fn serial_control(
             duration_ms: Some(duration_ms),
             modem_status: None,
         };
-        if let Ok(event_payload) = serde_json::to_value(&response) {
+        if let Some(event_payload) = break_pulse_evidence_payload(duration_ms, break_active) {
             state.evidence_capture.record_control_if_active(
                 &session_id,
                 runtime_id,
-                "pulse_break",
+                "pulse_break_release",
                 event_payload,
             );
         }
@@ -368,4 +393,28 @@ pub async fn serial_control(
         }
     }
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn break_pulse_evidence_separates_assertion_from_observed_release() {
+        assert_eq!(
+            break_pulse_evidence_payload(250, true).unwrap(),
+            serde_json::json!({ "breakActive": true, "durationMs": 250 }),
+            "the assertion record is stamped at pulse start with the requested duration"
+        );
+        assert_eq!(
+            break_pulse_evidence_payload(250, false).unwrap(),
+            serde_json::json!({ "breakActive": false, "durationMs": 250 }),
+            "the release record carries the state observed after the pulse window"
+        );
+        assert_eq!(
+            break_pulse_evidence_payload(250, true).unwrap()["breakActive"],
+            serde_json::json!(true),
+            "a still-active line (explicit hold) must not be reported as released"
+        );
+    }
 }

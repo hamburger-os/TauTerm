@@ -135,7 +135,9 @@
       "breakRelease": "Release",
       "inputs": "Modem Inputs",
       "high": "High (asserted)",
-      "low": "Low (deasserted)"
+      "low": "Low (deasserted)",
+      "unknown": "Unknown",
+      "modemStatusUnavailable": "Modem status inputs are unavailable. Check the port or connection."
     }
   },
   "workGuard": {
@@ -593,7 +595,10 @@
     "invalidRegex": "Invalid regex",
     "previous": "Previous match",
     "next": "Next match",
-    "terminalPlaceholder": "Find in terminal..."
+    "terminalPlaceholder": "Find in terminal...",
+    "refresh": "Refresh results",
+    "stale": "Results may be out of date because output rewrote earlier lines. Refresh to update.",
+    "truncated": "Only the first {{count}} matches are shown. Refine the search to see more."
   },
   "highlights": {
     "title": "Highlights & Triggers",
@@ -721,6 +726,7 @@
     "analyzingHint": "Analyzing capture archive...",
     "noOfflineSignals": "No numeric samples extracted with the selected profile.",
     "toggleChannelHint": "Click to show/hide curve",
+    "allChannelsHidden": "All channels are hidden. Select a channel below to show it again.",
     "framesCount": "{{count}} frames",
     "parseErrors": "{{count}} parse err",
     "droppedFrames": "{{count}} dropped",

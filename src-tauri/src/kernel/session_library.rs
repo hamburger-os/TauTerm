@@ -3611,12 +3611,34 @@ impl SessionLibrary {
                 "DELETE FROM sessions",
                 "DELETE FROM templates",
                 "DELETE FROM tags",
-                "DELETE FROM folders",
             ] {
                 transaction.execute(statement, []).map_err(|error| {
                     write_error(&db_path, "cannot clear session library for reset", error)
                 })?;
             }
+            // Folders reference their parents with ON DELETE RESTRICT. A single unordered
+            // DELETE can visit a parent before its child and fail with a foreign-key error, so
+            // remove leaf folders level by level and only then remove the remaining roots.
+            loop {
+                let deleted = transaction
+                    .execute(
+                        "DELETE FROM folders \
+                         WHERE parent_id IS NOT NULL \
+                           AND NOT EXISTS (SELECT 1 FROM folders child WHERE child.parent_id = folders.id)",
+                        [],
+                    )
+                    .map_err(|error| {
+                        write_error(&db_path, "cannot clear session library folders for reset", error)
+                    })?;
+                if deleted == 0 {
+                    break;
+                }
+            }
+            transaction
+                .execute("DELETE FROM folders", [])
+                .map_err(|error| {
+                    write_error(&db_path, "cannot clear session library for reset", error)
+                })?;
             let sequence = bump_sequence(&transaction, &db_path)?;
             transaction.commit().map_err(|error| {
                 datastore_error(&db_path, "cannot commit session library reset", error)

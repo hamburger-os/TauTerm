@@ -245,6 +245,7 @@ pub(super) fn run(
                 app_state.signal_pipeline.push_external_bytes_if_active(
                     &session_id,
                     identity.runtime_id,
+                    chunk.channel_index,
                     &chunk.data,
                 );
             }
@@ -521,7 +522,7 @@ fn notify_unexpected_disconnect(
         let state: State<'_, AppState> = app.state();
         state
             .evidence_capture
-            .stop_for_session_nonblocking(&identity.session_id);
+            .stop_for_session_with_reason(&identity.session_id, "session_closed");
         state
             .signal_pipeline
             .stop_live_nonblocking(&identity.session_id);

@@ -6,6 +6,7 @@
 use crate::kernel::persistence::atomic_write;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
@@ -22,9 +23,10 @@ type LoadedConfigFile = (ConfigNamespaces, Option<PathBuf>);
 
 /// Outcome of binding the on-disk settings file.
 ///
-/// A missing file is a normal first run. An unreadable or unsupported file is copied to a
-/// quarantine path before the empty in-memory store can later overwrite it; the startup layer
-/// turns that into a Degraded health item instead of a silent settings loss.
+/// A missing file is a normal first run. Unreadable or unsupported content is copied to a
+/// non-overwriting quarantine path before the empty in-memory store can later overwrite it; a
+/// byte-identical quarantine from an earlier launch is reused; the startup layer turns that into
+/// a Degraded health item instead of a silent settings loss.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigStoreLoadReport {
     pub quarantined_path: Option<PathBuf>,
@@ -53,6 +55,7 @@ impl ConfigStore {
     ///
     /// 不保留旧格式兼容，但绝不静默丢弃用户现场：损坏或版本不匹配的文件会先复制到
     /// 同目录下的隔离备份，再从空配置开始，调用方据此记录 Degraded 启动健康项。
+    /// 无效 UTF-8 属于损坏内容而非读取 I/O 失败；读取的是原始字节，解码失败同样进入隔离。
     pub fn configure_persistence(
         &self,
         path: PathBuf,
@@ -84,21 +87,24 @@ impl ConfigStore {
         if !path.exists() {
             return Ok((HashMap::new(), None));
         }
-        let raw = std::fs::read_to_string(path).map_err(ConfigStoreError::Io)?;
-        if raw.trim().is_empty() {
-            let backup = Self::quarantine_invalid(path)?;
+        // Read bytes, not a String: invalid UTF-8 is corrupt content that must be quarantined
+        // like any other decode failure instead of leaving the store permanently unbound with
+        // the unreadable evidence still in place.
+        let raw = std::fs::read(path).map_err(ConfigStoreError::Io)?;
+        if raw.iter().all(|byte| byte.is_ascii_whitespace()) {
+            let backup = Self::quarantine_invalid(path, &raw)?;
             log::warn!(
                 "配置存储文件为空，已隔离到 {} 并从空配置启动",
                 backup.display()
             );
             return Ok((HashMap::new(), Some(backup)));
         }
-        match serde_json::from_str::<PersistedConfigStore>(&raw) {
+        match serde_json::from_slice::<PersistedConfigStore>(&raw) {
             Ok(snapshot) if snapshot.version == CONFIG_STORE_VERSION => {
                 Ok((snapshot.namespaces, None))
             }
             Ok(snapshot) => {
-                let backup = Self::quarantine_invalid(path)?;
+                let backup = Self::quarantine_invalid(path, &raw)?;
                 log::warn!(
                     "配置存储版本不受支持: {} (expected {})，已隔离到 {} 并从空配置启动",
                     snapshot.version,
@@ -108,7 +114,7 @@ impl ConfigStore {
                 Ok((HashMap::new(), Some(backup)))
             }
             Err(error) => {
-                let backup = Self::quarantine_invalid(path)?;
+                let backup = Self::quarantine_invalid(path, &raw)?;
                 log::warn!(
                     "配置存储损坏: {}，已隔离到 {} 并从空配置启动",
                     error,
@@ -119,10 +125,14 @@ impl ConfigStore {
         }
     }
 
-    /// Copy the unreadable configuration aside before the next write can replace it.
-    /// Existing evidence is never overwritten: a numeric suffix is chosen when a previous
-    /// quarantine already exists.
-    fn quarantine_invalid(path: &Path) -> Result<PathBuf, ConfigStoreError> {
+    /// Preserve the exact bytes that failed to load before the next write can replace them.
+    ///
+    /// Existing evidence is never overwritten or duplicated: a byte-identical quarantine file
+    /// (for example from an earlier launch that never wrote a valid replacement) is reused;
+    /// otherwise a free numeric suffix is chosen and created exclusively. The active file is
+    /// left untouched until a successful write replaces it, so a repeated launch reaches the
+    /// same recovery state and backup path.
+    fn quarantine_invalid(path: &Path, raw: &[u8]) -> Result<PathBuf, ConfigStoreError> {
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -135,11 +145,28 @@ impl ConfigStore {
                 format!(".{index}")
             };
             let candidate = parent.join(format!("{file_name}.invalid{suffix}.bak"));
-            if candidate.exists() {
-                continue;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut file) => {
+                    if let Err(error) = file.write_all(raw) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(ConfigStoreError::Io(error));
+                    }
+                    return Ok(candidate);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Reuse an existing identical quarantine instead of creating another copy on
+                    // every launch against the same invalid file.
+                    if std::fs::read(&candidate).is_ok_and(|existing| existing == raw) {
+                        return Ok(candidate);
+                    }
+                }
+                Err(error) => return Err(ConfigStoreError::Io(error)),
             }
-            std::fs::copy(path, &candidate)?;
-            return Ok(candidate);
         }
         Err(ConfigStoreError::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -445,6 +472,95 @@ mod tests {
         assert_ne!(first_backup, second_backup);
         assert_eq!(std::fs::read(&first_backup).unwrap(), b"{not-json");
         assert_eq!(std::fs::read(&second_backup).unwrap(), b"");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn config_store_quarantines_invalid_utf8_and_recovers() {
+        let dir = temp_path("invalid-utf8");
+        let path = dir.join("settings.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let corrupt = b"{\"version\":1,\"namespaces\":{\"test\":{\"value\":\"\xff\"}}}";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let store = ConfigStore::new();
+        let report = store.configure_persistence(path.clone()).unwrap();
+        assert!(
+            store.persistence_ready(),
+            "invalid UTF-8 is corrupt content, not a reason to leave persistence unbound"
+        );
+        assert_eq!(store.get::<u64>("test.value"), None);
+        let backup = report
+            .quarantined_path
+            .expect("invalid UTF-8 must be quarantined");
+        assert_eq!(backup, path.with_file_name("settings.json.invalid.bak"));
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            corrupt,
+            "quarantine preserves the original bytes"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            corrupt,
+            "loading must not overwrite the unreadable original before a new write"
+        );
+
+        store.set("test.value", &7_u64).unwrap();
+        assert_eq!(store.get::<u64>("test.value"), Some(7));
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            corrupt,
+            "the quarantine copy must survive the next successful write"
+        );
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"test\""));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn config_store_reuses_identical_quarantine_across_reopens() {
+        let dir = temp_path("quarantine-idempotent");
+        let path = dir.join("settings.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"{not-json").unwrap();
+
+        let first = ConfigStore::new();
+        let first_backup = first
+            .configure_persistence(path.clone())
+            .unwrap()
+            .quarantined_path
+            .expect("corrupt config must be quarantined");
+        let second = ConfigStore::new();
+        let second_backup = second
+            .configure_persistence(path.clone())
+            .unwrap()
+            .quarantined_path
+            .expect("the same corrupt config must still report its quarantine");
+        assert_eq!(
+            second_backup, first_backup,
+            "the same invalid bytes must reuse the existing quarantine instead of copying again"
+        );
+        assert!(
+            !path.with_file_name("settings.json.invalid.1.bak").exists(),
+            "a repeated launch must not mint another numeric quarantine suffix"
+        );
+
+        // A later, different corrupt payload still gets a new non-overwriting backup.
+        std::fs::write(&path, b"{different-corrupt").unwrap();
+        let third = ConfigStore::new();
+        let third_backup = third
+            .configure_persistence(path.clone())
+            .unwrap()
+            .quarantined_path
+            .expect("different corrupt bytes must be quarantined too");
+        assert_ne!(third_backup, first_backup);
+        assert_eq!(std::fs::read(&third_backup).unwrap(), b"{different-corrupt");
+        assert_eq!(
+            std::fs::read(&first_backup).unwrap(),
+            b"{not-json",
+            "earlier evidence must never be overwritten"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

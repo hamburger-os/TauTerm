@@ -183,6 +183,12 @@
   color: var(--text-primary);
 }
 
+.jumpChip:disabled {
+  color: var(--control-disabled-text);
+  border-color: var(--control-disabled-border);
+  cursor: not-allowed;
+}
+
 .jumpChipGap {
   border-color: var(--spectrum-red);
   color: var(--spectrum-red);
@@ -203,7 +209,13 @@
 @media (max-width: 860px) {
   .bodySplit {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(220px, 1fr) minmax(220px, 1fr);
+    /* A 600px-tall window leaves roughly 300px for the split body. The events pane needs
+       ~155px of fixed chrome (tab bar, filter/search toolbar, footer), so rows may shrink to
+       160px and the split scrolls when warning/marker rows leave even less room instead of
+       letting the dialog overflow clip the second pane's footer and page controls. */
+    grid-template-rows: minmax(160px, 1fr) minmax(160px, 1fr);
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 }
 
@@ -306,6 +318,10 @@
   cursor: pointer;
 }
 
+.eventRow[aria-disabled="true"] {
+  cursor: default;
+}
+
 .eventRow:focus-visible {
   outline: 2px solid var(--accent-primary);
   outline-offset: -2px;
@@ -377,6 +393,10 @@
   color: var(--text-primary);
 }
 
+.kind_end {
+  color: var(--text-secondary);
+}
+
 .inspectBtn {
   height: 20px;
   padding: 0 6px;
@@ -400,6 +420,18 @@
   font-size: 11px;
   color: var(--text-secondary);
   flex: 0 0 auto;
+}
+
+.footerInfo {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.loadingHint {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
 }
 
 .pageBtns {
@@ -428,4 +460,10 @@
   flex: 1;
   min-width: 0;
   font-size: var(--text-xs);
+}
+
+.offlinePlotError {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-error);
 }

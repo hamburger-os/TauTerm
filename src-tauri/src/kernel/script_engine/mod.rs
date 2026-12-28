@@ -85,6 +85,23 @@ impl ScriptEngine {
         Ok(())
     }
 
+    /// Break script line framing at an upstream RX discontinuity and surface the loss. The
+    /// partial line buffered before the gap is dropped so bytes received after it can never
+    /// complete a line that was never contiguous.
+    fn handle_rx_gap(&self, dropped_events: u64, dropped_bytes: u64, reason: &str) {
+        self.input.reset_framing();
+        log::warn!(
+            "脚本接收流不连续，已重置行缓冲 (session={}, reason={}, dropped_events={}, dropped_bytes={})",
+            self.session_id,
+            reason,
+            dropped_events,
+            dropped_bytes
+        );
+        self.emit_log(&format!(
+            "接收流不连续：丢弃 {dropped_events} 个事件 / {dropped_bytes} 字节（{reason}），已重置行缓冲"
+        ));
+    }
+
     fn tick_timers(&self) -> Result<(), ScriptEngineError> {
         let now = self.clock.elapsed().as_millis() as f64;
         for timer in self.callbacks("__timers")? {
@@ -186,6 +203,11 @@ fn drain_automation(
         }
         match subscription.try_recv() {
             Ok(AutomationRxEvent::Data(data)) => engine.feed_data(&data)?,
+            Ok(AutomationRxEvent::Gap {
+                dropped_events,
+                dropped_bytes,
+                reason,
+            }) => engine.handle_rx_gap(dropped_events, dropped_bytes, reason),
             Ok(AutomationRxEvent::Closed) => return Ok(false),
             Err(mpsc::TryRecvError::Empty) => return Ok(true),
             Err(mpsc::TryRecvError::Disconnected) => return Ok(false),

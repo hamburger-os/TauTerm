@@ -24,6 +24,9 @@ const required = [
   "src-tauri/vendor/riperf3/LICENSE-MIT.txt",
   "src-tauri/vendor/riperf3/LICENSE-APACHE.txt",
   "src-tauri/vendor/riperf3/VENDOR-NOTES.md",
+  "src-tauri/vendor/tauri-plugin-single-instance/LICENSE_APACHE-2.0",
+  "src-tauri/vendor/tauri-plugin-single-instance/LICENSE_MIT",
+  "src-tauri/vendor/tauri-plugin-single-instance/VENDOR-NOTES.md",
   "src-tauri/vendor/conpty/1.25.260930003/LICENSE",
   "src-tauri/vendor/conpty/1.25.260930003/README.md",
   "scripts/generate-third-party-notices.js",
@@ -44,7 +47,7 @@ if (!/^license\s*=\s*"MIT OR Apache-2\.0"$/m.test(cargoToml)) {
 }
 
 const notice = read("THIRD_PARTY_LICENSES.md");
-for (const marker of ["com0com 3.0.0.0", "TCNOpen TRDP 3.0.0.0", "riperf3 0.8.0", "Lua 5.4", "serialport 4.10.1", "THIRD_PARTY_DEPENDENCY_LICENSES.txt", "Npcap", "libpcap", "Microsoft Windows Console ConPTY 1.25.260930003"]) {
+for (const marker of ["com0com 3.0.0.0", "TCNOpen TRDP 3.0.0.0", "riperf3 0.8.0", "tauri-plugin-single-instance 2.5.5", "Lua 5.4", "serialport 4.10.1", "THIRD_PARTY_DEPENDENCY_LICENSES.txt", "Npcap", "libpcap", "Microsoft Windows Console ConPTY 1.25.260930003"]) {
   if (!notice.includes(marker)) fail("THIRD_PARTY_LICENSES.md missing inventory marker: " + marker);
 }
 
@@ -77,6 +80,20 @@ if (!/^version\s*=\s*"0\.8\.0"$/m.test(riperfCargo) || !/^license\s*=\s*"MIT OR 
   fail("vendored riperf3 version/license metadata is unexpected");
 }
 
+const singleInstanceCargo = read("src-tauri/vendor/tauri-plugin-single-instance/Cargo.toml");
+if (!/^version\s*=\s*"2\.5\.5"$/m.test(singleInstanceCargo) || !/^license\s*=\s*"Apache-2\.0 OR MIT"$/m.test(singleInstanceCargo)) {
+  fail("vendored tauri-plugin-single-instance version/license metadata is unexpected");
+}
+if (!/\[target\.'cfg\(target_os = "linux"\)'\.dependencies\.zbus\][\s\S]*?version = "6\.9"/.test(singleInstanceCargo)) {
+  fail("vendored tauri-plugin-single-instance must keep the reviewed zbus 6.9+ Linux dependency");
+}
+if (!/features = \["net", "rt-multi-thread"\]/.test(singleInstanceCargo)) {
+  fail("vendored tauri-plugin-single-instance is missing the reviewed Tokio runtime feature");
+}
+if (!read("src-tauri/vendor/tauri-plugin-single-instance/VENDOR-NOTES.md").includes("tauri-apps/plugins-workspace#3759")) {
+  fail("vendored tauri-plugin-single-instance must record the upstream zbus 6 patch provenance");
+}
+
 if (!/mlua\s*=\s*\{[^\n]*features\s*=\s*\[[^\]]*"lua54"[^\]]*"vendored"/m.test(cargoToml)) {
   fail("Cargo.toml no longer matches the reviewed vendored Lua 5.4 configuration");
 }
@@ -90,7 +107,7 @@ const vendorDirs = fs.readdirSync(vendorRoot, { withFileTypes: true })
   .filter((entry) => entry.isDirectory())
   .map((entry) => entry.name)
   .sort();
-const reviewedVendorDirs = ["conpty", "riperf3", "tcnopen"];
+const reviewedVendorDirs = ["conpty", "riperf3", "tauri-plugin-single-instance", "tcnopen"];
 for (const name of vendorDirs) {
   if (!reviewedVendorDirs.includes(name)) {
     fail("unreviewed vendored dependency directory: src-tauri/vendor/" + name);

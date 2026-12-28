@@ -3,6 +3,7 @@ import type { IDecoration, IMarker, Terminal as XTerm } from "@xterm/xterm";
 import { useToast } from "../../context/ToastContext";
 import { ASSET_KEYS, loadAsset, replaceAsset, subscribeAsset } from "../SendBar/assetStore";
 import {
+  buildCellSpans,
   HIGHLIGHT_COLOR_TOKENS,
   MAX_TERMINAL_DECORATIONS,
   normalizeHighlightProfiles,
@@ -10,6 +11,7 @@ import {
   resolveEffectiveHighlightRules,
   rollRowMatchKeys,
   scanLineMatches,
+  textRangeToCellRange,
   type HighlightProfile,
   type SessionHighlightOverride,
 } from "../../core/terminal-highlights";
@@ -153,6 +155,9 @@ export function useTerminalHighlights(
     const text = line.translateToString(true);
     const matches = scanLineMatches(text, compiledRules);
     if (matches.length === 0) return currentKeys;
+    // Decorations are positioned in terminal cell columns; translated-text offsets drift
+    // as soon as wide CJK/emoji cells or multi-code-unit cells are present.
+    const cellSpans = buildCellSpans(line, text.length);
 
     const cursorAbsRow = buffer.baseY + buffer.cursorY;
     const offset = rowIndex - cursorAbsRow;
@@ -160,7 +165,9 @@ export function useTerminalHighlights(
     const countDeltas: Record<string, number> = {};
 
     for (const match of matches) {
-      const matchKey = `${match.rule.id}:${match.col}:${match.length}:${match.matchedText}`;
+      const range = textRangeToCellRange(cellSpans, match.textStart, match.textStart + match.textLength);
+      if (!range) continue;
+      const matchKey = `${match.rule.id}:${range.col}:${range.width}:${match.matchedText}`;
       currentKeys.add(matchKey);
       const alreadyCounted = Boolean(seenKeysForRow?.has(matchKey));
 
@@ -170,8 +177,8 @@ export function useTerminalHighlights(
         if (marker) {
           const decoration = term.registerDecoration({
             marker,
-            x: match.col,
-            width: Math.max(1, match.length),
+            x: range.col,
+            width: range.width,
             backgroundColor: palette.background,
             overviewRulerOptions: {
               color: palette.overviewRuler,

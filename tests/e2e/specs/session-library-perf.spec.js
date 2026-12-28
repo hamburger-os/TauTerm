@@ -20,7 +20,9 @@ const outputPath = process.env.TAUTERM_LIBRARY_PERF_OUTPUT
 
 async function invoke(command, args) {
   return browser.executeAsync((cmd, payload, done) => {
-    window.__TAURI_INTERNALS__.invoke(cmd, payload).then(done, error => done({ __error: String(error) }));
+    window.__TAURI_INTERNALS__.invoke(cmd, payload).then(done, error => done({
+      __error: typeof error === "string" ? error : JSON.stringify(error),
+    }));
   }, command, args);
 }
 
@@ -214,6 +216,17 @@ describe("Session Library 10k real-WebView benchmark", () => {
       errors,
       recordedAt: new Date().toISOString(),
     }, null, 2));
+    // The 10k benchmark seed is test data, not a reusable fixture. Reset the isolated E2E
+    // library so a later Runtime E2E run (or a second benchmark) starts from an empty library
+    // instead of inheriting thousands of Benchmark Group rows. This is the same user-confirmed
+    // reset command the app exposes; a failure must fail the benchmark run rather than silently
+    // returning a polluted profile.
+    if (identifier === "com.tauterm.e2e") {
+      const reset = await invoke("session_library_reset", {});
+      if (!reset || reset.__error) {
+        throw new Error(`could not clean the seeded E2E Session Library: ${JSON.stringify(reset)}`);
+      }
+    }
   });
 
   it("records deterministic warmup and measured interaction samples", async () => {
