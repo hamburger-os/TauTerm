@@ -1775,14 +1775,36 @@ pub fn trdp_capture_interfaces(app: AppHandle) -> Result<Vec<TrdpCaptureInterfac
 }
 
 #[tauri::command]
-pub fn trdp_open_capture(
-    path: String,
+pub async fn trdp_open_capture(
+    app: tauri::AppHandle,
     pd_ports: Option<Vec<u16>>,
     md_ports: Option<Vec<u16>>,
     expected_cycles: Option<HashMap<u32, u64>>,
-) -> Result<capture::TrdpCaptureResult, AppError> {
-    capture::trdp_open_capture(path, pd_ports, md_ports, expected_cycles)
-        .map_err(|detail| AppError::new("trdp_capture_open_failed", detail))
+) -> Result<Option<capture::TrdpCaptureResult>, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt as _;
+        let Some(selected) = app
+            .dialog()
+            .file()
+            .add_filter("Packet Capture", &["pcap", "pcapng"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        capture::trdp_open_capture(capture_path(selected)?, pd_ports, md_ports, expected_cycles)
+            .map(Some)
+            .map_err(|detail| AppError::new("trdp_capture_open_failed", detail))
+    })
+    .await
+    .map_err(|error| AppError::internal(error.to_string()))?
+}
+
+fn capture_path(selected: tauri_plugin_dialog::FilePath) -> Result<String, AppError> {
+    selected
+        .into_path()
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .ok_or_else(|| AppError::internal("invalid local capture path"))
 }
 
 #[tauri::command]
@@ -1802,9 +1824,22 @@ pub fn trdp_capture_summary(capture_id: String) -> Result<capture::TrdpCaptureSu
 }
 
 #[tauri::command]
-pub fn trdp_save_capture(path: String, capture_id: String) -> Result<(), AppError> {
-    capture::trdp_save_capture(path, capture_id)
-        .map_err(|detail| AppError::new("trdp_capture_save_failed", detail))
+pub async fn trdp_save_capture(app: tauri::AppHandle, capture_id: String) -> Result<(), AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt as _;
+        let Some(selected) = app
+            .dialog()
+            .file()
+            .add_filter("PCAPNG", &["pcapng"])
+            .blocking_save_file()
+        else {
+            return Ok(());
+        };
+        capture::trdp_save_capture(capture_path(selected)?, capture_id)
+            .map_err(|detail| AppError::new("trdp_capture_save_failed", detail))
+    })
+    .await
+    .map_err(|error| AppError::internal(error.to_string()))?
 }
 
 #[tauri::command]

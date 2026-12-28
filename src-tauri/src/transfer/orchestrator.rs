@@ -410,6 +410,14 @@ impl TransferOrchestrator for InlineTransferOrchestrator {
                 release_transfer_slot(&task_app, &task_sid, &task_transfer_id, runtime_id);
                 return;
             }
+            let mut guard = PanicGuard::new(
+                task_app.clone(),
+                task_sid,
+                task_client_id.clone(),
+                task_protocol.as_str().to_owned(),
+                task_transfer_id.clone(),
+                runtime_id,
+            );
             let result = transfer
                 .send(
                     &task_files,
@@ -422,7 +430,7 @@ impl TransferOrchestrator for InlineTransferOrchestrator {
             drop(progress_tx);
             let _ = broadcaster.await;
             drop(transfer);
-            release_transfer_slot(&task_app, &task_sid, &task_transfer_id, runtime_id);
+            guard.complete();
             emit_transfer_finished(
                 &task_app,
                 &task_client_id,
@@ -506,6 +514,14 @@ impl TransferOrchestrator for InlineTransferOrchestrator {
                 release_transfer_slot(&task_app, &task_sid, &task_transfer_id, runtime_id);
                 return;
             }
+            let mut guard = PanicGuard::new(
+                task_app.clone(),
+                task_sid,
+                task_client_id.clone(),
+                task_protocol.as_str().to_owned(),
+                task_transfer_id.clone(),
+                runtime_id,
+            );
             let result = transfer
                 .receive(
                     &download_dir,
@@ -518,7 +534,7 @@ impl TransferOrchestrator for InlineTransferOrchestrator {
             drop(progress_tx);
             let _ = broadcaster.await;
             drop(transfer);
-            release_transfer_slot(&task_app, &task_sid, &task_transfer_id, runtime_id);
+            guard.complete();
             emit_transfer_finished(
                 &task_app,
                 &task_client_id,

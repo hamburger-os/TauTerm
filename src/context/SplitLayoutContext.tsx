@@ -98,7 +98,7 @@ export interface SplitLayoutContextValue {
    * runtime tabs must be cleared without the auto-saver overwriting the
    * restore layout with empty Panes. Suspending also cancels a pending write.
    */
-  setWorkspacePersistenceSuspended: (suspended: boolean) => void;
+  setWorkspacePersistenceSuspended: (suspended: boolean) => Promise<void>;
   /** True when the persisted layout is corrupt/unsupported and autosave is paused. */
   workspaceLayoutInvalid: boolean;
   /**
@@ -394,24 +394,42 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     }
   }, [sessionState.tabs, sessionState.activeTabId, restoreComplete, library.status, library.snapshot, setActiveTab, detachSavedAssets, syncAssetSummaries]);
 
-  const setWorkspacePersistenceSuspended = useCallback((suspended: boolean) => {
+  const writeQueueRef = useRef(Promise.resolve());
+  const queuedLayoutRef = useRef<string | null>(null);
+  const flushLayout = useCallback(() => {
+    const value = pendingSerializedRef.current;
+    if (value === null) return writeQueueRef.current;
+    pendingSerializedRef.current = null;
+    queuedLayoutRef.current = value;
+    const write = writeQueueRef.current.then(async () => {
+      if (value === lastSerializedRef.current) return;
+      try {
+        await invoke("set_config", { key: WORKSPACE_LAYOUT_KEY, value });
+        lastSerializedRef.current = value;
+      } catch (error) {
+        console.warn("SplitLayoutContext: 保存 Workspace Layout 失败:", error);
+        if (writeQueueRef.current === write) pendingSerializedRef.current ??= value;
+      }
+    }).finally(() => {
+      if (writeQueueRef.current === write) queuedLayoutRef.current = null;
+    });
+    writeQueueRef.current = write;
+    return write;
+  }, []);
+
+  const setWorkspacePersistenceSuspended = useCallback(async (suspended: boolean) => {
     persistenceSuspendedRef.current = suspended;
     if (!suspended) return;
     // Flush a layout change that was already debounced before exit; the cleared
     // runtime projection that follows must never overwrite it with empty Panes.
-    const beforeExit = pendingSerializedRef.current;
-    pendingSerializedRef.current = null;
     if (persistTimerRef.current) {
       clearTimeout(persistTimerRef.current);
       persistTimerRef.current = null;
     }
-    if (beforeExit !== null && beforeExit !== lastSerializedRef.current) {
-      lastSerializedRef.current = beforeExit;
-      void invoke("set_config", { key: WORKSPACE_LAYOUT_KEY, value: beforeExit }).catch(error => {
-        console.warn("SplitLayoutContext: 保存 Workspace Layout 失败:", error);
-      });
-    }
-  }, []);
+    await flushLayout();
+    // A write that failed during shutdown has put its value back for one final attempt.
+    if (pendingSerializedRef.current !== null) await flushLayout();
+  }, [flushLayout]);
 
   // ── Auto-save v2 layout: stable serialized signature (stats updates don't reschedule) ──
   useEffect(() => {
@@ -426,7 +444,7 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
       return;
     }
     const serialized = serializeWorkspaceLayout(state, buildViewRefResolver(sessionState.tabs));
-    if (serialized === lastSerializedRef.current) {
+    if (serialized === (queuedLayoutRef.current ?? lastSerializedRef.current)) {
       // Returned to the last persisted layout before the debounce fired: drop the
       // pending write instead of saving a redundant older value.
       if (pendingSerializedRef.current !== null) {
@@ -446,29 +464,18 @@ export function SplitLayoutProvider({ children }: { children: ReactNode }) {
     if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
     persistTimerRef.current = setTimeout(() => {
       persistTimerRef.current = null;
-      const toWrite = pendingSerializedRef.current;
-      pendingSerializedRef.current = null;
-      if (toWrite === null || toWrite === lastSerializedRef.current) return;
-      lastSerializedRef.current = toWrite;
-      void invoke("set_config", { key: WORKSPACE_LAYOUT_KEY, value: toWrite }).catch(error => {
-        console.warn("SplitLayoutContext: 保存 Workspace Layout 失败:", error);
-      });
+      void flushLayout();
     }, 160);
-  }, [state, sessionState.tabs, layoutLoadStatus, library.status, restoreComplete]);
+  }, [state, sessionState.tabs, layoutLoadStatus, library.status, restoreComplete, flushLayout]);
 
   // Component teardown: flush an already-debounced pending layout instead of
   // losing the last layout change when the app window closes.
   useEffect(() => () => {
     if (persistenceSuspendedRef.current) return;
-    if (!persistTimerRef.current) return;
-    clearTimeout(persistTimerRef.current);
+    if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
     persistTimerRef.current = null;
-    const toWrite = pendingSerializedRef.current;
-    pendingSerializedRef.current = null;
-    if (toWrite === null || toWrite === lastSerializedRef.current) return;
-    lastSerializedRef.current = toWrite;
-    void invoke("set_config", { key: WORKSPACE_LAYOUT_KEY, value: toWrite }).catch(() => {});
-  }, []);
+    void flushLayout();
+  }, [flushLayout]);
 
   const focusView = useCallback((viewId: string | null) => {
     if (viewId === null) {

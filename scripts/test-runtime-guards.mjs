@@ -342,7 +342,7 @@ assert.match(app, /if \(freshDecision\.guardRevision !== activeDecision\.guardRe
 assert.match(app, /if \(cleanup\.allSucceeded\) return "success";/, "success is reported only when backend cleanup finished without failures");
 assert.match(app, /setExitGuard\(\{[\s\S]*?decision: nextDecision,[\s\S]*?busy: false,[\s\S]*?error: exitFailureText\(cleanup\.failed, nextDecision\),[\s\S]*?\}\);/, "cleanup failures keep the window open with a retryable error");
 assert.match(app, /const localRoots = listLocalRuntimeRootIds\(sessionTabsRef\.current\);/);
-assert.match(app, /setWorkspacePersistenceSuspended\(true\)/);
+assert.match(app, /await setWorkspacePersistenceSuspended\(true\)/);
 assert.match(app, /const localTabIds = sessionTabsRef\.current\.filter\(tab => !tab\.restored\)\.map\(tab => tab\.id\)/, "cleanup includes every non-restored runtime tab, including nested children");
 assert.match(app, /removeInstanceTabs\(clearIds\)/);
 assert.match(app, /t\("workGuard\.shutdownFailed"/);
@@ -508,10 +508,10 @@ assert.match(guardCss, /var\(--color-warning\)/, "task chips keep the warning se
 assert.match(guardCss, /var\(--color-error\)/);
 
 const splitLayout = await source("src/context/SplitLayoutContext.tsx");
-assert.match(splitLayout, /setWorkspacePersistenceSuspended: \(suspended: boolean\) => void/);
+assert.match(splitLayout, /setWorkspacePersistenceSuspended: \(suspended: boolean\) => Promise<void>/);
 assert.match(splitLayout, /const persistenceSuspendedRef = useRef\(false\)/);
 assert.match(splitLayout, /if \(persistenceSuspendedRef\.current\) return;/);
-assert.match(splitLayout, /if \(persistenceSuspendedRef\.current\) return;\s*\n\s*if \(!persistTimerRef\.current\) return;/, "unmount flush is suppressed after ordered exit cleanup");
+assert.match(splitLayout, /if \(persistenceSuspendedRef\.current\) return;\s*\n\s*if \(persistTimerRef\.current\) clearTimeout[\s\S]*?void flushLayout\(\);/, "unmount flush is suppressed after ordered exit cleanup");
 
 const capability = JSON.parse(await source("src-tauri/capabilities/default.json"));
 assert.ok(

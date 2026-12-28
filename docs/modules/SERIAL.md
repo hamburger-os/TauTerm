@@ -75,6 +75,8 @@ external peer 的存在是独立生命周期：Unix PTY master 在 slave 尚未�
 
 ## 虚拟端口所有权与清理
 
+关闭时逐一释放虚拟端点。销毁失败向公共清理流程返回错误，重试只处理尚未释放的端点。
+
 Windows endpoint 删除权限只来自 TauTerm 自己的**受保护 ownership ledger**，不能通过“驱动里存在一个 com0com bus”推断归属。TauTermService 与 direct-UAC helper 共用：
 
 `%ProgramData%\TauTerm\virtual-port\com0com_state.json`

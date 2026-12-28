@@ -115,7 +115,9 @@ export function SessionLibraryProvider({ children }: { children: ReactNode }) {
     // Subscribe BEFORE the first snapshot fetch so no committed change can fall
     // between the read and listener registration. Events that beat the snapshot
     // are folded via sequence rules or trigger the pending resync refresh.
-    void (async () => {
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let delay = 500;
+    const subscribe = async () => {
       try {
         const fn = await listen<LibraryChange>(SESSION_LIBRARY_CHANGED_EVENT, event => {
           if (!cancelled) handleChange(event.payload);
@@ -123,12 +125,17 @@ export function SessionLibraryProvider({ children }: { children: ReactNode }) {
         if (cancelled) { fn(); return; }
         unlisten = fn;
       } catch (error) {
+        if (cancelled) return;
+        retry = setTimeout(() => void subscribe(), delay);
+        delay = Math.min(delay * 2, 15000);
         console.warn("SessionLibraryContext: failed to subscribe to session-library-changed:", error);
       }
       if (!cancelled) await refreshRef.current();
-    })();
+    };
+    void subscribe();
     return () => {
       cancelled = true;
+      clearTimeout(retry);
       unlisten?.();
     };
   }, [handleChange]);

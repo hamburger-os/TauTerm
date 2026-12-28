@@ -13,6 +13,7 @@ use crate::transport::{
 pub struct SessionDataPlane {
     identity: RuntimeIdentity,
     runtime: Option<DataPlaneRuntime>,
+    pending_driver: Option<Box<dyn crate::transport::BlockingByteStream>>,
     handle: DataPlaneHandle,
     event_thread: Option<std::thread::JoinHandle<()>>,
     shutdown_requested: Arc<AtomicBool>,
@@ -89,6 +90,7 @@ impl SessionDataPlane {
         Ok(Self {
             identity,
             runtime: Some(runtime),
+            pending_driver: None,
             handle,
             event_thread: Some(event_thread),
             shutdown_requested,
@@ -129,35 +131,45 @@ impl SessionDataPlane {
     /// Request resource shutdown without joining the receive callback thread. The request is
     /// idempotent so cleanup paths cannot repeatedly enqueue shutdown while the actor is already
     /// exiting.
-    pub fn request_shutdown(&self) {
+    pub fn request_shutdown(&self) -> Result<(), TransportError> {
         if self.shutdown_requested.swap(true, Ordering::AcqRel) {
-            return;
+            return Ok(());
         }
         // Wake a pump that may still be waiting for publication. It sees shutdown intent and
         // exits without emitting a synthetic disconnect.
         self.activate();
-        let _ = self.handle.shutdown();
+        self.handle.shutdown()
     }
 
-    fn join_runtime_actor(&mut self) {
+    fn join_runtime_actor(&mut self) -> Result<(), TransportError> {
         if let Some(mut runtime) = self.runtime.take() {
             if let Some(thread) = runtime.take_thread() {
                 if thread.thread().id() != std::thread::current().id() {
-                    let _ = thread.join();
+                    if let Ok(Some((driver, error))) = thread.join() {
+                        self.pending_driver = Some(driver);
+                        return Err(error);
+                    }
                 }
             }
         }
+        Ok(())
     }
 
     /// Deterministic cleanup for callers that are outside the SessionStore lock.
-    pub fn shutdown(&mut self) {
-        self.request_shutdown();
-        self.join_runtime_actor();
+    pub fn shutdown(&mut self) -> Result<(), TransportError> {
+        if let Some(driver) = self.pending_driver.as_mut() {
+            driver.shutdown()?;
+            self.pending_driver = None;
+            return Ok(());
+        }
+        let result = self.request_shutdown();
+        let joined = self.join_runtime_actor();
         if let Some(thread) = self.event_thread.take() {
             if thread.thread().id() != std::thread::current().id() {
                 let _ = thread.join();
             }
         }
+        result.and(joined)
     }
 }
 
@@ -167,8 +179,12 @@ impl Drop for SessionDataPlane {
         // event/callback thread here because that callback may need the same lock. The transport
         // actor itself does not call SessionStore, so waiting for that owner thread is safe and
         // ensures the physical driver has actually left its runtime before resources are discarded.
-        self.request_shutdown();
-        self.join_runtime_actor();
+        if let Err(error) = self.request_shutdown() {
+            log::error!("{error}");
+        }
+        if let Err(error) = self.join_runtime_actor() {
+            log::error!("{error}");
+        }
     }
 }
 
@@ -181,6 +197,7 @@ mod tests {
 
     struct PanicAfterGate {
         panic_now: std::sync::Arc<AtomicBool>,
+        fail_shutdown: bool,
     }
 
     impl BlockingByteStream for PanicAfterGate {
@@ -201,8 +218,32 @@ mod tests {
         }
 
         fn shutdown(&mut self) -> Result<(), TransportError> {
+            if self.fail_shutdown {
+                return Err(TransportError::busy("shutdown", "driver refused shutdown"));
+            }
             Ok(())
         }
+    }
+
+    #[test]
+    fn explicit_shutdown_surfaces_driver_error_after_joining() {
+        let runtime = DataPlaneRuntime::spawn(Box::new(PanicAfterGate {
+            panic_now: Arc::new(AtomicBool::new(false)),
+            fail_shutdown: true,
+        }));
+        let mut owner = SessionDataPlane::attach_paused(
+            runtime,
+            RuntimeIdentity {
+                session_id: "failed-shutdown".into(),
+                runtime_id: crate::session::RuntimeId(1),
+            },
+            Box::new(|_, _| {}),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        assert_eq!(owner.shutdown().unwrap_err().operation, "shutdown");
+        assert!(owner.runtime.is_none() && owner.event_thread.is_none());
+        assert_eq!(owner.shutdown().unwrap_err().operation, "shutdown");
     }
 
     #[test]
@@ -210,6 +251,7 @@ mod tests {
         let panic_now = std::sync::Arc::new(AtomicBool::new(false));
         let runtime = DataPlaneRuntime::spawn(Box::new(PanicAfterGate {
             panic_now: panic_now.clone(),
+            fail_shutdown: false,
         }));
         let (disconnect_tx, disconnect_rx) = mpsc::channel();
         let mut owner = SessionDataPlane::attach_paused(
@@ -234,7 +276,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("queued disconnect should surface after activation");
         assert_eq!(info.reason, "transport runtime stopped unexpectedly");
-        owner.shutdown();
+        owner.shutdown().unwrap();
     }
 
     #[test]
@@ -242,6 +284,7 @@ mod tests {
         let panic_now = std::sync::Arc::new(AtomicBool::new(false));
         let runtime = DataPlaneRuntime::spawn(Box::new(PanicAfterGate {
             panic_now: panic_now.clone(),
+            fail_shutdown: false,
         }));
         let (disconnect_tx, disconnect_rx) = mpsc::channel();
         let mut owner = SessionDataPlane::attach(
@@ -264,6 +307,6 @@ mod tests {
         assert_eq!(info.reason, "transport runtime stopped unexpectedly");
         assert!(!owner.handle().is_connected());
 
-        owner.shutdown();
+        owner.shutdown().unwrap();
     }
 }

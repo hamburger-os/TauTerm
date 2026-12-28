@@ -4,7 +4,7 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::transport::error::{TransportError, TransportErrorKind};
 use crate::transport::stream::{
@@ -216,9 +216,20 @@ pub struct SubscriptionConfirmation {
 
 impl SubscriptionConfirmation {
     pub fn wait(self) -> Result<(), TransportError> {
+        self.wait_for(Duration::from_secs(5))
+    }
+
+    fn wait_for(self, timeout: Duration) -> Result<(), TransportError> {
         self.receiver
-            .recv()
-            .map_err(|_| runtime_closed_before_ack("subscribe"))
+            .recv_timeout(timeout)
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => TransportError::new(
+                    TransportErrorKind::Timeout,
+                    "subscribe",
+                    "transport runtime did not confirm subscription in time",
+                ),
+                mpsc::RecvTimeoutError::Disconnected => runtime_closed_before_ack("subscribe"),
+            })
     }
 }
 
@@ -299,7 +310,7 @@ impl DataPlaneHandle {
                     "data plane is exclusively owned",
                 ));
             }
-            self.try_send_async_command(
+            self.try_send_command(
                 RuntimeCommand::Write {
                     data,
                     ack: CommandAck::Async(ack_tx),
@@ -312,7 +323,7 @@ impl DataPlaneHandle {
             .map_err(|_| runtime_closed_before_ack("write"))?
     }
 
-    fn try_send_async_command(
+    fn try_send_command(
         &self,
         command: RuntimeCommand,
         operation: &'static str,
@@ -489,8 +500,8 @@ impl DataPlaneHandle {
         let (event_tx, event_rx) = mpsc::sync_channel(capacity_messages);
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         let confirmation = confirmed.then(|| SubscriptionConfirmation { receiver: ack_rx });
-        self.command_tx
-            .send(RuntimeCommand::Subscribe {
+        self.try_send_command(
+            RuntimeCommand::Subscribe {
                 id,
                 consumer,
                 capacity_messages,
@@ -498,8 +509,9 @@ impl DataPlaneHandle {
                 subscriber: event_tx,
                 disconnect_reason: disconnect_reason.clone(),
                 ack: confirmed.then_some(ack_tx),
-            })
-            .map_err(|_| runtime_closed("subscribe"))?;
+            },
+            "subscribe",
+        )?;
         let subscription = DataPlaneSubscription {
             id,
             command_tx: self.command_tx.clone(),
@@ -549,7 +561,7 @@ impl DataPlaneHandle {
                     "data plane is exclusively owned",
                 ));
             }
-            self.try_send_async_command(
+            self.try_send_command(
                 RuntimeCommand::Control {
                     operation: operation.into(),
                     payload,
@@ -661,7 +673,7 @@ impl DataPlaneHandle {
                     "data plane is exclusively owned",
                 ));
             }
-            self.try_send_async_command(
+            self.try_send_command(
                 RuntimeCommand::ResizeTerminal {
                     cols,
                     rows,
@@ -737,9 +749,11 @@ fn transport_error_to_io(error: TransportError) -> std::io::Error {
     std::io::Error::new(kind, error.to_string())
 }
 
+type ShutdownFailure = (Box<dyn BlockingByteStream>, TransportError);
+
 pub struct DataPlaneRuntime {
     pub handle: DataPlaneHandle,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Option<ShutdownFailure>>>,
 }
 
 impl DataPlaneRuntime {
@@ -782,7 +796,7 @@ impl DataPlaneRuntime {
         }
     }
 
-    pub fn take_thread(&mut self) -> Option<JoinHandle<()>> {
+    pub fn take_thread(&mut self) -> Option<JoinHandle<Option<ShutdownFailure>>> {
         self.thread.take()
     }
 }
@@ -1026,7 +1040,7 @@ struct RuntimeLoopState {
 
 enum CommandOutcome {
     Continue,
-    Shutdown,
+    Shutdown(Result<(), TransportError>),
     Close(TransportCloseInfo),
 }
 
@@ -1048,13 +1062,13 @@ fn apply_command_outcome(
     outcome: CommandOutcome,
     subscribers: &mut Vec<RuntimeSubscriber>,
     closing: &mut bool,
-    driver_shutdown: &mut bool,
+    driver_shutdown: &mut Option<Result<(), TransportError>>,
 ) {
     match outcome {
         CommandOutcome::Continue => {}
-        CommandOutcome::Shutdown => {
+        CommandOutcome::Shutdown(result) => {
             *closing = true;
-            *driver_shutdown = true;
+            *driver_shutdown = Some(result);
         }
         CommandOutcome::Close(info) => {
             broadcast_close(subscribers, info);
@@ -1433,7 +1447,7 @@ fn run_blocking_runtime(
     rx_bytes: Arc<AtomicU64>,
     connected: Arc<AtomicBool>,
     exclusive_active: Arc<AtomicBool>,
-) {
+) -> Option<ShutdownFailure> {
     let mut driver = Some(driver);
     let mut state = RuntimeLoopState {
         subscribers: Vec::new(),
@@ -1458,7 +1472,7 @@ fn run_blocking_runtime(
     };
     let mut read_buf = [0u8; READ_BUFFER_SIZE];
     let mut closing = false;
-    let mut driver_shutdown = false;
+    let mut driver_shutdown = None;
 
     while !closing {
         // A physical driver lease means the actor owns no byte stream at all. It stays alive only
@@ -1605,11 +1619,12 @@ fn run_blocking_runtime(
     }
     exclusive_active.store(false, Ordering::Release);
     connected.store(false, Ordering::Release);
-    if !driver_shutdown {
-        if let Some(active_driver) = driver.as_mut() {
-            let _ = active_driver.shutdown();
-        }
-    }
+    let mut driver = driver?;
+    // A failed driver remains owned by the joiner for a later cleanup attempt.
+    driver_shutdown
+        .unwrap_or_else(|| driver.shutdown())
+        .err()
+        .map(|error| (driver, error))
 }
 
 fn handle_command(
@@ -1729,7 +1744,9 @@ fn handle_command(
                 state.subscribers.push(runtime_subscriber);
             }
             if let Some(ack) = ack {
-                let _ = ack.send(());
+                if ack.send(()).is_err() {
+                    state.subscribers.retain(|subscriber| subscriber.id != id);
+                }
             }
             CommandOutcome::Continue
         }
@@ -1830,9 +1847,8 @@ fn handle_command(
                     .as_mut()
                     .expect("returned driver just installed")
                     .shutdown();
-                let ack_result = result.clone();
-                let _ = ack.send(ack_result);
-                CommandOutcome::Shutdown
+                let _ = ack.send(result.clone());
+                CommandOutcome::Shutdown(result)
             } else {
                 let _ = ack.send(Ok(()));
                 CommandOutcome::Continue
@@ -1909,8 +1925,8 @@ fn handle_command(
             let result = driver
                 .as_mut()
                 .map_or(Ok(()), |active_driver| active_driver.shutdown());
-            let _ = ack.send(result);
-            CommandOutcome::Shutdown
+            let _ = ack.send(result.clone());
+            CommandOutcome::Shutdown(result)
         }
     }
 }
@@ -1955,7 +1971,21 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use std::thread::ThreadId;
-    use std::time::Duration;
+
+    #[test]
+    fn subscription_confirmation_distinguishes_stalled_and_closed_actor() {
+        let (ack, receiver) = mpsc::sync_channel(1);
+        let err = SubscriptionConfirmation { receiver }
+            .wait_for(Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(err.kind, TransportErrorKind::Timeout);
+        assert!(ack.send(()).is_err());
+
+        let (ack, receiver) = mpsc::sync_channel(1);
+        drop(ack);
+        let err = SubscriptionConfirmation { receiver }.wait().unwrap_err();
+        assert_eq!(err.kind, TransportErrorKind::RemoteClosed);
+    }
 
     struct MockStream {
         reads: VecDeque<ReadStatus>,

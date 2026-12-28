@@ -677,19 +677,21 @@ pub fn modbus_watch_start(state: State<'_, AppState>, session_id: String) -> Res
 }
 
 #[tauri::command]
-pub fn modbus_watch_stop(state: State<'_, AppState>, session_id: String) -> Result<(), AppError> {
-    with_modbus(&state, &session_id, |side| {
-        side.watch
-            .as_ref()
-            .ok_or_else(|| {
-                AppError::new(
-                    "modbus_watch_unavailable",
-                    "the Modbus watch table requires a client-role session",
-                )
-            })?
-            .stop();
-        Ok(())
-    })
+pub async fn modbus_watch_stop(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), AppError> {
+    let watch = with_modbus(&state, &session_id, |side| {
+        side.watch.clone().ok_or_else(|| {
+            AppError::new(
+                "modbus_watch_unavailable",
+                "the Modbus watch table requires a client-role session",
+            )
+        })
+    })?;
+    tauri::async_runtime::spawn_blocking(move || watch.stop())
+        .await
+        .map_err(|error| AppError::internal(error.to_string()))
 }
 
 #[tauri::command]

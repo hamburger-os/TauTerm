@@ -23,6 +23,7 @@ import {
   rollRowMatchKeys,
   scanLineMatches,
   scanSearchBuffer,
+  scanSettledHistory,
   searchQueryScanDelayMs,
   searchRefreshDelayMs,
   searchResizeScanDelayMs,
@@ -243,6 +244,10 @@ const { Terminal } = pkg;
   assert.deepEqual(scan("B😀C"), [{ line: 0, col: 3, length: 3 }], "string offsets must not be used as cell columns");
   assert.deepEqual(scan("x"), [{ line: 0, col: 7, length: 1 }], "the combining mark must not shift later columns");
   assert.deepEqual(scan("\u0301"), [{ line: 0, col: 6, length: 1 }], "a lone combining mark widens to its whole cell");
+
+  const verification = scanSettledHistory(terminal.buffer.active, /中/g);
+  assert.equal(verification.next().done, false);
+  assert.deepEqual(verification.next().value.matches, scan("中"));
 
   // Highlight rules share the mapping: UTF-16 text offsets -> terminal cell range.
   const compiledRule = {
@@ -695,7 +700,7 @@ const { Terminal } = pkg;
   const searchBar = readFileSync(resolve(root, "src", "components", "Terminal", "SearchBar.tsx"), "utf8");
   assert.match(searchBar, /refreshSearchScan\(/);
   assert.match(searchBar, /createSearchScanScheduler\(/);
-  assert.match(searchBar, /onWriteParsed\(\(\) => scheduler\.noteWrite\(\)\)/);
+  assert.match(searchBar, /onWriteParsed\(\(\) => \{ cancelVerification\(\); scheduler\.noteWrite\(\); \}\)/);
   assert.doesNotMatch(searchBar, /bufferVersion/, "SearchBar must not rescan every row on a version tick");
   assert.doesNotMatch(
     searchBar,

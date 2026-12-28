@@ -105,6 +105,14 @@ const personal = sanitizeStoredProfiles([
     updatedAt: 123,
   },
   { id: "", name: "Bad" },
+  ...[
+    { kind: "csv", delimiter: "," },
+    { kind: "json", fields: [null] },
+    { kind: "regex", pattern: ".*", channels: [{}] },
+    { kind: "key_value", autoDiscover: true, keys: [42] },
+    { kind: "binary_offset", fields: [{ name: "x", dataType: "unknown" }] },
+    { kind: "unknown" },
+  ].map(extractor => ({ id: "bad", name: "Bad", framing: { kind: "pass_through" }, extractor })),
 ]);
 assert.equal(personal.length, 1);
 assert.equal(mergeExtractorProfiles(personal).length, 5);

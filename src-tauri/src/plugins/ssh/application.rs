@@ -440,12 +440,21 @@ mod tests {
         store
     }
 
+    // Native credentials share a system namespace even with independent test data dirs.
+    struct TestCredential<'a>(&'a CredentialStore, &'a str);
+
+    impl Drop for TestCredential<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.delete_credential(self.1);
+        }
+    }
+
     fn test_account(asset_id: &str, generation: &str) -> String {
         CredentialRef {
             plugin_id: "ssh".to_string(),
             asset_id: asset_id.to_string(),
             purpose: "login".to_string(),
-            generation: generation.to_string(),
+            generation: format!("{generation}-{}", uuid::Uuid::new_v4()),
         }
         .account()
     }
@@ -564,6 +573,7 @@ mod tests {
                 "SSH test",
             )
             .unwrap();
+        let _cleanup = TestCredential(&store, &account);
         let pending = prepare_session_params(&store, "asset-a", &mut params).unwrap();
         assert!(pending.is_none());
         assert_eq!(params["credential_account"], account);
@@ -589,6 +599,7 @@ mod tests {
                 "SSH test",
             )
             .unwrap();
+        let _cleanup = TestCredential(&store, &original);
         // Edit -> Save As creates a new asset id. The source credential must not
         // silently authenticate the copy: re-entry is required.
         let error = prepare_session_params(&store, "asset-b", &mut params).unwrap_err();
@@ -616,6 +627,7 @@ mod tests {
                 "SSH test",
             )
             .unwrap();
+        let _cleanup = TestCredential(&store, &account);
         let error = prepare_session_params(&store, "asset-a", &mut params).unwrap_err();
         assert!(error.contains("认证方式已变更"), "{error}");
     }
@@ -691,6 +703,7 @@ mod tests {
                 "SSH test",
             )
             .unwrap();
+        let _cleanup = TestCredential(&store, &account);
         let previous = test_detail(
             "asset-a",
             serde_json::json!({

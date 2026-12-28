@@ -70,15 +70,26 @@ export default function CaptureControl() {
 
   useEffect(() => {
     let cancelled = false;
-    void invoke<EvidenceCaptureLimits>("evidence_capture_limits")
+    if (limits) return;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let delay = 500;
+    const load = () => void invoke<EvidenceCaptureLimits>("evidence_capture_limits")
       .then(value => {
         if (cancelled) return;
         setLimits(value);
         setSizeLimitBytes(current => current ?? value.defaultBytes);
       })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, []);
+      .catch(() => {
+        if (cancelled || !open) return;
+        retry = setTimeout(load, delay);
+        delay = Math.min(delay * 2, 8000);
+      });
+    load();
+    return () => {
+      cancelled = true;
+      clearTimeout(retry);
+    };
+  }, [open, limits]);
 
   const handleToggleOpen = useCallback(() => {
     setOpen(prev => {
@@ -372,7 +383,8 @@ export default function CaptureControl() {
                 {recentCaptures.slice(0, 3).map(item => (
                   <div key={item.captureId} className={`${styles.recentRow} liquid-interactive-row`}>
                     <div className={styles.recentMeta}>
-                      <span className={styles.recentEvents}>
+                      <span className={styles.recentEvents} title={[item.sessionId, item.path].join(" · ")}>
+                        {new Date(item.finishedAt).toLocaleTimeString()} ·{" "}
                         {t("capture.recentSummary", {
                           events: item.totalEvents,
                           size: formatCaptureBytes(item.totalBytes),

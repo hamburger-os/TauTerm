@@ -312,14 +312,18 @@ pub fn evidence_capture_limits() -> EvidenceCaptureLimits {
 }
 
 #[tauri::command]
-pub fn evidence_capture_replay_highlights(
-    state: State<'_, AppState>,
+pub async fn evidence_capture_replay_highlights(
+    app: AppHandle,
     replay_id: String,
 ) -> Result<ReplayEventsPage, AppError> {
-    state
-        .evidence_capture
-        .read_replay_highlights(&replay_id)
-        .map_err(|detail| capture_error("capture_replay_read_failed", detail))
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>()
+            .evidence_capture
+            .read_replay_highlights(&replay_id)
+            .map_err(|detail| capture_error("capture_replay_read_failed", detail))
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("replay index worker panicked: {error}")))?
 }
 
 #[tauri::command]
@@ -418,15 +422,16 @@ pub async fn evidence_capture_export_copy(
     tauri::async_runtime::spawn_blocking(move || {
         use tauri_plugin_dialog::DialogExt as _;
         let state = app.state::<AppState>();
-        let source = state
+        let export = state
             .evidence_capture
-            .lookup_known_path(&capture_id)
+            .export_source(&capture_id)
             .ok_or_else(|| {
                 capture_error(
                     "capture_export_failed",
                     format!("capture archive is not available for export: {capture_id}"),
                 )
             })?;
+        let source = &export.path;
         let suggested = source
             .file_name()
             .and_then(|name| name.to_str())
@@ -448,9 +453,9 @@ pub async fn evidence_capture_export_copy(
             )
         })?;
         // Refuse copying an archive onto itself (which would truncate the source to 0 bytes).
-        let same_path = match (std::fs::canonicalize(&source), std::fs::canonicalize(&dest)) {
+        let same_path = match (std::fs::canonicalize(source), std::fs::canonicalize(&dest)) {
             (Ok(src_c), Ok(dst_c)) => src_c == dst_c,
-            _ => source == dest,
+            _ => source == &dest,
         };
         if same_path {
             return Err(capture_error(
@@ -458,7 +463,12 @@ pub async fn evidence_capture_export_copy(
                 "export destination cannot be the same file as the source capture archive",
             ));
         }
-        std::fs::copy(&source, &dest).map_err(|error| {
+        let copy = || -> std::io::Result<()> {
+            let mut output = atomic_write_file::AtomicWriteFile::open(&dest)?;
+            export.write_to(&mut output)?;
+            output.commit()
+        };
+        copy().map_err(|error| {
             capture_error(
                 "capture_export_failed",
                 format!("copy capture archive failed: {error}"),

@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useSession } from "../../../context/SessionContext";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { save } from "@tauri-apps/plugin-dialog";
 import type { JournaldErrorPayload, JournaldFilter } from "../types";
-import { formatDateCompact } from "../../../utils/format";
 import {
   cancelJournalExport,
   normalizeJournaldError,
@@ -41,10 +39,6 @@ export interface UseJournalExportReturn {
   start: (filter: JournaldFilter) => Promise<void>;
   cancel: () => Promise<void>;
   clearError: () => void;
-}
-
-function defaultExportName(): string {
-  return `journald_export_${formatDateCompact(new Date())}.json`;
 }
 
 export function useJournalExport(
@@ -125,11 +119,6 @@ export function useJournalExport(
       if (!isConnected || !runtimeId || exportingRef.current || !isSessionRuntimeCurrent(sessionId, runtimeId)) return;
       const registration = registrationRef.current;
       const isCurrent = () => registrationRef.current === registration && isSessionRuntimeCurrent(sessionId, runtimeId);
-      const filePath = await save({
-        defaultPath: defaultExportName(),
-        filters: [{ name: "JSON", extensions: ["json"] }],
-      });
-      if (!filePath || !isCurrent()) return;
 
       setError(null);
       setExportLoaded(0);
@@ -137,7 +126,7 @@ export function useJournalExport(
       try {
         await ensureListeners();
         if (!isCurrent()) return;
-        await startJournalExport(sessionId, runtimeId, filePath, filter);
+        await startJournalExport(sessionId, runtimeId, filter);
       } catch (startError) {
         if (!isCurrent()) return;
         setError(normalizeJournaldError(startError));

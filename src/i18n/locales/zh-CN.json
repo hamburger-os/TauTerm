@@ -626,6 +626,7 @@
     "ruleNamePlaceholder": "规则名称",
     "patternPlaceholder": "关键字或正则表达式",
     "patternTooLong": "匹配规则超过 512 字符上限",
+    "scope": "高亮范围",
     "scopeMatch": "匹配片段",
     "scopeLine": "整行",
     "color": "高亮颜色",
@@ -713,6 +714,12 @@
     "markerJumpChip": "标注 #{{seq}}"
   },
   "plotter": {
+    "presets": {
+      "keyValue": "自动键值对（k=v / k:v）",
+      "csv": "CSV 三通道（c0、c1、c2）",
+      "json": "JSON 传感器（temp / hum / volt）",
+      "binary": "二进制定长 4 字节（小端 u16 × 2）"
+    },
     "title": "快捷波形图",
     "profile": "提取规则方案",
     "start": "开始采集",
@@ -2794,6 +2801,7 @@
     "core_not_found": "目标上未找到指定内核。",
     "firmware_file_unavailable": "固件文件不可用。",
     "firmware_artifact_invalid": "固件文件无效。",
+    "rtt_automation_discontinuity": "RTT 自动化输入不连续，已丢弃未完成的数据。",
     "rtt_not_initialized": "RTT 运行时尚未初始化。",
     "rtt_control_block_not_found": "目标内存中未找到 RTT 控制块。",
     "rtt_multiple_control_blocks": "找到多个 RTT 控制块，请使用精确地址。",

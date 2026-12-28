@@ -44,7 +44,7 @@ pub type WatchSampleSink = Arc<dyn Fn(&str, f64) + Send + Sync>;
 
 pub struct WatchScheduler {
     client: Arc<ModbusClient>,
-    rows: Arc<Mutex<Vec<WatchRow>>>,
+    rows: Arc<Mutex<Arc<[WatchRow]>>>,
     values: Arc<Mutex<HashMap<String, WatchValue>>>,
     running: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -54,7 +54,7 @@ impl WatchScheduler {
     pub fn new(client: Arc<ModbusClient>) -> Self {
         Self {
             client,
-            rows: Arc::new(Mutex::new(Vec::new())),
+            rows: Arc::default(),
             values: Arc::new(Mutex::new(HashMap::new())),
             running: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
@@ -115,18 +115,25 @@ impl WatchScheduler {
 
     pub fn set_rows(&self, rows: Vec<WatchRow>) -> Result<(), String> {
         Self::validate_rows(&rows, self.client.mode())?;
-        let retained_ids: std::collections::HashSet<_> =
-            rows.iter().map(|row| row.id.as_str()).collect();
+        let mut current = self.rows.lock().map_err(|e| e.to_string())?;
+        if current.as_ref() == rows.as_slice() {
+            return Ok(());
+        }
+        let unchanged: std::collections::HashSet<_> = rows
+            .iter()
+            .filter(|row| current.contains(row))
+            .map(|row| row.id.as_str())
+            .collect();
         self.values
             .lock()
             .map_err(|e| e.to_string())?
-            .retain(|id, _| retained_ids.contains(id.as_str()));
-        *self.rows.lock().map_err(|e| e.to_string())? = rows;
+            .retain(|id, _| unchanged.contains(id.as_str()));
+        *current = rows.into();
         Ok(())
     }
 
     pub fn rows(&self) -> Vec<WatchRow> {
-        self.rows.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.rows.lock().unwrap_or_else(|e| e.into_inner()).to_vec()
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -151,6 +158,7 @@ impl WatchScheduler {
     }
 
     pub fn start_with_sink(&self, sample_sink: Option<WatchSampleSink>) {
+        let mut worker_slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if self.running.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -160,19 +168,30 @@ impl WatchScheduler {
         let client = self.client.clone();
         let worker = std::thread::spawn(move || {
             let mut next: HashMap<String, Instant> = HashMap::new();
+            let mut previous = Arc::default();
             while running.load(Ordering::Acquire) {
                 let snapshot = rows.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let live_ids: std::collections::HashSet<_> =
-                    snapshot.iter().map(|row| row.id.clone()).collect();
-                next.retain(|id, _| live_ids.contains(id));
+                if !Arc::ptr_eq(&previous, &snapshot) {
+                    next.clear();
+                    previous = snapshot.clone();
+                }
                 let now = Instant::now();
-                for row in snapshot.into_iter().filter(|row| row.enabled) {
+                for row in snapshot.iter().filter(|row| row.enabled) {
+                    if !running.load(Ordering::Acquire)
+                        || !Arc::ptr_eq(&snapshot, &rows.lock().unwrap_or_else(|e| e.into_inner()))
+                    {
+                        break;
+                    }
                     let due = next.get(&row.id).copied().unwrap_or(now);
                     if now < due {
                         continue;
                     }
                     let result = client.execute(row.unit_id, row.request.clone());
-                    let value = watch_value(&row, &result);
+                    let current = rows.lock().unwrap_or_else(|e| e.into_inner());
+                    if !running.load(Ordering::Acquire) || !Arc::ptr_eq(&snapshot, &current) {
+                        break;
+                    }
+                    let value = watch_value(row, &result);
                     if let Some(sink) = sample_sink.as_ref() {
                         if let Some(num) = watch_numeric_sample(&value) {
                             let label = if row.name.trim().is_empty() {
@@ -195,12 +214,13 @@ impl WatchScheduler {
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
-        *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
+        *worker_slot = Some(worker);
     }
 
     pub fn stop(&self) {
-        self.running.store(false, Ordering::Release);
-        if let Some(worker) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        self.signal_stop();
+        if let Some(worker) = slot.take() {
             let _ = worker.join();
         }
     }

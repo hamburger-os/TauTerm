@@ -342,7 +342,7 @@ function AppInner() {
   const destroyAfterSuccessfulShutdown = useCallback(async (fallbackDecision: ExitGuardDecision) => {
     // Success: suspend layout persistence so clearing runtime tabs is not saved as an empty
     // layout / asset deletion, clear the runtime projection, then destroy the window.
-    setWorkspacePersistenceSuspended(true);
+    await setWorkspacePersistenceSuspended(true);
     const localRoots = listLocalRuntimeRootIds(sessionTabsRef.current);
     const localTabIds = sessionTabsRef.current.filter(tab => !tab.restored).map(tab => tab.id);
     const clearIds = [...new Set([...localRoots, ...localTabIds])];
@@ -352,7 +352,7 @@ function AppInner() {
       await getCurrentWindow().destroy();
     } catch (cause) {
       destroyingRef.current = false;
-      setWorkspacePersistenceSuspended(false);
+      await setWorkspacePersistenceSuspended(false);
       setExitGuard({
         decision: fallbackDecision,
         busy: false,

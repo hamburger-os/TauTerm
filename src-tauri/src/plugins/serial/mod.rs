@@ -52,44 +52,46 @@ impl SerialRuntime {
         }
     }
 
-    fn take_endpoints(&self) -> Vec<VirtualEndpoint> {
-        match self.endpoints.lock() {
-            Ok(mut endpoints) => std::mem::take(&mut *endpoints),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-        }
-    }
-
-    fn destroy_endpoints(&self, endpoints: &[VirtualEndpoint]) {
+    /// Drop only successfully removed or durably deferred endpoints. The session
+    /// cleanup owner retains this service on failure and retries the remaining set.
+    fn destroy_endpoints(&self) -> Result<(), String> {
+        let mut endpoints = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
         if endpoints.is_empty() {
-            return;
+            return Ok(());
         }
-        let app = self.app.lock().ok().and_then(|slot| slot.clone());
-        let Some(app) = app else {
-            log::warn!(
-                "Serial runtime 缺少 AppHandle，无法销毁 {} 个虚拟端口对",
-                endpoints.len()
-            );
-            return;
-        };
+        let app = self
+            .app
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .ok_or_else(|| "serial endpoint cleanup has no app handle".to_string())?;
         let state = app.state::<AppState>();
-        if let Ok(mut manager) = state.virtual_port_manager.lock() {
-            for endpoint in endpoints {
-                let _ = manager.destroy_endpoint(endpoint);
+        let mut manager = state
+            .virtual_port_manager
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let mut errors = Vec::new();
+        endpoints.retain(|endpoint| match manager.destroy_endpoint(endpoint) {
+            Ok(()) => false,
+            Err(error) => {
+                log::warn!("Serial endpoint cleanup failed: {error}");
+                errors.push(endpoint.external_path.clone());
+                true
             }
-            if manager.pending_orphan_count() > 0 {
-                log::warn!(
-                    "Serial 虚拟端口清理仍有 {} 个端口对等待管理员权限；已交给显式清理动作处理",
-                    manager.pending_orphan_count()
-                );
-            }
-        };
+        });
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Serial endpoint cleanup pending: {}",
+                errors.join(", ")
+            ))
+        }
     }
 
-    /// 幂等关闭 Serial 私有运行时资源。
-    pub fn shutdown_runtime(&self) {
+    fn shutdown_runtime(&self) -> Result<(), String> {
         self.shutdown_bridge();
-        let endpoints = self.take_endpoints();
-        self.destroy_endpoints(&endpoints);
+        self.destroy_endpoints()
     }
 
     fn shutdown_bridge(&self) {
@@ -114,8 +116,7 @@ impl SerialRuntime {
         params: &Value,
     ) -> Result<Vec<serde_json::Value>, String> {
         self.remember_context(app, session_id);
-        self.shutdown_runtime();
-        self.remember_context(app, session_id);
+        self.shutdown_runtime()?;
 
         let enabled = params
             .get("virtual_port_enabled")
@@ -239,7 +240,8 @@ impl SerialRuntime {
         ) {
             Ok(bridge) => bridge,
             Err(reason) => {
-                self.destroy_endpoints(&endpoints);
+                *self.endpoints.lock().unwrap_or_else(|e| e.into_inner()) = endpoints;
+                self.destroy_endpoints()?;
                 log::warn!("虚拟端口桥接启动失败 (session={session_id}): {reason}");
                 let _ = app.emit(
                     "virtual-port-failed",
@@ -256,9 +258,7 @@ impl SerialRuntime {
         if let Ok(mut slot) = self.bridge.lock() {
             *slot = Some(bridge);
         }
-        if let Ok(mut slot) = self.endpoints.lock() {
-            *slot = endpoints.clone();
-        }
+        *self.endpoints.lock().unwrap_or_else(|e| e.into_inner()) = endpoints.clone();
         let payload = endpoints
             .iter()
             .map(|endpoint| {
@@ -287,7 +287,13 @@ impl SessionService for SerialRuntime {
     }
 
     fn shutdown(&self) {
-        self.shutdown_runtime();
+        if let Err(error) = self.shutdown_runtime() {
+            log::error!("{error}");
+        }
+    }
+
+    fn try_shutdown(&self) -> Result<(), String> {
+        self.shutdown_runtime()
     }
 }
 

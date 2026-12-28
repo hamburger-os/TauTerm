@@ -44,12 +44,6 @@ const CONPTY_STARTUP_QUERIES: [ConptyStartupQuery; 2] = [
 #[cfg(windows)]
 const CONPTY_STARTUP_WINDOW: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone)]
-struct ProcessExit {
-    code: u32,
-    signal: Option<String>,
-}
-
 enum ReaderEvent {
     Data(Vec<u8>),
     Closed,
@@ -177,7 +171,7 @@ pub struct LocalShellDriver {
     reader_rx: mpsc::Receiver<ReaderEvent>,
     pending: VecDeque<u8>,
     running: Arc<AtomicBool>,
-    exit: Arc<Mutex<Option<ProcessExit>>>,
+    exit: Arc<Mutex<Option<StreamCloseMetadata>>>,
     killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
     shutdown_started: bool,
     // ConPTY initializes before the child can run and queries the terminal while
@@ -269,18 +263,15 @@ impl LocalShellDriver {
             .name("local-shell-waiter".into())
             .spawn(move || {
                 let snapshot = match child.wait() {
-                    Ok(status) => ProcessExit {
-                        code: status.exit_code(),
+                    Ok(status) => StreamCloseMetadata {
+                        exit_code: Some(status.exit_code()),
                         signal: status.signal().map(str::to_owned),
                     },
                     Err(error) => {
                         log::warn!(
                             "Failed waiting for local shell process {process_id:?}: {error}"
                         );
-                        ProcessExit {
-                            code: 1,
-                            signal: Some("wait failed".into()),
-                        }
+                        StreamCloseMetadata::default()
                     }
                 };
                 if let Ok(mut slot) = exit_wait.lock() {
@@ -323,9 +314,9 @@ impl LocalShellDriver {
         !self.running.load(Ordering::SeqCst)
     }
 
-    fn shutdown_process(&mut self) {
+    fn shutdown_process(&mut self) -> Result<(), TransportError> {
         if self.shutdown_started {
-            return;
+            return self.kill_and_confirm();
         }
         self.shutdown_started = true;
 
@@ -333,7 +324,7 @@ impl LocalShellDriver {
         // to flush history and terminate normally.
         self.writer.take();
         if self.wait_until_stopped(GRACEFUL_EXIT_TIMEOUT) {
-            return;
+            return self.confirm_exit(None);
         }
 
         #[cfg(unix)]
@@ -359,7 +350,7 @@ impl LocalShellDriver {
         }
 
         if self.wait_until_stopped(FORCE_EXIT_TIMEOUT) {
-            return;
+            return self.confirm_exit(None);
         }
 
         #[cfg(unix)]
@@ -371,18 +362,42 @@ impl LocalShellDriver {
 
         // Final fallback for platforms/configurations where process-tree control
         // could not be established.
-        if self.running.load(Ordering::SeqCst) {
-            if let Ok(mut killer) = self.killer.lock() {
-                let _ = killer.kill();
-            }
-        }
+        self.kill_and_confirm()
     }
 
-    fn exit_snapshot(&self) -> Option<ProcessExit> {
+    fn kill_and_confirm(&self) -> Result<(), TransportError> {
+        if !self.running.load(Ordering::SeqCst) {
+            return self.confirm_exit(None);
+        }
+        let error = self
+            .killer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kill()
+            .err()
+            .map(|error| error.to_string());
+        self.confirm_exit(error)
+    }
+
+    fn confirm_exit(&self, error: Option<String>) -> Result<(), TransportError> {
+        if self.wait_until_stopped(FORCE_EXIT_TIMEOUT)
+            && self
+                .exit_snapshot()
+                .is_some_and(|exit| exit.exit_code.is_some())
+        {
+            return Ok(());
+        }
+        Err(TransportError::io(
+            "local_shell_shutdown",
+            io_other(error.unwrap_or_else(|| "child process exit was not confirmed".into())),
+        ))
+    }
+
+    fn exit_snapshot(&self) -> Option<StreamCloseMetadata> {
         self.exit.lock().ok().and_then(|slot| slot.clone())
     }
 
-    fn await_exit_snapshot(&self) -> Option<ProcessExit> {
+    fn await_exit_snapshot(&self) -> Option<StreamCloseMetadata> {
         for _ in 0..10 {
             if let Some(exit) = self.exit_snapshot() {
                 return Some(exit);
@@ -514,8 +529,7 @@ impl crate::transport::BlockingByteStream for LocalShellDriver {
     }
 
     fn shutdown(&mut self) -> Result<(), TransportError> {
-        self.shutdown_process();
-        Ok(())
+        self.shutdown_process()
     }
 
     fn resize_terminal(&mut self, cols: u32, rows: u32) -> Result<(), TransportError> {
@@ -539,18 +553,17 @@ impl crate::transport::BlockingByteStream for LocalShellDriver {
     }
 
     fn close_metadata(&self) -> StreamCloseMetadata {
-        self.exit_snapshot()
-            .map(|exit| StreamCloseMetadata {
-                exit_code: Some(exit.code),
-                signal: exit.signal,
-            })
-            .unwrap_or_default()
+        self.exit_snapshot().unwrap_or_default()
     }
 }
 
 impl Drop for LocalShellDriver {
     fn drop(&mut self) {
-        self.shutdown_process();
+        if !self.shutdown_started {
+            if let Err(error) = self.shutdown_process() {
+                log::error!("{error}");
+            }
+        }
     }
 }
 

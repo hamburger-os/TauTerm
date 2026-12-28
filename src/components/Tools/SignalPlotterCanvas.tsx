@@ -51,7 +51,7 @@ export default function SignalPlotterCanvas({
   const [hiddenChannels, setHiddenChannels] = useState<Set<string>>(() => new Set());
   const [xOverride, setXOverride] = useState<{ xMin: number; xMax: number } | null>(null);
   const [hoverX, setHoverX] = useState<number | null>(null);
-  const dragRef = useRef<{ startX: number; origMin: number; origMax: number } | null>(null);
+  const dragRef = useRef<{ pointerId: number; startX: number; origMin: number; origMax: number } | null>(null);
 
   const channels = batch?.channels ?? [];
   const allChannelsHidden =
@@ -259,19 +259,22 @@ export default function SignalPlotterCanvas({
     ctx.restore();
   }, [canvasWidth, height, channels, hiddenChannels, viewport, theme, palette, hoverX]);
 
-  const handleMouseDown = useCallback((event: React.MouseEvent<HTMLCanvasElement>) => {
-    if (event.button !== 0 || !viewport || !xOverride) return;
+  const handlePointerDown = useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (dragRef.current || !event.isPrimary || event.button !== 0 || !viewport || !xOverride) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
     dragRef.current = {
+      pointerId: event.pointerId,
       startX: event.clientX,
       origMin: viewport.xMin,
       origMax: viewport.xMax,
     };
   }, [viewport, xOverride]);
 
-  const handleMouseMove = useCallback((event: React.MouseEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = dragRef.current;
+    if (!event.isPrimary || (drag && drag.pointerId !== event.pointerId)) return;
     const rect = event.currentTarget.getBoundingClientRect();
     setHoverX(event.clientX - rect.left);
-    const drag = dragRef.current;
     if (drag && fullExtent) {
       const plotW = Math.max(10, rect.width - PAD_LEFT - PAD_RIGHT);
       const deltaRatio = -(event.clientX - drag.startX) / plotW;
@@ -279,14 +282,21 @@ export default function SignalPlotterCanvas({
     }
   }, [fullExtent]);
 
-  const handleMouseUp = useCallback(() => {
+  const endDrag = useCallback((event?: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = dragRef.current;
+    if (event && drag && event.pointerId !== drag.pointerId) return;
     dragRef.current = null;
-  }, []);
-
-  const handleMouseLeave = useCallback(() => {
-    dragRef.current = null;
+    if (drag && canvasRef.current?.hasPointerCapture(drag.pointerId)) {
+      canvasRef.current.releasePointerCapture(drag.pointerId);
+    }
     setHoverX(null);
   }, []);
+
+  useEffect(() => {
+    const onBlur = () => endDrag();
+    window.addEventListener("blur", onBlur);
+    return () => window.removeEventListener("blur", onBlur);
+  }, [endDrag]);
 
   const toggleChannel = useCallback((name: string) => {
     setHiddenChannels(prev => {
@@ -353,10 +363,12 @@ export default function SignalPlotterCanvas({
           role="img"
           aria-label={t("plotter.title")}
           tabIndex={0}
-          onMouseDown={handleMouseDown}
-          onMouseMove={handleMouseMove}
-          onMouseUp={handleMouseUp}
-          onMouseLeave={handleMouseLeave}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          onLostPointerCapture={endDrag}
+          onPointerLeave={() => setHoverX(null)}
           onKeyDown={handleKeyDown}
           onDoubleClick={() => setXOverride(null)}
         />

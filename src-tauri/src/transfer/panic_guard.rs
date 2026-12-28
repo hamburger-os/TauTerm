@@ -1,6 +1,6 @@
 //! RAII 守卫确保传输任务 panic/abort 时也能释放原连接实例的调度槽。
 //!
-//! 用于 Auxiliary 传输的 tokio::spawn 块内。即使 task panic 或被 abort，
+//! 用于 Inline 和 Auxiliary 传输的 tokio::spawn 块内。即使 task panic 或被 abort，
 //! Drop 调用 `transfer_done()` 释放取消标志；它不改写连接健康状态。
 
 use tauri::AppHandle;

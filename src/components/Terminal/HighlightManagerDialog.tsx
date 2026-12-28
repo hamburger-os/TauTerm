@@ -313,12 +313,13 @@ export default function HighlightManagerDialog({
                         type="checkbox"
                         checked={isCustomChecked}
                         onChange={() => handleToggleCustomProfile(profile.id)}
-                        aria-label={profile.name}
+                        aria-label={profile.name || t("highlights.newProfileName")}
                       />
                     )}
                     <button
                       type="button"
                       className={styles.profileSelectBtn}
+                      aria-pressed={isSelected}
                       onClick={() => setSelectedProfileId(profile.id)}
                     >
                       <span className={styles.profileName}>{profile.name || t("highlights.newProfileName")}</span>
@@ -394,7 +395,7 @@ export default function HighlightManagerDialog({
                             ...p,
                             rules: p.rules.map(r => r.id === rule.id ? { ...r, enabled: event.target.checked } : r),
                           }), true)}
-                          aria-label={rule.name || rule.pattern}
+                          aria-label={rule.name || rule.pattern || t("highlights.ruleNamePlaceholder")}
                         />
                         <input
                           type="text"
@@ -413,6 +414,8 @@ export default function HighlightManagerDialog({
                           type="text"
                           className={`${styles.rulePatternInput} liquid-glass-input`}
                           aria-label={t("highlights.patternPlaceholder")}
+                          aria-invalid={Boolean(validation.error)}
+                          aria-describedby={validation.error ? titleId + rule.id : undefined}
                           value={rule.pattern}
                           disabled={isBuiltin}
                           placeholder={t("highlights.patternPlaceholder")}
@@ -441,7 +444,7 @@ export default function HighlightManagerDialog({
                       </div>
 
                       {validation.error && (
-                        <div className={styles.ruleError} role="alert">
+                        <div id={titleId + rule.id} className={styles.ruleError} role="alert">
                           {validation.error === "pattern_too_long"
                             ? t("highlights.patternTooLong")
                             : t("search.invalidRegex")}
@@ -452,6 +455,7 @@ export default function HighlightManagerDialog({
                         <label className={styles.checkLabel}>
                           <input
                             type="checkbox"
+                            aria-label={t("search.regex")}
                             checked={rule.isRegex}
                             disabled={isBuiltin}
                             onChange={event => updateSelectedProfile(p => ({
@@ -464,6 +468,7 @@ export default function HighlightManagerDialog({
                         <label className={styles.checkLabel}>
                           <input
                             type="checkbox"
+                            aria-label={t("search.caseSensitive")}
                             checked={rule.caseSensitive}
                             disabled={isBuiltin}
                             onChange={event => updateSelectedProfile(p => ({
@@ -475,6 +480,7 @@ export default function HighlightManagerDialog({
                         </label>
                         <select
                           className={`${styles.compactSelect} liquid-glass-input liquid-glass-select`}
+                          aria-label={t("highlights.scope")}
                           value={rule.scope}
                           disabled={isBuiltin}
                           onChange={event => updateSelectedProfile(p => ({

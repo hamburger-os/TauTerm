@@ -426,7 +426,7 @@ export default function SignalPlotterPanel({
           >
             {allProfiles.map(profile => (
               <option key={profile.id} value={profile.id}>
-                {profile.name}
+                {profile.builtin ? t(profile.name) : profile.name}
               </option>
             ))}
           </select>

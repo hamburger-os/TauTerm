@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { useOfflineCapture } from "./useOfflineCapture";
+import { open } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import { useSession } from "../../context/SessionContext";
 import { formatAppError } from "../../utils/appError";
@@ -15,7 +16,6 @@ import {
   monitorCaptureInterfaces,
   paramNumber,
   type CaptureFlowSummary,
-  type CaptureResult,
   type CaptureSummary,
   type DecodedDataset,
   type FlowRow,
@@ -82,7 +82,9 @@ export default function TrdpMonitorView({ sessionId }: { sessionId: string }) {
   const captureSourceRef = useRef<CaptureSource>(null);
   const [captureRunning, setCaptureRunning] = useState(false);
   const captureRunningRef = useRef(false);
-  const [captureTransitioning, setCaptureTransitioning] = useState(false);
+  const [liveTransitioning, setCaptureTransitioning] = useState(false);
+  const { opening, openOffline } = useOfflineCapture(sessionId, tab?.runtimeId, captureIdRef, captureRunningRef, setError);
+  const captureTransitioning = opening || liveTransitioning;
   const captureTransitioningRef = useRef(false);
   const viewMountedRef = useRef(true);
   const [captureFrameCount, setCaptureFrameCount] = useState(0);
@@ -184,7 +186,7 @@ export default function TrdpMonitorView({ sessionId }: { sessionId: string }) {
       sessionId,
       command: { command: "runtime_state" },
     }).then(runtime => {
-      if (disposed || !runtime.capture?.id) return;
+      if (disposed || captureSourceRef.current === "offline" || !runtime.capture?.id) return;
       const captureRuntime = runtime.capture;
       adoptCapture(captureRuntime.id);
       updateCaptureSource("live");
@@ -417,6 +419,7 @@ export default function TrdpMonitorView({ sessionId }: { sessionId: string }) {
       offset,
       limit: count,
     });
+    if (!viewMountedRef.current || captureIdRef.current !== id) return;
     setPacketPage(pageIndex);
     setPagedPackets(packets.slice().reverse());
     setSelectedPacket(null);
@@ -436,26 +439,11 @@ export default function TrdpMonitorView({ sessionId }: { sessionId: string }) {
 
   async function openCapture() {
     if (captureRunning || captureTransitioning) return;
-    setError(null);
-    const path = await open({
-      multiple: false,
-      filters: [{ name: "Packet Capture", extensions: ["pcap", "pcapng"] }],
-    });
-    if (typeof path !== "string") return;
-    try {
-      const mdPorts = [...new Set([mdUdpPort, mdTcpPort])];
-      const result = await invoke<CaptureResult>("trdp_open_capture", {
-        path,
-        pdPorts: [pdPort],
-        mdPorts,
-        expectedCycles: Object.fromEntries(expectedCycleByComId),
-      });
-      try {
-        await releaseCurrentCapture();
-      } catch (cause) {
-        await invoke("trdp_release_capture", { captureId: result.capture_id });
-        throw cause;
-      }
+    await openOffline({
+      pdPorts: [pdPort],
+      mdPorts: [...new Set([mdUdpPort, mdTcpPort])],
+      expectedCycles: Object.fromEntries(expectedCycleByComId),
+    }, async result => {
       adoptCapture(result.capture_id);
       updateCaptureSource("offline");
       updateCaptureRunning(false);
@@ -470,18 +458,14 @@ export default function TrdpMonitorView({ sessionId }: { sessionId: string }) {
       setDecoded(null);
       selectPage("analysis");
       await loadOfflinePacketPage(0, result.capture_id, result.packet_count);
-    } catch (cause) {
-      setError(formatAppError(cause));
-    }
+    }, releaseCurrentCapture);
   }
 
   async function saveCapture() {
     if (!captureId) return;
     setError(null);
-    const path = await save({ filters: [{ name: "PCAPNG", extensions: ["pcapng"] }] });
-    if (!path) return;
     try {
-      await invoke("trdp_save_capture", { path, captureId });
+      await invoke("trdp_save_capture", { captureId });
     } catch (cause) {
       setError(formatAppError(cause));
     }

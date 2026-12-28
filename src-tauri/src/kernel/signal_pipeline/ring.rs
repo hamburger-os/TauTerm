@@ -1,7 +1,7 @@
 //! Bounded per-channel 10k ring buffer, rolling stats, min-max envelope downsampler, and CSV export.
 
+use atomic_write_file::AtomicWriteFile;
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -183,8 +183,8 @@ impl SignalStore {
 
     /// Export all retained points (up to 10k per channel) to a UTF-8 CSV file (`channel,t_ms,value`).
     pub fn export_csv(&self, dest: &Path) -> Result<usize, String> {
-        let file =
-            File::create(dest).map_err(|error| format!("create CSV file failed: {error}"))?;
+        let file = AtomicWriteFile::open(dest)
+            .map_err(|error| format!("create CSV file failed: {error}"))?;
         let mut writer = BufWriter::new(file);
         writeln!(writer, "channel,t_ms,value")
             .map_err(|error| format!("write CSV header failed: {error}"))?;
@@ -198,8 +198,10 @@ impl SignalStore {
             }
         }
         writer
-            .flush()
-            .map_err(|error| format!("flush CSV failed: {error}"))?;
+            .into_inner()
+            .map_err(|error| format!("flush CSV failed: {error}"))?
+            .commit()
+            .map_err(|error| format!("commit CSV failed: {error}"))?;
         Ok(rows)
     }
 }

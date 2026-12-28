@@ -890,7 +890,7 @@ mod tests {
         // A duplicate/late close callback for the same generation cannot emit a second event.
         assert!(commit_root_disconnect(&store, &identity, &info).is_none());
 
-        root_plane.shutdown();
+        root_plane.shutdown().unwrap();
         peer_runtime.join();
     }
 
@@ -908,7 +908,7 @@ mod tests {
 
         // This is the request made by SessionDataPlane cleanup on the normal disconnect/exit path.
         root_plane.activate();
-        root_plane.shutdown();
+        root_plane.shutdown().unwrap();
         assert!(
             disconnect_events
                 .recv_timeout(Duration::from_millis(150))

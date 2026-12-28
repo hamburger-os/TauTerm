@@ -18,21 +18,20 @@ fn signal_error(code: &'static str, detail: impl Into<String>) -> AppError {
     AppError::new(code, detail)
 }
 
-fn replay_signal_inputs(events: Vec<ReplayStreamEvent>) -> Vec<SignalInputEvent> {
-    events
-        .into_iter()
-        .map(|event| match event {
-            ReplayStreamEvent::Data { mono_ns, bytes } => SignalInputEvent::Data { mono_ns, bytes },
-            ReplayStreamEvent::Gap {
-                mono_ns,
-                dropped_events,
-                ..
-            } => SignalInputEvent::Gap {
-                mono_ns,
-                dropped_events,
-            },
-        })
-        .collect()
+fn replay_signal_inputs(
+    events: impl Iterator<Item = ReplayStreamEvent>,
+) -> impl Iterator<Item = SignalInputEvent> {
+    events.map(|event| match event {
+        ReplayStreamEvent::Data { mono_ns, bytes } => SignalInputEvent::Data { mono_ns, bytes },
+        ReplayStreamEvent::Gap {
+            mono_ns,
+            dropped_events,
+            ..
+        } => SignalInputEvent::Gap {
+            mono_ns,
+            dropped_events,
+        },
+    })
 }
 
 #[tauri::command]
@@ -173,10 +172,9 @@ pub async fn signal_pipeline_analyze_replay(
             .replay_stream_events(&replay_id)
             .map_err(|detail| signal_error("signal_analyze_failed", detail))?;
         let inputs = replay_signal_inputs(events);
-        let (payload, _) = SignalPipelineManager::analyze_offline(
-            &replay_id, &inputs, &framing, &extractor, limit,
-        )
-        .map_err(|detail| signal_error("signal_invalid_config", detail))?;
+        let (payload, _) =
+            SignalPipelineManager::analyze_offline(&replay_id, inputs, &framing, &extractor, limit)
+                .map_err(|detail| signal_error("signal_invalid_config", detail))?;
         Ok::<SignalBatchPayload, AppError>(payload)
     })
     .await
@@ -240,7 +238,7 @@ pub async fn signal_pipeline_export_csv(
                 .map_err(|detail| signal_error("signal_export_failed", detail))?;
             let inputs = replay_signal_inputs(events);
             let (_, store) =
-                SignalPipelineManager::analyze_offline(&rid, &inputs, &framing, &extractor, 64)
+                SignalPipelineManager::analyze_offline(&rid, inputs, &framing, &extractor, 64)
                     .map_err(|detail| signal_error("signal_invalid_config", detail))?;
             let rows = store
                 .export_csv(&dest)

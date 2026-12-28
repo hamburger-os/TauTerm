@@ -610,23 +610,37 @@ pub fn switch_active_session(
 /// Evict a disconnected handle once its workspace view/tab is closed so memory and retired
 /// credential references are not pinned until process exit.
 #[tauri::command]
-pub fn remove_disconnected_session(
+pub async fn remove_disconnected_session(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<bool, AppError> {
-    let removed = {
-        let mut store = state
-            .session_store
-            .lock()
-            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        store.remove_disconnected_session(&session_id)
-    };
-    // Only drop retained signal samples when the exact closed handle was actually reclaimed. A
-    // refused reclamation (unfinished work) or a live/reconnected instance must keep its samples.
-    if removed {
-        state.signal_pipeline.drop_retained(&session_id);
+    // A closed tab no longer has a frontend owner to retry after leases settle.
+    // Never carry a removal request across a reconnect, even if that retry also closed.
+    let mut requested = None;
+    let mut delay_ms = 50;
+    loop {
+        {
+            let mut store = state.session_store.lock().map_err(|error| {
+                AppError::internal(format!("session store lock poisoned: {error}"))
+            })?;
+            let Some(identity) = store.runtime_identity(&session_id) else {
+                return Ok(false);
+            };
+            if identity.session_id != session_id
+                || store.session_state(&session_id)
+                    != Some(crate::kernel::session_store::SessionState::Disconnected)
+                || requested.get_or_insert(identity.clone()) != &identity
+            {
+                return Ok(false);
+            }
+            if store.remove_disconnected_session(&session_id) {
+                state.signal_pipeline.drop_retained(&session_id);
+                return Ok(true);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        delay_ms = (delay_ms * 2).min(2000);
     }
-    Ok(removed)
 }
 
 /// 标签页重排序
@@ -985,13 +999,14 @@ pub async fn shutdown_all_sessions_for_exit(
             .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         store.take_pending_exit_cleanups()
     };
-    let result = finish_shutdown_cleanups(&mut pending, outcome).await;
+    let mut result = finish_shutdown_cleanups(&mut pending, outcome).await;
     {
         let mut store = state
             .session_store
             .lock()
             .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
         store.restore_pending_exit_cleanups(pending);
+        result.failed.extend(store.background_cleanup_failures());
     }
     Ok(result)
 }

@@ -316,6 +316,12 @@ export function collectReplayChunksFromPages(
   return chunks;
 }
 
+/** Limit the reconstruction cache; older events stay accessible by archive offset. */
+export function appendReplayPage(pages: readonly ReplayTerminalPage[], page: ReplayTerminalPage): ReplayTerminalPage[] {
+  // Four windows keep a bounded amount of context for backward steps and TX toggles.
+  return [...pages.slice(-3), page];
+}
+
 export interface ReplayTerminalSyncState {
   pages: readonly ReplayTerminalPage[];
   /** Global index of the last event that belongs in the terminal; `-1` is before the first event. */
@@ -331,8 +337,8 @@ export interface ReplayTerminalSyncPlan {
 
 /**
  * Decide whether terminal history can continue from the last rendered cursor or needs an
- * explicit clear + rebuild. Append detection relies on the previously rendered pages being
- * a prefix of the new history, so an unrelated window replacement never aliases rendered output.
+ * explicit clear + rebuild. A rolling cache may drop old pages. The shared tail must still
+ * cover the previous cursor and be adjacent to the new page.
  */
 export function planReplayTerminalSync(input: {
   previous: ReplayTerminalSyncState | null;
@@ -352,9 +358,10 @@ export function planReplayTerminalSync(input: {
       appendedFromPages !== null
       && appendedFromPages > 0
       && appendedFromPages === previous.pages.length
-      && next.pages.length > previous.pages.length
-      && next.pages[appendedFromPages - 1] === previous.pages[appendedFromPages - 1]
-      && next.pages[appendedFromPages].offset
+      && next.pages.length >= 2
+      && previous.cursor >= next.pages[0].offset - 1
+      && next.pages[next.pages.length - 2] === previous.pages[appendedFromPages - 1]
+      && next.pages[next.pages.length - 1].offset
         === previous.pages[appendedFromPages - 1].offset
           + previous.pages[appendedFromPages - 1].events.length;
     if (sameHistory || appendedToPrevious) {

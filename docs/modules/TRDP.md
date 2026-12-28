@@ -18,7 +18,11 @@ Node 工作区拥有主动对象配置与控制；总览、PD、MD、分析四�
 
 ### Monitor 与分析
 
+Node 和 Monitor 共用后端抓包打开、保存命令。文件选择与抓包读写在 Rust 阻塞工作线程完成，取消打开保留现有分析结果。离线打开与实时采集切换互斥。视图卸载、运行代次或当前抓包变化时，过期的打开结果由原请求释放。
+
 Monitor 是独立的被动工作区，不复用 Node 的主动对象编辑页面。它固定提供“总览 / PD / MD / 分析”四个页面：总览用于确认抓包链路、过滤器和流量摘要；PD/MD 分别按协议族查看捕获到的 Flow 与 Packet；分析页保留完整 Flow、Packet、报文检查器和 XML Dataset 解码。Monitor 的 PD/MD 页面只表达已观察到的网络流量，不提供 Publisher/Subscriber/Request/Listener/Notify 等主动发送控件。
+
+实时抓包保存和离线另存共用同目录暂存与原子提交。完整写出 pcapng 后才替换目标，转换失败时保留原文件，包括源与目标指向同一文件的情况。
 
 Monitor 的实时抓包通过 native sidecar 调用系统 pcap 兼容抓包能力，上送 raw frame；Rust 使用同一套 canonical decoder 处理实时帧和离线 pcap/pcapng，并在 Rust 侧保存有上限的 CaptureStore、聚合 Flow/序列/间隔/Jitter 统计。React 只获取聚合结果和分页报文，不把有限 UI 预览当成全量数据。
 

@@ -23,7 +23,7 @@ Inline 传输不会取得具体 `serialport::SerialPort` 或做协议层 downcas
 
 Exclusive acquire 是无损所有权交接：申请开始后 actor 不再启动新的共享 read；若已有 read 正在进行，则该 read 返回但尚未交付共享订阅者的字节进入 handoff buffer。尚未交给任何订阅者的 startup bytes 也随 driver 一起交给 lease。协议先消费这些 prefetched bytes，再读取 driver。lease 归还时仍未消费的 prefetched bytes 会随 driver 返回 actor 并重新进入共享接收流。Inline 适配层禁止在取得 lease 后无条件清空 RX，避免丢失切换边界已经到达的 `C`、`NAK` 或 ZModem 初始化帧。
 
-编排器负责 setup → execute → cleanup，并统一取消、进度广播、panic/error 清理和调度槽释放。每个 Session 的活动任务准入、精确任务 ID 和取消状态由 `TransferScheduler` 单一拥有；默认 `max_active=1`。Inline 与 Auxiliary 使用同一个共享原子取消令牌，资源占用方式不再决定取消机制；协议循环、用户取消和 Session shutdown 观察同一状态源，不创建每任务一个阻塞 OS 线程做取消桥接。串口适配器根据这个取消源返回明确的 Cancelled，不解析协议错误文案猜测用户意图。
+编排器负责 setup → execute → cleanup，并统一取消、进度广播、panic/error 清理和调度槽释放。每个 Session 的活动任务准入、精确任务 ID 和取消状态由 `TransferScheduler` 单一拥有；默认 `max_active=1`。Inline 与 Auxiliary 在开始执行后共用按运行实例和任务 ID 清理的守卫，正常完成先释放槽位再发布结果，异常退出由守卫补发失败事件。两者使用同一个共享原子取消令牌，资源占用方式不再决定取消机制；协议循环、用户取消和 Session shutdown 观察同一状态源，不创建每任务一个阻塞 OS 线程做取消桥接。串口适配器根据这个取消源返回明确的 Cancelled，不解析协议错误文案猜测用户意图。
 
 每个已启动传输分配唯一 `transfer_id`，并绑定 [CORE.md](CORE.md) 定义的原连接身份。启动 ACK 和每个事件都携带 `runtime_id`。后端顺序是：
 

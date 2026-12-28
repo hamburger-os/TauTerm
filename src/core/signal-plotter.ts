@@ -71,7 +71,7 @@ export const PLOT_CHANNEL_DASHES: readonly (readonly number[])[] = [
 export const BUILTIN_EXTRACTOR_PROFILES: readonly ExtractorProfile[] = [
   {
     id: "builtin-kv-auto",
-    name: "Key-Value Auto (k=v / k:v)",
+    name: "plotter.presets.keyValue",
     builtin: true,
     framing: { kind: "line", delimiter: "\n", maxBytes: 16384 },
     extractor: { kind: "key_value", autoDiscover: true, keys: [] },
@@ -79,7 +79,7 @@ export const BUILTIN_EXTRACTOR_PROFILES: readonly ExtractorProfile[] = [
   },
   {
     id: "builtin-csv-3ch",
-    name: "CSV 3-Channel (c0, c1, c2)",
+    name: "plotter.presets.csv",
     builtin: true,
     framing: { kind: "line", delimiter: "\n", maxBytes: 16384 },
     extractor: {
@@ -95,7 +95,7 @@ export const BUILTIN_EXTRACTOR_PROFILES: readonly ExtractorProfile[] = [
   },
   {
     id: "builtin-json-sensor",
-    name: "JSON Sensor (temp / hum / volt)",
+    name: "plotter.presets.json",
     builtin: true,
     framing: { kind: "line", delimiter: "\n", maxBytes: 16384 },
     extractor: {
@@ -110,7 +110,7 @@ export const BUILTIN_EXTRACTOR_PROFILES: readonly ExtractorProfile[] = [
   },
   {
     id: "builtin-binary-u16-le",
-    name: "Binary Fixed 4B (u16 LE × 2)",
+    name: "plotter.presets.binary",
     builtin: true,
     framing: { kind: "fixed_length", length: 4 },
     extractor: {
@@ -372,9 +372,38 @@ export interface PlotViewport {
   yMax: number;
 }
 
+function isStoredFraming(value: unknown): value is FramingMode {
+  if (!value || typeof value !== "object") return false;
+  const f = value as FramingMode;
+  switch (f.kind) {
+    case "line": return typeof f.delimiter === "string";
+    case "delimiter": return typeof f.endHex === "string" && (f.startHex === undefined || typeof f.startHex === "string");
+    case "fixed_length": return f.syncHeaderHex === undefined || typeof f.syncHeaderHex === "string";
+    case "pass_through": return true;
+    default: return false;
+  }
+}
+
+function isStoredExtractor(value: unknown): value is ExtractorConfig {
+  if (!value || typeof value !== "object") return false;
+  const e = value as ExtractorConfig;
+  const named = (field: { name: string }) => typeof field?.name === "string";
+  switch (e.kind) {
+    case "key_value": return typeof e.autoDiscover === "boolean" && Array.isArray(e.keys)
+      && e.keys.every(key => typeof key === "string");
+    case "csv": return typeof e.delimiter === "string" && Array.isArray(e.columns) && e.columns.every(named);
+    case "json": return Array.isArray(e.fields) && e.fields.every(f => named(f) && typeof f.path === "string");
+    case "regex": return typeof e.pattern === "string" && Array.isArray(e.channels) && e.channels.every(named);
+    case "binary_offset": return Array.isArray(e.fields) && e.fields.every(f =>
+      named(f) && BINARY_DATA_TYPES.includes(f.dataType) && BINARY_ENDIANS.includes(f.endian));
+    default: return false;
+  }
+}
+
 export function sanitizeStoredProfiles(raw: unknown): ExtractorProfile[] {
   if (!Array.isArray(raw)) return [];
   const valid: ExtractorProfile[] = [];
+  const ids = new Set(BUILTIN_EXTRACTOR_PROFILES.map(profile => profile.id));
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
@@ -383,19 +412,21 @@ export function sanitizeStoredProfiles(raw: unknown): ExtractorProfile[] {
       || !rec.id
       || typeof rec.name !== "string"
       || !rec.name.trim()
-      || !rec.framing
-      || typeof rec.framing !== "object"
-      || !rec.extractor
-      || typeof rec.extractor !== "object"
+      || ids.has(rec.id)
+      || !isStoredFraming(rec.framing)
+      || !isStoredExtractor(rec.extractor)
+      || validateFramingConfig(rec.framing).length
+      || validateExtractorConfig(rec.extractor).length
     ) {
       continue;
     }
+    ids.add(rec.id);
     valid.push({
       id: rec.id,
       name: rec.name.trim(),
       builtin: false,
-      framing: rec.framing as FramingMode,
-      extractor: rec.extractor as ExtractorConfig,
+      framing: rec.framing,
+      extractor: rec.extractor,
       updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : 0,
     });
   }
