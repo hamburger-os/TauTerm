@@ -32,13 +32,14 @@ async function fill(element, value) {
 }
 
 async function selectOption(element, value) {
-  await element.waitForDisplayed();
-  await element.waitForEnabled();
+  const target = await element;
+  await target.waitForDisplayed();
+  await target.waitForEnabled();
   await browser.releaseActions();
   // A select deep inside a scrollable right sidebar can start outside the viewport.
   // Reveal it first, then prove it is actually reachable before choosing an option.
-  await element.scrollIntoView({ block: "center", inline: "nearest" });
-  await element.waitForClickable();
+  await target.scrollIntoView({ block: "center", inline: "nearest" });
+  await target.waitForClickable();
   if (process.platform === "linux") {
     // WebKitWebDriver cannot reliably click a native <option> inside the scrollable
     // sidebar. Select through the native value setter and emit the same input/change
@@ -48,11 +49,11 @@ async function selectOption(element, value) {
       Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, next);
       select.dispatchEvent(new Event("input", { bubbles: true }));
       select.dispatchEvent(new Event("change", { bubbles: true }));
-    }, element, value);
+    }, await target, value);
   } else {
-    await element.selectByAttribute("value", value);
+    await target.selectByAttribute("value", value);
   }
-  await expect(element).toHaveValue(value);
+  await expect(target).toHaveValue(value);
 }
 
 async function ensureCredentialStore() {
