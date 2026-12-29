@@ -31,6 +31,30 @@ async function fill(element, value) {
   await expect(element).toHaveValue(value);
 }
 
+async function selectOption(element, value) {
+  await element.waitForDisplayed();
+  await element.waitForEnabled();
+  await browser.releaseActions();
+  // A select deep inside a scrollable right sidebar can start outside the viewport.
+  // Reveal it first, then prove it is actually reachable before choosing an option.
+  await element.scrollIntoView({ block: "center", inline: "nearest" });
+  await element.waitForClickable();
+  if (process.platform === "linux") {
+    // WebKitWebDriver cannot reliably click a native <option> inside the scrollable
+    // sidebar. Select through the native value setter and emit the same input/change
+    // events as a user choice so React's controlled handler commits the value.
+    await browser.execute((select, next) => {
+      select.focus();
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, next);
+      select.dispatchEvent(new Event("input", { bubbles: true }));
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    }, element, value);
+  } else {
+    await element.selectByAttribute("value", value);
+  }
+  await expect(element).toHaveValue(value);
+}
+
 async function ensureCredentialStore() {
   // The isolated test app only uses fixture credentials.
   const error = await browser.executeAsync(async done => {
@@ -81,9 +105,7 @@ async function visibleTestId(id) {
 }
 async function selectSendBarAsset(picker, id) {
   const select = await visibleTestId(picker);
-  await select.waitForEnabled();
-  await select.selectByAttribute("value", id);
-  await expect(select).toHaveValue(id);
+  await selectOption(select, id);
 }
 async function findSessionEntry(name) {
   const entry = $(`[data-testid="session-entry"][data-session-name=${JSON.stringify(name)}]`);
@@ -204,8 +226,8 @@ async function saveNetwork(name, transport, port, role) {
   await testId("new-session-button").click();
   await testId("connection-type-network").click();
   await fill(testId("session-name"), name);
-  await testId("network-transport").selectByAttribute("value", transport);
-  await testId("network-role").selectByAttribute("value", role);
+  await selectOption(testId("network-transport"), transport);
+  await selectOption(testId("network-role"), role);
   await fill(testId(`network-${role === "client" ? "remote" : "local"}-host`), "127.0.0.1");
   await fill(testId(`network-${role === "client" ? "remote" : "local"}-port`), String(port));
   await testId("save-session").click();
@@ -783,7 +805,7 @@ describe("TauTerm runtime smoke", () => {
       await testId("command-palette-input").waitForDisplayed();
       await browser.keys("Escape");
       await testId("command-palette-overlay").waitForExist({ reverse: true });
-      await family.selectByAttribute("value", "bitops");
+      await selectOption(family, "bitops");
       await bitwise.parentElement().waitForDisplayed();
       const trackHeight = () => browser.execute(() => {
         const track = document.querySelector('[data-segment-value="bitwise"]').closest('[role="radiogroup"]');
@@ -800,7 +822,7 @@ describe("TauTerm runtime smoke", () => {
         await expect(sizeof).toBeSelected();
         expect(await trackHeight()).toBe(height);
       }
-      await family.selectByAttribute("value", "checksum");
+      await selectOption(family, "checksum");
       await expect(checksumHex).toBeSelected();
       const inactiveLensCount = await browser.execute(() => {
         const inactiveTool = document.querySelector('[data-segment-value="sizeof"]').closest('[role="radiogroup"]');
@@ -847,7 +869,7 @@ describe("TauTerm runtime smoke", () => {
       await fill(server.$('input[name="username"]'), "e2e-server");
       await expect(testId("save-session")).toBeDisabled();
       await fill(server.$('input[name="password"]'), "e2e-local-ftp");
-      await server.$('select[name="security"]').selectByAttribute("value", "plain");
+      await selectOption(server.$('select[name="security"]'), "plain");
       if ([listenPort, editedPort].some(port => port >= 50000 && port <= 50031)) {
         await server.$("summary").click();
         await fill(server.$('input[name="passive_end"]'), "51031");
@@ -865,7 +887,7 @@ describe("TauTerm runtime smoke", () => {
       await expect(clientStatus).toHaveAttribute("data-active", "false");
 
       const client = testId("ftp-client-profile");
-      await client.$('select[name="security"]').selectByAttribute("value", "plain");
+      await selectOption(client.$('select[name="security"]'), "plain");
       await fill(client.$('input[name="host"]'), "127.0.0.1");
       await fill(client.$('input[name="port"]'), String(peer.port));
       await client.$('input[name="anonymous"] + div').click();
@@ -1058,8 +1080,7 @@ describe("TauTerm runtime smoke", () => {
           hasPersonal: [...picker.options].some(option => !option.value.startsWith("builtin:")),
         }), await select);
         if (!initial.hasPersonal) expect(initial.value).toMatch(/^builtin:/);
-        await select.selectByAttribute("value", example);
-        await expect(select).toHaveValue(example);
+        await selectOption(select, example);
         await expect($('[data-testid^="automation-"][data-testid$="-examples"]')).not.toExist();
         if (mode === "script") {
           const editor = await visibleTestId("automation-script-editor");
@@ -1453,7 +1474,7 @@ describe("TauTerm runtime smoke", () => {
       await testId("selection-edit").click();
       await testId("batch-edit-dialog").waitForDisplayed();
       await testId("batch-field-favorite").click();
-      await testId("batch-edit-favorite").selectByAttribute("value", "on");
+      await selectOption(testId("batch-edit-favorite"), "on");
       await testId("batch-edit-submit").click();
       await testId("batch-edit-dialog").waitForExist({ reverse: true });
       await browser.waitUntil(async () => browser.executeAsync(async (names, done) => {
@@ -1701,8 +1722,7 @@ describe("TauTerm runtime smoke", () => {
       const panel = await visibleTestId("signal-plotter-panel");
       await (await panel.$("summary")).click();
       const extractorKind = await panel.$('[data-testid="plotter-extractor-kind"]');
-      await extractorKind.selectByAttribute("value", "json");
-      await expect(extractorKind).toHaveValue("json");
+      await selectOption(extractorKind, "json");
       // Scope to the selected visible panel: kept-alive Pane surfaces also mount a Signal
       // Plotter, so a document-wide first match can belong to a hidden pane.
       await browser.waitUntil(async () => Boolean(await panel.$('[data-testid="plotter-add-mapping"]')), {
@@ -1711,12 +1731,14 @@ describe("TauTerm runtime smoke", () => {
       });
       const addButtons = await panel.$$('[data-testid="plotter-add-mapping"]');
       const beforeCount = (await panel.$$('[data-testid="plotter-mapping-card"]')).length;
+      await addButtons[0].scrollIntoView({ block: "center", inline: "nearest" });
+      await addButtons[0].waitForClickable();
       await addButtons[0].click();
       await browser.waitUntil(async () => (
         (await panel.$$('[data-testid="plotter-mapping-card"]')).length === beforeCount + 1
       ), { timeout: 5_000, timeoutMsg: "Add mapping did not create a new JSON field" });
       const framingKind = await panel.$('[data-testid="plotter-framing-kind"]');
-      await framingKind.selectByAttribute("value", "delimiter");
+      await selectOption(framingKind, "delimiter");
       await browser.waitUntil(async () => Boolean(await panel.$('[data-testid="plotter-start-hex"]')), {
         timeout: 5_000,
         timeoutMsg: "Delimiter framing fields did not render",
