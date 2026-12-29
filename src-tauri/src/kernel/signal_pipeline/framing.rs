@@ -1,6 +1,9 @@
 //! Bounded stateful byte framing for live and offline signal extraction.
 
-use super::model::{FramingMode, MAX_FRAMING_MAX_BYTES, MIN_FRAMING_MAX_BYTES};
+use super::model::{
+    FramingMode, MAX_FIXED_LENGTH, MAX_FRAMING_MAX_BYTES, MAX_LINE_DELIMITER_BYTES,
+    MIN_FIXED_LENGTH, MIN_FRAMING_MAX_BYTES,
+};
 
 /// Decode whitespace/separator-tolerant hex strings (e.g. `"AA 55"`, `"0x0d,0x0a"`).
 pub fn parse_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
@@ -66,8 +69,10 @@ impl ByteFramer {
                 delimiter,
                 max_bytes,
             } => {
-                if delimiter.is_empty() || delimiter.len() > 16 {
-                    return Err("line delimiter must be 1..=16 bytes".into());
+                if delimiter.is_empty() || delimiter.len() > MAX_LINE_DELIMITER_BYTES {
+                    return Err(format!(
+                        "line delimiter must be 1..={MAX_LINE_DELIMITER_BYTES} bytes"
+                    ));
                 }
                 if !(*max_bytes >= MIN_FRAMING_MAX_BYTES && *max_bytes <= MAX_FRAMING_MAX_BYTES) {
                     return Err(format!(
@@ -110,8 +115,10 @@ impl ByteFramer {
                 length,
                 sync_header_hex,
             } => {
-                if *length == 0 || *length > 4096 {
-                    return Err("fixed length must be 1..=4096 bytes".into());
+                if !(*length >= MIN_FIXED_LENGTH && *length <= MAX_FIXED_LENGTH) {
+                    return Err(format!(
+                        "fixed length must be {MIN_FIXED_LENGTH}..={MAX_FIXED_LENGTH} bytes"
+                    ));
                 }
                 let sync = match sync_header_hex
                     .as_deref()
@@ -210,7 +217,15 @@ impl ByteFramer {
                             break;
                         }
                         let partial_delim = trailing_prefix_len(&self.buf, &delim);
-                        if self.buf.len().saturating_sub(partial_delim) > limit {
+                        let mut payload_len = self.buf.len().saturating_sub(partial_delim);
+                        // With a bare `\n` delimiter, a trailing `\r` is the CRLF artifact that
+                        // will be stripped from the frame, not payload. Excluding it here keeps a
+                        // frame of exactly `max_bytes` valid when `\r` and `\n` arrive in separate
+                        // chunks.
+                        if delim == b"\n" && self.buf.last() == Some(&b'\r') {
+                            payload_len = payload_len.saturating_sub(1);
+                        }
+                        if payload_len > limit {
                             self.buf.clear();
                             self.discarding = true;
                             self.dropped_frames = self.dropped_frames.saturating_add(1);
@@ -482,6 +497,87 @@ mod tests {
             vec![b"1234567890123456".to_vec()]
         );
         assert_eq!(framer.dropped_frames(), 0);
+    }
+
+    #[test]
+    fn crlf_frame_at_exact_max_bytes_is_chunk_independent() {
+        let max = 16usize;
+        let payload = b"1234567890123456".to_vec();
+        let second = b"next".to_vec();
+        let mut wire = payload.clone();
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(&second);
+        wire.extend_from_slice(b"\r\n");
+
+        for split in 0..=wire.len() {
+            let mut framer = ByteFramer::new(&FramingMode::Line {
+                delimiter: "\n".into(),
+                max_bytes: max,
+            })
+            .unwrap();
+            let mut frames = Vec::new();
+            framer.push(&wire[..split], |frame| frames.push(frame.to_vec()));
+            framer.push(&wire[split..], |frame| frames.push(frame.to_vec()));
+            assert_eq!(
+                frames,
+                vec![payload.clone(), second.clone()],
+                "split at byte {split} must still emit both CRLF frames"
+            );
+            assert_eq!(framer.dropped_frames(), 0, "split at byte {split}");
+        }
+    }
+
+    #[test]
+    fn crlf_frame_one_byte_over_max_bytes_is_dropped_for_every_split() {
+        let max = 16usize;
+        let mut wire = b"12345678901234567".to_vec();
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(b"ok\r\n");
+
+        for split in 0..=wire.len() {
+            let mut framer = ByteFramer::new(&FramingMode::Line {
+                delimiter: "\n".into(),
+                max_bytes: max,
+            })
+            .unwrap();
+            let mut frames = Vec::new();
+            framer.push(&wire[..split], |frame| frames.push(frame.to_vec()));
+            framer.push(&wire[split..], |frame| frames.push(frame.to_vec()));
+            assert_eq!(
+                frames,
+                vec![b"ok".to_vec()],
+                "split at byte {split} must drop the oversized CRLF line and keep the next one"
+            );
+            assert_eq!(framer.dropped_frames(), 1, "split at byte {split}");
+        }
+    }
+
+    #[test]
+    fn trailing_cr_at_limit_only_survives_when_it_is_a_real_crlf_artifact() {
+        let mut framer = ByteFramer::new(&FramingMode::Line {
+            delimiter: "\n".into(),
+            max_bytes: 16,
+        })
+        .unwrap();
+        // 16 payload bytes + CR arrive together; the LF is delayed.
+        assert!(collect(&mut framer, b"1234567890123456\r").is_empty());
+        assert_eq!(framer.dropped_frames(), 0);
+        assert_eq!(
+            collect(&mut framer, b"\n"),
+            vec![b"1234567890123456".to_vec()]
+        );
+
+        // A trailing CR that is followed by more payload is still subject to the limit.
+        let mut oversize = ByteFramer::new(&FramingMode::Line {
+            delimiter: "\n".into(),
+            max_bytes: 16,
+        })
+        .unwrap();
+        assert!(collect(&mut oversize, b"1234567890123456\r").is_empty());
+        // The delayed `\r` was not a CRLF artifact after all: the line is 17 payload bytes and
+        // must be dropped; the following short line still passes.
+        assert_eq!(collect(&mut oversize, b"X\nnext\n"), vec![b"next".to_vec()]);
+        assert_eq!(oversize.dropped_frames(), 1);
     }
 
     #[test]

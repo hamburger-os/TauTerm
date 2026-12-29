@@ -30,6 +30,8 @@ const required = [
   "src-tauri/vendor/conpty/1.25.260930003/LICENSE",
   "src-tauri/vendor/conpty/1.25.260930003/README.md",
   "scripts/generate-third-party-notices.js",
+  "scripts/verify-com0com-source.mjs",
+  "scripts/test-com0com-source.mjs",
 ];
 
 for (const rel of required) {
@@ -51,9 +53,20 @@ for (const marker of ["com0com 3.0.0.0", "TCNOpen TRDP 3.0.0.0", "riperf3 0.8.0"
   if (!notice.includes(marker)) fail("THIRD_PARTY_LICENSES.md missing inventory marker: " + marker);
 }
 
+const COM0COM_SOURCE_SHA256 = "6751E911F73980B23CC878A456EB99D1DC6D0603C11C1D3CED109ABE1C556380";
 const comSource = read("resources/com0com/SOURCE.md");
 if (!comSource.includes("GPL-2.0-or-later") || !comSource.includes("com0com-3.0.0.0.zip")) {
   fail("com0com SOURCE.md must record GPL-2.0-or-later and the corresponding 3.0.0.0 source archive");
+}
+if (!comSource.includes(COM0COM_SOURCE_SHA256)) {
+  fail("com0com SOURCE.md must record the pinned corresponding-source SHA-256: " + COM0COM_SOURCE_SHA256);
+}
+if (!comSource.includes("scripts/verify-com0com-source.mjs") || !comSource.includes("com0com-3.0.0.0-source.zip")) {
+  fail("com0com SOURCE.md must record the verifier script and the release asset name");
+}
+const comSourceVerifier = read("scripts/verify-com0com-source.mjs");
+if (!comSourceVerifier.includes(COM0COM_SOURCE_SHA256)) {
+  fail("scripts/verify-com0com-source.mjs must pin the reviewed com0com source SHA-256: " + COM0COM_SOURCE_SHA256);
 }
 const gpl = read("resources/com0com/COPYING-GPL-2.0.txt");
 if (!gpl.startsWith("GNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991")) {
@@ -166,6 +179,7 @@ const releaseWorkflow = read(".github/workflows/release.yml");
 for (const marker of [
   "com0com-3.0.0.0.zip/download",
   "com0com-3.0.0.0-source.zip",
+  'node scripts/verify-com0com-source.mjs "$SOURCE_OUT"',
   "unzip -t",
 ]) {
   if (!releaseWorkflow.includes(marker)) {

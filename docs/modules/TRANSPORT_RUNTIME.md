@@ -50,6 +50,8 @@ Transport 不使用一个万能接口硬塞所有能力。基础语义分为：
 
 每个 DataPlane subscription 都使用**有界 backlog**，并在创建时携带稳定的 consumer identity 供诊断日志定位具体消费者。通用消费者使用默认消息容量；对 burst 特征有明确需求的消费者可以显式指定自己的 message capacity，但容量必须有限且不得退化成无界队列。actor 发布数据时不能因为某个消费者变慢而阻塞底层 I/O，也不能为了保住消费者而让内存无界增长；订阅被摘除时会记录结构化终止原因，例如 backlog exceeded（含该订阅容量）或 runtime stopped，消费者不得再把所有 channel disconnect 模糊成同一种错误。溢出策略按语义选择：展示路径使用 `Detach`（宁可显式断开也不能把日志/终端流当作连续）；证据、信号和自动化等连续性消费者使用 `EmitGap`，保持订阅并在队列腾出空间后收到带丢弃计数的显式 Gap，绝不把背压伪装成正常连续数据。
 
+订阅方可在停止排空前调用 `DataPlaneSubscription::close_admission()`：经 actor `CloseSubscription` 确认已移除订阅者后才返回，保留已接受事件可读且之后不会再有新事件入队，用于有界排空；`Drop` 仍以非阻塞 `Unsubscribe` 兜底。
+
 需要透明字节完整性的消费者必须让自己的下游阻塞与 DataPlane pump 隔离，并根据协议/线速选择有依据的有限 burst 容量；如果 subscription 本身仍被摘除，则把明确的终止原因作为自身失败向上层暴露，不能静默丢 chunk 后继续伪装正常。关闭广播同样使用非阻塞发送：先尝试交付所有已累计但未上报的 Gap，再发送 `Closed`；若队列仍满，消费者被摘除，但 `DataPlaneSubscriptionEnd::BacklogExceeded` 必须携带 `unreported_gap_events` / `unreported_gap_bytes`，消费者在 channel 断开后据此补记证据。Runtime 停止路径也先尝试交付 pending Gap，无法交付时同样转为带未上报计数的 `BacklogExceeded`；不能让 transport actor 在 shutdown 路径上阻塞或死锁。
 
 订阅使用非阻塞入队，队列满时立即返回 Busy。需要确认的订阅最多等待 5 秒，超时与通道关闭分别返回 Timeout 和 RemoteClosed。迟到的确认若无人接收，actor 移除对应订阅。

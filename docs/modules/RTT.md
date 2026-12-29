@@ -108,7 +108,7 @@ RTT Up 与 Down 是独立方向。同一 index 可以仅 Up、仅 Down，或同�
 
 - **View Channel**：只负责当前工作区展示；有 Up 时可进入原始 Terminal/Log/HEX，语义观察器存在时进入对应高级视图；
 - **Automation receive source**：必须有 Up，由 Rust Runtime 独立维护；Auto Reply/Lua 订阅创建时固定该 source，不随之后的 View Channel 切换。普通 RTT 工作区仅在存在多个可选 Up Channel 时于公共 TargetBar 暴露该选择，SystemView 等语义观察器不作为普通文本自动化来源；
-- **运行中切换与观测断点**：信号波形图沿用同一 Automation receive source 的 RX 侧通道；切换 source 时视为断点并复位成帧器，禁止把旧 Channel 的半帧与新 Channel 字节拼接。RTT 意外断连（探针拔出/后端故障）时活动证据抓包以 `session_closed` 结束，只有显式停止才记为 `user_stopped`；
+- **运行中切换与观测断点**：信号波形图沿用同一 Automation receive source 的 RX 侧通道；切换 source 时视为断点并复位成帧器，禁止把旧 Channel 的半帧与新 Channel 字节拼接。离线回放 `.tauterm-capture.jsonl` 时同样只按一个显式选定的 RTT RX 逻辑通道提取，多通道档案在未选择时拒绝静默合并；RTT 意外断连（探针拔出/后端故障）时活动证据抓包以 `session_closed` 结束，只有显式停止才记为 `user_stopped`；
 - **Send target**：必须有 Down，由公共 SendBar 顶部 `RttSendTarget` 选择；
 - Terminal 模式的键盘输入直接写当前 Terminal 对应的 Down Channel，这是终端交互，不是第二套发送栏。
 

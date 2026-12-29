@@ -24,7 +24,9 @@ import {
   computePlaybackDelayMs,
   decodeBase64Bytes,
   formatRelativeOffsetNs,
+  isReplayIntegrityComplete,
   locateReplayEventIndex,
+  needsReplayRxChannelSelector,
   nextReplayPlaybackAction,
   nextReplayWindowOffset,
   planReplayTerminalSync,
@@ -32,6 +34,7 @@ import {
   REPLAY_FILTER_KINDS,
   REPLAY_SPEED_OPTIONS,
   replayWindowOffsetForSeq,
+  resolveReplayRxChannel,
   resolveReplayCursorPlacement,
   resolveReplayKindFilter,
   type ReplayCursorPlacement,
@@ -196,6 +199,10 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
   const [rightTab, setRightTab] = useState<"events" | "plot">("events");
   const [personalProfiles, setPersonalProfiles] = useState<ExtractorProfile[]>([]);
   const [plotProfileId, setPlotProfileId] = useState<string>(BUILTIN_EXTRACTOR_PROFILES[0].id);
+  // Multi-channel RTT archives must extract one logical RX stream at a time; never merge channels.
+  const [selectedRxChannel, setSelectedRxChannel] = useState<string | null>(
+    () => replay.rxChannels[0] ?? null,
+  );
   const [plotResult, setPlotResult] = useState<{
     signature: string;
     batch: SignalBatchPayload;
@@ -219,13 +226,18 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
     () => allProfiles.find(p => p.id === plotProfileId) ?? allProfiles[0],
     [allProfiles, plotProfileId],
   );
+  const rxChannels = replay.rxChannels;
+  const showRxChannelSelector = needsReplayRxChannelSelector(rxChannels);
+  const activeRxChannel = resolveReplayRxChannel(rxChannels, selectedRxChannel);
+  const integrityComplete = isReplayIntegrityComplete(replay.integrity);
   const activePlotSignature = useMemo(
     () => JSON.stringify({
       id: activePlotProfile.id,
       framing: activePlotProfile.framing,
       extractor: activePlotProfile.extractor,
+      channel: activeRxChannel,
     }),
-    [activePlotProfile],
+    [activePlotProfile, activeRxChannel],
   );
 
   // Load and subscribe to personal ExtractorProfiles when switching to the Signal Plot tab.
@@ -256,6 +268,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
       replayId: replay.replayId,
       framing: activePlotProfile.framing,
       extractor: activePlotProfile.extractor,
+      channel: activeRxChannel,
       maxPoints: 1000,
     })
       .then(result => {
@@ -273,7 +286,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
         if (!cancelled) setPlotBusy(false);
       });
     return () => { cancelled = true; };
-  }, [rightTab, replay.replayId, activePlotProfile, activePlotSignature, showToast]);
+  }, [rightTab, replay.replayId, activePlotProfile, activePlotSignature, activeRxChannel, showToast]);
 
   const handleExportReplayCsv = useCallback(async () => {
     setPlotExportBusy(true);
@@ -283,6 +296,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
         replayId: replay.replayId,
         framing: activePlotProfile.framing,
         extractor: activePlotProfile.extractor,
+        channel: activeRxChannel,
       });
       if (rows !== null) {
         showToast("success", t("plotter.csvExportedToast", { count: rows }));
@@ -292,7 +306,7 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
     } finally {
       setPlotExportBusy(false);
     }
-  }, [replay.replayId, activePlotProfile, showToast, t]);
+  }, [replay.replayId, activePlotProfile, activeRxChannel, showToast, t]);
 
   const requestWindow = useCallback((
     targetOffset: number,
@@ -342,10 +356,11 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
     setPlotFailure(null);
     setPlotBusy(false);
     setPlotExportBusy(false);
+    setSelectedRxChannel(replay.rxChannels[0] ?? null);
     setPlaying(false);
     setCursorIndex(-1);
     setTimelineLoading(true);
-  }, [replay.replayId]);
+  }, [replay.replayId, replay.rxChannels]);
 
   // Load the complete marker/gap index once per archive so jumps never depend on the current window.
   useEffect(() => {
@@ -800,6 +815,14 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                   <span>{t(`capture.endReason_${replay.endReason}`, { defaultValue: replay.endReason })}</span>
                 </>
               )}
+              <span>·</span>
+              <span
+                className={`${styles.integrityBadge} ${integrityComplete ? styles.integrityClean : styles.integrityWarn}`}
+                data-testid="replay-integrity"
+                data-integrity={replay.integrity}
+              >
+                {t(`capture.integrityBadge_${replay.integrity}`)}
+              </span>
             </div>
           </div>
 
@@ -824,10 +847,20 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
           </div>
         </header>
 
-        {replay.skippedCorruptLines > 0 && (
-          <div className={styles.warningBanner} role="status">
+        {(!integrityComplete || replay.skippedCorruptLines > 0) && (
+          <div
+            className={styles.warningBanner}
+            role="status"
+            data-testid="replay-integrity-warning"
+            data-integrity={replay.integrity}
+          >
             <Icon name="warning" size="sm" />
-            <span>{t("capture.corruptTailWarning", { count: replay.skippedCorruptLines })}</span>
+            <span>
+              {!integrityComplete && t(`capture.integrityWarning_${replay.integrity}`)}
+              {!integrityComplete && replay.skippedCorruptLines > 0 && " "}
+              {replay.skippedCorruptLines > 0
+                && t("capture.corruptTailWarning", { count: replay.skippedCorruptLines })}
+            </span>
           </div>
         )}
 
@@ -1058,6 +1091,20 @@ export default function CaptureReplayOverlay({ replay, onClose }: CaptureReplayO
                       </option>
                     ))}
                   </select>
+                  {showRxChannelSelector && (
+                    <select
+                      className={`${styles.offlineChannelSelect} liquid-glass-input liquid-glass-select`}
+                      value={activeRxChannel ?? ""}
+                      data-testid="replay-rx-channel"
+                      aria-label={t("capture.rxChannelLabel")}
+                      title={t("capture.rxChannelLabel")}
+                      onChange={event => setSelectedRxChannel(event.target.value)}
+                    >
+                      {rxChannels.map(channel => (
+                        <option key={channel} value={channel}>{channel}</option>
+                      ))}
+                    </select>
+                  )}
                 </div>
                 {currentPlotFailure ? (
                   <div className={styles.offlinePlotError} role="alert">

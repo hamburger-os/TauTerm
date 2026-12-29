@@ -196,7 +196,8 @@ jobs:
           npm run test:e2e:perf 2>&1 | Tee-Object -FilePath render-perf.log -Append
           $benchmark = $LASTEXITCODE
           # Exit code alone is not evidence: require executed, non-skipped, non-failing tests.
-          node scripts/check-e2e-results.mjs render-perf.log
+          # The render-perf selection is exactly 2 tests (auto/WebGL and CPU/DOM surfaces).
+          node scripts/check-e2e-results.mjs render-perf.log --expected 2
           $results = $LASTEXITCODE
 
           $gateArgs = @(

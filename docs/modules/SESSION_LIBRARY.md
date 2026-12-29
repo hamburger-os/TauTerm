@@ -89,7 +89,7 @@ Workspace v2 只持久化 Pane 树、比例、选中 Pane、以及每个 Pane �
 - `src-tauri/src/commands.rs`（运行任务摘要、退出统一关闭、已断开句柄回收）
 - `src-tauri/src/plugins/ssh/application.rs`、`src-tauri/src/plugins/ftp/mod.rs`、`src-tauri/src/plugins/modbus/mod.rs`、`src-tauri/src/plugins/trdp.rs`（插件凭据与定义）
 - `src-tauri/src/security/credential_ref.rs`（宿主类型化凭据引用的生成、解析、归属与按资产回收）
-- `src/core/generated/`（由 Rust 经 ts-rs 自动生成的 57 份线协议 DTO，覆盖会话库、运行时守卫、启动健康、证据抓包、信号管线与核心 IPC；`scripts/check-session-library-types.mjs` 校验新鲜度）与 `src/core/session-library.ts`、`session-library-state.ts`、`session-library-projection.ts`、`session-library-query.ts`、`session-views.ts`（前端纯模型）
+- `src/core/generated/`（由 Rust 经 ts-rs 自动生成的 60 份线协议 DTO 与 Rust-owned 信号限制模块，覆盖会话库、运行时守卫、启动健康、证据抓包、信号管线与核心 IPC；`scripts/check-session-library-types.mjs` 校验新鲜度）与 `src/core/session-library.ts`、`session-library-state.ts`、`session-library-projection.ts`、`session-library-query.ts`、`session-views.ts`（前端纯模型）
 - `src/core/workspace-layout.ts`、`src/context/SessionLibraryContext.tsx`、`src/context/SplitLayoutContext.tsx`、`src/context/SessionContext.tsx`、`src/context/UnsavedDraftContext.tsx`
 - `src/components/SessionLibrary/`（含独立视口虚拟列表 `LibraryVirtualList.tsx`）、`src/components/Layout/SessionSidebar.tsx`、`src/components/Layout/ConnectDialog.tsx`
 - `src/services/sessionLibraryService.ts`（IPC 合同）

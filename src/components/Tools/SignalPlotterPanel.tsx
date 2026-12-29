@@ -317,7 +317,9 @@ export default function SignalPlotterPanel({
   }, [getSessionRuntimeId, sessionId, showToast]);
 
   const handleClear = useCallback(async () => {
-    setBatch(prev => (prev ? { ...prev, channels: [], totalFrames: 0, parseErrors: 0, droppedFrames: 0 } : null));
+    setBatch(prev => (prev
+      ? { ...prev, channels: [], totalFrames: 0, parseErrors: 0, droppedFrames: 0, droppedChannelSamples: 0 }
+      : null));
     const runtimeId = activeRuntimeIdRef.current ?? getSessionRuntimeId(sessionId) ?? null;
     await invoke("signal_pipeline_clear", { sessionId, runtimeId }).catch(() => {});
   }, [getSessionRuntimeId, sessionId]);

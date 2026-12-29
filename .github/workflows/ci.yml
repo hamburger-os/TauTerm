@@ -170,11 +170,13 @@ jobs:
           node --check scripts/generate-third-party-notices.js
           node --check scripts/stage-release.js
           node --check scripts/assemble-release.js
+          node --check scripts/verify-com0com-source.mjs
           node --check scripts/release-notes.js
           node --check scripts/release-changelog.mjs
           node --check scripts/lib/minisign-signature.js
           node scripts/test-release-changelog.mjs
           node scripts/test-minisign-signature.mjs
+          node scripts/test-com0com-source.mjs
           node scripts/test-e2e-result-gate.mjs
           node --check scripts/publish-release.mjs
           node --check scripts/lib/updater-trust.js

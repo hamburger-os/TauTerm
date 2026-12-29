@@ -17,6 +17,7 @@ import {
   resolveUpdaterChannel,
   verifyUpdaterSignature,
 } from "./lib/updater-trust.js";
+import { COM0COM_SOURCE_ASSET_NAME, verifyCom0comSource } from "./verify-com0com-source.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -102,6 +103,16 @@ export function assembleRelease({
     throw new Error(
       `Release assets must not already contain an updater manifest before assembly (found: ${presentManifests.join(", ")}).`,
     );
+  }
+
+  // The release workflow downloads and verifies the pinned com0com
+  // corresponding-source archive before assembly. Verify the pin again here
+  // so a tampered archive can never enter SHA256SUMS, attestation or the
+  // published release even if that workflow step is bypassed or changed.
+  const com0comSource = files().find((file) => basename(file) === COM0COM_SOURCE_ASSET_NAME);
+  if (com0comSource) {
+    const verified = verifyCom0comSource(com0comSource);
+    log(`Pinned ${COM0COM_SOURCE_ASSET_NAME} verified (SHA-256 ${verified.sha256.toUpperCase()}).`);
   }
 
   // Normal releases trust only the active key embedded in tauri.conf.json.

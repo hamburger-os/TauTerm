@@ -10,6 +10,7 @@ import {
   PLOT_CHANNEL_COLORS,
   PLOT_CHANNEL_COLORS_LIGHT,
   PLOT_CHANNEL_DASHES,
+  splitSeriesAtGaps,
   zoomTimeRange,
 } from "../../core/signal-plotter";
 import { useTheme } from "../../context/ThemeContext";
@@ -207,25 +208,29 @@ export default function SignalPlotterCanvas({
 
     channels.forEach((ch, idx) => {
       if (hiddenChannels.has(ch.name) || ch.points.length === 0) return;
+      // Each segment is its own path so a lost-data interval never draws a
+      // misleading line between the samples on either side of a gap.
+      const segments = splitSeriesAtGaps(ch.points, ch.gaps);
+      if (segments.length === 0) return;
       const color = palette[idx % palette.length];
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.5;
       ctx.lineJoin = "round";
       ctx.setLineDash([...PLOT_CHANNEL_DASHES[idx % PLOT_CHANNEL_DASHES.length]]);
-      ctx.beginPath();
-      let started = false;
-      for (let i = 0; i < ch.points.length; i += 1) {
-        const pt = ch.points[i];
-        const x = toX(pt.tMs);
-        const y = toY(pt.value);
-        if (!started) {
-          ctx.moveTo(x, y);
-          started = true;
-        } else {
-          ctx.lineTo(x, y);
+      for (const segment of segments) {
+        ctx.beginPath();
+        for (let i = 0; i < segment.length; i += 1) {
+          const pt = segment[i];
+          const x = toX(pt.tMs);
+          const y = toY(pt.value);
+          if (i === 0) {
+            ctx.moveTo(x, y);
+          } else {
+            ctx.lineTo(x, y);
+          }
         }
+        ctx.stroke();
       }
-      ctx.stroke();
       ctx.setLineDash([]);
     });
 
@@ -464,6 +469,11 @@ export default function SignalPlotterCanvas({
           {batch.droppedFrames > 0 && (
             <span className={styles.metaWarn}>
               {t("plotter.droppedFrames", { count: batch.droppedFrames })}
+            </span>
+          )}
+          {batch.droppedChannelSamples > 0 && (
+            <span className={styles.metaWarn}>
+              {t("plotter.droppedChannelSamples", { count: batch.droppedChannelSamples })}
             </span>
           )}
         </div>

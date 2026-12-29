@@ -2,4 +2,4 @@
 import type { RuntimeId } from "./RuntimeId";
 import type { SignalChannelSnapshot } from "./SignalChannelSnapshot";
 
-export type SignalBatchPayload = { sessionId: string, runtimeId: RuntimeId, active: boolean, parseErrors: number, droppedFrames: number, totalFrames: number, channels: Array<SignalChannelSnapshot>, };
+export type SignalBatchPayload = { sessionId: string, runtimeId: RuntimeId, active: boolean, parseErrors: number, droppedFrames: number, droppedChannelSamples: number, totalFrames: number, channels: Array<SignalChannelSnapshot>, };
