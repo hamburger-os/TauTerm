@@ -156,6 +156,10 @@ The `updater-prerelease` release is permanent channel infrastructure, not a vers
 
 The `publish` job declares `environment: release`. The repository's `release` Environment currently requires reviewer approval and permits deployment only from `master`; those rules are configured in repository settings, not in this repository, and the workflow does not create or modify them. The publish job therefore waits for approval after `assemble` has verified the release assets. An environment approval never replaces the preflight, build, assembly or asset-verification gates, which all run before the publish job. Record the reviewers in the private release log rather than committing account details here.
 
+### Tag protection
+
+The repository ruleset `release-tags` blocks deletion and non-fast-forward updates of `v*` and `updater-prerelease` tags; repository administrators are allowed to bypass it for recovery. The publish job creates an annotated tag owned by that run and removes it on rollback. If the workflow token cannot bypass the tag ruleset and a failed publish must remove the run-owned tag, an administrator must delete that exact tag before retrying. Never move, delete or reuse a tag that points to published or unknown content.
+
 ## Failure recovery
 
 The publish stage is fail-closed. Its state machine lives in `scripts/publish-release.mjs` (called by the publish job) and is unit-tested with simulated `gh`/`git` outcomes and signals by `scripts/test-release-publish.mjs`.
