@@ -1720,7 +1720,14 @@ describe("TauTerm runtime smoke", () => {
       });
       expect(expanded).toBe(true);
       const panel = await visibleTestId("signal-plotter-panel");
-      await (await panel.$("summary")).click();
+      const details = await panel.$("details");
+      if (!(await details.getProperty("open"))) {
+        await (await details.$("summary")).click();
+      }
+      await browser.waitUntil(() => details.getProperty("open"), {
+        timeout: 5_000,
+        timeoutMsg: "Signal Plotter extractor details did not open",
+      });
       const extractorKind = await panel.$('[data-testid="plotter-extractor-kind"]');
       await selectOption(extractorKind, "json");
       // Scope to the selected visible panel: kept-alive Pane surfaces also mount a Signal
