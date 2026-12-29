@@ -13,6 +13,12 @@ import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import type { EvidenceCaptureStatus } from "../core/generated/EvidenceCaptureStatus";
 import type { ReplayOpenResult } from "../core/generated/ReplayOpenResult";
+import {
+  applyCapturePoll,
+  applyCaptureStarted,
+  applyCaptureStopped,
+  rememberFinishedCapture,
+} from "../core/evidence-capture";
 import { useSession } from "./SessionContext";
 import { useToast } from "./ToastContext";
 import { formatAppError, toAppError } from "../utils/appError";
@@ -101,6 +107,9 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
   activeCapturesRef.current = activeCaptures;
   const activeReplayRef = useRef(activeReplay);
   activeReplayRef.current = activeReplay;
+  // Capture ids that already emitted `evidence-capture-stopped`. A capture that finishes before
+  // the start command's response/`started` event is observed must never be resurrected as active.
+  const finishedCaptureIdsRef = useRef<Set<string>>(new Set());
 
   const pushRecent = useCallback((status: EvidenceCaptureStatus) => {
     const finishedAt = Date.now();
@@ -116,11 +125,11 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
     void invoke<EvidenceCaptureStatus[]>("evidence_capture_status")
       .then(list => {
         if (cancelled) return;
-        const map: Record<string, EvidenceCaptureStatus> = {};
-        for (const item of list) {
-          if (item.active) map[item.sessionId] = item;
-        }
-        setActiveCaptures(map);
+        const polled = list.filter(item => item.active);
+        setActiveCaptures(previous => {
+          const next = applyCapturePoll(previous, finishedCaptureIdsRef.current, polled);
+          return isSameStatusMap(previous, next) ? previous : next;
+        });
       })
       .catch(() => {});
     return () => { cancelled = true; };
@@ -134,7 +143,7 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
     void listen<EvidenceCaptureStatus>("evidence-capture-started", event => {
       if (disposed) return;
       const status = event.payload;
-      setActiveCaptures(prev => ({ ...prev, [status.sessionId]: status }));
+      setActiveCaptures(prev => applyCaptureStarted(prev, finishedCaptureIdsRef.current, status));
     }).then(unlisten => {
       if (disposed) unlisten();
       else unlisteners.push(unlisten);
@@ -143,13 +152,11 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
     void listen<EvidenceCaptureStatus>("evidence-capture-stopped", event => {
       if (disposed) return;
       const status = event.payload;
-      setActiveCaptures(prev => {
-        const current = prev[status.sessionId];
-        if (!current || current.captureId !== status.captureId) return prev;
-        const next = { ...prev };
-        delete next[status.sessionId];
-        return next;
-      });
+      finishedCaptureIdsRef.current = rememberFinishedCapture(
+        finishedCaptureIdsRef.current,
+        status.captureId,
+      );
+      setActiveCaptures(prev => applyCaptureStopped(prev, status));
       pushRecent(status);
       const outcome = stopOutcomeType(status);
       if (outcome === "warning") showToast("warning", t("capture.truncatedToast"));
@@ -175,11 +182,11 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
       void invoke<EvidenceCaptureStatus[]>("evidence_capture_status")
         .then(list => {
           if (cancelled) return;
-          const map: Record<string, EvidenceCaptureStatus> = {};
-          for (const item of list) {
-            if (item.active) map[item.sessionId] = item;
-          }
-          setActiveCaptures(previous => (isSameStatusMap(previous, map) ? previous : map));
+          const polled = list.filter(item => item.active);
+          setActiveCaptures(previous => {
+            const next = applyCapturePoll(previous, finishedCaptureIdsRef.current, polled);
+            return isSameStatusMap(previous, next) ? previous : next;
+          });
         })
         .catch(() => {});
     }, LIVE_POLL_INTERVAL_MS);
@@ -225,8 +232,11 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
         choosePath: options?.choosePath ?? false,
         maxBytes: options?.maxBytes ?? null,
       });
-      setActiveCaptures(prev => ({ ...prev, [status.sessionId]: status }));
-      showToast("success", t("capture.startedToast"));
+      // If the backtracked `stopped` event beat the start response, keep the capture finished
+      // instead of resurrecting it; the stopped event already reported the outcome.
+      const alreadyFinished = finishedCaptureIdsRef.current.has(status.captureId);
+      setActiveCaptures(prev => applyCaptureStarted(prev, finishedCaptureIdsRef.current, status));
+      if (!alreadyFinished) showToast("success", t("capture.startedToast"));
       return status;
     } catch (error) {
       if (toAppError(error).code !== "cancelled") {
@@ -247,13 +257,7 @@ export function CaptureProvider({ children }: { children: ReactNode }) {
         sessionId,
         runtimeId,
       });
-      setActiveCaptures(prev => {
-        const current = prev[sessionId];
-        if (!current || current.captureId !== status.captureId) return prev;
-        const next = { ...prev };
-        delete next[sessionId];
-        return next;
-      });
+      setActiveCaptures(prev => applyCaptureStopped(prev, status));
       // The backend's `evidence-capture-stopped` event owns recent/toast updates for both explicit
       // and automatic stops. This command only ensures the active row is gone if the response and
       // event race, so a stop is reported exactly once.

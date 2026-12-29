@@ -33,8 +33,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: trdp-native-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # PR runs keep cancelling superseded runs for the same pull request. Every
+  # non-PR event (including Release's workflow_call and a manual dispatch for
+  # the same SHA) gets a run-unique group and never cancels another run, so a
+  # manual run can never cancel an in-flight Release TRDP gate.
+  group: "trdp-native-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   unix:

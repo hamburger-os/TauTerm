@@ -5,13 +5,31 @@
 
 use super::*;
 use crate::kernel::evidence_capture::{
-    CaptureStartMetadata, EvidenceCaptureLimits, EvidenceCaptureManager, EvidenceCaptureStatus,
-    ReplayEventsPage, ReplayOpenResult, EVIDENCE_SUBSCRIPTION_CAPACITY,
+    CaptureStartGate, CaptureStartMetadata, EvidenceCaptureLimits, EvidenceCaptureManager,
+    EvidenceCaptureStatus, ReplayEventsPage, ReplayOpenResult, EVIDENCE_SUBSCRIPTION_CAPACITY,
 };
 use crate::transport::SubscriptionFilter;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 fn capture_error(code: &'static str, detail: impl Into<String>) -> AppError {
     AppError::new(code, detail)
+}
+
+/// Releases a [`CaptureStartGate`] on every exit path, including early `?` returns, panics, and
+/// dropped command futures, so the capture writer can never wait on the gate forever.
+struct StartGateGuard(Arc<CaptureStartGate>);
+
+impl StartGateGuard {
+    fn release(&self) {
+        self.0.release();
+    }
+}
+
+impl Drop for StartGateGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }
 
 #[tauri::command]
@@ -153,7 +171,15 @@ pub async fn evidence_capture_start(
     };
 
     let app_version = app.package_info().version.to_string();
+    // Ordering barrier: the writer may not finalize (and emit `evidence-capture-stopped` or release
+    // the activity lease) until this command has attached the lease and emitted
+    // `evidence-capture-started`. Without it a fast-failing or immediately-stopped capture could
+    // emit `stopped` before `started` and resurrect as active in the UI.
+    let start_gate = Arc::new(CaptureStartGate::new());
+    let start_gate_guard = StartGateGuard(start_gate.clone());
+    let started_emitted = Arc::new(AtomicBool::new(false));
     let app_on_finish = app.clone();
+    let started_emitted_for_hook = started_emitted.clone();
     let on_finished = Box::new(
         move |final_status: EvidenceCaptureStatus,
               lease: Option<crate::kernel::session_store::ActivityLease>| {
@@ -163,12 +189,17 @@ pub async fn evidence_capture_start(
                     store.end_activity(lease);
                 };
             }
-            let _ = app_on_finish.emit("evidence-capture-stopped", &final_status);
+            // A capture that failed to start never emitted `evidence-capture-started`; suppress a
+            // stray `stopped` event for it so the UI is not told an unknown capture finished.
+            if started_emitted_for_hook.load(Ordering::Acquire) {
+                let _ = app_on_finish.emit("evidence-capture-stopped", &final_status);
+            }
         },
     );
 
     let app_for_start = app.clone();
     let sid_for_start = session_id.clone();
+    let gate_for_start = start_gate.clone();
     let started = tauri::async_runtime::spawn_blocking(move || -> Result<_, AppError> {
         let state = app_for_start.state::<AppState>();
         // Subscribe after the save dialog completes so pre-capture traffic is not buffered while
@@ -186,7 +217,7 @@ pub async fn evidence_capture_start(
         };
         state
             .evidence_capture
-            .start_capture(
+            .start_capture_with_gate(
                 CaptureStartMetadata {
                     session_id: sid_for_start,
                     runtime_id,
@@ -200,6 +231,7 @@ pub async fn evidence_capture_start(
                 },
                 subscription,
                 Some(on_finished),
+                Some(gate_for_start),
             )
             .map_err(|detail| capture_error("capture_start_failed", detail))
     })
@@ -209,19 +241,23 @@ pub async fn evidence_capture_start(
     let cancel_fn = started.cancel_fn;
     let done_fn = started.done_fn;
 
-    let lease_result = {
+    let lease_result: Result<crate::kernel::session_store::ActivityLease, AppError> = {
         let state = app.state::<AppState>();
-        let mut store = state
-            .session_store
-            .lock()
-            .map_err(|error| AppError::internal(format!("session store lock poisoned: {error}")))?;
-        store.begin_activity_for(
-            &identity,
-            "evidence_capture",
-            Some(session_id.clone()),
-            Some(cancel_fn),
-            Some(done_fn),
-        )
+        let result = match state.session_store.lock() {
+            Ok(mut store) => store
+                .begin_activity_for(
+                    &identity,
+                    "evidence_capture",
+                    Some(session_id.clone()),
+                    Some(cancel_fn),
+                    Some(done_fn),
+                )
+                .map_err(|error| AppError::new("session_busy", error)),
+            Err(error) => Err(AppError::internal(format!(
+                "session store lock poisoned: {error}"
+            ))),
+        };
+        result
     };
 
     match lease_result {
@@ -235,10 +271,17 @@ pub async fn evidence_capture_start(
                     store.end_activity(unattached);
                 }
             }
+            // Started is emitted before the gate opens, so the writer's stopped event always
+            // follows it. The flag is set before release so the completion hook observes it.
             let _ = app.emit("evidence-capture-started", &status);
+            started_emitted.store(true, Ordering::Release);
+            start_gate_guard.release();
             Ok(status)
         }
         Err(error) => {
+            // No `started` event was emitted: open the gate so the writer can finalize, and make
+            // the completion hook stay silent for this never-started capture.
+            start_gate_guard.release();
             let app_stop = app.clone();
             let sid_stop = session_id.clone();
             let _ = tauri::async_runtime::spawn_blocking(move || {
@@ -248,7 +291,7 @@ pub async fn evidence_capture_start(
                     .stop_capture(&sid_stop, Some(runtime_id));
             })
             .await;
-            Err(AppError::new("session_busy", error))
+            Err(error)
         }
     }
 }

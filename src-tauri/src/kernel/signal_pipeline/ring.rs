@@ -6,12 +6,14 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use super::model::{
-    SignalChannelSnapshot, SignalPoint, MAX_RING_POINTS_PER_CHANNEL, MAX_SIGNAL_CHANNELS,
+    SignalChannelSnapshot, SignalGap, SignalPoint, MAX_RETAINED_GAPS_PER_CHANNEL,
+    MAX_RING_POINTS_PER_CHANNEL, MAX_SIGNAL_CHANNELS,
 };
 
 pub struct ChannelRingBuffer {
     pub name: String,
     points: VecDeque<SignalPoint>,
+    gaps: VecDeque<SignalGap>,
     total_samples: u64,
 }
 
@@ -20,6 +22,7 @@ impl ChannelRingBuffer {
         Self {
             name,
             points: VecDeque::with_capacity(256),
+            gaps: VecDeque::new(),
             total_samples: 0,
         }
     }
@@ -33,6 +36,18 @@ impl ChannelRingBuffer {
         }
         self.points.push_back(SignalPoint { t_ms, value });
         self.total_samples = self.total_samples.saturating_add(1);
+    }
+
+    /// Retain one bounded discontinuity marker. The newest gaps win; older markers are evicted
+    /// first so a long noisy capture cannot grow a snapshot without bound.
+    pub fn push_gap(&mut self, gap: SignalGap) {
+        if !gap.t_ms.is_finite() {
+            return;
+        }
+        if self.gaps.len() >= MAX_RETAINED_GAPS_PER_CHANNEL {
+            self.gaps.pop_front();
+        }
+        self.gaps.push_back(gap);
     }
 
     /// Downsample using min-max envelope buckets so visual peaks and troughs are never clipped.
@@ -126,6 +141,7 @@ impl ChannelRingBuffer {
             sample_count: self.total_samples,
             hz,
             points: self.downsample_envelope(max_points),
+            gaps: self.gaps.iter().copied().collect(),
         }
     }
 
@@ -152,6 +168,7 @@ pub struct SignalStore {
     channels: Vec<ChannelRingBuffer>,
     pub parse_errors: u64,
     pub total_frames: u64,
+    pub dropped_channel_samples: u64,
 }
 
 impl SignalStore {
@@ -159,18 +176,75 @@ impl SignalStore {
         self.channels.clear();
         self.parse_errors = 0;
         self.total_frames = 0;
+        self.dropped_channel_samples = 0;
     }
 
+    /// Record a sample for `channel_name`, creating the channel on first sight.
+    ///
+    /// Once `MAX_SIGNAL_CHANNELS` distinct channels exist, further samples are dropped and counted
+    /// in `dropped_channel_samples`; channels are never silently merged or discarded.
     pub fn push_sample(&mut self, t_ms: f64, channel_name: &str, value: f64) {
+        if !t_ms.is_finite() || !value.is_finite() || channel_name.trim().is_empty() {
+            return;
+        }
         if let Some(existing) = self.channels.iter_mut().find(|c| c.name == channel_name) {
             existing.push(t_ms, value);
             return;
         }
         if self.channels.len() >= MAX_SIGNAL_CHANNELS {
+            self.dropped_channel_samples = self.dropped_channel_samples.saturating_add(1);
             return;
         }
         let mut ring = ChannelRingBuffer::new(channel_name.to_string());
         ring.push(t_ms, value);
+        self.channels.push(ring);
+    }
+
+    /// Record a discontinuity on every existing channel (transport/DataPlane gap, side-channel
+    /// gap epoch, or a forced boundary marker). Gaps before the first channel exists are still
+    /// accounted in `dropped_frames` but have no timeline to attach to yet.
+    pub fn record_gap(&mut self, t_ms: f64, dropped_events: u64, dropped_bytes: u64) {
+        if !t_ms.is_finite() {
+            return;
+        }
+        let gap = SignalGap {
+            t_ms,
+            dropped_events,
+            dropped_bytes,
+        };
+        for channel in &mut self.channels {
+            channel.push_gap(gap);
+        }
+    }
+
+    /// Record a discontinuity that belongs to one named channel, for example a failed Modbus
+    /// Watch poll. The channel is created as a gap-only placeholder when it has not produced a
+    /// sample yet so the failure stays visible in snapshots.
+    pub fn record_channel_gap(
+        &mut self,
+        t_ms: f64,
+        channel_name: &str,
+        dropped_events: u64,
+        dropped_bytes: u64,
+    ) {
+        if !t_ms.is_finite() || channel_name.trim().is_empty() {
+            return;
+        }
+        let gap = SignalGap {
+            t_ms,
+            dropped_events,
+            dropped_bytes,
+        };
+        if let Some(existing) = self.channels.iter_mut().find(|c| c.name == channel_name) {
+            existing.push_gap(gap);
+            return;
+        }
+        if self.channels.len() >= MAX_SIGNAL_CHANNELS {
+            self.dropped_channel_samples = self.dropped_channel_samples.saturating_add(1);
+            return;
+        }
+        let mut ring = ChannelRingBuffer::new(channel_name.to_string());
+        ring.push_gap(gap);
         self.channels.push(ring);
     }
 
@@ -211,5 +285,70 @@ fn escape_csv_field(raw: &str) -> String {
         format!("\"{}\"", raw.replace('"', "\"\""))
     } else {
         raw.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excess_channels_are_counted_instead_of_silently_dropped() {
+        let mut store = SignalStore::default();
+        for index in 0..MAX_SIGNAL_CHANNELS {
+            store.push_sample(0.0, &format!("ch{index}"), index as f64);
+        }
+        assert_eq!(store.channels.len(), MAX_SIGNAL_CHANNELS);
+        assert_eq!(store.dropped_channel_samples, 0);
+
+        store.push_sample(1.0, "overflow", 1.0);
+        store.push_sample(2.0, "overflow", 2.0);
+        assert_eq!(store.channels.len(), MAX_SIGNAL_CHANNELS);
+        assert_eq!(store.dropped_channel_samples, 2);
+
+        // Existing channels keep accepting samples after the cap was hit.
+        store.push_sample(3.0, "ch0", 99.0);
+        let snapshot = store.snapshots(10);
+        assert_eq!(snapshot[0].sample_count, 2);
+        assert_eq!(snapshot[0].latest, 99.0);
+
+        store.clear();
+        assert_eq!(store.dropped_channel_samples, 0);
+    }
+
+    #[test]
+    fn retained_gaps_are_capped_per_channel_and_keep_the_newest() {
+        let mut store = SignalStore::default();
+        store.push_sample(0.0, "ch", 1.0);
+        for index in 0..(MAX_RETAINED_GAPS_PER_CHANNEL + 10) {
+            store.record_gap(index as f64, 1, 2);
+        }
+        let snapshot = store.snapshots(10);
+        assert_eq!(snapshot[0].gaps.len(), MAX_RETAINED_GAPS_PER_CHANNEL);
+        assert_eq!(snapshot[0].gaps.first().unwrap().t_ms, 10.0);
+        assert_eq!(
+            snapshot[0].gaps.last().unwrap().t_ms,
+            (MAX_RETAINED_GAPS_PER_CHANNEL + 9) as f64
+        );
+        assert_eq!(snapshot[0].gaps[0].dropped_events, 1);
+        assert_eq!(snapshot[0].gaps[0].dropped_bytes, 2);
+    }
+
+    #[test]
+    fn failed_channel_gap_creates_a_visible_placeholder_channel() {
+        let mut store = SignalStore::default();
+        store.record_channel_gap(5.0, "watch_a", 1, 0);
+        let snapshot = store.snapshots(10);
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].name, "watch_a");
+        assert!(snapshot[0].points.is_empty());
+        assert_eq!(snapshot[0].sample_count, 0);
+        assert_eq!(snapshot[0].gaps.len(), 1);
+        assert_eq!(snapshot[0].gaps[0].dropped_events, 1);
+
+        store.push_sample(10.0, "watch_a", 3.5);
+        let snapshot = store.snapshots(10);
+        assert_eq!(snapshot[0].points.len(), 1);
+        assert_eq!(snapshot[0].gaps.len(), 1);
     }
 }

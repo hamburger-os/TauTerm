@@ -37,7 +37,7 @@ use config::{
     ValidatedModbusConfig,
 };
 use data_model::DataModelSnapshot;
-use polling::{WatchRow, WatchScheduler, WatchValue};
+use polling::{WatchObservation, WatchRow, WatchScheduler, WatchValue};
 use server::ModbusServer;
 
 /// Carry a stable Modbus error code across `ProtocolAdapter::connect`, whose trait contract can
@@ -594,6 +594,15 @@ pub fn modbus_watch_set(
             .clone();
         Ok((side.config.mode(), watch))
     })?;
+    if let Some(label) = WatchScheduler::duplicate_label(&rows) {
+        return Err(AppError::new(
+            "modbus_watch_duplicate_label",
+            format!(
+                "duplicate watch row label '{label}': rows are plotted by label, give each row a distinct name"
+            ),
+        )
+        .param("label", label));
+    }
     WatchScheduler::validate_rows(&rows, mode)
         .map_err(|detail| AppError::new("modbus_watch_invalid", detail))?;
     let mut definition = read_modbus_definition(&state, &session_id)?;
@@ -638,13 +647,22 @@ pub fn modbus_watch_start(state: State<'_, AppState>, session_id: String) -> Res
         .unwrap_or(RuntimeId(0));
     let signal_pipeline = Arc::clone(&state.signal_pipeline);
     let sid_for_sink = session_id.clone();
-    watch.start_with_sink(Some(Arc::new(move |channel, num| {
-        signal_pipeline.push_structured_sample_if_active(
-            &sid_for_sink,
-            watch_runtime_id,
-            channel,
-            num,
-        );
+    watch.start_with_sink(Some(Arc::new(move |observation| match observation {
+        WatchObservation::Value { channel, value } => {
+            signal_pipeline.push_structured_sample_if_active(
+                &sid_for_sink,
+                watch_runtime_id,
+                &channel,
+                value,
+            );
+        }
+        WatchObservation::Failed { channel } => {
+            signal_pipeline.push_structured_gap_if_active(
+                &sid_for_sink,
+                watch_runtime_id,
+                &channel,
+            );
+        }
     })));
     let lease: Result<_, AppError> = {
         let mut store = state

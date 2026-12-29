@@ -223,8 +223,13 @@ export default function MonitorPanel({
   };
   const add = () => {
     const next = defaultWatchRow(defaultUnitId);
-    next.name = `Watch ${rows.length + 1}`;
-    setRows(current => [...current, next]);
+    setRows(current => {
+      const used = new Set(current.map(row => row.name.trim()));
+      let index = current.length + 1;
+      while (used.has(`Watch ${index}`)) index += 1;
+      next.name = `Watch ${index}`;
+      return [...current, next];
+    });
     setSelectedId(next.id);
   };
   const remove = (id: string) => {

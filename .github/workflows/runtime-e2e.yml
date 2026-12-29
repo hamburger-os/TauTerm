@@ -16,22 +16,31 @@ on:
         required: false
         type: string
     outputs:
+      linux_status:
+        description: passed only when the Linux WebView runtime smoke and fault-injection suites executed their exact expected tests and all passed
+        value: ${{ jobs.linux.outputs.runtime_status }}
       windows_status:
-        description: passed only when the Windows WebView smoke actually executed its assertions and they all passed
+        description: passed only when the Windows WebView runtime smoke and fault-injection suites executed their exact expected tests and all passed
         value: ${{ jobs.windows.outputs.runtime_status }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: runtime-e2e-${{ github.event.pull_request.number || inputs.ref || github.ref }}
-  cancel-in-progress: true
+  # PR runs keep cancelling superseded runs for the same pull request. Every
+  # non-PR event (including Release's workflow_call and a manual dispatch for
+  # the same SHA) gets a run-unique group and never cancels another run, so a
+  # manual run can never cancel an in-flight Release runtime gate.
+  group: "runtime-e2e-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   linux:
     name: Tauri runtime smoke (ubuntu-22.04)
     runs-on: ubuntu-22.04
     timeout-minutes: 50
+    outputs:
+      runtime_status: ${{ steps.linux-outcome.outputs.runtime_status }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,15 +90,21 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Run Linux runtime smoke
+        id: linux-smoke
         shell: bash
         run: |
           set -uo pipefail
           xvfb-run -a npm run test:e2e 2>&1 | tee linux-e2e.log
           status=${PIPESTATUS[0]}
-          node scripts/check-e2e-results.mjs linux-e2e.log || exit 1
+          # Exit code alone is not evidence: require exactly the expected
+          # runtime-smoke selection, with no failures, skips or pending tests.
+          if ! node scripts/check-e2e-results.mjs linux-e2e.log --expected 30; then
+            status=1
+          fi
           exit "$status"
 
       - name: Run Linux fault-injection health smoke
+        id: linux-fault
         shell: bash
         env:
           TAUTERM_E2E_FAULT_INJECTION: "1"
@@ -98,15 +113,55 @@ jobs:
           set -uo pipefail
           xvfb-run -a npm run test:e2e 2>&1 | tee linux-fault-e2e.log
           status=${PIPESTATUS[0]}
-          node scripts/check-e2e-results.mjs linux-fault-e2e.log || exit 1
+          # The fault-injection selection is a separate, exactly 2-test suite.
+          if ! node scripts/check-e2e-results.mjs linux-fault-e2e.log --expected 2; then
+            status=1
+          fi
           exit "$status"
+
+      - name: Record Linux runtime outcome
+        id: linux-outcome
+        if: always()
+        shell: bash
+        env:
+          SMOKE_OUTCOME: ${{ steps.linux-smoke.outcome }}
+          FAULT_OUTCOME: ${{ steps.linux-fault.outcome }}
+          SOURCE_SHA: ${{ inputs.ref || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$SMOKE_OUTCOME" = "success" ] && [ "$FAULT_OUTCOME" = "success" ]; then
+            echo "runtime_status=passed" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Linux Runtime E2E"
+              echo "Real WebView smoke (exactly 30 runtime + 2 fault-injection tests) executed and passed for $SOURCE_SHA."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "runtime_status=failed" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Linux Runtime E2E"
+              echo "**FAILED** for $SOURCE_SHA (smoke=$SMOKE_OUTCOME, fault-injection=$FAULT_OUTCOME). See the uploaded logs, failure screenshots and application logs."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Linux runtime E2E evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-e2e-linux-${{ github.sha }}
+          path: |
+            linux-e2e.log
+            linux-fault-e2e.log
+            .cache/e2e/artifacts/**
+            .cache/e2e/app/logs/**
+          if-no-files-found: warn
+          retention-days: 14
 
   windows:
     name: Tauri runtime smoke (windows-2025)
     runs-on: windows-2025
     timeout-minutes: 50
     outputs:
-      runtime_status: ${{ steps.windows-smoke.outputs.runtime_status }}
+      runtime_status: ${{ steps.windows-outcome.outputs.runtime_status }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -149,6 +204,7 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Run Windows fault-injection health smoke
+        id: windows-fault
         shell: pwsh
         env:
           TAUTERM_E2E_FAULT_INJECTION: "1"
@@ -156,7 +212,8 @@ jobs:
         run: |
           npm run test:e2e 2>&1 | Tee-Object -FilePath windows-fault-e2e.log
           $status = $LASTEXITCODE
-          node scripts/check-e2e-results.mjs windows-fault-e2e.log
+          # The fault-injection selection is a separate, exactly 2-test suite.
+          node scripts/check-e2e-results.mjs windows-fault-e2e.log --expected 2
           if ($LASTEXITCODE -ne 0) { $status = 1 }
           exit $status
 
@@ -175,21 +232,38 @@ jobs:
 
           npm run test:e2e 2>&1 | Tee-Object -FilePath windows-e2e.log -Append
           $status = $LASTEXITCODE
-          # Exit code alone is not evidence: require an executed, non-skipped suite.
-          node scripts/check-e2e-results.mjs windows-e2e.log
+          # Exit code alone is not evidence: require exactly the expected
+          # runtime-smoke selection, with no failures, skips or pending tests.
+          node scripts/check-e2e-results.mjs windows-e2e.log --expected 30
           if ($LASTEXITCODE -ne 0) { $status = 1 }
+          exit $status
 
-          if ($status -eq 0) {
+      - name: Record Windows runtime outcome
+        id: windows-outcome
+        if: always()
+        shell: pwsh
+        env:
+          SMOKE_OUTCOME: ${{ steps.windows-smoke.outcome }}
+          FAULT_OUTCOME: ${{ steps.windows-fault.outcome }}
+          SOURCE_SHA: ${{ inputs.ref || github.sha }}
+        run: |
+          $webview = 'unknown'
+          if (Test-Path windows-e2e.log) {
+            $line = Get-Content windows-e2e.log -TotalCount 3 |
+              Where-Object { $_ -match '^WebView2 runtime: (.*)$' } |
+              Select-Object -First 1
+            if ($line -and $line -match '^WebView2 runtime: (.*)$') { $webview = $Matches[1] }
+          }
+          if ($env:SMOKE_OUTCOME -eq 'success' -and $env:FAULT_OUTCOME -eq 'success') {
             "runtime_status=passed" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            "### Windows Runtime E2E`nReal WebView smoke executed and passed (WebView2 $webview)." |
+            "### Windows Runtime E2E`nReal WebView smoke (exactly 30 runtime + 2 fault-injection tests) executed and passed for $env:SOURCE_SHA (WebView2 $webview)." |
               Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           }
           else {
             "runtime_status=failed" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            "### Windows Runtime E2E`n**FAILED** (WebView2 $webview). See the uploaded log, failure screenshots and application logs." |
+            "### Windows Runtime E2E`n**FAILED** for $env:SOURCE_SHA (smoke=$env:SMOKE_OUTCOME, fault-injection=$env:FAULT_OUTCOME, WebView2 $webview). See the uploaded log, failure screenshots and application logs." |
               Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           }
-          exit $status
 
       - name: Upload Windows runtime E2E evidence
         if: always()

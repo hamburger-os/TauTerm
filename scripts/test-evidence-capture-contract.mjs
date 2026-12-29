@@ -17,6 +17,9 @@ import {
   MAX_REPLAY_STEP_DELAY_MS,
   REPLAY_FILTER_KINDS,
   appendReplayPage,
+  applyCapturePoll,
+  applyCaptureStarted,
+  applyCaptureStopped,
   buildProtocolInspectPayload,
   bytesToHexPreview,
   bytesToTextPreview,
@@ -27,12 +30,17 @@ import {
   decodeBase64Bytes,
   formatCaptureBytes,
   formatRelativeOffsetNs,
+  isReplayIntegrityComplete,
   locateReplayEventIndex,
+  needsReplayRxChannelSelector,
   nextReplayPlaybackAction,
   nextReplayWindowOffset,
   planReplayTerminalSync,
   previousReplayWindowOffset,
+  rememberFinishedCapture,
+  replayIntegrityNeedsWarning,
   replayWindowOffsetForSeq,
+  resolveReplayRxChannel,
   resolveReplayCursorPlacement,
   resolveReplayKindFilter,
 } from "../src/core/evidence-capture.ts";
@@ -477,6 +485,70 @@ assert.equal(
   "done",
 );
 
+// 4e. Explicit replay integrity: only a clean End counts as complete; every other state must warn.
+assert.equal(isReplayIntegrityComplete("clean_ended"), true);
+assert.equal(replayIntegrityNeedsWarning("clean_ended"), false);
+for (const state of ["live_snapshot", "incomplete", "corrupt_stop"]) {
+  assert.equal(isReplayIntegrityComplete(state), false, `${state} must not claim completion`);
+  assert.equal(replayIntegrityNeedsWarning(state), true, `${state} must surface a warning`);
+}
+
+// 4f. RTT RX channel selection: no silent merging of logical streams.
+assert.equal(needsReplayRxChannelSelector([]), false);
+assert.equal(needsReplayRxChannelSelector(["RTT:0"]), false);
+assert.equal(needsReplayRxChannelSelector(["RTT:0", "RTT:1"]), true);
+assert.equal(resolveReplayRxChannel([], null), null, "channel-less archives extract one unnamed stream");
+assert.equal(resolveReplayRxChannel(["RTT:0"], null), "RTT:0", "single-channel archives pass the explicit channel");
+assert.equal(resolveReplayRxChannel(["RTT:0", "RTT:1"], null), "RTT:0", "multi-channel archives default to the first channel");
+assert.equal(resolveReplayRxChannel(["RTT:0", "RTT:1"], "RTT:1"), "RTT:1");
+assert.equal(resolveReplayRxChannel(["RTT:0", "RTT:1"], "stale-channel"), "RTT:0", "a stale selection falls back to a valid channel");
+
+// 4g. Capture lifecycle: a finished capture must never be resurrected by a late start response,
+// a stale status poll, or a started event ordered after stopped.
+{
+  const captureStatus = (captureId, sessionId = "s1", active = true, totalEvents = 0) => ({
+    captureId,
+    sessionId,
+    active,
+    totalEvents,
+  });
+  let active = {};
+  let finished = new Set();
+  active = applyCaptureStarted(active, finished, captureStatus("c1"));
+  assert.equal(active.s1.captureId, "c1");
+
+  // The `stopped` event is observed first and remembers the capture id.
+  finished = rememberFinishedCapture(finished, "c1");
+  active = applyCaptureStopped(active, captureStatus("c1", "s1", false));
+  assert.deepEqual(active, {});
+
+  // A later start-command response / started event for the same capture is ignored.
+  active = applyCaptureStarted(active, finished, captureStatus("c1"));
+  assert.deepEqual(active, {}, "a late start response must not resurrect a finished capture");
+  active = applyCapturePoll(active, finished, [captureStatus("c1")]);
+  assert.deepEqual(active, {}, "a stale status poll must not resurrect a finished capture");
+
+  // A stopped event from a previous generation must not remove a newer capture on the same session.
+  active = applyCaptureStarted(active, finished, captureStatus("c2"));
+  active = applyCaptureStopped(active, captureStatus("c1", "s1", false));
+  assert.equal(active.s1.captureId, "c2");
+
+  // A poll snapshot taken before c2 started must not drop it; a newer poll still updates counters.
+  active = applyCapturePoll(active, finished, []);
+  assert.equal(active.s1.captureId, "c2");
+  active = applyCapturePoll(active, finished, [captureStatus("c1"), captureStatus("c2", "s1", true, 9)]);
+  assert.deepEqual(Object.keys(active), ["s1"]);
+  assert.equal(active.s1.captureId, "c2");
+  assert.equal(active.s1.totalEvents, 9);
+
+  // Finished id memory stays bounded, keeping the most recent ids.
+  let bounded = new Set();
+  for (let i = 0; i < 40; i += 1) bounded = rememberFinishedCapture(bounded, `id-${i}`, 32);
+  assert.equal(bounded.size, 32);
+  assert.ok(!bounded.has("id-0"), "oldest finished id should be evicted");
+  assert.ok(bounded.has("id-39"), "newest finished id must be retained");
+}
+
 // 5. Protocol Inspector payload handoff (binary -> HEX, AT/NMEA -> text)
 const modbusB64 = Buffer.from([0x01, 0x03, 0x00, 0x00, 0x00, 0x02, 0xc4, 0x0b]).toString("base64");
 assert.equal(
@@ -654,6 +726,66 @@ assert.match(
   "an analysis failure must render an inline alert instead of stale curves",
 );
 
+// 7c-2. Replay integrity state and RTT RX channel selection must be surfaced and passed through.
+assert.match(
+  replaySource,
+  /isReplayIntegrityComplete\(replay\.integrity\)/,
+  "the replay UI must derive its completeness warning from the explicit Open-result integrity state",
+);
+assert.match(
+  replaySource,
+  /data-testid="replay-integrity"/,
+  "the replay header must always surface the integrity state",
+);
+assert.match(
+  replaySource,
+  /data-testid="replay-integrity-warning"/,
+  "incomplete/corrupt/live-snapshot archives must render a visible warning banner",
+);
+assert.match(
+  replaySource,
+  /capture\.integrityWarning_/,
+  "the integrity warning must explain the non-clean state instead of claiming lossless completion",
+);
+assert.match(
+  replaySource,
+  /needsReplayRxChannelSelector\(rxChannels\)/,
+  "the RX channel selector must only appear when multiple channels exist",
+);
+assert.match(
+  replaySource,
+  /data-testid="replay-rx-channel"/,
+  "multi-channel archives must expose an RX channel selector",
+);
+assert.match(
+  replaySource,
+  /resolveReplayRxChannel\(rxChannels, selectedRxChannel\)/,
+  "the selected RX channel must resolve to an explicit channel name",
+);
+{
+  const analyzeAt = replaySource.indexOf('"signal_pipeline_analyze_replay"');
+  assert.ok(analyzeAt >= 0, "offline analysis command must exist");
+  const analyzeCall = replaySource.slice(analyzeAt, analyzeAt + 420);
+  assert.match(
+    analyzeCall,
+    /channel: activeRxChannel/,
+    "offline signal analysis must receive the selected RX channel",
+  );
+  const exportAt = replaySource.indexOf('"signal_pipeline_export_csv"');
+  assert.ok(exportAt >= 0, "offline CSV export command must exist");
+  const exportCall = replaySource.slice(exportAt, exportAt + 420);
+  assert.match(
+    exportCall,
+    /channel: activeRxChannel/,
+    "offline CSV export must receive the selected RX channel",
+  );
+  assert.match(
+    replaySource,
+    /channel: activeRxChannel,\s*\n\s*\}\);/,
+    "the active RX channel must be part of the plot freshness signature",
+  );
+}
+
 // 7d. Stacked layout at the 800x600 minimum window (F5): rows shrink to keep the events footer
 // visible, and the split body scrolls when warning/marker rows leave even less height.
 const replayCss = readFileSync(
@@ -688,6 +820,77 @@ assert.match(rustCommandsSource, /begin_activity_for/, "Evidence capture must re
 assert.match(rustCommandsSource, /evidence_capture_limits/, "Capture limits must come from a backend command");
 assert.match(rustCommandsSource, /evidence_capture_replay_highlights/, "Replay highlights command must be exposed");
 assert.match(rustCommandsSource, /capture_unsupported/, "Unsupported plugins must be rejected instead of producing empty captures");
+assert.match(
+  rustCommandsSource,
+  /start_capture_with_gate\(/,
+  "capture start must hold the writer behind the start/lease barrier",
+);
+assert.match(
+  rustCommandsSource,
+  /struct StartGateGuard/,
+  "the start gate must have an RAII guard so early returns and cancelled futures release it",
+);
+assert.match(
+  rustCommandsSource,
+  /impl Drop for StartGateGuard/,
+  "the start gate guard must release on Drop (error paths, panics, cancelled futures)",
+);
+assert.match(
+  rustCommandsSource,
+  /start_gate_guard\.release\(\)/,
+  "the start gate must be released explicitly on the success and lease-error paths",
+);
+assert.match(
+  rustCommandsSource,
+  /started_emitted_for_hook/,
+  "the completion hook must not emit stopped for a capture that never started",
+);
+{
+  const startedEmitAt = rustCommandsSource.indexOf('emit("evidence-capture-started"');
+  const gateReleaseAfterStart = rustCommandsSource.indexOf(
+    "start_gate_guard.release()",
+    startedEmitAt,
+  );
+  assert.ok(
+    startedEmitAt >= 0 && gateReleaseAfterStart > startedEmitAt,
+    "evidence-capture-started must be emitted before the start gate opens",
+  );
+  const guardDeclarationAt = rustCommandsSource.indexOf("let start_gate_guard = StartGateGuard");
+  assert.ok(
+    guardDeclarationAt >= 0 && guardDeclarationAt < startedEmitAt,
+    "the start gate guard must be armed before the start command can early-return",
+  );
+}
+
+const captureContextSource = readFileSync(
+  path.join(ROOT, "src", "context", "CaptureContext.tsx"),
+  "utf8",
+);
+assert.match(
+  captureContextSource,
+  /applyCaptureStarted\(prev, finishedCaptureIdsRef\.current, status\)/,
+  "CaptureContext must ignore stale started responses for already-finished captures",
+);
+assert.match(
+  captureContextSource,
+  /applyCaptureStopped\(prev, status\)/,
+  "CaptureContext must remove only the matching capture generation",
+);
+assert.match(
+  captureContextSource,
+  /applyCapturePoll\(previous, finishedCaptureIdsRef\.current, polled\)/,
+  "status polling must not resurrect finished captures or drop newly started ones",
+);
+assert.match(
+  captureContextSource,
+  /rememberFinishedCapture\(/,
+  "finished capture ids must be remembered to guard late events",
+);
+assert.match(
+  captureContextSource,
+  /const alreadyFinished = finishedCaptureIdsRef\.current\.has\(status\.captureId\)/,
+  "the start response must not resurrect a capture that finished while the invoke was pending",
+);
 
 const captureControlSource = readFileSync(
   path.join(ROOT, "src", "components", "Layout", "CaptureControl.tsx"),
@@ -710,6 +913,59 @@ assert.match(captureBackend, /MIN_CAPTURE_MAX_BYTES: u64 = 64 \* 1024 \* 1024/);
 assert.match(captureBackend, /END_RECORD_RESERVE_BYTES/, "size limit must reserve room for the End record");
 assert.match(captureBackend, /side_channel_backpressure/, "side-channel overflow must become an explicit gap");
 assert.match(captureBackend, /unreported_gap_counts/, "close must account for undelivered transport gaps");
+assert.match(
+  captureBackend,
+  /struct CaptureIntakeQueue/,
+  "primary DataPlane events and side events must share one bounded FIFO intake",
+);
+assert.match(captureBackend, /fn push_primary\(/, "primary events must enter the shared intake");
+assert.match(captureBackend, /fn push_side\(/, "side events must enter the shared intake");
+assert.match(captureBackend, /fn run_primary_reader\(/, "a dedicated primary reader must feed the shared intake");
+assert.match(captureBackend, /IntakeWait::Drained/, "the writer must drain accepted primary and side events before End");
+assert.match(captureBackend, /primary_intake_backpressure/, "primary intake overflow must become an explicit gap");
+assert.match(
+  captureBackend,
+  /subscription\.close_admission\(\)/,
+  "the stop drain must fence producer admission before draining the accepted backlog",
+);
+assert.doesNotMatch(
+  captureBackend,
+  /while let Some\(side\) = side_queue\.try_pop\(\)/,
+  "the old writer must not drain the side queue ahead of the primary subscription",
+);
+assert.doesNotMatch(
+  captureBackend,
+  /drain_remaining_side_events/,
+  "the old side-only close-time drain must be replaced by the shared intake drain",
+);
+assert.match(captureBackend, /enum ReplayIntegrity/, "replay integrity must be an explicit state, not inferred from end_reason");
+assert.match(captureBackend, /rx_channels: Vec<String>/, "ReplayOpenResult must expose RX channels");
+assert.match(captureBackend, /pub fn replay_rx_channels\(/, "offline signal extraction must be able to list RX channels");
+assert.match(
+  captureBackend,
+  /ReplayStreamEvent::Data \{[\s\S]*?channel: item\.channel[\s\S]*?peer: item\.peer/,
+  "ReplayStreamEvent::Data must carry channel and peer from the archive",
+);
+assert.match(
+  captureBackend,
+  /trailing_gap/,
+  "offline extraction must append a trailing gap for a corrupt or unterminated tail",
+);
+
+const transportRuntimeSource = readFileSync(
+  path.join(ROOT, "src-tauri", "src", "transport", "runtime.rs"),
+  "utf8",
+);
+assert.match(
+  transportRuntimeSource,
+  /pub fn close_admission\(&self\) -> bool/,
+  "DataPlaneSubscription must expose an acknowledged admission close for bounded stop drains",
+);
+assert.match(
+  transportRuntimeSource,
+  /RuntimeCommand::CloseSubscription/,
+  "the transport actor must confirm subscription detach only after it can no longer publish",
+);
 
 for (const supported of ["serial", "ssh", "telnet", "network", "local-shell", "rtt"]) {
   const manifest = JSON.parse(readFileSync(

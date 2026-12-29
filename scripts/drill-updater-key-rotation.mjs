@@ -26,8 +26,8 @@
 // Run: npm run drill:updater-keys   (or: node scripts/drill-updater-key-rotation.mjs)
 
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -131,10 +131,19 @@ function createSignerRunner(acceptedPublicKey) {
   return { runner, calls };
 }
 
-function makeAsset(path) {
-  const asset = { name: basename(path), size: statSync(path).size };
+function makeAsset(path, id) {
+  const bytes = readFileSync(path);
+  // Mirror the modern GitHub release-asset shape the publish state machine
+  // verifies: stable asset id plus SHA-256 digest, with raw bytes kept only for
+  // the simulated asset-download endpoint and manifest verifier.
+  const asset = {
+    id,
+    name: basename(path),
+    size: bytes.length,
+    digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+  };
   Object.defineProperty(asset, "content", {
-    value: readFileSync(path),
+    value: bytes,
     enumerable: false,
     writable: true,
     configurable: true,
@@ -155,6 +164,7 @@ function createPublishWorld({ root, expectedSignerPublicKey }) {
     localTags: new Map(),
     releases: [],
     nextId: 500,
+    nextAssetId: 9000,
     calls: [],
     verifyLogs: [],
   };
@@ -180,7 +190,7 @@ function createPublishWorld({ root, expectedSignerPublicKey }) {
     return new Response(asset.content ?? "", { status: 200 });
   };
 
-  world.run = async (command, args) => {
+  world.run = async (command, args, context = {}) => {
     world.calls.push({ command, args, line: [command, ...args].join(" ") });
 
     if (command === "git") {
@@ -231,11 +241,16 @@ function createPublishWorld({ root, expectedSignerPublicKey }) {
         let method = "GET";
         let endpoint = null;
         const fields = {};
+        const headers = [];
         for (let index = 1; index < args.length; index += 1) {
           const arg = args[index];
           if (arg === "--paginate" || arg === "--slurp") continue;
           if (arg === "--method") {
             method = args[(index += 1)];
+            continue;
+          }
+          if (arg === "-H" || arg === "--header") {
+            headers.push(args[(index += 1)]);
             continue;
           }
           if (arg === "-F" || arg === "-f") {
@@ -258,6 +273,29 @@ function createPublishWorld({ root, expectedSignerPublicKey }) {
             (release) => release.tag_name === world.latestTag && release.draft !== true,
           );
           return latest ? ok(JSON.stringify(latest)) : fail(1, "gh: Not Found (HTTP 404)");
+        }
+        const assetMatch = endpoint?.match(/^repos\/[^/]+\/[^/]+\/releases\/assets\/([^/?]+)$/);
+        if (assetMatch && method === "GET") {
+          if (!headers.some((header) => /^Accept:\s*application\/octet-stream$/i.test(header))) {
+            return fail(1, "fake gh api: asset download requires Accept: application/octet-stream");
+          }
+          const assetId = decodeURIComponent(assetMatch[1]);
+          let found = null;
+          for (const release of world.releases) {
+            for (const asset of release.assets ?? []) {
+              if (asset && String(asset.id) === assetId) {
+                found = asset;
+                break;
+              }
+            }
+            if (found) break;
+          }
+          if (!found) return fail(1, "gh: Not Found (HTTP 404)");
+          if (context.stdoutFile) {
+            writeFileSync(context.stdoutFile, found.content ?? "");
+            return ok("");
+          }
+          return ok(String(found.content ?? ""));
         }
         const releaseMatch = endpoint?.match(/^repos\/[^/]+\/[^/]+\/releases\/([^/?]+)$/);
         if (releaseMatch) {
@@ -309,7 +347,7 @@ function createPublishWorld({ root, expectedSignerPublicKey }) {
           draft: options.draft === true,
           prerelease: options.prerelease === true,
           target_commitish: options.target,
-          assets: assetPaths.map(makeAsset),
+          assets: assetPaths.map((path) => makeAsset(path, world.nextAssetId++)),
         };
         world.releases.push(release);
         if (tag === CHANNEL_TAG) {
@@ -328,7 +366,7 @@ function createPublishWorld({ root, expectedSignerPublicKey }) {
         if (!release) return fail(1, "gh: Not Found (HTTP 404)");
         release.assets = Array.isArray(release.assets) ? release.assets : [];
         for (const path of paths) {
-          const asset = makeAsset(path);
+          const asset = makeAsset(path, world.nextAssetId++);
           const existing = release.assets.findIndex((entry) => entry.name === asset.name);
           if (existing >= 0) release.assets.splice(existing, 1);
           release.assets.push(asset);

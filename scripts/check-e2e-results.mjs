@@ -1,15 +1,54 @@
-// Gate the real-desktop E2E log so "the suite never ran" can never look like success.
+// Gate the real-desktop E2E log so "the suite never ran" or "a subset ran" can
+// never look like success.
 //
-// WebdriverIO exits 0 when zero tests execute (a failed session, an empty spec glob), and a
-// skipped/pending test would silently narrow coverage. This checks the mocha spec reporter's
-// summary instead of trusting the exit code alone.
+// WebdriverIO exits 0 when zero tests execute (a failed session, an empty spec
+// glob), and a skipped/pending test would silently narrow coverage. This checks
+// the mocha spec reporter's summary instead of trusting the exit code alone.
+//
+// The workflow must pass the expected passing count explicitly:
+//   node scripts/check-e2e-results.mjs <wdio-log> --expected <count>
+// A run with fewer OR more passing tests than expected fails closed, so adding
+// or dropping a test requires an explicit workflow update.
 
 import { readFileSync } from "node:fs";
 
-const logPath = process.argv[2];
-if (!logPath) {
-  console.error("Usage: node scripts/check-e2e-results.mjs <wdio-log>");
+const USAGE = "Usage: node scripts/check-e2e-results.mjs <wdio-log> --expected <count>";
+
+function usageError(message) {
+  console.error(message);
+  console.error(USAGE);
   process.exit(2);
+}
+
+const args = process.argv.slice(2);
+let logPath = null;
+let expectedPassing = null;
+for (let index = 0; index < args.length; index += 1) {
+  const arg = args[index];
+  let value = null;
+  if (arg === "--expected") {
+    if (index + 1 >= args.length) usageError("--expected requires a positive integer count.");
+    value = args[(index += 1)];
+  } else if (arg.startsWith("--expected=")) {
+    value = arg.slice("--expected=".length);
+  } else if (arg.startsWith("-")) {
+    usageError(`Unknown argument: ${arg}`);
+  } else if (logPath === null) {
+    logPath = arg;
+    continue;
+  } else {
+    usageError(`Unexpected argument: ${arg}`);
+  }
+  if (expectedPassing !== null) usageError("--expected may only be passed once.");
+  if (!/^[1-9]\d*$/.test(String(value ?? ""))) {
+    usageError(`--expected must be a positive integer count, got: ${String(value ?? "<empty>")}`);
+  }
+  expectedPassing = Number(value);
+}
+
+if (!logPath) usageError("Missing the WebdriverIO log path.");
+if (expectedPassing === null) {
+  usageError("An exact expected passing count is required; passing tests are no longer accepted with a >0 check alone.");
 }
 
 let log;
@@ -44,7 +83,11 @@ const infrastructure = [
 ];
 
 const problems = [];
-if (passing <= 0) problems.push("no test executed (0 passing)");
+if (passing === 0) {
+  problems.push("no test executed (0 passing)");
+} else if (passing !== expectedPassing) {
+  problems.push(`expected exactly ${expectedPassing} passing tests, observed ${passing}`);
+}
 if (failing > 0) problems.push(`${failing} failing`);
 if (pending > 0) problems.push(`${pending} pending/skipped tests`);
 if (skipped > 0) problems.push(`${skipped} skipped tests`);
@@ -58,4 +101,6 @@ if (problems.length > 0) {
   process.exit(1);
 }
 
-console.log(`E2E log proves ${passing} executed tests with no failures, skips, or pending cases.`);
+console.log(
+  `E2E log proves exactly ${passing} executed tests (expected ${expectedPassing}) with no failures, skips, or pending cases.`,
+);

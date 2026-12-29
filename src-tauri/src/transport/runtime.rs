@@ -16,6 +16,7 @@ const COMMAND_CAPACITY: usize = 256;
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 const STARTUP_BUFFER_LIMIT: usize = 64 * 1024;
 const SUBSCRIPTION_CAPACITY: usize = 256;
+const SUBSCRIPTION_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const EXCLUSIVE_LEASE_GAP_REASON: &str = "exclusive_lease";
 
 static MONO_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -239,6 +240,39 @@ impl DataPlaneSubscription {
             .lock()
             .ok()
             .and_then(|reason| reason.clone())
+    }
+
+    /// Close producer admission while keeping already-accepted events readable.
+    ///
+    /// Asks the transport actor to detach this subscription and waits (bounded by
+    /// [`SUBSCRIPTION_CLOSE_TIMEOUT`]) for the actor to confirm. After a `true` return no further
+    /// event can be published into this receiver, so a following `try_recv` drain is finite and
+    /// complete even while the transport keeps producing data. A `false` return means the actor
+    /// did not confirm in time (for example a driver blocked in a read); already-queued events are
+    /// still readable and [`Drop`] retries the detach.
+    pub fn close_admission(&self) -> bool {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + SUBSCRIPTION_CLOSE_TIMEOUT;
+        let mut command = RuntimeCommand::CloseSubscription {
+            id: self.id,
+            ack: ack_tx,
+        };
+        loop {
+            match self.command_tx.try_send(command) {
+                Ok(()) => break,
+                // The actor (and therefore the producer) is gone: admission is already closed.
+                Err(mpsc::TrySendError::Disconnected(_)) => return true,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    command = returned;
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        remaining > Duration::ZERO && ack_rx.recv_timeout(remaining).is_ok()
     }
 }
 
@@ -988,6 +1022,11 @@ enum RuntimeCommand {
     },
     Unsubscribe {
         id: u64,
+    },
+    /// Detach a subscription and confirm only after the actor can no longer publish into it.
+    CloseSubscription {
+        id: u64,
+        ack: mpsc::SyncSender<()>,
     },
     AcquireExclusive {
         owner_id: u64,
@@ -1752,6 +1791,13 @@ fn handle_command(
         }
         RuntimeCommand::Unsubscribe { id } => {
             state.subscribers.retain(|subscriber| subscriber.id != id);
+            CommandOutcome::Continue
+        }
+        RuntimeCommand::CloseSubscription { id, ack } => {
+            state.subscribers.retain(|subscriber| subscriber.id != id);
+            // Confirm only after the subscriber is gone: every event published for it is already in
+            // the receiver, and no later event can be sent, so the caller's drain is bounded.
+            let _ = ack.send(());
             CommandOutcome::Continue
         }
         RuntimeCommand::AcquireExclusive {

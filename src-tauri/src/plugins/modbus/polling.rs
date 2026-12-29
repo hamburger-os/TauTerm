@@ -40,7 +40,29 @@ pub struct WatchValue {
     pub updated_at_ms: u64,
 }
 
-pub type WatchSampleSink = Arc<dyn Fn(&str, f64) + Send + Sync>;
+/// One observation emitted by a Watch poll for the live signal pipeline.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WatchObservation {
+    /// The poll succeeded and produced a finite numeric sample for the row.
+    Value { channel: String, value: f64 },
+    /// The poll failed (timeout, exception, protocol/transport error, ...): the row's signal
+    /// channel receives an explicit gap instead of a silent hole or a repeated stale value.
+    Failed { channel: String },
+}
+
+pub type WatchSampleSink = Arc<dyn Fn(WatchObservation) + Send + Sync>;
+
+/// Signal channel label for a Watch row: its display name (trimmed), falling back to the unique
+/// row id when unnamed. `validate_rows` rejects duplicate effective labels so two rows can never
+/// silently collapse into one signal channel.
+fn watch_channel_label(row: &WatchRow) -> &str {
+    let name = row.name.trim();
+    if name.is_empty() {
+        row.id.as_str()
+    } else {
+        name
+    }
+}
 
 pub struct WatchScheduler {
     client: Arc<ModbusClient>,
@@ -61,8 +83,29 @@ impl WatchScheduler {
         }
     }
 
+    /// First effective signal-channel label shared by more than one row, if any.
+    ///
+    /// Watch rows are plotted by label, so distinct rows with the same label (including an
+    /// unnamed row whose id collides with another row's name) would silently merge into one
+    /// channel. Validation rejects that configuration up front.
+    pub fn duplicate_label(rows: &[WatchRow]) -> Option<String> {
+        let mut seen = std::collections::HashSet::with_capacity(rows.len());
+        for row in rows {
+            let label = watch_channel_label(row);
+            if !seen.insert(label) {
+                return Some(label.to_string());
+            }
+        }
+        None
+    }
+
     pub fn validate_rows(rows: &[WatchRow], mode: ModbusMode) -> Result<(), String> {
         let mut ids = std::collections::HashSet::with_capacity(rows.len());
+        if let Some(label) = Self::duplicate_label(rows) {
+            return Err(format!(
+                "duplicate watch row label '{label}': rows are plotted by label, give each row a distinct name"
+            ));
+        }
         for row in rows {
             if row.id.trim().is_empty() {
                 return Err("watch row id cannot be empty".into());
@@ -193,13 +236,19 @@ impl WatchScheduler {
                     }
                     let value = watch_value(row, &result);
                     if let Some(sink) = sample_sink.as_ref() {
-                        if let Some(num) = watch_numeric_sample(&value) {
-                            let label = if row.name.trim().is_empty() {
-                                row.id.as_str()
-                            } else {
-                                row.name.as_str()
-                            };
-                            sink(label, num);
+                        let channel = watch_channel_label(row);
+                        if value.status == TransactionStatus::Success {
+                            if let Some(num) = watch_numeric_sample(&value) {
+                                sink(WatchObservation::Value {
+                                    channel: channel.to_string(),
+                                    value: num,
+                                });
+                            }
+                        } else {
+                            // Failed transactions are explicit signal gaps for that row only.
+                            sink(WatchObservation::Failed {
+                                channel: channel.to_string(),
+                            });
                         }
                     }
                     values
@@ -473,6 +522,132 @@ mod tests {
         assert!(scheduler.is_running());
         scheduler.stop();
         assert!(!scheduler.is_running());
+        client.shutdown();
+    }
+
+    #[test]
+    fn watch_rows_reject_duplicate_labels_that_would_merge_signal_channels() {
+        let mut first = row("a", 1000);
+        first.name = "Holding 0".into();
+        let mut second = row("b", 1000);
+        second.name = " Holding 0 ".into();
+        assert_eq!(
+            WatchScheduler::duplicate_label(&[first.clone(), second.clone()]),
+            Some("Holding 0".to_string())
+        );
+        let error = WatchScheduler::validate_rows(&[first, second], ModbusMode::Rtu)
+            .expect_err("duplicate labels must be rejected");
+        assert!(error.contains("duplicate watch row label"), "{error}");
+
+        // Unnamed rows fall back to their unique row ids, so they remain distinct channels.
+        let mut unnamed_a = row("a", 1000);
+        unnamed_a.name.clear();
+        let mut unnamed_b = row("b", 1000);
+        unnamed_b.name.clear();
+        assert!(
+            WatchScheduler::validate_rows(&[unnamed_a.clone(), unnamed_b], ModbusMode::Rtu).is_ok()
+        );
+
+        // A label that collides with another row's id fallback is rejected too.
+        let mut named = row("c", 1000);
+        named.name = "a".into();
+        assert!(WatchScheduler::validate_rows(&[unnamed_a, named], ModbusMode::Rtu).is_err());
+    }
+
+    struct RespondingTcpDriver {
+        pending: Arc<Mutex<std::collections::VecDeque<Vec<u8>>>>,
+    }
+
+    impl BlockingByteStream for RespondingTcpDriver {
+        fn read(&mut self, buf: &mut [u8]) -> Result<ReadStatus, TransportError> {
+            if let Some(chunk) = self.pending.lock().unwrap().pop_front() {
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                return Ok(ReadStatus::Data(n));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            Ok(ReadStatus::Idle)
+        }
+
+        fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
+            // Modbus TCP read-holding-registers request: answer address 0 with value 42 and
+            // leave every other address unanswered so that row times out.
+            if data.len() >= 12 && data[7] == 0x03 && data[8] == 0 && data[9] == 0 {
+                let unit = data[6];
+                self.pending.lock().unwrap().push_back(vec![
+                    data[0], data[1], 0x00, 0x00, 0x00, 0x05, unit, 0x03, 0x02, 0x00, 0x2A,
+                ]);
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    fn read_holding_row(id: &str, name: &str, address: u16) -> WatchRow {
+        let mut row = row(id, 20);
+        row.name = name.into();
+        row.unit_id = 1;
+        row.request = ModbusRequest::ReadRegisters {
+            area: RegisterReadArea::HoldingRegisters,
+            address,
+            quantity: 1,
+        };
+        row
+    }
+
+    #[test]
+    fn watch_sink_reports_value_for_success_and_failed_observation_for_timeout() {
+        let config = ModbusConfig {
+            mode: ModbusMode::Tcp,
+            role: ModbusRole::Client,
+            response_timeout_ms: 30,
+            read_retries: 0,
+            ..Default::default()
+        };
+        let runtime = DataPlaneRuntime::spawn(Box::new(RespondingTcpDriver {
+            pending: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        }));
+        let client = Arc::new(ModbusClient::new(config.validated().unwrap(), runtime).unwrap());
+        let scheduler = WatchScheduler::new(client.clone());
+        scheduler
+            .set_rows(vec![
+                read_holding_row("ok-row", "OK channel", 0),
+                read_holding_row("fail-row", "Failed channel", 1),
+            ])
+            .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel::<WatchObservation>();
+        scheduler.start_with_sink(Some(Arc::new(move |observation| {
+            let _ = tx.send(observation);
+        })));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_value = None;
+        let mut saw_failure = None;
+        while Instant::now() < deadline && (saw_value.is_none() || saw_failure.is_none()) {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(WatchObservation::Value { channel, value }) => {
+                    saw_value = Some((channel, value))
+                }
+                Ok(WatchObservation::Failed { channel }) => saw_failure = Some(channel),
+                Err(_) => {}
+            }
+        }
+        assert_eq!(saw_value, Some(("OK channel".to_string(), 42.0)));
+        assert_eq!(
+            saw_failure.as_deref(),
+            Some("Failed channel"),
+            "a timed-out poll must be reported as a failed observation for that row"
+        );
+
+        scheduler.stop();
         client.shutdown();
     }
 }

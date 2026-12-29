@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { publishRelease } from "./publish-release.mjs";
+import { defaultCommandRunner, publishRelease } from "./publish-release.mjs";
 
 const REPO = "hamburger-os/TauTerm";
 const VERSION = "9.9.9";
@@ -19,12 +19,40 @@ const SOURCE_SHA = "a".repeat(40);
 const FOREIGN_TAG_SHA = "b".repeat(40);
 const PREVIOUS_LATEST = "v1.0.0";
 const ASSET_NAMES = ["TauTerm_9.9.9_x64-setup.exe", "latest.json"];
+const CHECKSUMS_NAME = "SHA256SUMS";
 const MARKER = "<!-- tauterm-release-run: 4242-1 -->";
 const PRERELEASE_VERSION = "9.9.10-rc.1";
 const PRERELEASE_TAG = `v${PRERELEASE_VERSION}`;
 const PRERELEASE_ASSET_NAMES = [`TauTerm_${PRERELEASE_VERSION}_x64-setup.exe`, "prerelease.json"];
 const CHANNEL_TAG = "updater-prerelease";
 const CHANNEL_MARKER = "<!-- tauterm-updater-channel: prerelease -->";
+
+function sha256Bytes(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function sha256Text(text) {
+  return sha256Bytes(Buffer.from(text, "utf8"));
+}
+
+function withChecksums(names) {
+  return [...names, CHECKSUMS_NAME].sort();
+}
+
+// Build a complete SHA256SUMS fixture, optionally dropping entries, overriding
+// a hash, adding unknown/self entries, or appending a malformed line.
+function checksumManifest(assetsDir, names, options = {}) {
+  const lines = [];
+  for (const name of [...names].sort()) {
+    if ((options.missing ?? []).includes(name)) continue;
+    const digest = options.override?.[name] ?? sha256Bytes(readFileSync(join(assetsDir, name)));
+    lines.push(`${digest}  ${name}`);
+  }
+  for (const name of options.extra ?? []) lines.push(`${sha256Text(`extra:${name}`)}  ${name}`);
+  if (options.self) lines.push(`${sha256Text(CHECKSUMS_NAME)}  ${CHECKSUMS_NAME}`);
+  if (options.raw) lines.push(options.raw);
+  return `${lines.join("\n")}\n`;
+}
 
 function manifestContent(version, channel) {
   return JSON.stringify({
@@ -93,12 +121,19 @@ function publishedRelease(overrides = {}) {
   };
 }
 
-function assetFromPath(path) {
-  const asset = { name: basename(path), size: statSync(path).size };
-  // The simulated release API exposes name/size like GitHub does; manifest
-  // bytes are kept for the fake channel download/verify commands only.
+function assetFromPath(path, id) {
+  const bytes = readFileSync(path);
+  const asset = {
+    id,
+    name: basename(path),
+    size: bytes.length,
+    digest: `sha256:${sha256Bytes(bytes)}`,
+  };
+  // The simulated release API exposes name/size/digest/id like GitHub does;
+  // raw bytes stay available only to the fake asset-download endpoint and to
+  // channel-manifest assertions that need the uploaded content.
   Object.defineProperty(asset, "content", {
-    value: readFileSync(path, "utf8"),
+    value: bytes.toString("utf8"),
     enumerable: false,
     writable: true,
     configurable: true,
@@ -118,6 +153,7 @@ function createWorld(initial = {}) {
     releases: (initial.releases ?? []).map((release) => structuredClone(release)),
     localTags: new Map(),
     nextReleaseId: initial.nextReleaseId ?? 500,
+    nextAssetId: initial.nextAssetId ?? 9000,
     tagCounter: 0,
     verificationFailures: new Set(initial.verificationFailures ?? []),
     onCall: initial.onCall ?? null,
@@ -130,7 +166,7 @@ function createWorld(initial = {}) {
     emitSignal: () => {},
   };
 
-  world.defaultRun = async (command, args) => {
+  world.defaultRun = async (command, args, context = {}) => {
     if (command === "git") {
       if (args[0] === "ls-remote" && args[1] === "origin") {
         const pattern = args[2];
@@ -192,11 +228,16 @@ function createWorld(initial = {}) {
         let method = "GET";
         let endpoint = null;
         const fields = {};
+        const headers = [];
         for (let index = 1; index < args.length; index += 1) {
           const arg = args[index];
           if (arg === "--paginate" || arg === "--slurp") continue;
           if (arg === "--method") {
             method = args[(index += 1)];
+            continue;
+          }
+          if (arg === "-H" || arg === "--header") {
+            headers.push(args[(index += 1)]);
             continue;
           }
           if (arg === "-F" || arg === "-f") {
@@ -221,6 +262,32 @@ function createWorld(initial = {}) {
           );
           if (!latest) return fail(1, "gh: Not Found (HTTP 404)");
           return ok(JSON.stringify(latest));
+        }
+        const assetMatch = endpoint?.match(
+          new RegExp(`^repos/${REPO.replace("/", "\\/")}/releases/assets/([^/?]+)$`),
+        );
+        if (assetMatch && method === "GET") {
+          if (!headers.some((header) => /^Accept:\s*application\/octet-stream$/i.test(header))) {
+            return fail(1, `fake gh api: asset download must request application/octet-stream (got ${headers.join(", ")})`);
+          }
+          const assetId = decodeURIComponent(assetMatch[1]);
+          let found = null;
+          for (const release of world.releases) {
+            for (const asset of release.assets ?? []) {
+              if (asset && String(asset.id) === assetId) {
+                found = asset;
+                break;
+              }
+            }
+            if (found) break;
+          }
+          if (!found) return fail(1, "gh: Not Found (HTTP 404)");
+          const content = found.content ?? "";
+          if (context.stdoutFile) {
+            writeFileSync(context.stdoutFile, content);
+            return ok("");
+          }
+          return ok(content);
         }
         const releaseMatch = endpoint?.match(new RegExp(`^repos/${REPO.replace("/", "\\/")}/releases/([^/?]+)$`));
         if (releaseMatch) {
@@ -271,7 +338,7 @@ function createWorld(initial = {}) {
         }
         if (!options.notesFile) return fail(1, "fake gh release create: missing --notes-file");
         const body = readFileSync(options.notesFile, "utf8");
-        const assets = assetPaths.map(assetFromPath);
+        const assets = assetPaths.map((path) => assetFromPath(path, world.nextAssetId++));
         const release = {
           id: world.nextReleaseId++,
           tag_name: tag,
@@ -309,7 +376,7 @@ function createWorld(initial = {}) {
         if (!release) return fail(1, "gh: Not Found (HTTP 404)");
         release.assets = Array.isArray(release.assets) ? release.assets : [];
         for (const path of paths) {
-          const asset = assetFromPath(path);
+          const asset = assetFromPath(path, world.nextAssetId++);
           const existing = release.assets.findIndex((entry) => entry.name === asset.name);
           if (existing >= 0 && !clobber) {
             return fail(1, `gh: asset ${asset.name} already exists (use --clobber)`);
@@ -434,13 +501,18 @@ function createWorld(initial = {}) {
   };
 
   world.run = async (command, args, context = {}) => {
-    const call = { command, args, line: [command, ...args].join(" ") };
+    const call = {
+      command,
+      args,
+      line: [command, ...args].join(" "),
+      stdoutFile: context.stdoutFile ?? null,
+    };
     world.calls.push(call);
     if (world.onCall) {
-      const handled = await world.onCall({ call, world });
+      const handled = await world.onCall({ call, world, context });
       if (handled !== undefined) return handled;
     }
-    return world.defaultRun(command, args);
+    return world.defaultRun(command, args, context);
   };
 
   return world;
@@ -483,6 +555,13 @@ async function withSetup(initial, fn) {
     initial.assetNames ?? (version === VERSION ? ASSET_NAMES : version === PRERELEASE_VERSION ? PRERELEASE_ASSET_NAMES : []);
   for (const name of assetNames) {
     writeFileSync(join(assets, name), assetContent(name, version, channel));
+  }
+  if (initial.checksums !== "missing") {
+    const manifest =
+      typeof initial.checksums === "function"
+        ? initial.checksums({ assetNames, assets })
+        : checksumManifest(assets, assetNames, initial.checksums ?? {});
+    writeFileSync(join(assets, CHECKSUMS_NAME), manifest, "utf8");
   }
   try {
     const world = createWorld(initial);
@@ -543,13 +622,33 @@ scenario("stable release is published, verified and promoted to latest", async (
     assert.ok(release.body.endsWith(`${MARKER}\n`), "release body must carry this run's marker");
     assert.deepEqual(
       release.assets.map((asset) => asset.name).sort(),
-      [...ASSET_NAMES].sort(),
+      withChecksums(ASSET_NAMES),
     );
     assert.deepEqual([...world.remoteTags.keys()], [`refs/tags/${TAG}`]);
     assert.equal(world.remoteTags.get(`refs/tags/${TAG}`).peeledSha, SOURCE_SHA);
     assert.equal(result.rollback.attempted, false);
     assert.equal(countCalls(world, isReleaseDelete), 0);
     assert.equal(countCalls(world, isTagDelete), 0);
+    assert.ok(
+      logs.some((line) =>
+        line.includes("Local SHA256SUMS covers all 2 staged release asset(s) and matches their bytes."),
+      ),
+    );
+    assert.ok(
+      logs.some((line) =>
+        line.includes(
+          "Verified 3 uploaded release asset(s) against local bytes: 3 via GitHub digest, 0 via download+hash.",
+        ),
+      ),
+    );
+    const uploadVerifyLogIndex = logs.findIndex((line) =>
+      line.includes("Verified 3 uploaded release asset(s) against local bytes"),
+    );
+    const makePublicLogIndex = logs.findIndex((line) => line.includes("draft=false"));
+    assert.ok(
+      uploadVerifyLogIndex >= 0 && makePublicLogIndex > uploadVerifyLogIndex,
+      "uploaded assets must be verified before the release is made public",
+    );
 
     const verifyCalls = world.calls.filter(isVerify);
     assert.equal(verifyCalls.length, 2);
@@ -597,7 +696,7 @@ scenario("prerelease publishes prerelease.json and a dedicated channel pointer w
     assert.ok(release.body.includes("<!-- tauterm-release-run: 4242-1 -->"));
     assert.deepEqual(
       release.assets.map((asset) => asset.name).sort(),
-      [...PRERELEASE_ASSET_NAMES].sort(),
+      withChecksums(PRERELEASE_ASSET_NAMES),
     );
     assert.equal(release.assets.some((asset) => asset.name === "latest.json"), false);
 
@@ -938,6 +1037,305 @@ scenario("uploaded asset set mismatch fails verification and rolls back", async 
       const { result } = await runPublish(world, root);
       assert.equal(result.status, "failed");
       assert.match(result.error, /Uploaded release asset set differs/);
+      assertCleanRemote(world);
+      assert.equal(countCalls(world, isReleaseDelete), 1);
+      assert.equal(countCalls(world, isTagDelete), 1);
+    },
+  );
+});
+
+scenario("real command runner redirects binary stdout to stdoutFile without text decoding", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tauterm-publish-runner-"));
+  try {
+    const outPath = join(dir, "asset.bin");
+    const bytes = [0x00, 0x01, 0x7f, 0x80, 0xff, 0xfe, 0x0d, 0x0a];
+    const result = await defaultCommandRunner()(
+      process.execPath,
+      [
+        "-e",
+        `process.stdout.write(Buffer.from([${bytes.join(",")}])); process.stderr.write("binary fixture");`,
+      ],
+      { stdoutFile: outPath },
+    );
+    assert.equal(result.status, 0);
+    assert.equal(result.stderr, "binary fixture");
+    assert.equal(result.stdout, "");
+    assert.deepEqual([...readFileSync(outPath)], bytes);
+    assert.equal(
+      createHash("sha256").update(readFileSync(outPath)).digest("hex"),
+      createHash("sha256").update(Buffer.from(bytes)).digest("hex"),
+    );
+
+    const failing = await defaultCommandRunner()(
+      process.execPath,
+      ["-e", 'process.stdout.write("partial"); process.exit(7);'],
+      { stdoutFile: join(dir, "partial.bin") },
+    );
+    assert.equal(failing.status, 7);
+    assert.equal(readFileSync(join(dir, "partial.bin"), "utf8"), "partial");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Local SHA256SUMS coverage and post-upload asset verification
+// ---------------------------------------------------------------------------
+
+scenario("missing local SHA256SUMS fails before any command or remote mutation", async () => {
+  await withSetup({ checksums: "missing" }, async ({ world, root }) => {
+    const { result } = await runPublish(world, root);
+    assert.equal(result.status, "failed");
+    assert.equal(result.exitCode, 1);
+    assert.match(result.error, /missing SHA256SUMS/);
+    assert.equal(world.calls.length, 0, "local checksum validation must run before any command");
+    assert.equal(result.rollback.attempted, false);
+    assert.equal(world.localTags.size, 0);
+    assert.equal(world.remoteTags.size, 0);
+    assert.equal(world.releases.length, 0);
+  });
+});
+
+scenario("local SHA256SUMS missing an asset is rejected before any command", async () => {
+  await withSetup(
+    {
+      checksums: ({ assetNames, assets }) =>
+        checksumManifest(assets, assetNames, { missing: ["latest.json"] }),
+    },
+    async ({ world, root }) => {
+      const { result } = await runPublish(world, root);
+      assert.equal(result.status, "failed");
+      assert.equal(result.exitCode, 1);
+      assert.match(result.error, /SHA256SUMS does not cover staged release asset\(s\): latest\.json/);
+      assert.equal(world.calls.length, 0);
+      assert.equal(result.rollback.attempted, false);
+      assert.equal(world.localTags.size, 0);
+    },
+  );
+});
+
+scenario("local SHA256SUMS hash mismatch is rejected before any command", async () => {
+  await withSetup(
+    {
+      checksums: ({ assetNames, assets }) =>
+        checksumManifest(assets, assetNames, {
+          override: { [ASSET_NAMES[0]]: "0".repeat(64) },
+        }),
+    },
+    async ({ world, root }) => {
+      const { result } = await runPublish(world, root);
+      assert.equal(result.status, "failed");
+      assert.equal(result.exitCode, 1);
+      assert.match(
+        result.error,
+        /SHA256SUMS entry for TauTerm_9\.9\.9_x64-setup\.exe does not match the staged bytes/,
+      );
+      assert.equal(world.calls.length, 0);
+      assert.equal(result.rollback.attempted, false);
+    },
+  );
+});
+
+scenario("malformed, unknown or self-referential SHA256SUMS entries fail before any command", async () => {
+  const cases = [
+    { label: "malformed line", options: { raw: "not a checksum line" }, pattern: /is malformed/ },
+    { label: "unknown asset", options: { extra: ["stray.bin"] }, pattern: /not a staged release asset/ },
+    { label: "self entry", options: { self: true }, pattern: /must not list itself/ },
+  ];
+  for (const entry of cases) {
+    await withSetup(
+      {
+        checksums: ({ assetNames, assets }) => checksumManifest(assets, assetNames, entry.options),
+      },
+      async ({ world, root }) => {
+        const { result } = await runPublish(world, root);
+        assert.equal(result.status, "failed", entry.label);
+        assert.equal(result.exitCode, 1, entry.label);
+        assert.match(result.error, entry.pattern, entry.label);
+        assert.equal(world.calls.length, 0, `${entry.label}: no command may run`);
+        assert.equal(result.rollback.attempted, false, entry.label);
+      },
+    );
+  }
+});
+
+scenario("a tampered com0com corresponding-source archive is rejected before any command", async () => {
+  await withSetup(
+    { assetNames: [...ASSET_NAMES, "com0com-3.0.0.0-source.zip"] },
+    async ({ world, root }) => {
+      const { result } = await runPublish(world, root);
+      assert.equal(result.status, "failed");
+      assert.equal(result.exitCode, 1);
+      assert.match(result.error, /Pinned com0com corresponding source verification failed:.*SHA-256 mismatch/);
+      assert.equal(world.calls.length, 0, "the pin must be checked before any command");
+      assert.equal(result.rollback.attempted, false);
+      assert.equal(world.localTags.size, 0);
+      assert.equal(world.releases.length, 0);
+    },
+  );
+});
+
+scenario("uploaded asset digest mismatch blocks promotion and rolls back", async () => {
+  await withSetup(
+    {
+      onCall: async ({ call, world }) => {
+        if (!isReleaseCreate(call)) return undefined;
+        const created = await world.defaultRun(call.command, call.args);
+        const asset = world.releases.at(-1).assets.find((entry) => entry.name === ASSET_NAMES[0]);
+        asset.digest = `sha256:${"0".repeat(64)}`;
+        return created;
+      },
+    },
+    async ({ world, root }) => {
+      const { result, logs } = await runPublish(world, root);
+      assert.equal(result.status, "failed");
+      assert.equal(result.exitCode, 1);
+      assert.match(result.error, /SHA-256 mismatch: GitHub reports 0{64}/);
+      assertCleanRemote(world);
+      assert.equal(countCalls(world, isReleaseDelete), 1);
+      assert.equal(countCalls(world, isTagDelete), 1);
+      assert.equal(
+        world.calls.some(
+          (call) => call.command === "gh" && call.args[0] === "api" && call.args[2] === "PATCH",
+        ),
+        false,
+        "a mismatched draft must never be made public",
+      );
+      assert.equal(countCalls(world, isVerify), 0);
+      assert.ok(logs.some((line) => line.includes("original exit status 1 is preserved")));
+    },
+  );
+});
+
+scenario("uploaded asset size mismatch blocks promotion and rolls back", async () => {
+  await withSetup(
+    {
+      onCall: async ({ call, world }) => {
+        if (!isReleaseCreate(call)) return undefined;
+        const created = await world.defaultRun(call.command, call.args);
+        const asset = world.releases.at(-1).assets.find((entry) => entry.name === ASSET_NAMES[0]);
+        asset.size += 1;
+        return created;
+      },
+    },
+    async ({ world, root }) => {
+      const { result } = await runPublish(world, root);
+      assert.equal(result.status, "failed");
+      assert.match(result.error, /size mismatch: remote \d+ bytes, local \d+ bytes/);
+      assertCleanRemote(world);
+      assert.equal(countCalls(world, isReleaseDelete), 1);
+      assert.equal(countCalls(world, isTagDelete), 1);
+      assert.equal(
+        world.calls.some(
+          (call) => call.command === "gh" && call.args[0] === "api" && call.args[2] === "PATCH",
+        ),
+        false,
+      );
+    },
+  );
+});
+
+scenario("missing GitHub asset digest falls back to downloading and hashing every uploaded asset", async () => {
+  await withSetup(
+    {
+      onCall: async ({ call, world }) => {
+        if (!isReleaseCreate(call)) return undefined;
+        const created = await world.defaultRun(call.command, call.args);
+        for (const asset of world.releases.at(-1).assets) delete asset.digest;
+        return created;
+      },
+    },
+    async ({ world, root }) => {
+      const { result, logs } = await runPublish(world, root);
+      assert.equal(result.status, "published", logs.join("\n"));
+      assert.equal(result.exitCode, 0);
+      assert.equal(world.latestTag, TAG);
+      const downloads = world.calls.filter(
+        (call) =>
+          call.command === "gh" &&
+          call.args[0] === "api" &&
+          call.args.some((arg) => arg.includes("/releases/assets/")),
+      );
+      assert.equal(
+        downloads.length,
+        3,
+        "every uploaded asset (including SHA256SUMS) must be downloaded and hashed",
+      );
+      for (const call of downloads) {
+        assert.ok(call.args.includes("Accept: application/octet-stream"));
+        assert.ok(call.stdoutFile, "download must stream binary stdout into a file");
+      }
+      assert.equal(downloads.length, new Set(downloads.map((call) => call.stdoutFile)).size);
+      assert.equal(
+        logs.filter((line) => line.includes("by downloading and hashing")).length,
+        3,
+      );
+      assert.ok(
+        logs.some((line) =>
+          line.includes(
+            "Verified 3 uploaded release asset(s) against local bytes: 0 via GitHub digest, 3 via download+hash.",
+          ),
+        ),
+      );
+      const lastDownloadIndex = world.calls.indexOf(downloads.at(-1));
+      const makePublicIndex = world.calls.findIndex(
+        (call) =>
+          call.command === "gh" &&
+          call.args[0] === "api" &&
+          call.args[2] === "PATCH" &&
+          call.args.includes("-F") &&
+          call.args.includes("draft=false"),
+      );
+      assert.ok(makePublicIndex > lastDownloadIndex, "downloaded verification must finish before promotion");
+    },
+  );
+});
+
+scenario("missing digest with tampered downloaded bytes fails closed and rolls back", async () => {
+  await withSetup(
+    {
+      onCall: async ({ call, world }) => {
+        if (!isReleaseCreate(call)) return undefined;
+        const created = await world.defaultRun(call.command, call.args);
+        for (const asset of world.releases.at(-1).assets) delete asset.digest;
+        const asset = world.releases.at(-1).assets.find((entry) => entry.name === ASSET_NAMES[0]);
+        asset.content = "tampered upload bytes";
+        return created;
+      },
+    },
+    async ({ world, root }) => {
+      const { result, logs } = await runPublish(world, root);
+      assert.equal(result.status, "failed");
+      assert.match(
+        result.error,
+        /Downloaded release asset TauTerm_9\.9\.9_x64-setup\.exe does not match the local verified bytes/,
+      );
+      assertCleanRemote(world);
+      assert.equal(countCalls(world, isReleaseDelete), 1);
+      assert.equal(countCalls(world, isTagDelete), 1);
+      assert.equal(countCalls(world, isVerify), 0);
+      assert.equal(world.latestTag, PREVIOUS_LATEST);
+      assert.ok(logs.some((line) => line.includes("original exit status 1 is preserved")));
+    },
+  );
+});
+
+scenario("missing digest without a usable asset id fails closed", async () => {
+  await withSetup(
+    {
+      onCall: async ({ call, world }) => {
+        if (!isReleaseCreate(call)) return undefined;
+        const created = await world.defaultRun(call.command, call.args);
+        const asset = world.releases.at(-1).assets.find((entry) => entry.name === ASSET_NAMES[0]);
+        delete asset.digest;
+        delete asset.id;
+        return created;
+      },
+    },
+    async ({ world, root }) => {
+      const { result } = await runPublish(world, root);
+      assert.equal(result.status, "failed");
+      assert.match(result.error, /neither a GitHub digest nor a usable asset id/);
       assertCleanRemote(world);
       assert.equal(countCalls(world, isReleaseDelete), 1);
       assert.equal(countCalls(world, isTagDelete), 1);

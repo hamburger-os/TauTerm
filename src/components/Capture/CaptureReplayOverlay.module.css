@@ -83,6 +83,26 @@
   font-weight: 600;
 }
 
+.integrityBadge {
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--control-surface-border);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.integrityClean {
+  color: var(--spectrum-green);
+  border-color: var(--spectrum-green);
+}
+
+.integrityWarn {
+  color: var(--spectrum-yellow);
+  border-color: var(--spectrum-yellow);
+}
+
 .headerActions {
   display: inline-flex;
   align-items: center;
@@ -459,6 +479,12 @@
 .offlineProfileSelect {
   flex: 1;
   min-width: 0;
+  font-size: var(--text-xs);
+}
+
+.offlineChannelSelect {
+  flex: 0 1 180px;
+  min-width: 110px;
   font-size: var(--text-xs);
 }
 

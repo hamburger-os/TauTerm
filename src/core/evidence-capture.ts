@@ -6,6 +6,8 @@
  * protocol-inspector handoff rules.
  */
 
+import type { ReplayIntegrity } from "./generated/ReplayIntegrity";
+
 export type ReplayEventKind = "rx" | "tx" | "gap" | "marker" | "control" | "end";
 
 export const REPLAY_FILTER_KINDS: readonly ReplayEventKind[] = [
@@ -26,6 +28,116 @@ export function resolveReplayKindFilter(
 ): ReplayEventKind[] | null {
   const active = REPLAY_FILTER_KINDS.filter(kind => selected.has(kind));
   return active.length === REPLAY_FILTER_KINDS.length ? null : [...active];
+}
+
+/**
+ * Explicit replay integrity helpers. An archive is only "complete" when the writer proved a clean,
+ * explicit End; live snapshots, End-less archives and corrupt stops must stay visibly flagged.
+ */
+export function isReplayIntegrityComplete(integrity: ReplayIntegrity): boolean {
+  return integrity === "clean_ended";
+}
+
+/** True whenever the replay UI must warn that the archive is not a lossless complete capture. */
+export function replayIntegrityNeedsWarning(integrity: ReplayIntegrity): boolean {
+  return !isReplayIntegrityComplete(integrity);
+}
+
+/**
+ * Resolve which RX channel offline signal extraction should target.
+ *
+ * Multi-channel archives default to the first channel in archive order and always pass an explicit
+ * name so the backend never silently merges logical streams. Single-channel archives pass their sole
+ * channel name; channel-less archives return `null` (all RX data belongs to one unnamed stream).
+ */
+export function resolveReplayRxChannel(
+  rxChannels: readonly string[],
+  selected: string | null | undefined,
+): string | null {
+  if (rxChannels.length === 0) return null;
+  if (selected && rxChannels.includes(selected)) return selected;
+  return rxChannels[0] ?? null;
+}
+
+/** The channel selector is only rendered when more than one RX channel exists. */
+export function needsReplayRxChannelSelector(rxChannels: readonly string[]): boolean {
+  return rxChannels.length > 1;
+}
+
+export interface CaptureLifecycleStatus {
+  captureId: string;
+  sessionId: string;
+  active: boolean;
+}
+
+/**
+ * Apply a `started` event (or the start command response) to the active capture map.
+ *
+ * A capture that already stopped must never be resurrected: when `stopped` arrives before the
+ * `start` invoke resolves, its id is in `finishedCaptureIds` and the stale "active" status is
+ * ignored. `active === false` statuses are not active captures either.
+ */
+export function applyCaptureStarted<T extends CaptureLifecycleStatus>(
+  active: Record<string, T>,
+  finishedCaptureIds: ReadonlySet<string>,
+  status: T,
+): Record<string, T> {
+  if (!status.active || finishedCaptureIds.has(status.captureId)) return active;
+  return { ...active, [status.sessionId]: status };
+}
+
+/** Remove an active capture only when `stopped` is for the same capture generation. */
+export function applyCaptureStopped<T extends CaptureLifecycleStatus>(
+  active: Record<string, T>,
+  status: T,
+): Record<string, T> {
+  const current = active[status.sessionId];
+  if (!current || current.captureId !== status.captureId) return active;
+  const next = { ...active };
+  delete next[status.sessionId];
+  return next;
+}
+
+/**
+ * Merge a live-status poll into the active map without resurrecting stopped captures or dropping a
+ * capture whose `started` event arrived after the poll snapshot was taken.
+ */
+export function applyCapturePoll<T extends CaptureLifecycleStatus>(
+  active: Record<string, T>,
+  finishedCaptureIds: ReadonlySet<string>,
+  polled: readonly T[],
+): Record<string, T> {
+  const next: Record<string, T> = {};
+  for (const status of polled) {
+    if (!status.active || finishedCaptureIds.has(status.captureId)) continue;
+    next[status.sessionId] = status;
+  }
+  for (const status of Object.values(active)) {
+    if (finishedCaptureIds.has(status.captureId)) continue;
+    if (!next[status.sessionId]) next[status.sessionId] = status;
+  }
+  return next;
+}
+
+/**
+ * Remember recently finished capture ids (bounded, insertion-ordered) so late `started` events and
+ * stale status polls cannot bring a finished capture back as active.
+ */
+export function rememberFinishedCapture(
+  finishedCaptureIds: ReadonlySet<string>,
+  captureId: string,
+  limit = 32,
+): Set<string> {
+  const next = new Set(finishedCaptureIds);
+  next.delete(captureId);
+  next.add(captureId);
+  const maxEntries = Math.max(1, Math.floor(limit));
+  while (next.size > maxEntries) {
+    const oldest = next.values().next().value;
+    if (oldest === undefined) break;
+    next.delete(oldest);
+  }
+  return next;
 }
 
 export type ReplaySpeed = 0.5 | 1 | 2 | 5 | "instant";

@@ -1,20 +1,53 @@
 /**
  * Pure Signal Plotter domain logic: built-in ExtractorProfile presets, viewport math,
- * zoom/pan clamping, O(log N) nearest-sample lookup, and compact value formatting.
+ * zoom/pan clamping, O(log N) nearest-sample lookup, gap-aware series segmentation,
+ * and compact value formatting.
  */
 
 import type { ExtractorConfig } from "./generated/ExtractorConfig.ts";
 import type { FramingMode } from "./generated/FramingMode.ts";
 import type { SignalChannelSnapshot } from "./generated/SignalChannelSnapshot.ts";
+import type { SignalGap } from "./generated/SignalGap.ts";
 import type { SignalPoint } from "./generated/SignalPoint.ts";
+import {
+  BINARY_DATA_TYPES,
+  BINARY_ENDIANS,
+  DEFAULT_BINARY_DATA_TYPE,
+  DEFAULT_BINARY_ENDIAN,
+  DEFAULT_CSV_DELIMITER,
+  DEFAULT_DELIMITER_END_HEX,
+  DEFAULT_DELIMITER_START_HEX,
+  DEFAULT_FIXED_LENGTH,
+  DEFAULT_FRAMING_MAX_BYTES,
+  DEFAULT_KEY_VALUE_AUTO_DISCOVER,
+  DEFAULT_LINE_DELIMITER,
+  DEFAULT_SIGNAL_OFFSET,
+  DEFAULT_SIGNAL_SCALE,
+  MAX_CSV_DELIMITER_BYTES,
+  MAX_FIXED_LENGTH,
+  MAX_FRAMING_MAX_BYTES,
+  MAX_LINE_DELIMITER_BYTES,
+  MAX_REGEX_PATTERN_LEN,
+  MAX_SIGNAL_CHANNELS,
+  MIN_FIXED_LENGTH,
+  MIN_FRAMING_MAX_BYTES,
+} from "./generated/SignalLimits.ts";
 
 export const EXTRACTOR_PROFILES_CONFIG_KEY = "assets.v2.extractor_profiles";
-export const MAX_SIGNAL_CHANNELS = 8;
-export const MIN_FRAMING_MAX_BYTES = 16;
-export const MAX_FRAMING_MAX_BYTES = 64 * 1024;
-export const MAX_REGEX_PATTERN_LEN = 512;
-export const BINARY_DATA_TYPES = ["i8", "u8", "i16", "u16", "i32", "u32", "f32", "f64"] as const;
-export const BINARY_ENDIANS = ["little", "big"] as const;
+
+/**
+ * Re-export the Rust-owned limits and enum lists under their historical names so
+ * existing UI imports keep working without duplicating numbers in TypeScript.
+ * `src/core/generated/SignalLimits.ts` is the single source of truth.
+ */
+export {
+  BINARY_DATA_TYPES,
+  BINARY_ENDIANS,
+  MAX_FRAMING_MAX_BYTES,
+  MAX_REGEX_PATTERN_LEN,
+  MAX_SIGNAL_CHANNELS,
+  MIN_FRAMING_MAX_BYTES,
+};
 
 export interface ExtractorProfile {
   id: string;
@@ -73,22 +106,22 @@ export const BUILTIN_EXTRACTOR_PROFILES: readonly ExtractorProfile[] = [
     id: "builtin-kv-auto",
     name: "plotter.presets.keyValue",
     builtin: true,
-    framing: { kind: "line", delimiter: "\n", maxBytes: 16384 },
-    extractor: { kind: "key_value", autoDiscover: true, keys: [] },
+    framing: { kind: "line", delimiter: DEFAULT_LINE_DELIMITER, maxBytes: DEFAULT_FRAMING_MAX_BYTES },
+    extractor: { kind: "key_value", autoDiscover: DEFAULT_KEY_VALUE_AUTO_DISCOVER, keys: [] },
     updatedAt: 0,
   },
   {
     id: "builtin-csv-3ch",
     name: "plotter.presets.csv",
     builtin: true,
-    framing: { kind: "line", delimiter: "\n", maxBytes: 16384 },
+    framing: { kind: "line", delimiter: DEFAULT_LINE_DELIMITER, maxBytes: DEFAULT_FRAMING_MAX_BYTES },
     extractor: {
       kind: "csv",
-      delimiter: ",",
+      delimiter: DEFAULT_CSV_DELIMITER,
       columns: [
-        { index: 0, name: "ch1", scale: 1, offset: 0 },
-        { index: 1, name: "ch2", scale: 1, offset: 0 },
-        { index: 2, name: "ch3", scale: 1, offset: 0 },
+        { index: 0, name: "ch1", scale: DEFAULT_SIGNAL_SCALE, offset: DEFAULT_SIGNAL_OFFSET },
+        { index: 1, name: "ch2", scale: DEFAULT_SIGNAL_SCALE, offset: DEFAULT_SIGNAL_OFFSET },
+        { index: 2, name: "ch3", scale: DEFAULT_SIGNAL_SCALE, offset: DEFAULT_SIGNAL_OFFSET },
       ],
     },
     updatedAt: 0,
@@ -97,13 +130,13 @@ export const BUILTIN_EXTRACTOR_PROFILES: readonly ExtractorProfile[] = [
     id: "builtin-json-sensor",
     name: "plotter.presets.json",
     builtin: true,
-    framing: { kind: "line", delimiter: "\n", maxBytes: 16384 },
+    framing: { kind: "line", delimiter: DEFAULT_LINE_DELIMITER, maxBytes: DEFAULT_FRAMING_MAX_BYTES },
     extractor: {
       kind: "json",
       fields: [
-        { path: "temp", name: "temp", scale: 1, offset: 0 },
-        { path: "hum", name: "hum", scale: 1, offset: 0 },
-        { path: "volt", name: "volt", scale: 1, offset: 0 },
+        { path: "temp", name: "temp", scale: DEFAULT_SIGNAL_SCALE, offset: DEFAULT_SIGNAL_OFFSET },
+        { path: "hum", name: "hum", scale: DEFAULT_SIGNAL_SCALE, offset: DEFAULT_SIGNAL_OFFSET },
+        { path: "volt", name: "volt", scale: DEFAULT_SIGNAL_SCALE, offset: DEFAULT_SIGNAL_OFFSET },
       ],
     },
     updatedAt: 0,
@@ -112,12 +145,26 @@ export const BUILTIN_EXTRACTOR_PROFILES: readonly ExtractorProfile[] = [
     id: "builtin-binary-u16-le",
     name: "plotter.presets.binary",
     builtin: true,
-    framing: { kind: "fixed_length", length: 4 },
+    framing: { kind: "fixed_length", length: DEFAULT_FIXED_LENGTH },
     extractor: {
       kind: "binary_offset",
       fields: [
-        { offset: 0, dataType: "u16", endian: "little", name: "ch1", scale: 1, offsetValue: 0 },
-        { offset: 2, dataType: "u16", endian: "little", name: "ch2", scale: 1, offsetValue: 0 },
+        {
+          offset: 0,
+          dataType: DEFAULT_BINARY_DATA_TYPE,
+          endian: DEFAULT_BINARY_ENDIAN,
+          name: "ch1",
+          scale: DEFAULT_SIGNAL_SCALE,
+          offsetValue: DEFAULT_SIGNAL_OFFSET,
+        },
+        {
+          offset: 2,
+          dataType: DEFAULT_BINARY_DATA_TYPE,
+          endian: DEFAULT_BINARY_ENDIAN,
+          name: "ch2",
+          scale: DEFAULT_SIGNAL_SCALE,
+          offsetValue: DEFAULT_SIGNAL_OFFSET,
+        },
       ],
     },
     updatedAt: 0,
@@ -147,11 +194,16 @@ export function parseHexSequence(input: string): number[] | null {
 export function defaultFramingForKind(kind: FramingMode["kind"]): FramingMode {
   switch (kind) {
     case "line":
-      return { kind: "line", delimiter: "\n", maxBytes: 16 * 1024 };
+      return { kind: "line", delimiter: DEFAULT_LINE_DELIMITER, maxBytes: DEFAULT_FRAMING_MAX_BYTES };
     case "delimiter":
-      return { kind: "delimiter", startHex: "AA 55", endHex: "0D 0A", maxBytes: 16 * 1024 };
+      return {
+        kind: "delimiter",
+        startHex: DEFAULT_DELIMITER_START_HEX,
+        endHex: DEFAULT_DELIMITER_END_HEX,
+        maxBytes: DEFAULT_FRAMING_MAX_BYTES,
+      };
     case "fixed_length":
-      return { kind: "fixed_length", length: 4 };
+      return { kind: "fixed_length", length: DEFAULT_FIXED_LENGTH };
     case "pass_through":
       return { kind: "pass_through" };
   }
@@ -160,35 +212,42 @@ export function defaultFramingForKind(kind: FramingMode["kind"]): FramingMode {
 export function defaultExtractorForKind(kind: ExtractorConfig["kind"]): ExtractorConfig {
   switch (kind) {
     case "key_value":
-      return { kind: "key_value", autoDiscover: true, keys: [] };
+      return { kind: "key_value", autoDiscover: DEFAULT_KEY_VALUE_AUTO_DISCOVER, keys: [] };
     case "csv":
       return {
         kind: "csv",
-        delimiter: ",",
+        delimiter: DEFAULT_CSV_DELIMITER,
         columns: [
-          { index: 0, name: "ch1", scale: 1, offset: 0 },
-          { index: 1, name: "ch2", scale: 1, offset: 0 },
+          { index: 0, name: "ch1", scale: DEFAULT_SIGNAL_SCALE, offset: DEFAULT_SIGNAL_OFFSET },
+          { index: 1, name: "ch2", scale: DEFAULT_SIGNAL_SCALE, offset: DEFAULT_SIGNAL_OFFSET },
         ],
       };
     case "json":
       return {
         kind: "json",
         fields: [
-          { path: "temp", name: "temp", scale: 1, offset: 0 },
-          { path: "volt", name: "volt", scale: 1, offset: 0 },
+          { path: "temp", name: "temp", scale: DEFAULT_SIGNAL_SCALE, offset: DEFAULT_SIGNAL_OFFSET },
+          { path: "volt", name: "volt", scale: DEFAULT_SIGNAL_SCALE, offset: DEFAULT_SIGNAL_OFFSET },
         ],
       };
     case "regex":
       return {
         kind: "regex",
         pattern: "temp=([+-]?\\d+(?:\\.\\d+)?)",
-        channels: [{ group: 1, name: "val", scale: 1, offset: 0 }],
+        channels: [{ group: 1, name: "val", scale: DEFAULT_SIGNAL_SCALE, offset: DEFAULT_SIGNAL_OFFSET }],
       };
     case "binary_offset":
       return {
         kind: "binary_offset",
         fields: [
-          { offset: 0, dataType: "u16", endian: "little", name: "ch1", scale: 1, offsetValue: 0 },
+          {
+            offset: 0,
+            dataType: DEFAULT_BINARY_DATA_TYPE,
+            endian: DEFAULT_BINARY_ENDIAN,
+            name: "ch1",
+            scale: DEFAULT_SIGNAL_SCALE,
+            offsetValue: DEFAULT_SIGNAL_OFFSET,
+          },
         ],
       };
   }
@@ -213,8 +272,8 @@ export function addExtractorMapping(extractor: ExtractorConfig): ExtractorConfig
           {
             index: extractor.columns.length,
             name: `ch${extractor.columns.length + 1}`,
-            scale: 1,
-            offset: 0,
+            scale: DEFAULT_SIGNAL_SCALE,
+            offset: DEFAULT_SIGNAL_OFFSET,
           },
         ],
       };
@@ -224,7 +283,12 @@ export function addExtractorMapping(extractor: ExtractorConfig): ExtractorConfig
         ...extractor,
         fields: [
           ...extractor.fields,
-          { path: `field${extractor.fields.length + 1}`, name: `ch${extractor.fields.length + 1}`, scale: 1, offset: 0 },
+          {
+            path: `field${extractor.fields.length + 1}`,
+            name: `ch${extractor.fields.length + 1}`,
+            scale: DEFAULT_SIGNAL_SCALE,
+            offset: DEFAULT_SIGNAL_OFFSET,
+          },
         ],
       };
     case "regex":
@@ -233,7 +297,12 @@ export function addExtractorMapping(extractor: ExtractorConfig): ExtractorConfig
         ...extractor,
         channels: [
           ...extractor.channels,
-          { group: extractor.channels.length + 1, name: `ch${extractor.channels.length + 1}`, scale: 1, offset: 0 },
+          {
+            group: extractor.channels.length + 1,
+            name: `ch${extractor.channels.length + 1}`,
+            scale: DEFAULT_SIGNAL_SCALE,
+            offset: DEFAULT_SIGNAL_OFFSET,
+          },
         ],
       };
     case "binary_offset":
@@ -242,7 +311,14 @@ export function addExtractorMapping(extractor: ExtractorConfig): ExtractorConfig
         ...extractor,
         fields: [
           ...extractor.fields,
-          { offset: 0, dataType: "u16", endian: "little", name: `ch${extractor.fields.length + 1}`, scale: 1, offsetValue: 0 },
+          {
+            offset: 0,
+            dataType: DEFAULT_BINARY_DATA_TYPE,
+            endian: DEFAULT_BINARY_ENDIAN,
+            name: `ch${extractor.fields.length + 1}`,
+            scale: DEFAULT_SIGNAL_SCALE,
+            offsetValue: DEFAULT_SIGNAL_OFFSET,
+          },
         ],
       };
   }
@@ -283,7 +359,7 @@ export function validateFramingConfig(framing: FramingMode): string[] {
   const errors: string[] = [];
   if (framing.kind === "line") {
     const delimiterBytes = utf8Length(framing.delimiter);
-    if (delimiterBytes < 1 || delimiterBytes > 16) errors.push("framing_line");
+    if (delimiterBytes < 1 || delimiterBytes > MAX_LINE_DELIMITER_BYTES) errors.push("framing_line");
     if (!Number.isInteger(framing.maxBytes) || framing.maxBytes < MIN_FRAMING_MAX_BYTES || framing.maxBytes > MAX_FRAMING_MAX_BYTES) {
       errors.push("max_bytes_range");
     }
@@ -294,7 +370,9 @@ export function validateFramingConfig(framing: FramingMode): string[] {
       errors.push("max_bytes_range");
     }
   } else if (framing.kind === "fixed_length") {
-    if (!Number.isInteger(framing.length) || framing.length < 1 || framing.length > 4096) errors.push("fixed_length");
+    if (!Number.isInteger(framing.length) || framing.length < MIN_FIXED_LENGTH || framing.length > MAX_FIXED_LENGTH) {
+      errors.push("fixed_length");
+    }
     if (framing.syncHeaderHex && framing.syncHeaderHex.trim()) {
       const sync = parseHexSequence(framing.syncHeaderHex);
       if (!sync) errors.push("hex");
@@ -324,7 +402,7 @@ export function validateExtractorConfig(extractor: ExtractorConfig): string[] {
     }
     case "csv": {
       const delimiterBytes = utf8Length(extractor.delimiter);
-      if (delimiterBytes < 1 || delimiterBytes > 4) errors.push("csv_delimiter");
+      if (delimiterBytes < 1 || delimiterBytes > MAX_CSV_DELIMITER_BYTES) errors.push("csv_delimiter");
       if (extractor.columns.length < 1 || extractor.columns.length > MAX_SIGNAL_CHANNELS) errors.push("channels_range");
       for (const column of extractor.columns) {
         if (!Number.isInteger(column.index) || column.index < 0) errors.push("index_range");
@@ -554,6 +632,57 @@ export function findNearestSample(points: readonly SignalPoint[], targetMs: numb
   const after = points[lo];
   const before = points[Math.max(0, lo - 1)];
   return Math.abs(before.tMs - targetMs) <= Math.abs(after.tMs - targetMs) ? before : after;
+}
+
+/**
+ * Split one channel's samples into drawable segments at every recorded gap.
+ *
+ * A `SignalGap.tMs` is the boundary at which samples were lost: the series is
+ * cut immediately before the first sample at or after that timestamp, so no
+ * plotted line segment can connect samples from opposite sides of a gap. Gaps
+ * before the first sample or after the last sample therefore produce no extra
+ * (empty) segment. Gap timestamps may be unsorted or duplicated and are
+ * normalized here; non-finite samples are skipped. Samples are expected to be
+ * ascending (the backend snapshot invariant), and an out-of-order batch is
+ * copied and sorted before splitting instead of being dropped.
+ */
+export function splitSeriesAtGaps(
+  points: readonly SignalPoint[],
+  gaps: readonly SignalGap[] = [],
+): SignalPoint[][] {
+  const finite: SignalPoint[] = [];
+  let ascending = true;
+  let previousT = -Infinity;
+  for (const point of points) {
+    if (!Number.isFinite(point.tMs) || !Number.isFinite(point.value)) continue;
+    if (point.tMs < previousT) ascending = false;
+    previousT = point.tMs;
+    finite.push(point);
+  }
+  if (finite.length === 0) return [];
+  if (!ascending) finite.sort((a, b) => a.tMs - b.tMs);
+
+  const gapTimes = [...new Set(
+    gaps.map(gap => gap.tMs).filter(tMs => Number.isFinite(tMs)),
+  )].sort((a, b) => a - b);
+  if (gapTimes.length === 0) return [finite];
+
+  const segments: SignalPoint[][] = [];
+  let current: SignalPoint[] = [];
+  let gapIndex = 0;
+  for (const point of finite) {
+    const gapsBefore = gapIndex;
+    while (gapIndex < gapTimes.length && gapTimes[gapIndex] <= point.tMs) {
+      gapIndex += 1;
+    }
+    if (gapIndex !== gapsBefore && current.length > 0) {
+      segments.push(current);
+      current = [];
+    }
+    current.push(point);
+  }
+  if (current.length > 0) segments.push(current);
+  return segments;
 }
 
 /** Format numeric value cleanly for compact axis ticks and stats readouts. */
