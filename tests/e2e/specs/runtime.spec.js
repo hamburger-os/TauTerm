@@ -56,6 +56,25 @@ async function selectOption(element, value) {
   await expect(target).toHaveValue(value);
 }
 
+async function closeSettings() {
+  const overlay = testId("settings-overlay");
+  const close = testId("settings-close");
+  await close.waitForDisplayed();
+  await close.waitForClickable();
+  await close.click();
+  try {
+    await overlay.waitForExist({ reverse: true, timeout: 2_000 });
+  } catch {
+    // WebKitWebDriver can miss a click on a control inside the animated settings
+    // overlay. Invoke the same close button's handler, then still require the
+    // overlay to disappear so a real close failure cannot be masked.
+    if (await close.isExisting()) {
+      await browser.execute(button => button.click(), await close);
+    }
+    await overlay.waitForExist({ reverse: true, timeout: 5_000 });
+  }
+}
+
 async function ensureCredentialStore() {
   // The isolated test app only uses fixture credentials.
   const error = await browser.executeAsync(async done => {
@@ -592,8 +611,7 @@ describe("TauTerm runtime smoke", () => {
     await testId("app-version").click();
     await testId("updater-query-only").waitForDisplayed();
     await expect(testId("updater-check")).toBeEnabled();
-    await testId("settings-close").click();
-    await testId("settings-overlay").waitForExist({ reverse: true });
+    await closeSettings();
   });
 
   it("renders all theme names in both settings languages and selects themes by keyboard", async () => {
@@ -673,8 +691,7 @@ describe("TauTerm runtime smoke", () => {
       await testId("settings-category-appearance").click();
       await themeOption(originalTheme).parentElement().click();
       await selectLanguage(originalLanguage === "en-US" ? "English" : "中文");
-      await testId("settings-close").click();
-      await overlay.waitForExist({ reverse: true });
+      await closeSettings();
     });
   });
 
